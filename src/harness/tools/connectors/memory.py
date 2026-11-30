@@ -27,7 +27,7 @@ def _view(record):
 
 class MemorySearchConnector(_Base):
     spec = ToolSpec(name="memory.search", description=(
-        "输入 1–3 个用空格分开的短关键词，例如 `组会 汇报`，不要输入完整句子。返回当前记忆的摘要和引用。"),
+        "输入 1–3 个用空格分开的短关键词，例如 `班车 时刻`，不要输入完整句子。返回当前记忆的摘要和引用。"),
         input_schema=SearchArgs.model_json_schema(), read_only=True, side_effects=False, idempotent=True)
 
     def __init__(self, memory):

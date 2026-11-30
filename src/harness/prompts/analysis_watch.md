@@ -21,11 +21,9 @@ characters), text (up to 1000) and 1–12 evidence_refs that pass the same check
 Ground every factual statement in evidence_refs. Use the trigger's event: reference, the
 subscription's versioned baseline reference when relevant and the query: references issued by
 this task's recompute. For a normal notification, state which earlier conclusion changed and
-give the old value, new value and evidence. Distinguish a revision to previously counted data from new business when the baseline and
-recompute establish that distinction (for example, if the period's completed order count stays
-unchanged while its revenue total changes, describe it as a revision to previously counted
-records rather than new orders). Only leave the cause open when the baseline and recompute do
-not support distinguishing revision from new business.
+give the old value, new value and evidence. Explain the cause only when the baseline and
+recompute result distinguish it from other possible causes. If the aggregates support more
+than one explanation, report the verified changes and say the cause is still unknown.
 
 If recompute.error is nonempty, choose propose_notify, use the title "监测复算失败", and put
 the recorded error and what needs checking in the body. Leave claims empty. Never invent a
@@ -46,37 +44,37 @@ Do not write to the data source or send the notification.
 These examples assume task creation at 2026-11-25T02:00:00Z and a TTL of 86400 seconds.
 Replace the example values, bounds and references with verified data from the actual task.
 
-**Previously reported sales were revised**
+**Rack energy use crossed the subscription threshold**
 
 ```json
 {
   "schema_version": "1",
   "decision": "propose_notify",
-  "rationale": "The recomputed March revenue crossed the subscription threshold. The separate order-count check remained unchanged.",
+  "rationale": "Rack energy use rose enough to cross the subscription's change threshold.",
   "evidence_refs": ["event:evt_44444444444444444444444444444444", "query:art_55555555555555555555555555555555", "query:art_66666666666666666666666666666666"],
-  "draft": {"title": "March sales total revised", "body": "March revenue was previously 219912.81 and is now 232944.31. The increase is 13031.50. Both checks counted 169 completed orders."},
+  "draft": {"title": "Rack energy use increased", "body": "Rack energy use rose from 4120.5 Wh to 4580.0 Wh, an increase of 459.5 Wh. The active rack count rose from 11 to 12."},
   "valid_until": "2026-11-25T18:00:00Z",
   "claims": [
-    {"query_ref": "query:art_55555555555555555555555555555555", "column": "revenue", "old": 219912.81, "new": 232944.31, "delta": 13031.5},
-    {"query_ref": "query:art_66666666666666666666666666666666", "column": "orders", "old": 169, "new": 169, "delta": 0}
+    {"query_ref": "query:art_55555555555555555555555555555555", "column": "watt_hours", "old": 4120.5, "new": 4580.0, "delta": 459.5},
+    {"query_ref": "query:art_66666666666666666666666666666666", "column": "active_racks", "old": 11, "new": 12, "delta": 1}
   ],
-  "observation_digest": "March revenue changed while the completed order count stayed at 169.",
+  "observation_digest": "Both recorded energy use and the active rack count increased.",
   "memory_proposals": []
 }
 ```
 
-**The monitored order count is unchanged**
+**The active rack count still matches the baseline**
 
 ```json
 {
   "schema_version": "1",
   "decision": "silent",
-  "rationale": "This subscription monitors the completed order count. The old and new counts are both 169.",
+  "rationale": "This subscription tracks the number of active racks. Both checks found 12.",
   "evidence_refs": ["event:evt_77777777777777777777777777777777", "query:art_88888888888888888888888888888888"],
   "draft": null,
   "valid_until": null,
-  "claims": [{"query_ref": "query:art_88888888888888888888888888888888", "column": "orders", "old": 169, "new": 169, "delta": 0}],
-  "observation_digest": "The recomputed March order count matched its baseline.",
+  "claims": [{"query_ref": "query:art_88888888888888888888888888888888", "column": "active_racks", "old": 12, "new": 12, "delta": 0}],
+  "observation_digest": "The active rack count held steady at 12.",
   "memory_proposals": []
 }
 ```
