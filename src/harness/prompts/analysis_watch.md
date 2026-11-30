@@ -52,7 +52,7 @@ Replace the example values, bounds and references with verified data from the ac
   "decision": "propose_notify",
   "rationale": "Rack energy use rose enough to cross the subscription's change threshold.",
   "evidence_refs": ["event:evt_44444444444444444444444444444444", "query:art_55555555555555555555555555555555", "query:art_66666666666666666666666666666666"],
-  "draft": {"title": "Rack energy use increased", "body": "Rack energy use rose from 4120.5 Wh to 4580.0 Wh, an increase of 459.5 Wh. The active rack count rose from 11 to 12. The cause of the energy increase is still unknown."},
+  "draft": {"title": "Rack energy use increased", "body": "Rack energy use rose from 4120.5 Wh to 4580.0 Wh, an increase of 459.5 Wh. The active rack count rose from 11 to 12."},
   "valid_until": "2026-11-25T18:00:00Z",
   "claims": [
     {"query_ref": "query:art_55555555555555555555555555555555", "column": "watt_hours", "old": 4120.5, "new": 4580.0, "delta": 459.5},

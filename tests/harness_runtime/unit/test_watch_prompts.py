@@ -13,7 +13,7 @@ from harness.tools.connectors.memory import MemoryReadConnector, MemorySearchCon
 
 def test_prompts_and_tool_descriptions_do_not_leak_eval_cases():
     markers = (
-        "219912.81", "232944.31", "13031.5", "169", "march sales", "march revenue",
+        "219912.81", "232944.31", "13031.5", "march sales", "march revenue",
         "completed order", "group meeting", "presentation order", "friday to thursday",
         "moved to thursday", "room description", "组会", "汇报",
     )
@@ -28,6 +28,8 @@ def test_prompts_and_tool_descriptions_do_not_leak_eval_cases():
     for name, content in sources.items():
         normalized = " ".join(content.casefold().split())
         matches.extend(f"{name}: {marker}" for marker in markers if marker in normalized)
+        if re.search(r"\b169\b", normalized):
+            matches.append(f"{name}: 169")
     assert not matches, "\n".join(matches)
 
 
