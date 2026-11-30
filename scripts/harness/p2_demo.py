@@ -1,5 +1,9 @@
 """C6 real-model demo: replay one 记忆 §10 sample and keep the whole trajectory.
 
+Besides the six C6 samples (M1–M4, D2, D3) the script has three blind samples
+(B1–B3) whose topics and numbers do not appear in the system prompts, so an
+answer cannot be copied from a few-shot example.
+
 The model comes from ``DARAOS_HARNESS_MODEL_*`` (``ModelConfig.from_env``); this
 script never reads the key itself, and no output file contains the key or the
 base URL. In-memory repositories only, fixed inputs, one scheduler tick or one
@@ -25,6 +29,8 @@ import sys
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+
+import duckdb
 
 from harness.app import build_system
 from harness.config import HarnessConfig
@@ -63,6 +69,44 @@ CHANGE = {
     "previous": {"start": "2026-11-27T02:00:00Z", "end": "2026-11-27T04:00:00Z"},
     "body": "本周组会改到周四上午十点，汇报顺序不变。",
 }
+
+# Blind samples: none of these titles, dates or numbers appear in the system prompts.
+BLIND_CALENDAR_GOAL = "帮我留意实验室安全培训的变动"
+BLIND_CHANGE = {
+    "item_id": "lab-safety-training-w49", "version": 2, "kind": "updated",
+    "occurred_at": "2026-11-25T01:20:00Z", "title": "实验室安全培训",
+    "summary": "实验室安全培训由周四下午改到周六上午",
+    "start": "2026-11-28T01:00:00Z", "end": "2026-11-28T03:00:00Z",
+    "previous": {"start": "2026-11-26T06:00:00Z", "end": "2026-11-26T08:00:00Z"},
+    "body": "本周实验室安全培训改到周六上午九点，地点仍是 A201，签到方式不变。",
+}
+BLIND_EDIT = {
+    "item_id": "lab-safety-training-location", "version": 2, "kind": "updated",
+    "occurred_at": "2026-11-25T01:30:00Z", "title": "实验室安全培训",
+    "summary": "实验室安全培训地点改到 B305",
+    "start": "2026-11-26T06:00:00Z", "end": "2026-11-26T08:00:00Z",
+    "previous": {"start": "2026-11-26T06:00:00Z", "end": "2026-11-26T08:00:00Z"},
+    "body": "培训地点由 A201 改到 B305，时间与签到方式不变。",
+}
+BLIND_QUESTION = "2025 年 4 月已完成的退款总金额和退款单数是多少？"
+BLIND_REFUND_OLD_TOTAL = Decimal("10892.80")
+BLIND_REFUND_NEW_TOTAL = Decimal("12012.30")
+REFUND_ROWS = [
+    ("RF-1001", 5001, "2025-04-02", "completed", 1280.50),
+    ("RF-1002", 5002, "2025-04-03", "completed", 860.00),
+    ("RF-1003", 5003, "2025-04-05", "completed", 2140.75),
+    ("RF-1004", 5004, "2025-04-08", "completed", 390.20),
+    ("RF-1005", 5005, "2025-04-10", "completed", 1725.00),
+    ("RF-1006", 5006, "2025-04-12", "completed", 640.35),
+    ("RF-1007", 5007, "2025-04-15", "completed", 980.00),
+    ("RF-1008", 5008, "2025-04-19", "completed", 1450.60),
+    ("RF-1009", 5009, "2025-04-23", "completed", 305.40),
+    ("RF-1010", 5010, "2025-04-27", "completed", 1120.00),
+    # Excluded by the question: one pending refund, one March row, one May row.
+    ("RF-1011", 5011, "2025-04-18", "pending", 999.99),
+    ("RF-1012", 5012, "2025-03-28", "completed", 500.00),
+    ("RF-1013", 5013, "2025-05-03", "completed", 700.00),
+]
 
 
 class Clock:
@@ -267,7 +311,7 @@ def calendar_checks(case, rounds):
     raise ValueError(case)
 
 
-# -- the six samples ---------------------------------------------------------------
+# -- the six C6 samples ------------------------------------------------------------
 
 
 async def calendar_case(case, out, repos, limits=None):
@@ -325,7 +369,7 @@ def dataset(root, version):
     return write(root / "dataset", version)
 
 
-def watch_for(body, target):
+def watch_for(body, target, tolerance=Decimal("0")):
     """The query index and column whose baseline value is ``target``; never guess a name."""
     for index, query in enumerate(body.get("queries", [])):
         if not query.get("values"):
@@ -335,7 +379,7 @@ def watch_for(body, target):
                 number = Decimal(str(value))
             except (InvalidOperation, ValueError):
                 continue
-            if number == target:
+            if abs(number - target) <= tolerance:
                 return {"query_index": index, "column": column, "min_relative_change": 0.05}
     return None
 
@@ -406,8 +450,125 @@ async def analysis_case(case, out, repos, limits=None):
     return ok
 
 
+# -- blind samples: unrelated topics and fresh numbers ------------------------
+
+
+def refunds_dataset(root, version):
+    """Refunds in DuckDB; v2 corrects the first April refund's amount, count unchanged."""
+    out_dir = root / "blind"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / "refunds.duckdb"
+    path.unlink(missing_ok=True)
+    rows = [list(row) for row in REFUND_ROWS]
+    if version == "v2":
+        rows[0][-1] = 2400.00
+    con = duckdb.connect(str(path))
+    try:
+        con.execute(
+            "CREATE TABLE refunds (refund_id VARCHAR, order_id BIGINT, refund_date VARCHAR,"
+            " status VARCHAR, refund_amount DOUBLE)")
+        con.executemany("INSERT INTO refunds VALUES (?, ?, ?, ?, ?)", rows)
+    finally:
+        con.close()
+    return path
+
+
+def blind_calendar_checks(case, rounds):
+    decisions = [r.get("decision") or {} for r in rounds]
+    passed = all(r.get("status") == "succeeded" and (r.get("verification") or {}).get("status") == "passed"
+                 for r in rounds)
+    if case == "B1":
+        ok = (passed and decisions[0].get("decision") == "propose_notify" and rounds[-1]["inbox"] == 1
+              and "周六" in body_of(decisions[0]) and "周四" in body_of(decisions[0]))
+        return ok, ["a passing task, propose_notify, one inbox item, body with 周六 and 周四"]
+    ok = passed and decisions[0].get("decision") == "silent" and rounds[-1]["inbox"] == 0
+    return ok, ["a passing task, silent and an empty inbox; the edit only moved the room"]
+
+
+async def blind_calendar_case(case, out, repos, limits=None):
+    demo = Demo(out, repos, limits)
+    if case == "B1":
+        await demo.memory("preference", "所有安全培训时间变动都提醒我", "安全培训时间变动都提醒")
+    else:
+        await demo.memory("preference", "只有安全培训时间变动才提醒我", "只有安全培训时间变动才提醒")
+    demo.path = write_calendar(out, [BLIND_CHANGE if case == "B1" else BLIND_EDIT])
+    demo.sub = await subscribe_calendar(demo, demo.path, goal=BLIND_CALENDAR_GOAL, focus=["安全培训"])
+    demo.clock.now = TICK
+    await demo.system.scheduler.tick()
+    await demo.record_round(1, await demo.run())
+    ok, notes = blind_calendar_checks(case, demo.rounds)
+    await demo.write(case, "; ".join(notes), ok, [])
+    return ok
+
+
+def _close(value, target):
+    try:
+        return abs(Decimal(str(value)) - Decimal(str(target))) <= Decimal("0.01")
+    except (InvalidOperation, TypeError):
+        return False
+
+
+async def blind_analysis_case(case, out, repos, limits=None):
+    demo = Demo(out, repos, limits)
+    demo.path = refunds_dataset(out, "v1")
+    main = await demo.system.tasks.create(
+        TaskRequest(request_key=BLIND_QUESTION, goal=BLIND_QUESTION, capability_ref="data_analysis@2",
+                    acceptance=ANALYSIS_ACCEPTANCE, limits=demo.limits), Actor(scope_id="s1", actor_id="u1"),
+        TaskOrigin(agent_role="main", agent_profile_ref="main@1", run_lane="foreground", trigger_type="user"))
+    main = await demo.run(lanes=(RunLane.FOREGROUND,))
+    await demo.record_round("main", main)
+    if main is None or str(main.status) != "succeeded":
+        await demo.write(case, "Main answers the April refund question and leaves an ANALYSIS baseline", False,
+                         ["the real model did not produce a verified answer, so no baseline exists"])
+        return False
+    baseline, = await repos.memories.current("s1", now=demo.clock(), kinds=["analysis"])
+    demo.baseline = baseline
+    body = json.loads((await demo.system.memory.read("s1", "u1", baseline.id))[1])
+    _dump(out / "baseline.json", body)
+    watch = watch_for(body, BLIND_REFUND_OLD_TOTAL, tolerance=Decimal("0.01"))
+    if watch is None:
+        await demo.write(case, f"the baseline holds {BLIND_REFUND_OLD_TOTAL}", False,
+                         ["no baseline query column carries that value; the demo will not guess a column name",
+                          f"the baseline has {len(body.get('queries', []))} queries, see baseline.json"])
+        return False
+    demo.sub = await demo.system.proactive.create_subscription(Subscription(
+        scope_id="s1", owner_id="u1", goal="四月退款金额变化超过 5% 时告诉我",
+        subject_ref=str(demo.path), resources=[str(demo.path)], capability_ref="analysis_watch@1",
+        event_filter={"kind": "source_changed"}, focus=["退款金额"],
+        baseline_ref=f"memory:{baseline.id}@{baseline.version}", watch=watch,
+        created_at=demo.clock(), updated_at=demo.clock()))
+    data = refunds_dataset(out, "v2")
+    sha = file_digest(data)
+    await demo.system.proactive.on_event(Event(
+        scope_id="s1", type=EventType.EXTERNAL, source="data_watch", source_event_id=f"{data}@{sha}",
+        subject_ref=str(data), occurred_at=demo.clock(), received_at=demo.clock(),
+        payload={"kind": "source_changed", "path": str(data), "sha256": sha,
+                 "size_bytes": data.stat().st_size}))
+    task = await demo.run()
+    observation = await demo.observation(task) if task is not None else None
+    extra = {"threshold": (observation or {}).get("recompute", {}).get("threshold"),
+             "baseline_ref": f"memory:{baseline.id}@{baseline.version}"}
+    await demo.record_round("watch", task, extra=extra)
+    decision = demo.rounds[-1].get("decision") or {}
+    text = body_of(decision)
+    plain = text.replace(",", "").replace("，", "")
+    threshold = demo.rounds[-1].get("threshold") or {}
+    ok = (demo.rounds[-1]["status"] == "succeeded" and decision.get("decision") == "propose_notify"
+          and demo.rounds[-1]["inbox"] == 1
+          and "10892.8" in plain and "12012.3" in plain
+          and any(word in text for word in ("修订", "补", "更正"))
+          and (demo.rounds[-1].get("verification") or {}).get("status") == "passed"
+          and _close(threshold.get("old"), BLIND_REFUND_OLD_TOTAL)
+          and _close(threshold.get("new"), BLIND_REFUND_NEW_TOTAL))
+    expected = ("propose_notify; body cites 10892.80 and 12012.30 as a revision to the "
+                "refund amount; replay passes")
+    await demo.write(case, expected, ok, [])
+    return ok
+
+
 CASES = {"M1": calendar_case, "M2": calendar_case, "M3": calendar_case, "M4": calendar_case,
-         "D2": analysis_case, "D3": analysis_case}
+         "D2": analysis_case, "D3": analysis_case,
+         "B1": blind_calendar_case, "B2": blind_calendar_case, "B3": blind_analysis_case}
 
 
 async def run(case, out, limits=None):
