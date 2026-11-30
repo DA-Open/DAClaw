@@ -302,7 +302,20 @@ async def test_approval_decision_is_atomic(pools):
 
 def test_one_migration_head():
     # Two people branching from the same revision give two heads; merge them.
-    assert heads() == ["0005"]
+    assert heads() == ["0006"]
+
+
+@pytest.mark.asyncio
+async def test_migration_0006_round_trip(pools):
+    engine = pools[0].engine
+    await run(engine, "downgrade", "0005")
+    async with engine.connect() as conn:
+        before = await conn.run_sync(lambda c: set(inspect(c).get_table_names()))
+    assert "suggestions" not in before
+    await run(engine, "upgrade", "head")
+    async with engine.connect() as conn:
+        after = await conn.run_sync(lambda c: set(inspect(c).get_table_names()))
+    assert "suggestions" in after
 
 
 @pytest.mark.asyncio

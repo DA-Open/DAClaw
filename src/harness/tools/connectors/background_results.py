@@ -10,11 +10,13 @@ class BackgroundResultsConnector(_Base):
         input_schema={"type": "object", "properties": {"id": {"type": "string"}, "explicit": {"type": "boolean"}},
                       "required": ["id"], "additionalProperties": False}, read_only=True, side_effects=False, idempotent=True)
 
-    def __init__(self, delivery):
+    def __init__(self, delivery, suggestions=None):
         self.delivery = delivery
+        self.suggestions = suggestions
 
     async def execute(self, call):
-        data = await self.delivery.read(call.scope_id, call.args["id"], explicit=call.args.get("explicit", False))
+        target = self.suggestions if str(call.args["id"]).startswith("sug_") else self.delivery
+        data = await target.read(call.scope_id, call.args["id"], explicit=call.args.get("explicit", False))
         return ToolResult(status=ToolStatus.SUCCEEDED, summary=canonical_json(data), data=data)
 
 
@@ -27,9 +29,11 @@ class BackgroundResultsMentionConnector(_Base):
         read_only=True, side_effects=False, idempotent=True,
     )
 
-    def __init__(self, delivery):
+    def __init__(self, delivery, suggestions=None):
         self.delivery = delivery
+        self.suggestions = suggestions
 
     async def execute(self, call):
-        data = await self.delivery.mention(call.scope_id, call.args["id"])
+        target = self.suggestions if str(call.args["id"]).startswith("sug_") else self.delivery
+        data = await target.mention(call.scope_id, call.args["id"])
         return ToolResult(status=ToolStatus.SUCCEEDED, summary=canonical_json(data), data=data)

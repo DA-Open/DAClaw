@@ -2,9 +2,12 @@
 import asyncio
 import logging
 from datetime import datetime, timedelta
+from pathlib import Path
 
-from ..contracts import Event, EventType, utcnow
+from ..contracts import Event, EventType, NotFound, utcnow
+from ..personal.analysis_types import BaselineBody
 from ..personal.calendar_source import MockCalendarSource
+from ..tools.connectors.data import file_digest
 from .proactive_controller import active, resources_allowed
 from .recovery import Recovery
 
@@ -12,9 +15,11 @@ log = logging.getLogger(__name__)
 
 
 class Scheduler:
-    def __init__(self, repos, controller, recovery: Recovery, calendar: MockCalendarSource, *, clock=utcnow):
+    def __init__(self, repos, controller, recovery: Recovery, calendar: MockCalendarSource, *,
+                 habits=None, clock=utcnow):
         self.repos, self.controller, self.recovery, self.clock = repos, controller, recovery, clock
         self.calendar = calendar
+        self.habits = habits
 
     async def tick(self):
         now = self.clock()
@@ -29,6 +34,9 @@ class Scheduler:
             if sub.capability_ref == "personal_watch@1":
                 await self._personal_window(sub, due, now)
                 continue
+            if sub.capability_ref == "analysis_watch@1":
+                await self._analysis_digest(sub, due, now)
+                continue
             source = await self.repos.subscriptions.latest_event(sub.scope_id, sub.subject_ref)
             if source is None:
                 continue
@@ -37,7 +45,34 @@ class Scheduler:
                 payload={**source.payload, "kind": "schedule", "subscription_id": sub.id}, occurred_at=due, received_at=now))
         for event in await self.repos.subscriptions.pending_events():
             await self.controller.on_event(event)
+        if self.habits is not None:
+            await self.habits.maybe_run(now)
         return recovered
+
+    async def _analysis_digest(self, sub, due, now):
+        """A scheduled analysis_watch re-checks its files without an update event."""
+        last = next((r for r in reversed(await self.repos.subscriptions.decisions(sub.scope_id, sub.id))
+                     if r.decision == "admit"), None)
+        snapshot, sources = (last.input_snapshot if last else {}), {}
+        try:
+            _, text = await self.controller.memories.read(sub.scope_id, "harness",
+                (sub.baseline_ref or "").removeprefix("memory:").partition("@")[0])
+            sources = {s.path: s.sha256 for s in BaselineBody.model_validate_json(text).sources}
+        except (ValueError, NotFound):
+            if last is None:
+                return
+        for path in sub.resources:
+            file = Path(path).expanduser()
+            if not file.is_file():
+                continue
+            sha256 = file_digest(file)
+            if sha256 != (snapshot.get("new_sha256") if path == snapshot.get("path") else sources.get(path)):
+                await self.controller.on_event(Event(
+                    scope_id=sub.scope_id, type=EventType.EXTERNAL, source="scheduler-digest",
+                    source_event_id=f"{sub.id}:{due.isoformat()}", subject_ref=sub.subject_ref,
+                    payload={"kind": "source_changed", "path": path, "sha256": sha256,
+                             "size_bytes": file.stat().st_size}, occurred_at=due, received_at=now))
+                return
 
     async def _personal_window(self, sub, due, now):
         records = await self.repos.subscriptions.decisions(sub.scope_id, sub.id)

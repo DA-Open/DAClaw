@@ -1239,6 +1239,7 @@ class PgRepositories(Repositories):
         from .postgres_approvals import PgApprovalRepository
         from .postgres_proactive import PgSubscriptionRepository
         from .postgres_delivery import PgDeliveryRepository
+        from .postgres_suggestions import PgSuggestionRepository
         super().__init__(
             tasks=PgTaskRepository(db),
             events=PgEventRepository(db),
@@ -1251,6 +1252,7 @@ class PgRepositories(Repositories):
             memories=PgMemoryStore(db),
             approvals=PgApprovalRepository(db),
         )
+        object.__setattr__(self, "suggestions", PgSuggestionRepository(db))
         object.__setattr__(self, "engine", engine)
 
     @classmethod
@@ -1264,7 +1266,7 @@ class PgRepositories(Repositories):
             await conn.execute(select(s.tasks.c.id).union_all(
                 select(s.subscriptions.c.id), select(s.subscription_events.c.event_id),
                 select(s.inbox_items.c.id), select(s.delivery_counters.c.dedup_key),
-                select(s.memories.c.id), select(s.approvals.c.id),
+                select(s.memories.c.id), select(s.approvals.c.id), select(s.suggestions.c.id),
             ).limit(0))
 
     async def close(self) -> None:

@@ -84,6 +84,7 @@ class HarnessConfig:
     budget_reminder: BudgetReminderConfig = field(default_factory=BudgetReminderConfig)
     reconcile_grace_sec: int = 60
     approval_ttl_sec: int = 86400
+    habit_suggestions: bool = True
     feishu_base_url: str = "https://open.feishu.cn"
     feishu_app_id_env: str = "DARAOS_HARNESS_FEISHU_APP_ID"
     feishu_app_secret_env: str = "DARAOS_HARNESS_FEISHU_APP_SECRET"
@@ -141,6 +142,7 @@ class HarnessConfig:
             },
             "reconcile_grace_sec": self.reconcile_grace_sec,
             "approval_ttl_sec": self.approval_ttl_sec,
+            "habit_suggestions": self.habit_suggestions,
             "feishu_base_url": self.feishu_base_url,
             "feishu_credential_env_names": (self.feishu_app_id_env, self.feishu_app_secret_env),
             "feishu_allowed_recipient_count": len(self.feishu_allowed_recipients),
@@ -222,6 +224,7 @@ class HarnessConfig:
             ),
             reconcile_grace_sec=get_int("RECONCILE_GRACE_SEC", 60),
             approval_ttl_sec=get_int("APPROVAL_TTL_SEC", 86400),
+            habit_suggestions=get_bool("HABIT_SUGGESTIONS", True),
             feishu_base_url=get("FEISHU_BASE_URL") or cls.feishu_base_url,
             feishu_app_id_env=get("FEISHU_APP_ID_ENV") or cls.feishu_app_id_env,
             feishu_app_secret_env=get("FEISHU_APP_SECRET_ENV") or cls.feishu_app_secret_env,

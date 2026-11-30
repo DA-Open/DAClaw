@@ -1,0 +1,387 @@
+"""C7 habit detection and subscription suggestions (task card line 1106-1125)."""
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import httpx
+import pytest
+
+from harness.api import TokenAuth, create_app, token_digest
+from harness.app import build_system
+from harness.config import HarnessConfig
+from harness.contracts import (
+    Actor,
+    AgentRole,
+    Event,
+    EventType,
+    MemoryKind,
+    MemoryRecord,
+    MemoryStatus,
+    RunLane,
+    Subscription,
+    SubscriptionStatus,
+    TaskOrigin,
+    TaskRequest,
+    TriggerType,
+)
+from harness.personal.analysis_types import BaselineQuery
+from harness.personal.habits import (
+    HabitBaseline,
+    canonical_sql,
+    card_text,
+    detect_habits,
+    query_fingerprint,
+)
+from harness.runtime.models import ScriptedModelAdapter
+from harness.storage.memory import InMemoryRepositories
+from harness.tools.connectors.data import file_digest
+
+from ..fakes import ACTOR, Clock
+
+UTC = timezone.utc
+BASE = datetime(2026, 11, 2, 9, 0, tzinfo=UTC)
+QUESTION = "3 月已完成订单的销售额和订单数是多少？"
+REVENUE_SQL = "SELECT sum(amount) AS revenue, count(*) AS orders FROM orders WHERE month='2025-03'"
+PATH = "/data/sales.duckdb"
+COLUMNS = ["revenue", "orders"]
+
+
+def _baseline(mid, task, conversation, created, *, path=PATH, sql=REVENUE_SQL,
+              columns=COLUMNS, values=(("219912.81", "169"),), row_count=1, question=QUESTION):
+    return HabitBaseline(
+        memory_id=mid, version=1, task_id=task, conversation_id=conversation, created_at=created,
+        question=question, sources=[path],
+        queries=[BaselineQuery(query_ref=f"art_{mid}", sql=sql, columns=list(columns),
+                               row_count=row_count, values=[list(row) for row in values])],
+        actor_id="u1")
+
+
+def _rejected(fingerprint, at):
+    return MemoryRecord(scope_id="s1", kind=MemoryKind.PREFERENCE, content_ref="art_x",
+                        source_ref=f"habit:{fingerprint}", status=MemoryStatus.CANDIDATE,
+                        ended_at=at, end_reason="rejected")
+
+
+def _four(days=(0, 2, 5, 10), conversations=("c1", "c2", "c3", "c1"), **kwargs):
+    return [_baseline(f"m{i}", f"t{i}", conversations[i], BASE + timedelta(days=day), **kwargs)
+            for i, day in enumerate(days)]
+
+
+def test_fingerprint_ignores_literals():
+    first = query_fingerprint([PATH], [
+        "SELECT * FROM orders WHERE d > DATE '2025-03-01' AND status='open' AND n=3"])
+    second = query_fingerprint([PATH], [
+        "select * from orders where d > date '2025-04-05' and status = 'done' and n = 42"])
+    assert first == second
+    assert query_fingerprint([PATH], ["select * from orders_2 where status='open'"]) != first
+    assert query_fingerprint([PATH + "2"], ["select * from orders where status='open'"]) != first
+    quoted = canonical_sql('SELECT "Amount" FROM orders')
+    assert '"Amount"' in quoted
+    assert canonical_sql("SELECT 'Amount' FROM orders") != quoted
+
+
+def test_detect_habit_h1():
+    habits = detect_habits(_four(), [], [], BASE + timedelta(days=10), "s1")
+    assert len(habits) == 1
+    habit = habits[0]
+    assert [e.created_at for e in habit.evidence] == sorted(e.created_at for e in habit.evidence)
+    assert habit.watch == {"query_index": 0, "column": "revenue", "min_relative_change": 0.05}
+    assert habit.baseline_ref.startswith("memory:m3@")
+
+
+def test_same_conversation_not_habit_h2():
+    assert detect_habits(_four(conversations=("c1",) * 4), [], [], BASE + timedelta(days=10), "s1") == []
+
+
+def test_short_burst_not_habit_h3():
+    burst = [_baseline(f"m{i}", f"t{i}", f"c{i % 3}", BASE + timedelta(hours=8 * i))
+             for i in range(6)]
+    assert detect_habits(burst, [], [], BASE + timedelta(days=2), "s1") == []
+
+
+def test_existing_subscription_blocks_h7():
+    baselines = _four()
+    subscription = Subscription(
+        scope_id="s1", owner_id="u1", goal="盯着", subject_ref=PATH, resources=[PATH],
+        event_filter={"kind": "source_changed"}, capability_ref="analysis_watch@1",
+        baseline_ref=f"memory:{baselines[1].memory_id}@1",
+        watch={"query_index": 0, "column": "revenue", "min_relative_change": 0.05})
+    assert detect_habits(baselines, [subscription], [], BASE + timedelta(days=10), "s1") == []
+
+
+def test_rejected_cooldown_h6():
+    fingerprint = query_fingerprint([PATH], [REVENUE_SQL])
+    recent = detect_habits(_four(), [], [_rejected(fingerprint, BASE + timedelta(days=9))],
+                           BASE + timedelta(days=10), "s1")
+    assert recent == []
+    old = detect_habits(_four(), [], [_rejected(fingerprint, BASE - timedelta(days=21))],
+                        BASE + timedelta(days=10), "s1")
+    assert len(old) == 1
+
+
+class World:
+    """A full system over the in-memory store, with baselines written directly."""
+
+    def __init__(self, tmp_path, *, habit_suggestions=True):
+        self.tmp_path = tmp_path
+        self.clock = Clock(BASE)
+        self.repos = InMemoryRepositories()
+        config = HarnessConfig(artifact_root=tmp_path / "artifacts", habit_suggestions=habit_suggestions)
+        spec = {"users": {"s1": {"main": {"paths": [str(tmp_path)]},
+                                 "proactive": {"paths": [str(tmp_path)]}},
+                          "s2": {"main": {"paths": [str(tmp_path)]},
+                                 "proactive": {"paths": [str(tmp_path)]}}}}
+        self.system = build_system(config, ScriptedModelAdapter([]), repos=self.repos,
+                                   policy_spec=spec, clock=self.clock)
+        self.sequence = 0
+        self.path = str(tmp_path / "sales.duckdb")
+        (tmp_path / "sales.duckdb").write_bytes(b"v1")
+
+    async def detect(self, day=10):
+        self.clock.now = BASE + timedelta(days=day)
+        return await self.system.habits.maybe_run(self.clock.now)
+
+    async def baseline(self, at, conversation, *, question=QUESTION, sql=REVENUE_SQL,
+                       columns=COLUMNS, values=(("219912.81", "169"),), row_count=1, path=None):
+        self.sequence += 1
+        path = path or self.path
+        task = (await self.repos.tasks.create(self.task_request(
+            f"k{self.sequence}", conversation, question, at, path))).task
+        body = {
+            "task_id": task.id, "actor_id": "u1", "question": question,
+            "sources": [{"path": path, "sha256": file_digest(Path(path)),
+                         "size_bytes": 1, "kind": "duckdb", "table": "orders", "tables": {}, "row_count": 10}],
+            "queries": [{"query_ref": "art_q", "sql": sql, "columns": list(columns),
+                         "row_count": row_count, "values": [list(row) for row in values]}],
+        }
+        saved = self.clock.now
+        self.clock.now = at
+        try:
+            await self.system.memory.remember(
+                "s1", "harness", MemoryKind.ANALYSIS, json.dumps(body, ensure_ascii=False),
+                status=MemoryStatus.CONFIRMED, summary=question[:300], tags=[],
+                source_ref=f"task:{task.id}", subject_ref=path, expires_at=None)
+        finally:
+            self.clock.now = saved
+        return task
+
+    def task_request(self, key, conversation, question, at, path):
+        from harness.contracts import Task
+
+        return Task.new(
+            TaskRequest(request_key=key, goal=question, capability_ref="data_analysis@1",
+                        conversation_id=conversation, input_refs=[path]),
+            ACTOR,
+            TaskOrigin(agent_role=AgentRole.MAIN, agent_profile_ref="main@1",
+                       run_lane=RunLane.FOREGROUND, trigger_type=TriggerType.USER),
+            now=at)
+
+    async def habit(self, *, conversations=("c1", "c2", "c3", "c1"), days=(0, 2, 5, 10), **kwargs):
+        for index, day in enumerate(days):
+            await self.baseline(BASE + timedelta(days=day), conversations[index], **kwargs)
+
+    async def candidates(self):
+        return await self.repos.memories.list(
+            "s1", now=self.clock(), statuses=[MemoryStatus.CANDIDATE])
+
+
+@pytest.mark.asyncio
+async def test_maybe_run_once_per_day(tmp_path):
+    world = World(tmp_path)
+    await world.habit()
+    first = await world.detect()
+    second = await world.detect()
+    assert len(first) == 1 and second == []
+    assert len(await world.repos.suggestions.list("s1")) == 1
+    assert len(await world.candidates()) == 1
+
+    off = World(tmp_path / "off", habit_suggestions=False)
+    await off.habit()
+    assert await off.detect() == []
+
+
+@pytest.mark.asyncio
+async def test_rate_limits_h9(tmp_path):
+    world = World(tmp_path)
+    for index, sql in enumerate([
+        "SELECT sum(amount) AS revenue, count(*) AS orders FROM orders WHERE month='2025-03'",
+        "SELECT sum(amount) AS revenue, count(*) AS tickets FROM refunds WHERE month='2025-03'",
+        "SELECT sum(amount) AS revenue, count(*) AS orders2 FROM invoices WHERE month='2025-03'",
+    ]):
+        await world.habit(days=(2, 4, 6, 10), sql=sql, question=f"问题{index}")
+    assert len(await world.detect(10)) == 1
+    assert len(await world.repos.suggestions.list("s1")) == 1
+    assert len(await world.candidates()) == 1
+
+    assert len(await world.detect(17)) == 1
+    assert len(await world.repos.suggestions.list("s1")) == 2
+
+    assert await world.system.habits._too_soon("s1", BASE + timedelta(days=18)) is True
+    assert await world.detect(18) == []
+    assert len(await world.repos.suggestions.list("s1")) == 2
+
+
+@pytest.mark.asyncio
+async def test_accept_creates_subscription_h4(tmp_path):
+    world = World(tmp_path)
+    await world.habit()
+    now = BASE + timedelta(days=10)
+    suggestion = (await world.detect())[0]
+    subscription = await world.system.suggestions.accept("s1", Actor(scope_id="s1", actor_id="u1"), suggestion.id)
+
+    assert subscription.capability_ref == "analysis_watch@1"
+    assert subscription.baseline_ref == suggestion.body["draft"]["baseline_ref"]
+    assert subscription.watch == suggestion.body["draft"]["watch"]
+    assert subscription.subject_ref == world.path
+    preferences = await world.repos.memories.list(
+        "s1", now=world.clock(), kinds=[MemoryKind.PREFERENCE])
+    assert any(record.status is MemoryStatus.CONFIRMED for record in preferences)
+    assert (await world.repos.suggestions.get("s1", suggestion.id)).status == "accepted"
+
+    tasks = await world.system.proactive.on_event(Event(
+        scope_id="s1", type=EventType.EXTERNAL, source="lake", source_event_id="v2",
+        subject_ref=world.path,
+        payload={"kind": "source_changed", "path": world.path, "sha256": "b" * 64, "size_bytes": 2},
+        occurred_at=now, received_at=now))
+    assert len(tasks) == 1
+
+
+@pytest.mark.asyncio
+async def test_only_this_week_h5(tmp_path):
+    world = World(tmp_path)
+    await world.habit()
+    suggestion = (await world.detect())[0]
+    subscription = await world.system.suggestions.only_this_week(
+        "s1", Actor(scope_id="s1", actor_id="u1"), suggestion.id)
+
+    sunday = datetime(2026, 11, 15, 23, 59, 59, tzinfo=UTC)
+    assert subscription.expires_at == sunday
+    preferences = await world.repos.memories.list(
+        "s1", now=world.clock(), kinds=[MemoryKind.PREFERENCE])
+    assert any(record.expires_at == sunday and record.status is MemoryStatus.CONFIRMED
+               for record in preferences)
+
+
+@pytest.mark.asyncio
+async def test_dismiss_rejects_candidate(tmp_path):
+    world = World(tmp_path)
+    await world.habit()
+    suggestion = (await world.detect())[0]
+    actor = Actor(scope_id="s1", actor_id="u1")
+    dismissed = await world.system.suggestions.dismiss("s1", actor, suggestion.id)
+    assert dismissed.status == "dismissed"
+    candidate = await world.repos.memories.get("s1", suggestion.memory_id)
+    assert candidate.end_reason == "rejected"
+    from harness.contracts import InvalidTransition
+
+    with pytest.raises(InvalidTransition):
+        await world.system.suggestions.dismiss("s1", actor, suggestion.id)
+
+
+@pytest.mark.asyncio
+async def test_accept_validation_failure_keeps_pending(tmp_path):
+    world = World(tmp_path)
+    await world.habit()
+    suggestion = (await world.detect())[0]
+    with pytest.raises(ValueError):
+        await world.system.suggestions.accept(
+            "s1", Actor(scope_id="s1", actor_id="u1"), suggestion.id,
+            {"watch": {"query_index": 0, "column": "nope", "min_relative_change": 0.05}})
+    assert (await world.repos.suggestions.get("s1", suggestion.id)).status == "pending"
+    assert await world.repos.subscriptions.list_for_scope("s1") == []
+
+
+@pytest.mark.asyncio
+async def test_expire_stale(tmp_path):
+    world = World(tmp_path)
+    await world.habit()
+    suggestion = (await world.detect())[0]
+    expired = await world.system.suggestions.expire_stale(BASE + timedelta(days=25))
+    assert [row.status for row in expired] == ["expired"]
+    candidate = await world.repos.memories.get("s1", suggestion.memory_id)
+    assert candidate.end_reason == "rejected"
+
+
+@pytest.mark.asyncio
+async def test_main_pointer_on_repeat_question_h8(tmp_path):
+    world = World(tmp_path)
+    await world.habit()
+    suggestion = (await world.detect())[0]
+    now = BASE + timedelta(days=11)
+    await world.baseline(now, "c9")
+
+    related = (await world.repos.tasks.create(world.task_request(
+        "repeat", "c9", QUESTION, now, world.path))).task
+    materials = await world.system.delivery.materials(related)
+    assert [m.ref_ids for m in materials] == [[suggestion.id]]
+    assert materials[0].importance == "low"
+    assert materials[0].topic.startswith("订阅建议：")
+
+    assert (await world.system.suggestions.mention("s1", suggestion.id))["notice"] == "reserved"
+    assert (await world.system.suggestions.mention("s1", suggestion.id))["notice"] == "already_reserved"
+
+    unrelated = (await world.repos.tasks.create(world.task_request(
+        "other", "c8", "别的数据问题", now, world.path))).task
+    assert await world.system.delivery.materials(unrelated) == []
+
+
+@pytest.mark.asyncio
+async def test_scheduled_analysis_watch_digest(tmp_path):
+    world = World(tmp_path)
+    await world.habit()
+    suggestion = (await world.detect())[0]
+    subscription = await world.system.suggestions.accept(
+        "s1", Actor(scope_id="s1", actor_id="u1"), suggestion.id,
+        {"schedule": "0 9 * * *"})
+    assert subscription.schedule == "0 9 * * *"
+
+    async def digest_events():
+        return [event for event in await world.repos.events.list("s1")
+                if event.source == "scheduler-digest"]
+
+    world.clock.now = datetime(2026, 11, 22, 9, 0, 1, tzinfo=UTC)
+    await world.system.scheduler.tick()
+    assert await digest_events() == []
+
+    (tmp_path / "sales.duckdb").write_bytes(b"v2")
+    world.clock.now = datetime(2026, 11, 23, 9, 0, 1, tzinfo=UTC)
+    await world.system.scheduler.tick()
+    events = await digest_events()
+    assert len(events) == 1 and events[0].payload["kind"] == "source_changed"
+    decisions = await world.repos.subscriptions.decisions("s1", subscription.id)
+    assert any(row.decision == "admit" and row.task_id for row in decisions)
+
+
+@pytest.mark.asyncio
+async def test_suggestions_scope_isolated(tmp_path):
+    world = World(tmp_path)
+    await world.habit()
+    suggestion = (await world.detect())[0]
+    tokens = [
+        {"sha256": token_digest("a"), "scope_id": "s1", "actor_id": "u1"},
+        {"sha256": token_digest("b"), "scope_id": "s2", "actor_id": "u2"},
+    ]
+    app = create_app(world.system, TokenAuth(tokens), poll_interval_sec=0.01, keepalive_sec=0.05)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://harness") as client:
+        one = {"Authorization": "Bearer a"}
+        two = {"Authorization": "Bearer b"}
+        assert len((await client.get("/suggestions", headers=one)).json()) == 1
+        assert (await client.get("/suggestions", headers=two)).json() == []
+        assert (await client.post(f"/suggestions/{suggestion.id}/accept", json={}, headers=two)).status_code == 404
+        assert (await client.post(f"/suggestions/{suggestion.id}/dismiss", headers=two)).status_code == 404
+
+        bad = await client.post(f"/suggestions/{suggestion.id}/accept",
+                                json={"watch": {"query_index": 0, "column": "nope", "min_relative_change": 0.05}},
+                                headers=one)
+        assert bad.status_code == 400
+        assert (await client.post(f"/suggestions/{suggestion.id}/accept", json={}, headers=one)).status_code == 200
+        assert (await client.post(f"/suggestions/{suggestion.id}/dismiss", headers=one)).status_code == 409
+
+
+def test_card_text_templates():
+    habit = detect_habits(_four(), [], [], BASE + timedelta(days=10), "s1")[0]
+    assert "revenue" in card_text(habit) and "5%" in card_text(habit)
+    plain = detect_habits(_four(row_count=2), [], [], BASE + timedelta(days=10), "s1")[0]
+    assert plain.watch is None and "选一个指标" in card_text(plain)

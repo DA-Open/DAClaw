@@ -890,6 +890,7 @@ class InMemoryRepositories(Repositories):
         from .memory_approvals import InMemoryApprovalRepository
         from .memory_proactive import InMemorySubscriptionRepository
         from .memory_delivery import InMemoryDeliveryRepository
+        from .suggestions_store import InMemorySuggestionRepository
         super().__init__(
             tasks=InMemoryTaskRepository(store),
             events=InMemoryEventRepository(store),
@@ -902,3 +903,4 @@ class InMemoryRepositories(Repositories):
             memories=InMemoryMemoryStore(store),
             approvals=InMemoryApprovalRepository(store),
         )
+        object.__setattr__(self, "suggestions", InMemorySuggestionRepository(store))

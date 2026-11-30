@@ -139,8 +139,8 @@ class ProactiveController:
     async def _check_analysis_subscription(self, sub: Subscription) -> None:
         if not sub.baseline_ref or not sub.watch:
             raise ValueError("analysis_watch requires baseline_ref and watch")
-        if sub.schedule or sub.event_filter != {"kind": "source_changed"}:
-            raise ValueError('analysis_watch requires empty schedule and event_filter {"kind": "source_changed"}')
+        if sub.event_filter != {"kind": "source_changed"}:
+            raise ValueError('analysis_watch requires event_filter {"kind": "source_changed"}')
         body = await self._baseline(sub)
         spec = AnalysisWatch.model_validate(sub.watch)
         if spec.query_index >= len(body.queries):
