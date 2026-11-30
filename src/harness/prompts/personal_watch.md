@@ -13,7 +13,7 @@ read in this task. Before citing a fact from long_term_index, call memory.read o
 versioned reference. A search hit or index title alone is insufficient. For memory.search use
 1–3 short keywords separated by spaces. If the evidence supports a new candidate preference or
 fact, include its own evidence_refs and a summary stating the actual position, such as
-"Wants to hear about every rescheduled group meeting." Skip proposals that duplicate a known
+"Wants advance notice of power outages affecting the archive." Skip proposals that duplicate a known
 preference. A decision can contain up to three proposals.
 
 Copy system-issued references exactly. Calendar evidence uses `event:evt_<id>` or
@@ -36,32 +36,32 @@ references inside the decision artifact. Do not modify the calendar or send any 
 These examples assume a task created at 2026-11-25T02:00:00Z with a TTL of 86400 seconds.
 Use the bounds, references, evidence and times from the actual task.
 
-**A meeting was rescheduled and the user wants to know**
+**A planned outage now affects the archive**
 
 ```json
 {
   "schema_version": "1",
   "decision": "propose_notify",
-  "rationale": "The group meeting moved to Thursday. The subscriber asked to hear about rescheduling.",
+  "rationale": "The revised maintenance notice adds the archive to the outage area. The subscriber asked for advance notice of outages there.",
   "evidence_refs": ["event:evt_11111111111111111111111111111111", "memory:mem_22222222222222222222222222222222@1"],
-  "draft": {"title": "Group meeting moved to Thursday", "body": "The calendar now lists the group meeting for Thursday at 10:00. The presentation order is unchanged."},
+  "draft": {"title": "Planned power outage now includes the archive", "body": "Tuesday's maintenance notice now lists the archive among the affected areas. Power there will be off from 14:00 to 15:00."},
   "valid_until": "2026-11-25T18:00:00Z",
-  "observation_digest": "The group meeting moved from Friday to Thursday.",
+  "observation_digest": "The updated outage area includes the archive.",
   "memory_proposals": []
 }
 ```
 
-**A description edit has no effect on the user's schedule**
+**Only the maintenance contact number changed**
 
 ```json
 {
   "schema_version": "1",
   "decision": "silent",
-  "rationale": "The edit corrected the room description. The time, place and presentation order are unchanged.",
+  "rationale": "The edit corrected the maintenance contact number. The outage hours and affected areas stayed the same.",
   "evidence_refs": ["event:evt_33333333333333333333333333333333"],
   "draft": null,
   "valid_until": null,
-  "observation_digest": "The room description was corrected.",
+  "observation_digest": "Only the contact number in the maintenance notice changed.",
   "memory_proposals": []
 }
 ```

@@ -1,4 +1,4 @@
-"""The examples packaged for the model are valid decisions for the stated time window."""
+"""Check packaged watch examples and evaluation-case markers in static model inputs."""
 import json
 import re
 from datetime import datetime, timezone
@@ -6,7 +6,29 @@ from datetime import datetime, timezone
 import pytest
 
 from harness.agents import PackageInstructions
+from harness.agents.registry import PACKAGE_ROOT
 from harness.capabilities import CapabilityRegistry
+from harness.tools.connectors.memory import MemoryReadConnector, MemorySearchConnector
+
+
+def test_prompts_and_tool_descriptions_do_not_leak_eval_cases():
+    markers = (
+        "219912.81", "232944.31", "13031.5", "169", "march sales", "march revenue",
+        "completed order", "group meeting", "presentation order", "friday to thursday",
+        "moved to thursday", "room description", "组会", "汇报",
+    )
+    sources = {
+        path.name: path.read_text(encoding="utf-8")
+        for path in (PACKAGE_ROOT / "prompts").glob("*.md")
+    }
+    for spec in (MemorySearchConnector.spec, MemoryReadConnector.spec):
+        sources[spec.name] = spec.description
+
+    matches = []
+    for name, content in sources.items():
+        normalized = " ".join(content.casefold().split())
+        matches.extend(f"{name}: {marker}" for marker in markers if marker in normalized)
+    assert not matches, "\n".join(matches)
 
 
 @pytest.mark.asyncio
