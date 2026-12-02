@@ -15,7 +15,15 @@ from .habits import Habit
 from .memory import MemoryRevision, MemoryService
 
 log = logging.getLogger(__name__)
-SuggestionStatus = Literal["pending", "accepted", "dismissed", "expired"]
+# ``accepting`` is the short window between claiming a suggestion and creating
+# its subscription; a retry resumes from it instead of failing.
+SuggestionStatus = Literal["pending", "accepting", "accepted", "dismissed", "expired"]
+OPEN_STATUSES = ("pending", "accepting")
+
+
+def subscription_id_for(suggestion_id: str) -> str:
+    """One suggestion can create at most one subscription, whatever happens in between."""
+    return f"sub_sug_{suggestion_id.removeprefix('sug_')}"
 
 
 class Suggestion(BaseModel):
@@ -52,7 +60,9 @@ class SuggestionService:
 
     async def accept(self, scope_id: str, actor: Actor, suggestion_id: str,
                      overrides: dict[str, Any] | None = None) -> Subscription:
-        suggestion = await self._pending(scope_id, suggestion_id, actor)
+        suggestion = await self._owned(scope_id, suggestion_id, actor)
+        if suggestion.status not in OPEN_STATUSES:
+            raise InvalidTransition(f"suggestion {suggestion_id} is already {suggestion.status}")
         overrides = overrides or {}
         draft = suggestion.body["draft"]
         memory_id, _, _version = draft["baseline_ref"].removeprefix("memory:").partition("@")
@@ -62,19 +72,30 @@ class SuggestionService:
         if not watch:
             raise ValueError("this suggestion needs a watch column before it can be accepted")
         schedule = overrides.get("schedule") if overrides.get("schedule") is not None else draft.get("schedule")
+        now = self.clock()
         subscription = Subscription(
+            id=subscription_id_for(suggestion.id),
             scope_id=scope_id, owner_id=actor.actor_id, goal=draft["goal"],
             subject_ref=baseline.sources[0].path, resources=[s.path for s in baseline.sources],
             event_filter={"kind": "source_changed"}, schedule=schedule,
             capability_ref="analysis_watch@1", baseline_ref=draft["baseline_ref"], watch=watch,
-            expires_at=overrides.get("expires_at"), created_at=self.clock(), updated_at=self.clock())
-        # Claim first: two concurrent accepts must not both create a subscription.
-        await self.repos.suggestions.claim(scope_id, suggestion.id, self.clock())
+            expires_at=overrides.get("expires_at"), created_at=now, updated_at=now)
+        if suggestion.status == "pending":
+            # The first state change decides who may touch the candidate memory:
+            # a concurrent dismiss or expiry loses here and never rejects it.
+            suggestion = await self.repos.suggestions.claim(scope_id, suggestion.id, now)
+        # ``accepting``: an earlier attempt may have been interrupted after the
+        # subscription was stored, so look for it before creating another.
         try:
-            created = await self.controller.create_subscription(subscription)
-        except Exception:
-            await self.repos.suggestions.release(scope_id, suggestion.id)
+            created = await self._subscription_for(subscription)
+        except BaseException:
+            # Includes CancelledError. Only an accept that stored nothing goes
+            # back to pending; one interrupted after the subscription was stored
+            # stays ``accepting`` and a retry resumes it.
+            if not await self._stored(subscription):
+                await self.repos.suggestions.release(scope_id, suggestion.id)
             raise
+        await self.repos.suggestions.commit(scope_id, suggestion.id, self.clock())
         try:
             confirmed = await self.memory.confirm(scope_id, actor.actor_id, suggestion.memory_id)
             if created.expires_at is not None:
@@ -86,6 +107,28 @@ class SuggestionService:
             log.warning("suggestion %s: subscription kept, candidate not confirmed: %s", suggestion.id, exc)
         return created
 
+    async def _stored(self, subscription: Subscription) -> Subscription | None:
+        try:
+            return await self.repos.subscriptions.get(subscription.scope_id, subscription.id)
+        except NotFound:
+            return None
+
+    async def _subscription_for(self, subscription: Subscription) -> Subscription:
+        # ``accepting`` may be an earlier attempt that was interrupted after the
+        # subscription was stored, so look for it before creating another.
+        stored = await self._stored(subscription)
+        if stored is not None:
+            return stored
+        try:
+            return await self.controller.create_subscription(subscription)
+        except Exception:
+            # A concurrent retry of the same suggestion may have stored it first;
+            # otherwise the creation error stands.
+            stored = await self._stored(subscription)
+            if stored is not None:
+                return stored
+            raise
+
     async def only_this_week(self, scope_id: str, actor: Actor, suggestion_id: str,
                              overrides: dict[str, Any] | None = None) -> Subscription:
         now = self.clock()
@@ -94,12 +137,16 @@ class SuggestionService:
         return await self.accept(scope_id, actor, suggestion_id, {**(overrides or {}), "expires_at": sunday})
 
     async def dismiss(self, scope_id: str, actor: Actor, suggestion_id: str) -> Suggestion:
-        suggestion = await self._pending(scope_id, suggestion_id, actor)
+        suggestion = await self._owned(scope_id, suggestion_id, actor)
+        # Dismissed first: an accept that claimed the suggestion wins the race
+        # and keeps its candidate memory confirmed.
+        suggestion = await self.repos.suggestions.decide(
+            scope_id, suggestion.id, "dismissed", self.clock())
         try:
             await self.memory.reject(scope_id, actor.actor_id, suggestion.memory_id)
         except (HarnessError, ValueError) as exc:
             log.warning("suggestion %s: candidate not rejected: %s", suggestion.id, exc)
-        return await self.repos.suggestions.decide(scope_id, suggestion.id, "dismissed", self.clock())
+        return suggestion
 
     async def expire_stale(self, now: datetime) -> list[Suggestion]:
         expired = []
@@ -107,41 +154,50 @@ class SuggestionService:
             if now - suggestion.created_at <= timedelta(days=14):
                 continue
             try:
+                expired.append(await self.repos.suggestions.decide(
+                    suggestion.scope_id, suggestion.id, "expired", now))
+            except InvalidTransition:
+                continue
+            try:
                 await self.memory.reject(suggestion.scope_id, "harness", suggestion.memory_id)
             except (HarnessError, ValueError) as exc:
                 log.warning("suggestion %s: candidate not rejected: %s", suggestion.id, exc)
-            expired.append(await self.repos.suggestions.decide(
-                suggestion.scope_id, suggestion.id, "expired", now))
         return expired
 
-    async def accessible(self, scope_id: str, suggestion_id: str) -> bool:
+    async def accessible(self, scope_id: str, suggestion_id: str, *, actor_id: str | None = None) -> bool:
         try:
-            return (await self.repos.suggestions.get(scope_id, suggestion_id)).status == "pending"
+            suggestion = await self.repos.suggestions.get(scope_id, suggestion_id)
         except NotFound:
             return False
+        return suggestion.status in OPEN_STATUSES and (actor_id is None or suggestion.actor_id == actor_id)
 
     async def pending(self, scope_id: str, actor: Actor | None = None) -> list[Suggestion]:
-        rows = await self.repos.suggestions.list(scope_id, statuses=["pending"])
+        rows = await self.repos.suggestions.list(scope_id, statuses=list(OPEN_STATUSES))
         return [row for row in rows if actor is None or row.actor_id == actor.actor_id]
 
-    async def read(self, scope_id: str, suggestion_id: str, *, explicit: bool = False) -> dict[str, Any]:
-        suggestion = await self._pending(scope_id, suggestion_id)
+    async def read(self, scope_id: str, suggestion_id: str, *, explicit: bool = False,
+                   actor: Actor | None = None) -> dict[str, Any]:
+        suggestion = await self._open(scope_id, suggestion_id, actor)
         return {"notice": "requested" if explicit else "read",
                 **{key: suggestion.body.get(key) for key in ("text", "evidence", "draft")}}
 
-    async def mention(self, scope_id: str, suggestion_id: str) -> dict[str, Any]:
-        suggestion = await self._pending(scope_id, suggestion_id)
+    async def mention(self, scope_id: str, suggestion_id: str, *,
+                      actor: Actor | None = None) -> dict[str, Any]:
+        suggestion = await self._open(scope_id, suggestion_id, actor)
         return {"notice": await self.repos.suggestions.mention(scope_id, suggestion.id, self.clock())}
 
-    async def _pending(self, scope_id: str, suggestion_id: str,
-                       actor: Actor | None = None) -> Suggestion:
+    async def _open(self, scope_id: str, suggestion_id: str, actor: Actor | None) -> Suggestion:
+        suggestion = await self._owned(scope_id, suggestion_id, actor)
+        if suggestion.status not in OPEN_STATUSES:
+            raise InvalidTransition(f"suggestion {suggestion_id} is already {suggestion.status}")
+        return suggestion
+
+    async def _owned(self, scope_id: str, suggestion_id: str, actor: Actor | None) -> Suggestion:
         suggestion = await self.repos.suggestions.get(scope_id, suggestion_id)
         # A suggestion repeats one person's question, so only that person may
         # read the card or decide on it, even when a scope is shared.
         if actor is not None and suggestion.actor_id != actor.actor_id:
             raise PermissionError(f"suggestion {suggestion_id} belongs to another user")
-        if suggestion.status != "pending":
-            raise InvalidTransition(f"suggestion {suggestion_id} is already {suggestion.status}")
         return suggestion
 
 

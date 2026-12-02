@@ -135,7 +135,9 @@ class DeliveryService:
 
     async def _suggestion_pointer(self, task, recent):
         """Inject at most one pending suggestion the user just asked about again."""
-        pending = await self.suggestions.pending(task.scope_id)
+        # Only this user's suggestions, and only for a question this user asked.
+        pending = await self.suggestions.pending(task.scope_id, Actor(
+            scope_id=task.scope_id, actor_id=task.actor_id))
         for previous in [task, *recent] if pending else []:
             found = await self.memory.memories.list(
                 task.scope_id, now=self.clock(), kinds=[MemoryKind.ANALYSIS],
@@ -144,6 +146,8 @@ class DeliveryService:
                 continue
             baseline = BaselineBody.model_validate_json(
                 (await self.memory.read(task.scope_id, "harness", found[0].id))[1])
+            if baseline.actor_id != task.actor_id:
+                continue
             fingerprint = query_fingerprint(
                 [source.path for source in baseline.sources], [query.sql for query in baseline.queries])
             match = next((row for row in pending if row.fingerprint == fingerprint), None)

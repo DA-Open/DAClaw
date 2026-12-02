@@ -56,32 +56,32 @@ class Scheduler:
             return
         # One durable marker per (subscription, due): a 09:00 digest runs once at
         # 09:00, not again on every tick or right after an off-schedule edit.
+        # It stays unprocessed until the scan finishes, so an interrupted scan retries.
         marker = await self.repos.events.append(Event(
             scope_id=sub.scope_id, type=EventType.EXTERNAL, source="scheduler-digest",
             source_event_id=f"{sub.id}:{due.isoformat()}", payload={"subscription_id": sub.id},
             occurred_at=due, received_at=now))
         if marker.processed_at is not None:
             return
-        await self.repos.subscriptions.mark_processed(sub.scope_id, marker.id, now)
         seen = await self._last_seen(sub)
         if not seen:
             return
         for path in sub.resources:
             file = Path(path).expanduser()
-            if not file.is_file():
-                continue
-            sha256 = file_digest(file)
-            if sha256 == seen.get(path):
+            sha256 = file_digest(file) if file.is_file() else None
+            if sha256 is None or sha256 == seen.get(path):
                 continue
             # source="scheduler" plus subscription_id routes this to one subscription
             # instead of broadcasting to every other watcher of the same file.
+            # Every changed file gets its event: stopping at the first one would
+            # hide a later file whenever the first is reverted to a known version.
             await self.controller.on_event(Event(
                 scope_id=sub.scope_id, type=EventType.EXTERNAL, source="scheduler",
                 source_event_id=f"{sub.id}:{due.isoformat()}:{path}", subject_ref=sub.subject_ref,
                 payload={"kind": "source_changed", "path": path, "sha256": sha256,
                          "size_bytes": file.stat().st_size, "subscription_id": sub.id},
                 occurred_at=due, received_at=now))
-            return
+        await self.repos.subscriptions.mark_processed(sub.scope_id, marker.id, now)
 
     async def _last_seen(self, sub) -> dict[str, str]:
         """The sha256 recorded per file: the baseline plus every admitted change."""
@@ -95,6 +95,11 @@ class Scheduler:
         for record in await self.repos.subscriptions.decisions(sub.scope_id, sub.id):
             snapshot = record.input_snapshot
             if record.decision == "admit" and snapshot.get("path") and snapshot.get("new_sha256"):
+                seen[snapshot["path"]] = snapshot["new_sha256"]
+            # A version already judged unchanged (for example a file put back to
+            # its baseline) must not be re-examined ahead of the files after it.
+            elif (record.decision == "skip" and record.reason == "unchanged_source"
+                  and snapshot.get("path") and snapshot.get("new_sha256")):
                 seen[snapshot["path"]] = snapshot["new_sha256"]
         return seen
 

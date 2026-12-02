@@ -267,8 +267,9 @@ suggestions = Table("suggestions", metadata,
     Column("body", JSONB, nullable=False), Column("created_at", TS, nullable=False),
     Column("decided_at", TS))
 Index("ix_suggestions_scope_status", suggestions.c.scope_id, suggestions.c.status)
-Index("uq_suggestions_pending_fingerprint", suggestions.c.scope_id, suggestions.c.fingerprint,
-      unique=True, postgresql_where=text("status = 'pending'"))
+Index("uq_suggestions_pending_fingerprint", suggestions.c.scope_id, suggestions.c.actor_id,
+      suggestions.c.fingerprint, unique=True,
+      postgresql_where=text("status IN ('pending', 'accepting')"))
 
 __all__ = [
     "actions",

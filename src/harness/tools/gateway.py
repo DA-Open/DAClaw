@@ -182,7 +182,7 @@ class ToolGateway:
                     artifact = await self._repos.artifacts.get(task.scope_id, call.args["artifact_id"])
                 elif str(call.args["id"]).startswith("sug_"):
                     if self._suggestions is None or not await self._suggestions.accessible(
-                            task.scope_id, call.args["id"]):
+                            task.scope_id, call.args["id"], actor_id=task.actor_id):
                         return _refused(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "suggestion is no longer available")
                 elif self._delivery is not None:
                     item = await self._repos.delivery.get(task.scope_id, call.args["id"])

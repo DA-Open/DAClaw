@@ -1,6 +1,7 @@
 """C7 habit detection and subscription suggestions (task card line 1106-1125)."""
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -35,6 +36,7 @@ from harness.personal.habits import (
     detect_habits,
     query_fingerprint,
 )
+from harness.personal.suggestions import subscription_id_for
 from harness.runtime.models import ScriptedModelAdapter
 from harness.storage.memory import InMemoryRepositories
 from harness.tools.connectors.data import file_digest
@@ -61,7 +63,7 @@ def _baseline(mid, task, conversation, created, *, path=PATH, sql=REVENUE_SQL,
 
 def _rejected(fingerprint, at):
     return MemoryRecord(scope_id="s1", kind=MemoryKind.PREFERENCE, content_ref="art_x",
-                        source_ref=f"habit:{fingerprint}", status=MemoryStatus.CANDIDATE,
+                        source_ref=f"habit:u1:{fingerprint}", status=MemoryStatus.CANDIDATE,
                         ended_at=at, end_reason="rejected")
 
 
@@ -146,14 +148,14 @@ class World:
 
     async def baseline(self, at, conversation, *, question=QUESTION, sql=REVENUE_SQL,
                        columns=COLUMNS, values=(("219912.81", "169"),), row_count=1,
-                       path=None, paths=None):
+                       path=None, paths=None, actor="u1"):
         self.sequence += 1
         path = path or self.path
         paths = paths or [path]
         task = (await self.repos.tasks.create(self.task_request(
             f"k{self.sequence}", conversation, question, at, path))).task
         body = {
-            "task_id": task.id, "actor_id": "u1", "question": question,
+            "task_id": task.id, "actor_id": actor, "question": question,
             "sources": [{"path": p, "sha256": file_digest(Path(p)),
                          "size_bytes": 1, "kind": "duckdb", "table": "orders", "tables": {}, "row_count": 10}
                         for p in paths],
@@ -470,3 +472,189 @@ def test_card_text_templates():
     assert "revenue" in card_text(habit) and "5%" in card_text(habit)
     plain = detect_habits(_four(row_count=2), [], [], BASE + timedelta(days=10), "s1")[0]
     assert plain.watch is None and "选一个指标" in card_text(plain)
+
+
+OWNER = Actor(scope_id="s1", actor_id="u1")
+
+
+async def _suggestion(world):
+    await world.habit()
+    return (await world.detect())[0]
+
+
+@pytest.mark.asyncio
+async def test_accept_interrupted_before_the_subscription_goes_back_to_pending(tmp_path):
+    world = World(tmp_path)
+    suggestion = await _suggestion(world)
+    controller = world.system.suggestions.controller
+    real, calls = controller.create_subscription, []
+
+    async def interrupted(sub):
+        calls.append(sub.id)
+        raise asyncio.CancelledError()
+
+    controller.create_subscription = interrupted
+    with pytest.raises(asyncio.CancelledError):
+        await world.system.suggestions.accept("s1", OWNER, suggestion.id)
+    assert (await world.repos.suggestions.get("s1", suggestion.id)).status == "pending"
+    assert await world.repos.subscriptions.list_for_scope("s1") == []
+
+    controller.create_subscription = real
+    created = await world.system.suggestions.accept("s1", OWNER, suggestion.id)
+    assert created.id == subscription_id_for(suggestion.id)
+    assert (await world.repos.suggestions.get("s1", suggestion.id)).status == "accepted"
+
+
+@pytest.mark.asyncio
+async def test_accept_interrupted_after_the_subscription_resumes(tmp_path):
+    world = World(tmp_path)
+    suggestion = await _suggestion(world)
+    controller = world.system.suggestions.controller
+    real, calls = controller.create_subscription, []
+
+    async def stored_then_cancelled(sub):
+        calls.append(sub.id)
+        await real(sub)
+        raise asyncio.CancelledError()
+
+    controller.create_subscription = stored_then_cancelled
+    with pytest.raises(asyncio.CancelledError):
+        await world.system.suggestions.accept("s1", OWNER, suggestion.id)
+    stored = await world.repos.suggestions.get("s1", suggestion.id)
+    assert stored.status == "accepting"
+
+    controller.create_subscription = real
+    created = await world.system.suggestions.accept("s1", OWNER, suggestion.id)
+    assert len(calls) == 1 and created.id == subscription_id_for(suggestion.id)
+    assert (await world.repos.suggestions.get("s1", suggestion.id)).status == "accepted"
+    assert len(await world.repos.subscriptions.list_for_scope("s1")) == 1
+
+
+@pytest.mark.asyncio
+async def test_whoever_changes_the_state_first_keeps_the_candidate(tmp_path):
+    world = World(tmp_path)
+    accepted = await _suggestion(world)
+    await world.system.suggestions.accept("s1", OWNER, accepted.id)
+    with pytest.raises(InvalidTransition):
+        await world.system.suggestions.dismiss("s1", OWNER, accepted.id)
+    confirmed = await world.repos.memories.list("s1", now=world.clock(), statuses=[MemoryStatus.CONFIRMED])
+    # Confirming supersedes the candidate with a confirmed preference that keeps its origin.
+    assert any(record.kind is MemoryKind.PREFERENCE for record in confirmed)
+    assert await world.system.suggestions.accessible("s1", accepted.id, actor_id="u1") is False
+
+    other = World(tmp_path / "dismissed")
+    dismissed = await _suggestion(other)
+    await other.system.suggestions.dismiss("s1", OWNER, dismissed.id)
+    with pytest.raises(InvalidTransition):
+        await other.system.suggestions.accept("s1", OWNER, dismissed.id)
+    assert await other.repos.subscriptions.list_for_scope("s1") == []
+    rejected = await other.repos.memories.list(
+        "s1", now=other.clock(), statuses=[MemoryStatus.CANDIDATE], include_ended=True,
+        end_reasons=["rejected"])
+    assert [record.id for record in rejected] == [dismissed.memory_id]
+
+
+@pytest.mark.asyncio
+async def test_expiry_leaves_a_suggestion_being_accepted_alone(tmp_path):
+    world = World(tmp_path)
+    suggestion = await _suggestion(world)
+    await world.repos.suggestions.claim("s1", suggestion.id, world.clock())
+    stale = world.clock() + timedelta(days=20)
+    assert await world.system.suggestions.expire_stale(stale) == []
+    assert (await world.repos.suggestions.get("s1", suggestion.id)).status == "accepting"
+
+
+@pytest.mark.asyncio
+async def test_habits_never_mix_two_people_in_a_shared_scope(tmp_path):
+    world = World(tmp_path)
+    for index, day in enumerate((0, 2)):
+        await world.baseline(BASE + timedelta(days=day), f"c{index}")
+    for index, day in enumerate((3, 5)):
+        await world.baseline(BASE + timedelta(days=day), f"c{index + 2}", actor="u2")
+    assert await world.system.habits._candidates("s1", BASE + timedelta(days=10)) == []
+
+    # Two questions from u1 and four from u2: only u2 has a habit, built from u2's questions alone.
+    await world.habit(actor="u2", days=(6, 8, 9, 10), conversations=("c5", "c6", "c7", "c5"))
+    found = await world.system.habits._candidates("s1", BASE + timedelta(days=10))
+    assert [h.actor_id for h in found] == ["u2"]
+    assert len(found[0].evidence) == 6
+
+
+@pytest.mark.asyncio
+async def test_suggestion_pointer_and_tools_stay_with_the_owner(tmp_path):
+    world = World(tmp_path)
+    suggestion = await _suggestion(world)
+    stranger = await world.baseline(BASE + timedelta(days=11), "c9", actor="u2")
+    assert await world.system.delivery._suggestion_pointer(stranger, []) is None
+    mine = await world.baseline(BASE + timedelta(days=12), "c10")
+    pointer = await world.system.delivery._suggestion_pointer(mine, [])
+    assert pointer is not None and pointer.ref_ids == [suggestion.id]
+
+    with pytest.raises(PermissionError):
+        await world.system.suggestions.read("s1", suggestion.id, actor=Actor(scope_id="s1", actor_id="u2"))
+    with pytest.raises(PermissionError):
+        await world.system.suggestions.mention("s1", suggestion.id, actor=Actor(scope_id="s1", actor_id="u2"))
+    assert await world.system.suggestions.accessible("s1", suggestion.id, actor_id="u2") is False
+
+
+async def _digest_events(world, due):
+    return [event for event in await world.repos.events.list("s1")
+            if event.source == "scheduler" and event.occurred_at == due]
+
+
+@pytest.mark.asyncio
+async def test_off_schedule_edit_waits_for_the_next_due(tmp_path):
+    world = World(tmp_path)
+    suggestion = await _suggestion(world)
+    await world.system.suggestions.accept("s1", OWNER, suggestion.id, {"schedule": "0 9 * * *"})
+    nine = datetime(2026, 11, 22, 9, 0, tzinfo=UTC)
+    world.clock.now = nine + timedelta(seconds=1)
+    await world.system.scheduler.tick()
+    (tmp_path / "sales.duckdb").write_bytes(b"v2")
+    world.clock.now = nine + timedelta(hours=5, seconds=1)
+    await world.system.scheduler.tick()
+    assert await _digest_events(world, nine) == []
+    next_nine = nine + timedelta(days=1)
+    world.clock.now = next_nine + timedelta(seconds=1)
+    await world.system.scheduler.tick()
+    assert len(await _digest_events(world, next_nine)) == 1
+
+
+@pytest.mark.asyncio
+async def test_an_interrupted_digest_marker_is_not_replayed_as_a_business_event(tmp_path):
+    world = World(tmp_path)
+    await world.repos.events.append(Event(
+        scope_id="s1", type=EventType.EXTERNAL, source="scheduler-digest",
+        source_event_id="sub_x:2026-11-22T09:00:00+00:00", payload={"subscription_id": "sub_x"},
+        occurred_at=BASE, received_at=BASE))
+    assert await world.repos.subscriptions.pending_events() == []
+    await world.system.scheduler.tick()
+
+
+@pytest.mark.asyncio
+async def test_a_reverted_file_does_not_hide_the_files_after_it(tmp_path):
+    world = World(tmp_path)
+    other = tmp_path / "refunds.duckdb"
+    other.write_bytes(b"r1")
+    await world.habit(paths=[world.path, str(other)])
+    await world.system.suggestions.accept("s1", OWNER, (await world.detect())[0].id,
+                                          {"schedule": "0 9 * * *"})
+    sales, refunds = tmp_path / "sales.duckdb", other
+
+    async def tick(day):
+        due = datetime(2026, 11, 13 + day, 9, 0, tzinfo=UTC)
+        world.clock.now = due + timedelta(seconds=1)
+        await world.system.scheduler.tick()
+        return [event.payload["path"] for event in await _digest_events(world, due)]
+
+    sales.write_bytes(b"v2")
+    assert await tick(0) == [world.path]
+    refunds.write_bytes(b"r2")
+    assert await tick(1) == [str(other)]
+    # Put the first file back to its baseline version and change the second one.
+    sales.write_bytes(b"v1")
+    refunds.write_bytes(b"r3")
+    assert await tick(2) == [world.path, str(other)]
+    # From now on the reverted file is known unchanged and is skipped for good.
+    refunds.write_bytes(b"r4")
+    assert await tick(3) == [str(other)]

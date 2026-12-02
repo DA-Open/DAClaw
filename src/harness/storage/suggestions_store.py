@@ -18,8 +18,9 @@ class InMemorySuggestionRepository:
 
     async def add(self, suggestion: Suggestion) -> Suggestion:
         async with self._s.lock:
-            if any(row.scope_id == suggestion.scope_id and row.fingerprint == suggestion.fingerprint
-                   and row.status == "pending" for row in self._s.suggestions.values()):
+            if any(row.scope_id == suggestion.scope_id and row.actor_id == suggestion.actor_id
+                   and row.fingerprint == suggestion.fingerprint and row.status == "pending"
+                   for row in self._s.suggestions.values()):
                 raise HarnessError("a pending suggestion already exists for this fingerprint")
             self._s.suggestions[suggestion.id] = self._copy(suggestion)
             return self._copy(suggestion)
@@ -60,26 +61,33 @@ class InMemorySuggestionRepository:
             self._s.suggestions[found.id] = updated
             return self._copy(updated)
 
-    async def claim(self, scope_id: str, suggestion_id: str, now: datetime) -> Suggestion:
-        """pending -> accepted under the store lock, so one accept wins."""
+    async def _transition(self, scope_id, suggestion_id, source: str, target: str | None,
+                          now: datetime | None) -> Suggestion | None:
         async with self._s.lock:
             found = self._s.suggestions.get(suggestion_id)
             if found is None or found.scope_id != scope_id:
                 raise NotFound(f"suggestion {suggestion_id} not found")
-            if found.status != "pending":
+            if found.status != source:
                 raise InvalidTransition(f"suggestion {suggestion_id} is already {found.status}")
-            updated = found.model_copy(update={"status": "accepted", "decided_at": now})
+            updated = found.model_copy(update={"status": target, "decided_at": now})
             self._s.suggestions[found.id] = updated
             return self._copy(updated)
 
+    async def claim(self, scope_id: str, suggestion_id: str, now: datetime) -> Suggestion:
+        """pending -> accepting under the store lock, so one accept wins."""
+        return await self._transition(scope_id, suggestion_id, "pending", "accepting", now)
+
+    async def commit(self, scope_id: str, suggestion_id: str, now: datetime) -> Suggestion:
+        """accepting -> accepted once the subscription exists."""
+        return await self._transition(scope_id, suggestion_id, "accepting", "accepted", now)
+
     async def release(self, scope_id: str, suggestion_id: str) -> None:
-        """Undo a claim whose subscription could not be created."""
+        """Undo a claim whose subscription was not stored."""
         async with self._s.lock:
             found = self._s.suggestions.get(suggestion_id)
-            if found is None or found.scope_id != scope_id or found.status != "accepted":
-                return
-            self._s.suggestions[found.id] = found.model_copy(
-                update={"status": "pending", "decided_at": None})
+            if found is not None and found.scope_id == scope_id and found.status == "accepting":
+                self._s.suggestions[found.id] = found.model_copy(
+                    update={"status": "pending", "decided_at": None})
 
     async def mention(self, scope_id: str, suggestion_id: str, now: datetime) -> str:
         async with self._s.lock:

@@ -82,13 +82,14 @@ class PgSuggestionRepository:
             raise NotFound(f"suggestion {suggestion_id} not found")
         raise InvalidTransition(f"suggestion {suggestion_id} is already {current['status']}")
 
-    async def claim(self, scope_id: str, suggestion_id: str, now: datetime) -> Suggestion:
-        """pending -> accepted in one statement, so concurrent accepts create one subscription."""
+    async def _transition(self, scope_id, suggestion_id, source: str, target: str,
+                          now: datetime | None) -> Suggestion | None:
+        """One conditional UPDATE: only the request that moves the row gets to act on it."""
         async with self._db.engine.begin() as conn:
             row = (await conn.execute(update(s.suggestions).where(
                 s.suggestions.c.id == suggestion_id, s.suggestions.c.scope_id == scope_id,
-                s.suggestions.c.status == "pending",
-            ).values(status="accepted", decided_at=now).returning(*s.suggestions.c))).mappings().first()
+                s.suggestions.c.status == source,
+            ).values(status=target, decided_at=now).returning(*s.suggestions.c))).mappings().first()
             if row is not None:
                 return _row(row)
             current = (await conn.execute(select(s.suggestions).where(
@@ -98,12 +99,20 @@ class PgSuggestionRepository:
             raise NotFound(f"suggestion {suggestion_id} not found")
         raise InvalidTransition(f"suggestion {suggestion_id} is already {current['status']}")
 
+    async def claim(self, scope_id: str, suggestion_id: str, now: datetime) -> Suggestion:
+        """pending -> accepting in one statement, so concurrent accepts create one subscription."""
+        return await self._transition(scope_id, suggestion_id, "pending", "accepting", now)
+
+    async def commit(self, scope_id: str, suggestion_id: str, now: datetime) -> Suggestion:
+        """accepting -> accepted once the subscription exists."""
+        return await self._transition(scope_id, suggestion_id, "accepting", "accepted", now)
+
     async def release(self, scope_id: str, suggestion_id: str) -> None:
-        """Undo a claim whose subscription could not be created."""
+        """Undo a claim whose subscription was not stored."""
         async with self._db.engine.begin() as conn:
             await conn.execute(update(s.suggestions).where(
                 s.suggestions.c.id == suggestion_id, s.suggestions.c.scope_id == scope_id,
-                s.suggestions.c.status == "accepted",
+                s.suggestions.c.status == "accepting",
             ).values(status="pending", decided_at=None))
 
     async def mention(self, scope_id: str, suggestion_id: str, now: datetime) -> str:

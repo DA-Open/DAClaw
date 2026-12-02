@@ -125,7 +125,7 @@ class MemoryService:
         await self._current(scope_id, memory_id)
         return await self.memories.retract(scope_id, memory_id, "retracted", self.clock())
 
-    async def propose(self, scope_id, kind, text, *, summary, tags, source_ref):
+    async def propose(self, scope_id, kind, text, *, summary, tags, source_ref, actor_id=None):
         now = self.clock()
         current = await self.memories.list(scope_id, now=now, limit=ALL_RECORDS)
         if sum(r.status == MemoryStatus.CANDIDATE for r in current) >= 10:
@@ -135,6 +135,9 @@ class MemoryService:
             include_ended=True, end_reasons=["rejected"], limit=ALL_RECORDS)
         for record in [*current, *rejected]:
             if record.kind == kind and _normalized(record.summary) == _normalized(summary):
+                # With an actor, only that person's identical candidate counts as a duplicate.
+                if actor_id is not None and f"actor:{actor_id}" not in record.tags:
+                    continue
                 _, prior = await self.read(scope_id, "harness", record.id)
                 if _normalized(prior) == _normalized(text):
                     return None

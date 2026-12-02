@@ -253,8 +253,8 @@ def build_system(
         connect,
         *other_data,
         profile,
-        BackgroundResultsConnector(delivery, suggestions),
-        BackgroundResultsMentionConnector(delivery, suggestions),
+        BackgroundResultsConnector(delivery, suggestions, repos.tasks),
+        BackgroundResultsMentionConnector(delivery, suggestions, repos.tasks),
         MemorySearchConnector(memory),
         MemoryReadConnector(memory),
     ]

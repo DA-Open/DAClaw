@@ -2,7 +2,7 @@
 
 C7 adds habit suggestions; revision 0005 already belongs to approvals, so this
 one follows it. The partial unique index keeps one pending suggestion per
-(scope, fingerprint).
+(scope, actor, fingerprint): a habit belongs to one person.
 """
 from alembic import op
 from sqlalchemy import Column, DateTime, Index, MetaData, Table, Text, text
@@ -32,8 +32,9 @@ def upgrade():
         Column("decided_at", DateTime(timezone=True)))
     suggestions.create(op.get_bind())
     Index("ix_suggestions_scope_status", suggestions.c.scope_id, suggestions.c.status).create(op.get_bind())
-    Index("uq_suggestions_pending_fingerprint", suggestions.c.scope_id, suggestions.c.fingerprint,
-          unique=True, postgresql_where=text("status = 'pending'")).create(op.get_bind())
+    Index("uq_suggestions_pending_fingerprint", suggestions.c.scope_id, suggestions.c.actor_id,
+          suggestions.c.fingerprint, unique=True,
+          postgresql_where=text("status IN ('pending', 'accepting')")).create(op.get_bind())
 
 
 def downgrade():

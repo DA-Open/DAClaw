@@ -106,25 +106,31 @@ def detect_habits(baselines, subscriptions, rejected, now: datetime, scope: str)
                if sub.scope_id == scope and sub.status is SubscriptionStatus.ACTIVE
                and (sub.expires_at is None or sub.expires_at > now)
                and sub.capability_ref == "analysis_watch@1" and sub.baseline_ref}
-    rejected_at = {r.source_ref.removeprefix("habit:"): r.ended_at for r in rejected
-                   if r.scope_id == scope and r.source_ref.startswith("habit:") and r.ended_at}
-    groups: dict[str, list[HabitBaseline]] = defaultdict(list)
+    rejected_at: dict[tuple[str, str], datetime] = {}
+    for record in rejected:
+        actor_id, _, fingerprint = record.source_ref.removeprefix("habit:").partition(":")
+        if record.source_ref.startswith("habit:") and fingerprint and record.ended_at:
+            rejected_at[(actor_id, fingerprint)] = record.ended_at
+    # A scope can be shared: one person's questions never count as another's habit.
+    groups: dict[tuple[str, str], list[HabitBaseline]] = defaultdict(list)
     for baseline in baselines:
         if baseline.created_at >= now - WINDOW:
-            groups[query_fingerprint(baseline.sources, [q.sql for q in baseline.queries])].append(baseline)
+            groups[(baseline.actor_id, query_fingerprint(
+                baseline.sources, [q.sql for q in baseline.queries]))].append(baseline)
     habits = []
-    for fingerprint, items in groups.items():
+    for (actor_id, fingerprint), items in groups.items():
         items.sort(key=lambda b: b.created_at)
         latest, first = items[-1], items[0]
         if (len(items) < 3 or len({b.created_at.date() for b in items}) < 3
                 or latest.created_at - first.created_at < timedelta(days=5)
                 or len({b.conversation_id for b in items if b.conversation_id}) < 2
                 or any(b.memory_id in covered for b in items)
-                or (fingerprint in rejected_at and now - rejected_at[fingerprint] < COOLDOWN)):
+                or ((actor_id, fingerprint) in rejected_at
+                    and now - rejected_at[(actor_id, fingerprint)] < COOLDOWN)):
             continue
         hours = Counter(b.created_at.hour for b in items)
         habits.append(Habit(
-            scope_id=scope, actor_id=latest.actor_id, fingerprint=fingerprint,
+            scope_id=scope, actor_id=actor_id, fingerprint=fingerprint,
             question=latest.question,
             evidence=[HabitEvidence(task_id=b.task_id, created_at=b.created_at, question=b.question[:80])
                       for b in items],
@@ -166,9 +172,10 @@ class HabitDetector:
             return []
         latest = await self.repos.suggestions.latest_created_at()
         self._day = now.date()
+        # Expiry still runs on a day that has already produced a suggestion.
+        await self.suggestions.expire_stale(now)
         if latest is not None and latest.date() == now.date():
             return []
-        await self.suggestions.expire_stale(now)
         scopes = set(self._scopes()) | {sub.scope_id for sub in await self.repos.subscriptions.list_all()}
         created = []
         for scope in sorted(scopes):
@@ -205,8 +212,9 @@ class HabitDetector:
                                                    limit=ALL_RECORDS)
         habits = detect_habits(baselines, await self.repos.subscriptions.list_for_scope(scope),
                                rejected, now, scope)
-        pending = {s.fingerprint for s in await self.repos.suggestions.list(scope, statuses=["pending"])}
-        return [habit for habit in habits if habit.fingerprint not in pending]
+        pending = {(s.actor_id, s.fingerprint) for s in
+                   await self.repos.suggestions.list(scope, statuses=["pending", "accepting"])}
+        return [habit for habit in habits if (habit.actor_id, habit.fingerprint) not in pending]
 
     async def _too_soon(self, scope: str, now: datetime) -> bool:
         rows = await self.repos.suggestions.list(scope)
@@ -220,7 +228,8 @@ class HabitDetector:
         text = card_text(habit)
         candidate = await self.memory.propose(
             habit.scope_id, MemoryKind.PREFERENCE, text, summary=candidate_summary(habit),
-            tags=["habit", habit.fingerprint], source_ref=f"habit:{habit.fingerprint}")
+            tags=["habit", habit.fingerprint, f"actor:{habit.actor_id}"], actor_id=habit.actor_id,
+            source_ref=f"habit:{habit.actor_id}:{habit.fingerprint}")
         return None if candidate is None else await self.suggestions.add(
             habit.scope_id, habit, candidate.id, text, now)
 
