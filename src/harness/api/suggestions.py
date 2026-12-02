@@ -36,7 +36,9 @@ def routes(system):
         actor, service = request.state.actor, system.suggestions
         try:
             if payload.only_this_week:
-                subscription = await service.only_this_week(actor.scope_id, actor, suggestion_id)
+                subscription = await service.only_this_week(
+                    actor.scope_id, actor, suggestion_id,
+                    {"watch": payload.watch, "schedule": payload.schedule})
             else:
                 subscription = await service.accept(actor.scope_id, actor, suggestion_id,
                                                     {"watch": payload.watch, "schedule": payload.schedule})

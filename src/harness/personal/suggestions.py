@@ -68,7 +68,13 @@ class SuggestionService:
             event_filter={"kind": "source_changed"}, schedule=schedule,
             capability_ref="analysis_watch@1", baseline_ref=draft["baseline_ref"], watch=watch,
             expires_at=overrides.get("expires_at"), created_at=self.clock(), updated_at=self.clock())
-        created = await self.controller.create_subscription(subscription)
+        # Claim first: two concurrent accepts must not both create a subscription.
+        await self.repos.suggestions.claim(scope_id, suggestion.id, self.clock())
+        try:
+            created = await self.controller.create_subscription(subscription)
+        except Exception:
+            await self.repos.suggestions.release(scope_id, suggestion.id)
+            raise
         try:
             confirmed = await self.memory.confirm(scope_id, actor.actor_id, suggestion.memory_id)
             if created.expires_at is not None:
@@ -78,14 +84,14 @@ class SuggestionService:
                     expires_at=created.expires_at))
         except (HarnessError, ValueError) as exc:
             log.warning("suggestion %s: subscription kept, candidate not confirmed: %s", suggestion.id, exc)
-        await self.repos.suggestions.decide(scope_id, suggestion.id, "accepted", self.clock())
         return created
 
-    async def only_this_week(self, scope_id: str, actor: Actor, suggestion_id: str) -> Subscription:
+    async def only_this_week(self, scope_id: str, actor: Actor, suggestion_id: str,
+                             overrides: dict[str, Any] | None = None) -> Subscription:
         now = self.clock()
         sunday = (now + timedelta(days=6 - now.weekday())).replace(
             hour=23, minute=59, second=59, microsecond=0)
-        return await self.accept(scope_id, actor, suggestion_id, {"expires_at": sunday})
+        return await self.accept(scope_id, actor, suggestion_id, {**(overrides or {}), "expires_at": sunday})
 
     async def dismiss(self, scope_id: str, actor: Actor, suggestion_id: str) -> Suggestion:
         suggestion = await self._pending(scope_id, suggestion_id)

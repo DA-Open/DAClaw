@@ -33,8 +33,8 @@ async def test_concurrent_remember_same_task_once(pools, tmp_path):
 
 
 async def test_migration_0004_round_trip(pools):
-    # 0005 (approvals) is the head now; downgrading past 0004 still drops memories.
-    assert heads() == ["0005"]
+    # 0006 (suggestions) is the head now; downgrading past 0004 still drops memories.
+    assert heads() == ["0006"]
     engine = pools[0].engine
     async with engine.connect() as conn:
         columns = await conn.run_sync(lambda c: {v["name"]: str(v["type"]) for v in inspect(c).get_columns("memories")})

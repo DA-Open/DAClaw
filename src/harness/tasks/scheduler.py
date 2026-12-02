@@ -50,29 +50,53 @@ class Scheduler:
         return recovered
 
     async def _analysis_digest(self, sub, due, now):
-        """A scheduled analysis_watch re-checks its files without an update event."""
-        last = next((r for r in reversed(await self.repos.subscriptions.decisions(sub.scope_id, sub.id))
-                     if r.decision == "admit"), None)
-        snapshot, sources = (last.input_snapshot if last else {}), {}
-        try:
-            _, text = await self.controller.memories.read(sub.scope_id, "harness",
-                (sub.baseline_ref or "").removeprefix("memory:").partition("@")[0])
-            sources = {s.path: s.sha256 for s in BaselineBody.model_validate_json(text).sources}
-        except (ValueError, NotFound):
-            if last is None:
-                return
+        """A scheduled analysis_watch re-checks its files once per due time."""
+        if not resources_allowed(sub, self.controller.policy):
+            log.warning("Analysis subscription %s skipped: resources not allowed", sub.id)
+            return
+        # One durable marker per (subscription, due): a 09:00 digest runs once at
+        # 09:00, not again on every tick or right after an off-schedule edit.
+        marker = await self.repos.events.append(Event(
+            scope_id=sub.scope_id, type=EventType.EXTERNAL, source="scheduler-digest",
+            source_event_id=f"{sub.id}:{due.isoformat()}", payload={"subscription_id": sub.id},
+            occurred_at=due, received_at=now))
+        if marker.processed_at is not None:
+            return
+        await self.repos.subscriptions.mark_processed(sub.scope_id, marker.id, now)
+        seen = await self._last_seen(sub)
+        if not seen:
+            return
         for path in sub.resources:
             file = Path(path).expanduser()
             if not file.is_file():
                 continue
             sha256 = file_digest(file)
-            if sha256 != (snapshot.get("new_sha256") if path == snapshot.get("path") else sources.get(path)):
-                await self.controller.on_event(Event(
-                    scope_id=sub.scope_id, type=EventType.EXTERNAL, source="scheduler-digest",
-                    source_event_id=f"{sub.id}:{due.isoformat()}", subject_ref=sub.subject_ref,
-                    payload={"kind": "source_changed", "path": path, "sha256": sha256,
-                             "size_bytes": file.stat().st_size}, occurred_at=due, received_at=now))
-                return
+            if sha256 == seen.get(path):
+                continue
+            # source="scheduler" plus subscription_id routes this to one subscription
+            # instead of broadcasting to every other watcher of the same file.
+            await self.controller.on_event(Event(
+                scope_id=sub.scope_id, type=EventType.EXTERNAL, source="scheduler",
+                source_event_id=f"{sub.id}:{due.isoformat()}:{path}", subject_ref=sub.subject_ref,
+                payload={"kind": "source_changed", "path": path, "sha256": sha256,
+                         "size_bytes": file.stat().st_size, "subscription_id": sub.id},
+                occurred_at=due, received_at=now))
+            return
+
+    async def _last_seen(self, sub) -> dict[str, str]:
+        """The sha256 recorded per file: the baseline plus every admitted change."""
+        seen: dict[str, str] = {}
+        try:
+            _, text = await self.controller.memories.read(sub.scope_id, "harness",
+                (sub.baseline_ref or "").removeprefix("memory:").partition("@")[0])
+            seen = {s.path: s.sha256 for s in BaselineBody.model_validate_json(text).sources}
+        except (ValueError, NotFound):
+            pass
+        for record in await self.repos.subscriptions.decisions(sub.scope_id, sub.id):
+            snapshot = record.input_snapshot
+            if record.decision == "admit" and snapshot.get("path") and snapshot.get("new_sha256"):
+                seen[snapshot["path"]] = snapshot["new_sha256"]
+        return seen
 
     async def _personal_window(self, sub, due, now):
         records = await self.repos.subscriptions.decisions(sub.scope_id, sub.id)

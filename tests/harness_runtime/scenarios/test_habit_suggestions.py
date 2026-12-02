@@ -16,6 +16,7 @@ from harness.contracts import (
     AgentRole,
     Event,
     EventType,
+    InvalidTransition,
     MemoryKind,
     MemoryRecord,
     MemoryStatus,
@@ -144,15 +145,18 @@ class World:
         return await self.system.habits.maybe_run(self.clock.now)
 
     async def baseline(self, at, conversation, *, question=QUESTION, sql=REVENUE_SQL,
-                       columns=COLUMNS, values=(("219912.81", "169"),), row_count=1, path=None):
+                       columns=COLUMNS, values=(("219912.81", "169"),), row_count=1,
+                       path=None, paths=None):
         self.sequence += 1
         path = path or self.path
+        paths = paths or [path]
         task = (await self.repos.tasks.create(self.task_request(
             f"k{self.sequence}", conversation, question, at, path))).task
         body = {
             "task_id": task.id, "actor_id": "u1", "question": question,
-            "sources": [{"path": path, "sha256": file_digest(Path(path)),
-                         "size_bytes": 1, "kind": "duckdb", "table": "orders", "tables": {}, "row_count": 10}],
+            "sources": [{"path": p, "sha256": file_digest(Path(p)),
+                         "size_bytes": 1, "kind": "duckdb", "table": "orders", "tables": {}, "row_count": 10}
+                        for p in paths],
             "queries": [{"query_ref": "art_q", "sql": sql, "columns": list(columns),
                          "row_count": row_count, "values": [list(row) for row in values]}],
         }
@@ -265,6 +269,33 @@ async def test_only_this_week_h5(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_only_this_week_keeps_overrides(tmp_path):
+    world = World(tmp_path)
+    await world.habit()
+    suggestion = (await world.detect())[0]
+    watch = {"query_index": 0, "column": "orders", "min_relative_change": 0.2}
+    subscription = await world.system.suggestions.only_this_week(
+        "s1", Actor(scope_id="s1", actor_id="u1"), suggestion.id,
+        {"watch": watch, "schedule": "0 9 * * *"})
+
+    assert subscription.watch == watch
+    assert subscription.schedule == "0 9 * * *"
+    assert subscription.expires_at == datetime(2026, 11, 15, 23, 59, 59, tzinfo=UTC)
+
+
+@pytest.mark.asyncio
+async def test_accept_is_claimed_once(tmp_path):
+    world = World(tmp_path)
+    await world.habit()
+    suggestion = (await world.detect())[0]
+    actor = Actor(scope_id="s1", actor_id="u1")
+    await world.system.suggestions.accept("s1", actor, suggestion.id)
+    with pytest.raises(InvalidTransition):
+        await world.system.suggestions.accept("s1", actor, suggestion.id)
+    assert len(await world.repos.subscriptions.list_for_scope("s1")) == 1
+
+
+@pytest.mark.asyncio
 async def test_dismiss_rejects_candidate(tmp_path):
     world = World(tmp_path)
     await world.habit()
@@ -339,7 +370,7 @@ async def test_scheduled_analysis_watch_digest(tmp_path):
 
     async def digest_events():
         return [event for event in await world.repos.events.list("s1")
-                if event.source == "scheduler-digest"]
+                if event.source == "scheduler" and event.payload.get("kind") == "source_changed"]
 
     world.clock.now = datetime(2026, 11, 22, 9, 0, 1, tzinfo=UTC)
     await world.system.scheduler.tick()
@@ -350,8 +381,43 @@ async def test_scheduled_analysis_watch_digest(tmp_path):
     await world.system.scheduler.tick()
     events = await digest_events()
     assert len(events) == 1 and events[0].payload["kind"] == "source_changed"
+    assert events[0].payload["subscription_id"] == subscription.id
     decisions = await world.repos.subscriptions.decisions("s1", subscription.id)
     assert any(row.decision == "admit" and row.task_id for row in decisions)
+
+    # The same due is evaluated once: an off-schedule edit must not fire again.
+    (tmp_path / "sales.duckdb").write_bytes(b"v3")
+    world.clock.now = datetime(2026, 11, 23, 14, 0, 1, tzinfo=UTC)
+    await world.system.scheduler.tick()
+    assert len(await digest_events()) == 1
+
+
+@pytest.mark.asyncio
+async def test_digest_checks_every_file_of_the_baseline(tmp_path):
+    world = World(tmp_path)
+    other = tmp_path / "refunds.duckdb"
+    other.write_bytes(b"r1")
+    await world.habit(paths=[world.path, str(other)])
+    suggestion = (await world.detect())[0]
+    subscription = await world.system.suggestions.accept(
+        "s1", Actor(scope_id="s1", actor_id="u1"), suggestion.id,
+        {"schedule": "0 9 * * *"})
+    assert subscription.resources == [world.path, str(other)]
+
+    async def digest_events():
+        return [event for event in await world.repos.events.list("s1")
+                if event.source == "scheduler" and event.payload.get("kind") == "source_changed"]
+
+    (tmp_path / "sales.duckdb").write_bytes(b"v2")
+    world.clock.now = datetime(2026, 11, 12, 9, 0, 1, tzinfo=UTC)
+    await world.system.scheduler.tick()
+    assert [event.payload["path"] for event in await digest_events()] == [world.path]
+
+    # The second file changing later is still noticed.
+    other.write_bytes(b"r2")
+    world.clock.now = datetime(2026, 11, 13, 9, 0, 1, tzinfo=UTC)
+    await world.system.scheduler.tick()
+    assert [event.payload["path"] for event in await digest_events()] == [world.path, str(other)]
 
 
 @pytest.mark.asyncio

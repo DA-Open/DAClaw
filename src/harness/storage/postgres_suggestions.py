@@ -21,10 +21,14 @@ class PgSuggestionRepository:
         self._db = db
 
     async def add(self, suggestion: Suggestion) -> Suggestion:
+        # Time columns stay Python datetimes: asyncpg rejects the ISO strings that
+        # ``model_dump(mode="json")`` would produce.
+        values = suggestion.model_dump(mode="json", exclude={"created_at", "decided_at"})
+        values |= {"created_at": suggestion.created_at, "decided_at": suggestion.decided_at}
         try:
             async with self._db.engine.begin() as conn:
                 row = (await conn.execute(pg_insert(s.suggestions).values(
-                    **suggestion.model_dump(mode="json")).returning(*s.suggestions.c))).mappings().one()
+                    **values).returning(*s.suggestions.c))).mappings().one()
         except IntegrityError:
             raise HarnessError("a pending suggestion already exists for this fingerprint") from None
         return _row(row)
@@ -77,6 +81,30 @@ class PgSuggestionRepository:
         if current is None:
             raise NotFound(f"suggestion {suggestion_id} not found")
         raise InvalidTransition(f"suggestion {suggestion_id} is already {current['status']}")
+
+    async def claim(self, scope_id: str, suggestion_id: str, now: datetime) -> Suggestion:
+        """pending -> accepted in one statement, so concurrent accepts create one subscription."""
+        async with self._db.engine.begin() as conn:
+            row = (await conn.execute(update(s.suggestions).where(
+                s.suggestions.c.id == suggestion_id, s.suggestions.c.scope_id == scope_id,
+                s.suggestions.c.status == "pending",
+            ).values(status="accepted", decided_at=now).returning(*s.suggestions.c))).mappings().first()
+            if row is not None:
+                return _row(row)
+            current = (await conn.execute(select(s.suggestions).where(
+                s.suggestions.c.id == suggestion_id,
+                s.suggestions.c.scope_id == scope_id))).mappings().first()
+        if current is None:
+            raise NotFound(f"suggestion {suggestion_id} not found")
+        raise InvalidTransition(f"suggestion {suggestion_id} is already {current['status']}")
+
+    async def release(self, scope_id: str, suggestion_id: str) -> None:
+        """Undo a claim whose subscription could not be created."""
+        async with self._db.engine.begin() as conn:
+            await conn.execute(update(s.suggestions).where(
+                s.suggestions.c.id == suggestion_id, s.suggestions.c.scope_id == scope_id,
+                s.suggestions.c.status == "accepted",
+            ).values(status="pending", decided_at=None))
 
     async def mention(self, scope_id: str, suggestion_id: str, now: datetime) -> str:
         async with self._db.engine.begin() as conn:

@@ -209,7 +209,10 @@ class ProactiveController:
         if event.payload.get("kind") == "personal_window":
             PersonalWindowEvent.model_validate(event.payload)
         elif event.payload.get("kind") == "source_changed":
-            SourceChangedEvent.model_validate(event.payload)
+            # A scheduled digest targets one subscription, so its payload also
+            # carries ``subscription_id`` for ``matches``; validate only our fields.
+            SourceChangedEvent.model_validate(
+                {k: event.payload[k] for k in SourceChangedEvent.model_fields})
         else:
             DataEvent.model_validate({k: event.payload.get(k) for k in DataEvent.model_fields})
         event = await self.repos.events.append(event)

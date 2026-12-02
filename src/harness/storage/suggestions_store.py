@@ -60,6 +60,27 @@ class InMemorySuggestionRepository:
             self._s.suggestions[found.id] = updated
             return self._copy(updated)
 
+    async def claim(self, scope_id: str, suggestion_id: str, now: datetime) -> Suggestion:
+        """pending -> accepted under the store lock, so one accept wins."""
+        async with self._s.lock:
+            found = self._s.suggestions.get(suggestion_id)
+            if found is None or found.scope_id != scope_id:
+                raise NotFound(f"suggestion {suggestion_id} not found")
+            if found.status != "pending":
+                raise InvalidTransition(f"suggestion {suggestion_id} is already {found.status}")
+            updated = found.model_copy(update={"status": "accepted", "decided_at": now})
+            self._s.suggestions[found.id] = updated
+            return self._copy(updated)
+
+    async def release(self, scope_id: str, suggestion_id: str) -> None:
+        """Undo a claim whose subscription could not be created."""
+        async with self._s.lock:
+            found = self._s.suggestions.get(suggestion_id)
+            if found is None or found.scope_id != scope_id or found.status != "accepted":
+                return
+            self._s.suggestions[found.id] = found.model_copy(
+                update={"status": "pending", "decided_at": None})
+
     async def mention(self, scope_id: str, suggestion_id: str, now: datetime) -> str:
         async with self._s.lock:
             key = (scope_id, suggestion_id)
