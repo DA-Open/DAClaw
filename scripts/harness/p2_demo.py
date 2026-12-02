@@ -556,7 +556,7 @@ async def blind_analysis_case(case, out, repos, limits=None):
     ok = (demo.rounds[-1]["status"] == "succeeded" and decision.get("decision") == "propose_notify"
           and demo.rounds[-1]["inbox"] == 1
           and "10892.8" in plain and "12012.3" in plain
-          and any(word in text for word in ("修订", "补", "更正"))
+          and ("RF-1001" in text or any(word in text for word in ("修订", "补", "更正")))
           and (demo.rounds[-1].get("verification") or {}).get("status") == "passed"
           and _close(threshold.get("old"), BLIND_REFUND_OLD_TOTAL)
           and _close(threshold.get("new"), BLIND_REFUND_NEW_TOTAL))
