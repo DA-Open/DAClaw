@@ -52,7 +52,7 @@ class SuggestionService:
 
     async def accept(self, scope_id: str, actor: Actor, suggestion_id: str,
                      overrides: dict[str, Any] | None = None) -> Subscription:
-        suggestion = await self._pending(scope_id, suggestion_id)
+        suggestion = await self._pending(scope_id, suggestion_id, actor)
         overrides = overrides or {}
         draft = suggestion.body["draft"]
         memory_id, _, _version = draft["baseline_ref"].removeprefix("memory:").partition("@")
@@ -94,7 +94,7 @@ class SuggestionService:
         return await self.accept(scope_id, actor, suggestion_id, {**(overrides or {}), "expires_at": sunday})
 
     async def dismiss(self, scope_id: str, actor: Actor, suggestion_id: str) -> Suggestion:
-        suggestion = await self._pending(scope_id, suggestion_id)
+        suggestion = await self._pending(scope_id, suggestion_id, actor)
         try:
             await self.memory.reject(scope_id, actor.actor_id, suggestion.memory_id)
         except (HarnessError, ValueError) as exc:
@@ -120,8 +120,9 @@ class SuggestionService:
         except NotFound:
             return False
 
-    async def pending(self, scope_id: str) -> list[Suggestion]:
-        return await self.repos.suggestions.list(scope_id, statuses=["pending"])
+    async def pending(self, scope_id: str, actor: Actor | None = None) -> list[Suggestion]:
+        rows = await self.repos.suggestions.list(scope_id, statuses=["pending"])
+        return [row for row in rows if actor is None or row.actor_id == actor.actor_id]
 
     async def read(self, scope_id: str, suggestion_id: str, *, explicit: bool = False) -> dict[str, Any]:
         suggestion = await self._pending(scope_id, suggestion_id)
@@ -132,8 +133,13 @@ class SuggestionService:
         suggestion = await self._pending(scope_id, suggestion_id)
         return {"notice": await self.repos.suggestions.mention(scope_id, suggestion.id, self.clock())}
 
-    async def _pending(self, scope_id: str, suggestion_id: str) -> Suggestion:
+    async def _pending(self, scope_id: str, suggestion_id: str,
+                       actor: Actor | None = None) -> Suggestion:
         suggestion = await self.repos.suggestions.get(scope_id, suggestion_id)
+        # A suggestion repeats one person's question, so only that person may
+        # read the card or decide on it, even when a scope is shared.
+        if actor is not None and suggestion.actor_id != actor.actor_id:
+            raise PermissionError(f"suggestion {suggestion_id} belongs to another user")
         if suggestion.status != "pending":
             raise InvalidTransition(f"suggestion {suggestion_id} is already {suggestion.status}")
         return suggestion

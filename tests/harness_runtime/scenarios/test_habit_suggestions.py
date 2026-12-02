@@ -421,6 +421,25 @@ async def test_digest_checks_every_file_of_the_baseline(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_other_user_in_the_same_scope_cannot_decide(tmp_path):
+    world = World(tmp_path)
+    await world.habit()
+    suggestion = (await world.detect())[0]
+    tokens = [
+        {"sha256": token_digest("a"), "scope_id": "s1", "actor_id": "u1"},
+        {"sha256": token_digest("b"), "scope_id": "s1", "actor_id": "u2"},
+    ]
+    app = create_app(world.system, TokenAuth(tokens), poll_interval_sec=0.01, keepalive_sec=0.05)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://harness") as client:
+        mine, other = {"Authorization": "Bearer a"}, {"Authorization": "Bearer b"}
+        assert len((await client.get("/suggestions", headers=mine)).json()) == 1
+        assert (await client.get("/suggestions", headers=other)).json() == []
+        assert (await client.post(f"/suggestions/{suggestion.id}/accept", json={}, headers=other)).status_code == 403
+        assert (await client.post(f"/suggestions/{suggestion.id}/dismiss", headers=other)).status_code == 403
+        assert (await client.post(f"/suggestions/{suggestion.id}/accept", json={}, headers=mine)).status_code == 200
+
+
+@pytest.mark.asyncio
 async def test_suggestions_scope_isolated(tmp_path):
     world = World(tmp_path)
     await world.habit()

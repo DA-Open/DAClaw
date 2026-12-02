@@ -28,8 +28,10 @@ def routes(system):
 
     @router.get("/suggestions")
     async def listing(request: Request, status: str | None = None):
-        return [_view(row) for row in await system.repos.suggestions.list(
-            request.state.actor.scope_id, statuses=[status] if status else None)]
+        actor = request.state.actor
+        rows = await system.repos.suggestions.list(
+            actor.scope_id, statuses=[status] if status else None)
+        return [_view(row) for row in rows if row.actor_id == actor.actor_id]
 
     @router.post("/suggestions/{suggestion_id}/accept")
     async def accept(suggestion_id: str, payload: AcceptSuggestion, request: Request):
@@ -52,6 +54,9 @@ def routes(system):
     @router.post("/suggestions/{suggestion_id}/dismiss")
     async def dismiss(suggestion_id: str, request: Request):
         actor = request.state.actor
-        return _view(await system.suggestions.dismiss(actor.scope_id, actor, suggestion_id))
+        try:
+            return _view(await system.suggestions.dismiss(actor.scope_id, actor, suggestion_id))
+        except PermissionError as exc:
+            raise ApiError(403, ErrorCode.FORBIDDEN, str(exc)) from exc
 
     return router
