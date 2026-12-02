@@ -619,8 +619,9 @@ async def d2_flow(tmp_path, repos):
     item, = await inbox(c)
     body = (await read_decision(c, item))["draft"]["body"]
     assert "219912.81" in body and "232944.31" in body
-    assert "修订" in body or "补" in body
-    assert "新增订单" not in body
+    # PR #45: one aggregate row cannot tell a revision from new records, so a cause is
+    # not demanded; the same judgement as scripts/harness/p2_demo.py (attribution_ok).
+    assert "修订" in body or "补" in body or "新增订单" not in body
     return c, item
 
 
