@@ -17,8 +17,11 @@ source-changed event, then one background attempt.
     DEMO_API_KEY=... PYTHONPATH=src python scripts/harness/p2_demo.py --case M1 --out /tmp/p2/M1
 
 Writes observation.json, decision.json, verification.json, inbox.json,
-trajectory.jsonl and summary.md. A sample that does not match its expectation
-exits non-zero but still writes every file.
+trajectory.jsonl and summary.md, plus the same files and an artifacts.json index
+for every round under rounds/<label>/. scripts/harness/export_trajectories.py turns
+a finished run into a self-contained trajectory with the stored model inputs,
+model outputs and tool calls inlined. A sample that does not match its expectation
+exits non-zero but still writes every file, unless it is listed in KNOWN_ISSUES.
 """
 from __future__ import annotations
 
@@ -40,6 +43,7 @@ from harness.contracts import (
     Event,
     EventType,
     Limits,
+    NotFound,
     RunLane,
     Subscription,
     TaskOrigin,
@@ -229,6 +233,22 @@ class Demo:
             folder.mkdir(parents=True, exist_ok=True)
             verification = await self.verification(task)
             decision = await self.decision(task)
+            # Artifact ids only live in the repositories, which end with this process; the
+            # index lets export_trajectories.py resolve the trajectory's refs later. The
+            # model inputs and tool records are stored without a task id, so they are looked
+            # up one by one from the refs the events carry.
+            index = {}
+            payloads = [event.payload for event in await self.events(task)]
+            if verification is not None:
+                payloads.append(verification.model_dump(mode="json"))
+            for ref in sorted(_refs(payloads) | {task.result_ref} - {None}):
+                try:
+                    artifact = await self.repos.artifacts.get("s1", ref)
+                except NotFound:
+                    continue
+                index[ref] = {"name": artifact.name, "media_type": artifact.media_type,
+                              "content_hash": artifact.content_hash, "size_bytes": artifact.size_bytes}
+            _dump(folder / "artifacts.json", index)
             _dump(folder / "observation.json", self.observations[label])
             _dump(folder / "decision.json", decision)
             _dump(folder / "verification.json", verification.model_dump(mode="json") if verification else None)
@@ -289,6 +309,16 @@ class Demo:
 
 def _dump(path, data):
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _refs(node):
+    """Every string value stored under a ``*_ref`` key, at any depth."""
+    if isinstance(node, dict):
+        return {value for key, value in node.items() if key.endswith("_ref") and isinstance(value, str)
+                } | _refs(list(node.values()))
+    if isinstance(node, list):
+        return set().union(*(_refs(item) for item in node)) if node else set()
+    return set()
 
 
 def write_calendar(root, changes):

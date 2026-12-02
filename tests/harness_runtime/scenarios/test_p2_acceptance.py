@@ -1,5 +1,12 @@
 """C6 acceptance: the M1-M7 and D1-D8 samples of 记忆 §10, replayed with a scripted model.
 
+This is the pipeline layer of C6: the scripted model writes correct SQL and decisions, so a
+pass shows that observation, recompute, decision checks, verification and delivery work end to
+end. It says nothing about whether a real model deduplicates or explains a change correctly;
+that model layer is measured by scripts/harness/p2_demo.py, and the two layers are reported
+separately in docs/plans/p2-acceptance.md. D2 in particular passes here while the real model
+fails it, because the real model's baseline does not deduplicate the order items.
+
 Every sample builds its own repositories and changes only the input its row names.
 Calendar inputs: subscription at 2026-11-25T00:00Z, first tick at 02:00:05Z, one
 group-meeting change from Friday to Thursday, one episode from 11-24.
@@ -626,6 +633,7 @@ async def d2_flow(tmp_path, repos):
 
 
 async def test_d2_revision_over_threshold_notifies(tmp_path, repos):
+    """Pipeline acceptance only: the deduplicating SQL above is scripted, not written by a model."""
     await d2_flow(tmp_path, repos)
 
 
