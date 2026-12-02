@@ -2,23 +2,22 @@
 import json
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation
-from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Literal
 
 import duckdb
-from pydantic import AwareDatetime, Field, TypeAdapter, ValidationError, model_validator
+from pydantic import AwareDatetime, Field, ValidationError, model_validator
 
-from ..contracts import ActionStatus, Actor, CheckResult, EventType, MemoryKind, NotFound, _Model
-from ..tools.connectors.data import ReadonlySource, file_digest, open_readonly, run_readonly
+from ..contracts import ActionStatus, Actor, AgentRole, CheckResult, EventType, MemoryKind, NotFound, _Model, utcnow
+from ..tools.connectors.data import query_readonly
+from ..tools.local_process import LocalTaskCancelled, run_while_active
 from .analysis_types import RecomputeResult
 from .observation import read_baseline
-from .recompute import INLINE_ROWS, _plain
+from .recompute import INLINE_ROWS, frozen_sources
 
 QUERY_PATTERN = r"query:art_[0-9a-f]{32}"
 EvidenceRef = Annotated[str, Field(pattern=rf"^(event:evt_[0-9a-f]{{32}}|memory:mem_[0-9a-f]{{32}}@[1-9]\d*|{QUERY_PATTERN})$")]
 EvidenceRefs = Annotated[list[EvidenceRef], Field(min_length=1, max_length=12)]
 Number = Annotated[float, Field(strict=True, allow_inf_nan=False)]
-ROWS = TypeAdapter(list[list[Any]])
 TOLERANCE = Decimal("0.005")
 
 
@@ -103,10 +102,12 @@ def _supports_claim(claim, query, columns):
 
 
 class WatchChecks:
-    def __init__(self, repos, artifacts, memories):
+    def __init__(self, repos, artifacts, memories, *, clock=utcnow, policy=None):
         self.repos = repos
         self.artifacts = artifacts
         self.memories = memories
+        self.clock = clock
+        self.policy = policy
 
     async def decision_schema(self, spec, ctx):
         return await self._check(spec, ctx, self._schema)
@@ -130,7 +131,9 @@ class WatchChecks:
             error = exc.errors()[0]
             location = ".".join(map(str, error["loc"])) or "decision"
             return CheckResult(id=spec.id, status="failed", detail=f"{location}: {error['msg']}")
-        except (ValueError, NotFound, OSError, duckdb.Error) as exc:
+        except TimeoutError:
+            return CheckResult(id=spec.id, status="failed", detail="SQL verification deadline exceeded")
+        except (ValueError, NotFound, OSError, duckdb.Error, LocalTaskCancelled) as exc:
             return CheckResult(id=spec.id, status="failed", detail=str(exc))
         return CheckResult(id=spec.id, status="passed", evidence_refs=refs)
 
@@ -212,31 +215,30 @@ class WatchChecks:
         sub = await self.repos.subscriptions.get(task.scope_id, task.subscription_id)
         records = await self.repos.subscriptions.decisions(task.scope_id, sub.id)
         admission = next(row for row in records if row.task_id == task.id)
-        watched = Path(admission.input_snapshot["path"]).expanduser().resolve()
-        if file_digest(watched) != recompute.new_sha256:
-            raise ValueError("source changed again")
         claims = {}
         for claim in decision.claims:
             claims.setdefault(claim.query_ref, []).append(claim)
         if claims.keys() - {query.query_ref for query in recompute.queries}:
             raise ValueError("claim query_ref is outside this recompute")
 
-        _, body = await read_baseline(self.memories, self.artifacts, ctx.actor, sub.baseline_ref)
-        sources = [ReadonlySource(path=Path(source.path), kind=source.kind, primary=source.table, tables=source.tables)
-                   for source in body.sources]
-        con = open_readonly(sources)
-        try:
-            for query in recompute.queries:
-                stored = await self.artifacts.read(query.query_ref.removeprefix("query:"), ctx.actor)
-                evidence = json.loads(stored.content)
-                for claim in claims.get(query.query_ref, []):
-                    if not _supports_claim(claim, query, evidence["columns"]):
-                        raise ValueError(f"claim differs from recompute: {claim.query_ref} {claim.column}")
-                result = run_readonly(con, evidence["sql"])
-                rows = [[_plain(cell) for cell in row] for row in result.rows[:INLINE_ROWS]]
-                if (result.columns != evidence["columns"] or result.row_count != query.row_count
-                        or ROWS.dump_python(rows, mode="json") != query.new_values):
-                    raise ValueError(f"SQL replay differs from recompute: {query.query_ref}")
-        finally:
-            con.close()
+        _, body = await read_baseline(self.memories, self.artifacts, ctx.actor, admission.input_snapshot["baseline_ref"])
+        sources, digests = frozen_sources(body, admission.input_snapshot)
+        if self.policy and not all(self.policy.check_path(source.path, scope_id=task.scope_id, role=AgentRole.PROACTIVE).allowed
+                                   for source in sources):
+            raise ValueError("resource permission revoked")
+        evidence_items = []
+        for query in recompute.queries:
+            stored = await self.artifacts.read(query.query_ref.removeprefix("query:"), ctx.actor)
+            evidence = json.loads(stored.content)
+            for claim in claims.get(query.query_ref, []):
+                if not _supports_claim(claim, query, evidence["columns"]):
+                    raise ValueError(f"claim differs from recompute: {claim.query_ref} {claim.column}")
+            evidence_items.append(evidence)
+        results = await run_while_active(query_readonly(
+            sources, [evidence["sql"] for evidence in evidence_items], rows=INLINE_ROWS, digests=digests,
+        ), self.repos, task, self.clock)
+        for query, evidence, result in zip(recompute.queries, evidence_items, results):
+            if (result["columns"] != evidence["columns"] or result["row_count"] != query.row_count
+                    or result["rows"] != query.new_values):
+                raise ValueError(f"SQL replay differs from recompute: {query.query_ref}")
         return []

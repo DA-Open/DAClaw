@@ -12,6 +12,28 @@ def quiet(sub, now):
     return (start <= now.hour < end) if start <= end else (now.hour >= start or now.hour < end)
 
 
+def auto_delivery_allowed(item, sub, now):
+    return (item.mode != "silent" and item.suppressed_by != "subscription_silent"
+            and sub.delivery_mode != "silent" and not quiet(sub, now))
+
+
+def versions_are_current(item, current):
+    return all(path in current and current[path].seq == version.revision for path, version in item.source_versions.items())
+
+
+def ack_transition(current, requested, label, label_source):
+    """Return whether to advance status and the feedback permitted by this ack."""
+    if current == "cancelled":
+        return False, None
+    allowed = {"pending": {"read", "handled", "ignored"}, "read": {"handled", "ignored"}}
+    advance = requested in allowed.get(current, ())
+    return advance, label if advance or label_source == "explicit" else None
+
+
+def accepts_feedback(record, label_source):
+    return label_source != "behavior" or record.label_source != "explicit"
+
+
 def delivery_item(task, sub, record, card, now, *, allowed):
     findings = card["profile"]["findings"]
     relevant = task.subject_ref == sub.subject_ref

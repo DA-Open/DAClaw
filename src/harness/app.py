@@ -59,6 +59,7 @@ from .tasks.proactive_controller import ProactiveController
 from .tasks.recovery import Recovery
 from .tasks.scheduler import Scheduler
 from .personal.baseline import BaselineWriter
+from .personal.dataset_versions import DatasetVersions
 from .personal.decision import WatchChecks
 from .personal.habits import HabitDetector
 from .personal.memory import MemoryService
@@ -236,7 +237,8 @@ def build_system(
         if config.database_dsn:
             from .storage.postgres import PgRepositories
 
-            owned_pg = PgRepositories.from_dsn(config.database_dsn)
+            owned_pg = PgRepositories.from_dsn(config.database_dsn, pool_size=config.db_pool_size,
+                                               max_overflow=config.db_max_overflow)
             repos = owned_pg
         else:
             repos = InMemoryRepositories()
@@ -270,7 +272,7 @@ def build_system(
         suggestions=suggestions,
     )
     data_checks = DataCardChecks(repos, policy, clock, profile)
-    watch_checks = WatchChecks(repos, artifacts, repos.memories)
+    watch_checks = WatchChecks(repos, artifacts, repos.memories, clock=clock, policy=policy)
     verifier = CapabilityVerifier(repos, artifacts, capabilities, clock=clock, checkers={
         **DEFAULT_CHECKERS,
         "data_card_schema": data_checks.schema,
@@ -292,13 +294,15 @@ def build_system(
         memory=memory,
     )
     builder = WatchResumingContextBuilder(builder, artifacts)
-    runner = AgentRunner(repos, model, gateway, verifier, artifacts, reminders=config.budget_reminder, clock=clock)
+    runner = AgentRunner(repos, model, gateway, verifier, artifacts, reminders=config.budget_reminder,
+                         model_limits=config.model_limits, clock=clock)
     tasks = TaskService(
         repos.tasks, config, artifacts=artifacts, capabilities=capabilities, agents=agents, clock=clock,
         delivery=delivery, after_commit=[BaselineWriter(repos, memory, artifacts, clock=clock),
                                         WatchAfterCommit(memory, artifacts)],
     )
-    proactive = ProactiveController(repos, tasks, policy, memories=memory,
+    versions = DatasetVersions(config.data_version_root, repos.subscriptions, policy, clock=clock) if config.data_version_root else None
+    proactive = ProactiveController(repos, tasks, policy, memories=memory, versions=versions,
                                     scope_limit=config.background_scope_limit, clock=clock)
     controller.append(proactive)
     habits = HabitDetector(repos, memory, suggestions, config,
@@ -318,7 +322,8 @@ def build_system(
         tasks=tasks,
         proactive=proactive,
         delivery=delivery,
-        scheduler=Scheduler(repos, proactive, recovery, MockCalendarSource(), habits=habits, clock=clock),
+        scheduler=Scheduler(repos, proactive, recovery, MockCalendarSource(), habits=habits, clock=clock,
+                            heartbeat_root=config.artifact_root),
         memory=memory,
         suggestions=suggestions,
         habits=habits,

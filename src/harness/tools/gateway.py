@@ -43,6 +43,7 @@ from ..contracts import (
     ActionRef,
     ActionStatus,
     Actor,
+    AgentRole,
     ArtifactInput,
     AuthorizedCall,
     ErrorCode,
@@ -67,6 +68,8 @@ from ..contracts import (
 )
 from ..interfaces import ArtifactStore, Connector
 from ..storage.repositories import EventRepository, Repositories
+from ..storage.runtime_controls import pause_keys
+from .local_process import LocalTaskCancelled, run_while_active
 from .policy import WhitelistPolicy
 
 if TYPE_CHECKING:
@@ -169,6 +172,9 @@ class ToolGateway:
             raise ValueError("ToolGateway needs call.logical_key; the Runner sets it from the step ID")
         lease = execution.lease
         task = await self._repos.tasks.get(lease.scope_id, lease.task_id)
+        pause_scope = pause_keys(task.scope_id, task.subscription_id)
+        if (await self._repos.events.pauses()).intersection(pause_scope):
+            return _refused(ToolStatus.DENIED, ErrorCode.BUDGET_EXHAUSTED, "tool execution is paused")
         connector = self._connectors.get(call.tool)
         artifact = None
         # Cached content must obey current permissions, including subscription
@@ -190,16 +196,22 @@ class ToolGateway:
                         return _refused(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "background result is no longer accessible")
             except NotFound:
                 return _refused(ToolStatus.FAILED, ErrorCode.NOT_FOUND, "result or artifact not found")
-        if artifact is not None and not task.subscription_id:
-            if artifact.task_id:
+        if artifact is not None and task.agent_role == AgentRole.MAIN:
+            if artifact.task_id is None:
+                return _refused(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "internal artifact is unavailable to Main")
+            if artifact.task_id != task.id:
                 source = await self._repos.tasks.get(task.scope_id, artifact.task_id)
                 if source.subscription_id:
+                    from ..delivery.service import result_sources_allowed, verified_result
                     from ..tasks.proactive_controller import active, resources_allowed
+
                     sub = await self._repos.subscriptions.get(task.scope_id, source.subscription_id)
                     if (not active(sub, self._clock()) or not resources_allowed(sub, self._policy)
-                        or not self._policy.check_path(Path(source.subject_ref).resolve(), scope_id=task.scope_id,
-                                                       role=task.agent_role).allowed):
-                        return _refused(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "background artifact permission revoked")
+                        or not self._policy.check_path(Path(sub.subject_ref).resolve(), scope_id=task.scope_id,
+                                                       role=task.agent_role).allowed
+                        or not await verified_result(self._repos, source, artifact.id)
+                        or not await result_sources_allowed(self._repos, self._policy, source)):
+                        return _refused(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "background artifact is unavailable")
         if task.subscription_id:
             from ..tasks.proactive_controller import active, resources_allowed
             sub = await self._repos.subscriptions.get(task.scope_id, task.subscription_id)
@@ -416,6 +428,12 @@ class ToolGateway:
                 await self._repos.usage.release(charge_id, now)
             await self._repos.actions.update(action.id, ActionStatus.FAILED, now=now)
             return _refused(ToolStatus.DENIED, ErrorCode.CANCELLED, "the task is being cancelled", action.id)
+        if (await self._repos.events.pauses()).intersection(pause_scope):
+            now = self._clock()
+            if charge_id is not None:
+                await self._repos.usage.release(charge_id, now)
+            await self._repos.actions.update(action.id, ActionStatus.FAILED, now=now)
+            return _refused(ToolStatus.DENIED, ErrorCode.BUDGET_EXHAUSTED, "tool execution is paused", action.id)
 
         timeout = None
         if task.deadline is not None:
@@ -430,12 +448,16 @@ class ToolGateway:
         try:
             if timeout is not None and timeout <= 0:
                 raise asyncio.TimeoutError
-            if timeout is None:
+            if call.tool in {"data.connect", "data.query", "data.profile"}:
+                result = await run_while_active(execute(), self._repos, task, self._clock)
+            elif timeout is None:
                 result = await execute()
             else:
                 result = await asyncio.wait_for(execute(), timeout)
         except StaleLease:
             raise
+        except LocalTaskCancelled as exc:
+            result = ToolResult(status=ToolStatus.FAILED, error=TaskError(code=ErrorCode.CANCELLED, message=str(exc)))
         except asyncio.TimeoutError:
             # The call may still have done its work (spec 4.4: 接口超时也不代表"没有执行").
             message = f"{call.tool} did not finish before the task deadline"

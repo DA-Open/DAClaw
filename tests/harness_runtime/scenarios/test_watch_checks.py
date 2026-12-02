@@ -1,14 +1,11 @@
 """Exercise decision verification through the scripted worker and its durable records."""
 
-from dataclasses import replace
 from datetime import timedelta
 from unittest.mock import call, patch
 
-import duckdb
 import pytest
 
 from harness.contracts import Event, EventType, new_id
-from harness.tools.connectors.data import open_readonly, run_readonly
 from ..unit.test_repositories import repos
 from ..watch_kit import analysis_case, calendar_case
 
@@ -157,30 +154,35 @@ async def test_source_changed_again_fails_replay(tmp_path, repos):
     assert await case.inbox() == []
 
 
-async def test_replay_checks_the_sql_result_and_closes_connection(tmp_path, repos, monkeypatch):
+async def test_replay_checks_the_sql_result_and_reaps_executor(tmp_path, repos, monkeypatch):
+    import asyncio
+    from harness.personal import decision
+
     case = await analysis_case(tmp_path, repos)
-    opened = []
+    spawned = []
+    spawn = asyncio.create_subprocess_exec
+    real_query = decision.query_readonly
 
-    def track_connection(sources):
-        con = open_readonly(sources)
-        opened.append(con)
-        return con
+    async def track_executor(*args, **kwargs):
+        process = await spawn(*args, **kwargs)
+        spawned.append(process)
+        return process
 
-    def different_result(con, sql):
-        result = run_readonly(con, sql)
-        return replace(result, rows=[(42,)])
+    async def different_result(*args, **kwargs):
+        result = await real_query(*args, **kwargs)
+        result[0]["rows"] = [[42]]
+        return result
 
     def change_replay_result():
         # The recorded recompute and the scripted claim still agree with each other.
-        monkeypatch.setattr("harness.personal.decision.open_readonly", track_connection)
-        monkeypatch.setattr("harness.personal.decision.run_readonly", different_result)
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", track_executor)
+        monkeypatch.setattr(decision, "query_readonly", different_result)
 
     task = await case.run(before_submit=change_replay_result)
     assert task.status == "failed", task
     assert (await case.checks())["recompute_replay"].status == "failed"
-    con, = opened
-    with pytest.raises(duckdb.ConnectionException):
-        con.execute("SELECT 1")
+    process, = spawned
+    assert process.returncode == 0
 
 
 async def test_model_cannot_set_dedup_key(tmp_path, repos):

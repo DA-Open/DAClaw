@@ -180,17 +180,18 @@ async def test_document_draft_v3_background_guidance():
 async def test_ack_label_source(repos, tmp_path):
     s, item = await published_card(tmp_path, repos)
     async with api_client(s) as client:
-        for body, label, source in [
-            ({"status": "read"}, None, None),
-            ({"status": "ignored"}, "not_useful", "behavior"),
-            ({"status": "handled"}, "useful", "behavior"),
-            ({"status": "handled", "label": "harmful"}, "harmful", "explicit"),
-            ({"status": "ignored", "label": "useful"}, "useful", "explicit"),
-            ({"status": "read", "label": "useful"}, "useful", "explicit"),
-            ({"status": "read"}, "useful", "explicit"),  # a later plain read preserves feedback
+        for body, status, label, source in [
+            ({"status": "read"}, "read", None, None),
+            ({"status": "handled"}, "handled", "useful", "behavior"),
+            ({"status": "ignored"}, "handled", "useful", "behavior"),
+            ({"status": "read"}, "handled", "useful", "behavior"),
+            ({"status": "handled", "label": "harmful"}, "handled", "harmful", "explicit"),
+            ({"status": "ignored", "label": "not_useful"}, "handled", "not_useful", "explicit"),
+            ({"status": "handled"}, "handled", "not_useful", "explicit"),
         ]:
             response = await client.post(f"/inbox/{item.id}/ack", json=body)
             assert response.status_code == 200, response.text
+            assert response.json()["status"] == status
             record, = await repos.subscriptions.decisions("s1", item.subscription_id)
             assert (record.backfill_label, record.label_source) == (label, source)
     assert await notice_count(repos) == 1

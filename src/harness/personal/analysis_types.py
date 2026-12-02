@@ -7,18 +7,18 @@ from pydantic import Field
 
 from ..contracts import _Model
 
+VERSION_SOURCE = "dataset_versions"
+
 
 class SourceChangedEvent(_Model):
-    """A trusted caller says this file's content changed.
-
-    subject_ref is the path and source_event_id is "<path>@<sha256>", so a
-    redelivery of the same version is deduplicated by the events table.
-    """
+    """A changed file identified by its stable path, optionally with managed immutable bytes."""
 
     kind: Literal["source_changed"] = "source_changed"
     path: str = Field(min_length=1)
     sha256: str = Field(min_length=64, max_length=64)
     size_bytes: int = Field(ge=0)
+    version_path: str | None = None
+    initial: bool = False
 
 
 class AnalysisWatch(_Model):

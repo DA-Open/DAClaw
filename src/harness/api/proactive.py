@@ -1,14 +1,18 @@
 """Trusted subscription/event endpoints and scope-isolated inbox access."""
+import json
+import shutil
 from datetime import datetime
 from typing import Literal
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Header, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..contracts import ErrorCode, Event, EventType, Limits, ProactivityLevel, Subscription, Usage
-from ..personal.analysis_types import SourceChangedEvent
+from ..contracts import DeliveryMode, ErrorCode, Event, EventType, Limits, ProactivityLevel, Subscription, TaskStatus, Usage
+from ..personal.analysis_types import SourceChangedEvent, VERSION_SOURCE
 from ..proactive_types import DataEvent, default_daily_budget
+from ..storage.runtime_controls import pause_keys
+from ..tasks.scheduler import HEARTBEAT_FILE
 from .errors import ApiError
 
 
@@ -23,6 +27,7 @@ class CreateSubscription(BaseModel):
     limits: Limits = Field(default_factory=lambda: Limits(timeout_sec=600, max_model_calls=10, max_tool_calls=30, max_total_tokens=50000))
     daily_budget: Usage = Field(default_factory=default_daily_budget)
     proactivity: ProactivityLevel = ProactivityLevel.NORMAL
+    delivery_mode: DeliveryMode = "digest"
     result_ttl_seconds: int = Field(7 * 24 * 3600, gt=0)
     quiet_hours: tuple[int, int] = (0, 0)
     focus: list[str] = Field(default_factory=list, max_length=64)
@@ -53,6 +58,18 @@ class DecisionLabel(BaseModel):
     label: FeedbackLabel
 
 
+class Pause(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    paused: bool
+
+
+class Preferences(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    proactivity: ProactivityLevel | None = None
+    delivery_mode: DeliveryMode | None = None
+    quiet_hours: tuple[int, int] | None = None
+
+
 def routes(system):
     router = APIRouter()
 
@@ -74,6 +91,63 @@ def routes(system):
     async def subscriptions(request: Request):
         return await system.repos.subscriptions.list_for_scope(request.state.actor.scope_id)
 
+    @router.patch("/subscriptions/{subscription_id}")
+    async def update_preferences(subscription_id: str, payload: Preferences, request: Request):
+        try:
+            return await system.repos.subscriptions.preferences(request.state.actor.scope_id, subscription_id,
+                payload.model_dump(exclude_none=True), system.clock())
+        except ValueError as exc:
+            raise ApiError(400, ErrorCode.INVALID_REQUEST, str(exc)) from exc
+
+    @router.put("/runtime/pause")
+    async def pause_scope(payload: Pause, request: Request):
+        await system.repos.events.set_pause(f"scope:{request.state.actor.scope_id}", payload.paused, system.clock())
+        return payload
+
+    @router.put("/subscriptions/{subscription_id}/pause")
+    async def pause_subscription(subscription_id: str, payload: Pause, request: Request):
+        await system.repos.subscriptions.get(request.state.actor.scope_id, subscription_id)
+        await system.repos.events.set_pause(f"subscription:{subscription_id}", payload.paused, system.clock())
+        return payload
+
+    @router.get("/runtime/status")
+    async def runtime_status(request: Request):
+        actor = request.state.actor
+        paused = await system.repos.events.pauses()
+        root = system.config.artifact_root.resolve()
+        try:
+            scheduler = json.loads((root / HEARTBEAT_FILE).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            scheduler = None
+        disk_free = shutil.disk_usage(root).free if root.exists() else None
+        inbox = await system.delivery.inbox(actor.scope_id)
+        runtime = []
+        for sub in await system.repos.subscriptions.list_for_scope(actor.scope_id):
+            records = await system.repos.subscriptions.decisions(actor.scope_id, sub.id)
+            last = records[-1] if records else None
+            task = await system.tasks.get(actor.scope_id, last.task_id) if last and last.task_id else None
+            state, reason = "not_due", last.reason if last else None
+            if sub.status == "revoked":
+                state = "revoked"
+            elif paused.intersection(pause_keys(actor.scope_id, sub.id)) or reason == "daily_budget":
+                state = "paused"
+            elif task and task.error and task.error.code == ErrorCode.BUDGET_EXHAUSTED:
+                state, reason = "paused", task.error.message
+            elif task and task.status == TaskStatus.FAILED:
+                state, reason = "failed", task.error.message if task.error else reason
+            elif task and task.status not in (TaskStatus.SUCCEEDED, TaskStatus.CANCELLED):
+                state = "checking"
+            elif task and any(item.task_id == task.id for item in inbox):
+                state = "result_ready"
+            elif last and last.decision != "defer":
+                state = "silent"
+            runtime.append({"id": sub.id, "state": state, "reason": reason,
+                            "last_check": last.decided_at if last else None,
+                            "paused": f"subscription:{sub.id}" in paused})
+        return {"scope_id": actor.scope_id, "actor_id": actor.actor_id, "global_paused": "global" in paused,
+                "scope_paused": f"scope:{actor.scope_id}" in paused, "scheduler": scheduler,
+                "disk_free_bytes": disk_free, "subscriptions": runtime}
+
     @router.delete("/subscriptions/{subscription_id}")
     async def revoke(subscription_id: str, request: Request):
         return await system.proactive.revoke(request.state.actor.scope_id, subscription_id)
@@ -93,13 +167,38 @@ def routes(system):
     async def event(payload: CreateEvent, request: Request):
         if payload.source == "scheduler" or payload.data.kind == "schedule":
             raise ApiError(400, ErrorCode.INVALID_REQUEST, "schedule events are created by Scheduler")
+        if payload.source == VERSION_SOURCE or payload.source.startswith("harness:") or (isinstance(payload.data, SourceChangedEvent)
+                                                and (payload.data.version_path is not None or payload.data.initial)):
+            raise ApiError(400, ErrorCode.INVALID_REQUEST, "dataset version events are created by the dataset endpoint")
         event = Event(scope_id=request.state.actor.scope_id, type=EventType.EXTERNAL, source=payload.source,
                       source_event_id=payload.source_event_id, subject_ref=payload.subject_ref, payload=payload.data.model_dump())
         return {"tasks": await system.proactive.on_event(event)}
 
+    @router.put("/datasets/versions", status_code=202)
+    async def upload_version(source_path: str, request: Request,
+                             key: str | None = Header(None, alias="Idempotency-Key")):
+        versions = system.proactive.versions
+        if versions is None:
+            raise ApiError(404, ErrorCode.NOT_FOUND, "dataset versioning is unavailable")
+        if not key or not key.strip() or len(key) > 200:
+            raise ApiError(400, ErrorCode.INVALID_REQUEST, "Idempotency-Key header is required (1-200 characters)")
+        actor = request.state.actor
+        try:
+            event = await versions.upload(actor.scope_id, source_path, key.strip(), request.stream())
+        except PermissionError as exc:
+            raise ApiError(403, ErrorCode.FORBIDDEN, str(exc)) from exc
+        except ValueError as exc:
+            raise ApiError(400, ErrorCode.INVALID_REQUEST, str(exc)) from exc
+        tasks = await system.proactive.on_event(event)
+        return {"revision": event.seq, "event_id": event.id, "tasks": tasks, **event.payload}
+
     @router.get("/inbox")
     async def inbox(request: Request):
         return await system.delivery.inbox(request.state.actor.scope_id)
+
+    @router.get("/inbox/{item_id}/result")
+    async def inbox_result(item_id: str, request: Request):
+        return await system.delivery.read(request.state.actor.scope_id, item_id, explicit=True)
 
     @router.post("/inbox/{item_id}/ack")
     async def ack(item_id: str, payload: Ack, request: Request):

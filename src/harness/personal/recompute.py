@@ -6,14 +6,12 @@ values, it is never asked to compute them.
 """
 from __future__ import annotations
 
-import csv
-import io
 import json
 import logging
 
 import duckdb
 from collections.abc import Callable
-from datetime import date, datetime
+from datetime import datetime
 from pathlib import Path
 
 from ..contracts import (
@@ -22,13 +20,15 @@ from ..contracts import (
     Event,
     EventType,
     HarnessError,
+    StaleLease,
     Task,
     new_id,
     utcnow,
 )
 from ..interfaces import ArtifactStore
 from ..storage.repositories import Repositories
-from ..tools.connectors.data import ReadonlySource, file_digest, open_readonly, run_readonly
+from ..tools.connectors.data import ReadonlySource, query_readonly
+from ..tools.local_process import run_while_active
 from .memory import is_current
 from .analysis_types import (
     AnalysisWatch,
@@ -62,6 +62,10 @@ class Recomputer:
             return None
         try:
             result, refs = await self._run(task, record)
+        except StaleLease:
+            raise
+        except TimeoutError:
+            result, refs = RecomputeResult(new_sha256="", error="recompute deadline exceeded"), []
         except (HarnessError, OSError, ValueError, KeyError, duckdb.Error) as exc:
             result, refs = RecomputeResult(new_sha256="", error=str(exc)), []
         stored = await self._store(task, result, refs)
@@ -99,28 +103,21 @@ class Recomputer:
         if not _active(sub, self._clock()):
             raise ValueError("subscription is no longer active")
         body = BaselineBody.model_validate_json(text)
-        paths = [Path(source.path).expanduser().resolve() for source in body.sources]
+        sources, digests = frozen_sources(body, snapshot)
+        paths = [source.path for source in sources]
         if not all(self._policy.check_path(path, scope_id=task.scope_id, role=AgentRole.PROACTIVE).allowed
                    for path in paths):
             raise ValueError("resource permission revoked")
         for path in paths:
             if not path.is_file():
                 raise ValueError(f"source is not readable: {path}")
-        watched = next((path for path in paths if str(path) == snapshot["path"]), paths[0])
-        if file_digest(watched) != snapshot["new_sha256"]:
-            raise ValueError("source changed again before recompute")
-        con = open_readonly([
-            ReadonlySource(path=Path(source.path), kind=source.kind, primary=source.table, tables=source.tables)
-            for source in body.sources
-        ])
-        try:
-            results = [run_readonly(con, query.sql) for query in body.queries]
-        finally:
-            con.close()
+        results = await run_while_active(query_readonly(
+            sources, [q.sql for q in body.queries], rows=INLINE_ROWS, digests=digests,
+        ), self._repos, task, self._clock)
         watch = (record.input_snapshot or {}).get("watch")
         if watch:
             index = AnalysisWatch.model_validate(watch).query_index
-            rows = len(results[index].rows) if index < len(results) else 0
+            rows = results[index]["row_count"] if index < len(results) else 0
             if rows != 1:
                 # A watched number must still be one number; otherwise the baseline
                 # cannot be compared and the user has to hear about it.
@@ -131,8 +128,7 @@ class Recomputer:
             refs.append(artifact_id)
             queries.append(RecomputeQuery(
                 query_index=index, query_ref=f"query:{artifact_id}", old_values=query.values,
-                new_values=[[_plain(value) for value in row] for row in result.rows[:INLINE_ROWS]],
-                row_count=result.row_count,
+                new_values=result["rows"], row_count=result["row_count"],
             ))
         threshold = _threshold(record, body, queries)
         return RecomputeResult(new_sha256=snapshot["new_sha256"], queries=queries, threshold=threshold), refs
@@ -141,14 +137,14 @@ class Recomputer:
         query_id = new_id("q")
         csv_ref = await self._artifacts.put(ArtifactInput(
             scope_id=task.scope_id, task_id=task.id, name=f"query/{query_id}.csv",
-            media_type="text/csv", content=_csv(result).encode("utf-8"), source_refs=[baseline_ref],
+            media_type="text/csv", content=result["csv"].encode("utf-8"), source_refs=[baseline_ref],
         ))
         evidence = {
             "query_id": query_id,
             "sql": sql,
-            "columns": result.columns,
-            "row_count": result.row_count,
-            "row_count_capped": result.capped,
+            "columns": result["columns"],
+            "row_count": result["row_count"],
+            "row_count_capped": result["capped"],
             "csv_ref": csv_ref.id,
             "created_at": self._clock().isoformat(),
         }
@@ -165,6 +161,21 @@ class Recomputer:
             content=result.model_dump_json().encode("utf-8"), source_refs=refs,
         ))
         return stored.id
+
+
+def frozen_sources(body, snapshot):
+    versions = snapshot.get("source_versions")
+    sources = []
+    digests = {}
+    for source in body.sources:
+        version = versions[source.path] if versions is not None else None
+        path = Path(version["path"] if version else source.path).expanduser().resolve()
+        sources.append(ReadonlySource(path, source.kind, source.table, source.tables))
+        if version:
+            digests[str(path)] = version["sha256"]
+        elif source.path == snapshot["path"]:
+            digests[str(path)] = snapshot["new_sha256"]
+    return sources, digests
 
 
 def _threshold(record, body: BaselineBody, queries: list[RecomputeQuery]) -> RecomputeThreshold | None:
@@ -197,19 +208,6 @@ def _float(value) -> float | None:
         return float(value)
     except (TypeError, ValueError):
         return None
-
-
-def _plain(value):
-    return value.isoformat() if isinstance(value, (datetime, date)) else value
-
-
-def _csv(result) -> str:
-    buffer = io.StringIO()
-    writer = csv.writer(buffer)
-    writer.writerow(result.columns)
-    for row in result.rows:
-        writer.writerow(["" if value is None else value for value in row])
-    return buffer.getvalue()
 
 
 def _active(sub, now) -> bool:

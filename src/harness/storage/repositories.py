@@ -249,6 +249,10 @@ class TaskRepository(Protocol):
 
 
 class EventRepository(Protocol):
+    async def pauses(self) -> set[str]: ...
+
+    async def set_pause(self, key: str, paused: bool, now: datetime) -> None: ...
+
     async def append(self, event: Event) -> Event:
         """Store and return the event with ``seq`` set.
 
@@ -332,6 +336,7 @@ class UsageRepository(Protocol):
         kind: UsageKind,
         amount: Usage,
         now: datetime,
+        *, model_limits=None,
     ) -> ReservationResult:
         """Idempotent per ``call_id``: a repeat returns the first result."""
 
@@ -351,6 +356,14 @@ class UsageRepository(Protocol):
 
 class ProactiveSubscriptionRepository(Protocol):
     """Subscription reads and admission that records a decision and task together."""
+
+    async def current_versions(self, scope_id: str, paths: list[str]) -> dict[str, Event]: ...
+
+    async def version_subject(self, scope_id: str, version_path: str) -> str | None: ...
+
+    async def register_version(self, event: Event) -> Event: ...
+
+    async def preferences(self, scope_id: str, subscription_id: str, changes: dict, now: datetime) -> Subscription: ...
 
     async def create(self, subscription: Subscription) -> Subscription: ...
 
@@ -386,8 +399,8 @@ class ProactiveSubscriptionRepository(Protocol):
 
     async def admit(
         self, event: Event, subscription_id: str,
-        evaluate: Callable[[Subscription, list[Task], list[AdmissionDecision], Usage], tuple[AdmissionDecision, Task | None]],
-        now: datetime,
+        evaluate: Callable[..., tuple[AdmissionDecision, Task | None]],
+        now: datetime, *, with_runtime_state: bool = False,
     ) -> AdmissionDecision: ...
 
 

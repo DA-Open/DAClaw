@@ -79,7 +79,7 @@ async def test_configured_postgres_is_checked_then_closed(tmp_path, monkeypatch,
     monkeypatch.setattr(PgRepositories, "from_dsn", factory)
     system = build_system(system_config(tmp_path, database_dsn=DSN), ScriptedModelAdapter([]))
     assert system.repos is repos
-    factory.assert_called_once_with(DSN)
+    factory.assert_called_once_with(DSN, pool_size=2, max_overflow=1)
     connection.execute.assert_not_awaited()
     async with system.lifespan():
         assert events == ["ready"]
@@ -199,6 +199,7 @@ async def test_worker_once_with_no_task_closes_the_database(tmp_path, monkeypatc
     repos, engine, connection, events = pg_boundary
     engine.begin.return_value = connection
     empty = Mock()
+    empty.all.return_value = []
     empty.mappings.return_value.first.return_value = None
 
     async def execute(statement):
@@ -211,7 +212,7 @@ async def test_worker_once_with_no_task_closes_the_database(tmp_path, monkeypatc
     monkeypatch.setattr(worker_cli, "_model", Mock(return_value=ScriptedModelAdapter([])))
     assert await worker_cli._main(worker_args()) == 1
     assert json.loads(capsys.readouterr().out) == {"claimed": None}
-    assert events == ["ready", "claim", "close"]
+    assert events == ["ready", "claim", "claim", "close"]
     engine.dispose.assert_awaited_once()
 
 

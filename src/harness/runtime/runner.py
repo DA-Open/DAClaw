@@ -76,6 +76,7 @@ from ..storage.repositories import Repositories
 from . import context_sizes
 from . import messages as msg
 from .budget import MIN_OUTPUT_TOKENS, BudgetReminders, ModelBudget, ModelReservation, ReminderState
+from ..storage.runtime_controls import pause_keys
 from .models.base import ModelAdapter, ModelError
 
 log = logging.getLogger(__name__)
@@ -123,6 +124,7 @@ class AgentRunner:
         artifacts: ArtifactStore,
         *,
         reminders: BudgetReminderConfig | None = None,
+        model_limits=None,
         model_retries: int = 2,
         clock: Callable[[], datetime] = utcnow,
     ) -> None:
@@ -131,7 +133,7 @@ class AgentRunner:
         self._gateway = gateway
         self._verifier = verifier
         self._artifacts = artifacts
-        self._budget = ModelBudget(repos.usage)
+        self._budget = ModelBudget(repos.usage, model_limits)
         self._reminders = BudgetReminders(reminders or BudgetReminderConfig())
         self._model_retries = model_retries
         self._clock = clock
@@ -303,6 +305,9 @@ class AgentRunner:
             "model_input",
             {"step_id": step_id, "model": self._model.model, "wrap_up": wrap_up, "context": context},
         )
+        if (await self._repos.events.pauses()).intersection(pause_keys(task.scope_id, task.subscription_id)):
+            await self._budget.release(reservation.call_id, self._clock())
+            return self._failed(run, ErrorCode.BUDGET_EXHAUSTED, "model calls are paused")
         started = time.monotonic()
         try:
             if self._pass_max_output:

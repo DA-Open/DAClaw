@@ -48,6 +48,7 @@ from ..contracts import (
     utcnow,
 )
 from ..interfaces import AgentRunner, ContextBuilder
+from ..tools.local_process import LocalTaskCancelled
 from .service import TaskService
 
 log = logging.getLogger(__name__)
@@ -199,6 +200,10 @@ class Worker:
         )
         try:
             context = await self.builder.build(task, profile, lease)
+        except StaleLease:
+            raise
+        except LocalTaskCancelled as exc:
+            return TaskOutcome(status=TaskStatus.CANCELLED, error=TaskError(code=ErrorCode.CANCELLED, message=str(exc)))
         except HarnessError as exc:
             return _infra_failure(f"could not build the context: {exc.message}")
         except Exception as exc:  # noqa: BLE001 - e.g. missing instructions file

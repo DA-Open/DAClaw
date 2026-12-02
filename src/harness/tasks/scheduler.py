@@ -1,8 +1,10 @@
 """UTC cron triggers, durable deferred events and the shared recovery tick."""
 import asyncio
+import json
 import logging
 from datetime import datetime, timedelta
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from ..contracts import Event, EventType, NotFound, utcnow
 from ..personal.analysis_types import BaselineBody
@@ -12,14 +14,16 @@ from .proactive_controller import active, resources_allowed
 from .recovery import Recovery
 
 log = logging.getLogger(__name__)
+HEARTBEAT_FILE = ".scheduler-heartbeat.json"
 
 
 class Scheduler:
     def __init__(self, repos, controller, recovery: Recovery, calendar: MockCalendarSource, *,
-                 habits=None, clock=utcnow):
+                 habits=None, clock=utcnow, heartbeat_root: Path | None = None):
         self.repos, self.controller, self.recovery, self.clock = repos, controller, recovery, clock
         self.calendar = calendar
         self.habits = habits
+        self.heartbeat_root = heartbeat_root
 
     async def tick(self):
         now = self.clock()
@@ -129,8 +133,28 @@ class Scheduler:
 
     async def run_forever(self, *, stop, interval=5):
         while not stop.is_set():
-            await self.tick()
+            try:
+                await self.tick()
+            except Exception as exc:
+                self._heartbeat(error=type(exc).__name__)
+                log.exception("Scheduler tick failed")
+            else:
+                self._heartbeat()
             try:
                 await asyncio.wait_for(stop.wait(), interval)
             except asyncio.TimeoutError:
                 continue
+
+    def _heartbeat(self, *, error=None):
+        if self.heartbeat_root is None:
+            return
+        self.heartbeat_root.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=self.heartbeat_root, mode="w", encoding="utf-8", delete=False) as file:
+            path = Path(file.name)
+            try:
+                json.dump({"at": self.clock().isoformat(), "error": error}, file)
+                file.close()
+                path.replace(self.heartbeat_root / HEARTBEAT_FILE)
+            finally:
+                file.close()
+                path.unlink(missing_ok=True)
