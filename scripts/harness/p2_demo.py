@@ -648,7 +648,7 @@ async def blind_analysis_case(case, out, repos, limits=None):
 
 # A sample listed here is still run and exported in full; a FAIL is reported as a known
 # issue instead of failing the run. Remove the entry once the sample passes.
-KNOWN_ISSUES = {"D2": "the real model does not deduplicate order items in the baseline"}
+KNOWN_ISSUES = {"D2": "the real model does not deduplicate order items when computing March revenue"}
 
 CASES = {"M1": calendar_case, "M2": calendar_case, "M3": calendar_case, "M4": calendar_case,
          "D2": analysis_case, "D3": analysis_case,
