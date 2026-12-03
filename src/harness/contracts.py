@@ -291,6 +291,12 @@ class VersionConflict(HarnessError):
     code = ErrorCode.VERSION_CONFLICT
 
 
+class FeedbackConflict(VersionConflict):
+    def __init__(self, current: dict[str, Any]) -> None:
+        super().__init__("feedback version has changed", current=current)
+        self.current = current
+
+
 class IdempotencyConflict(HarnessError):
     """Same idempotency key, different request content (HTTP 409)."""
 
@@ -1188,7 +1194,21 @@ class ContextBundle(_Model):
 # ---------------------------------------------------------------------------
 
 
-class AdmissionDecision(_Model):
+FeedbackLabel = Literal["useful", "not_useful", "harmful"]
+FeedbackReason = Literal["irrelevant", "bad_timing", "duplicate", "too_frequent", "stale_fact", "missed_alert"]
+
+
+class FeedbackState(_Model):
+    backfill_label: FeedbackLabel | None = None
+    label_source: Literal["explicit", "behavior", "manual"] | None = None
+    feedback_reason: FeedbackReason | None = None
+    feedback_version: int = Field(0, ge=0)
+
+    def feedback(self) -> dict[str, Any]:
+        return self.model_dump(include=set(FeedbackState.model_fields))
+
+
+class AdmissionDecision(FeedbackState):
     """One ProactiveController decision on (subscription, event).
 
     DaraOS addition (review comment 1): policy version, an input snapshot and a
@@ -1208,9 +1228,7 @@ class AdmissionDecision(_Model):
     kind: Literal["baseline", "diff"] | None = None
     task_id: str | None = None
     decided_at: datetime = Field(default_factory=utcnow)
-    backfill_label: Literal["useful", "not_useful", "harmful"] | None = None
     backfilled_at: datetime | None = None
-    label_source: Literal["explicit", "behavior", "manual"] | None = None
 
 
 # ---------------------------------------------------------------------------

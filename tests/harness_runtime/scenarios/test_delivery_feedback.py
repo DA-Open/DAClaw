@@ -241,6 +241,7 @@ async def test_label_silent_decision(repos, tmp_path):
     assert (after.backfill_label, after.label_source) == ("not_useful", "explicit")
     assert after == before.model_copy(update={
         "backfill_label": "not_useful", "label_source": "explicit", "backfilled_at": s.delivery.clock(),
+        "feedback_version": 1,
     })
     assert await notice_count(repos) == 0 and await repos.delivery.get("s1", item.id) == item
 

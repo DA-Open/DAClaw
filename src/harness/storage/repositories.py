@@ -38,6 +38,8 @@ from ..contracts import (
     AttemptLease,
     ErrorCode,
     Event,
+    FeedbackLabel,
+    FeedbackReason,
     InvalidRequest,
     InvalidTransition,
     NoticeReservation,
@@ -57,7 +59,7 @@ from ..contracts import (
     WaitCondition,
 )
 from ..interfaces import MemoryStore
-from ..proactive_types import InboxItem
+from ..proactive_types import InboxAcknowledgement, InboxItem
 
 MAX_INPUT_REFS = 128
 
@@ -379,7 +381,9 @@ class ProactiveSubscriptionRepository(Protocol):
     async def decisions(self, scope_id: str, subscription_id: str) -> list[AdmissionDecision]: ...
 
     async def label_decision(
-        self, scope_id: str, subscription_id: str, task_id: str, label: str, now: datetime,
+        self, scope_id: str, subscription_id: str, task_id: str, label: FeedbackLabel | None, now: datetime,
+        *, feedback_reason: FeedbackReason | None = None, clear_feedback: bool = False,
+        expected_feedback_version: int | None = None,
     ) -> AdmissionDecision:
         """Set explicit feedback on this decision without acknowledging an inbox item."""
 
@@ -406,11 +410,16 @@ class ProactiveSubscriptionRepository(Protocol):
 
 
 class DeliveryRepository(Protocol):
-    async def list(self, scope_id: str) -> list[InboxItem]: ...
+    async def list(self, scope_id: str, *, subscription_id: str | None = None) -> list[InboxItem]: ...
     async def get(self, scope_id: str, item_id: str) -> InboxItem: ...
     async def reserve_notice(self, item: InboxItem, channel: str, now: datetime) -> NoticeReservation: ...
-    async def ack(self, scope_id: str, item_id: str, status: str | None, label: str | None,
-                  label_source: str | None, now: datetime) -> InboxItem: ...
+
+    async def reserve_silent_digest(self, scope_id: str, dedup_key: str, item_ids: list[str]) -> list[str]:
+        """Reserve a weekly batch once and return the persisted IDs on every read."""
+
+    async def ack(self, scope_id: str, item_id: str, status: str | None, label: FeedbackLabel | None,
+                  label_source: str | None, now: datetime, *, feedback_reason: FeedbackReason | None = None,
+                  clear_feedback: bool = False, expected_feedback_version: int | None = None) -> InboxAcknowledgement: ...
 
 
 class ApprovalRepository(Protocol):

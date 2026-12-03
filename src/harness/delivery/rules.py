@@ -1,8 +1,8 @@
 """Deterministic D gate. No model-based scores or external delivery."""
 from datetime import timedelta
 
-from ..contracts import InvalidTransition
-from ..proactive_types import InboxItem
+from ..contracts import FeedbackConflict, InvalidTransition
+from ..proactive_types import InboxAcknowledgement, InboxItem
 from ..tasks.proactive_controller import active
 
 POLICY_VERSION = "proactive-delivery@1"
@@ -35,6 +35,33 @@ def ack_transition(current, requested, label, label_source):
 
 def accepts_feedback(record, label_source):
     return label_source != "behavior" or record.label_source != "explicit"
+
+
+def change_feedback(record, label, label_source, now, *, feedback_reason=None, clear_feedback=False,
+                    expected_feedback_version=None):
+    current = record.feedback()
+    if expected_feedback_version is not None and expected_feedback_version != record.feedback_version:
+        raise FeedbackConflict(current)
+    if not accepts_feedback(record, label_source) or (label is None and not clear_feedback):
+        return record
+    desired = dict(backfill_label=label, label_source=label_source, feedback_reason=feedback_reason)
+    if clear_feedback:
+        desired = dict.fromkeys(desired)
+    if all(current[key] == value for key, value in desired.items()):
+        return record
+    # Behavior records the status signal. Only explicit feedback advances the edit version.
+    version = record.feedback_version + int(clear_feedback or label_source == "explicit")
+    return record.model_copy(update={**desired, "backfilled_at": now, "feedback_version": version})
+
+
+def acknowledged_item(item, record):
+    return InboxAcknowledgement.model_validate(item.model_dump() | record.feedback())
+
+
+def suppress_duplicate(item, previous, now):
+    if item.mode != "silent" and previous and previous.valid_until > now and previous.severity >= item.score:
+        return item.model_copy(update={"mode": "silent", "suppressed_by": item.suppressed_by or "dedup"})
+    return item
 
 
 def delivery_item(task, sub, record, card, now, *, allowed):

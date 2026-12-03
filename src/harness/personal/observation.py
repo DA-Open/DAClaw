@@ -3,7 +3,7 @@ import json
 from collections import defaultdict
 from datetime import timedelta, timezone
 
-from ..contracts import Actor, MemoryKind, MemoryStatus, NotFound
+from ..contracts import Actor, FeedbackState, MemoryKind, MemoryStatus, NotFound
 from .analysis_types import BaselineBody
 from .memory import ALL_RECORDS, has_pinned_tag
 
@@ -101,6 +101,12 @@ def observation_refs(data):
     return list(dict.fromkeys(refs))
 
 
+def _notice_view(item, record):
+    feedback = record.feedback()
+    feedback["label"] = feedback.pop("backfill_label")
+    return item.model_dump(mode="json", include={"dedup_key", "topic", "created_at", "status"}) | feedback
+
+
 async def build_observation(repos, memory, task, sub, record, recomputer, now):
     actor = Actor(scope_id=task.scope_id, actor_id=task.actor_id)
     snapshot = record.input_snapshot
@@ -131,15 +137,17 @@ async def build_observation(repos, memory, task, sub, record, recomputer, now):
         by_kind[row.kind].append(row)
     facts = sorted(by_kind[MemoryKind.FACT], key=lambda r: _relevance(r, terms), reverse=True)
     since = now - timedelta(days=7)
-    notices = sorted((i for i in await repos.delivery.list(task.scope_id)
-                      if i.subscription_id == sub.id and i.mode != "silent" and since <= i.created_at <= now),
-                     key=lambda i: (i.created_at, i.id), reverse=True)
+    notices = sorted((i for i in await repos.delivery.list(task.scope_id, subscription_id=sub.id)
+                      if i.mode != "silent" and since <= i.created_at <= now),
+                     key=lambda i: (i.created_at, i.id), reverse=True)[:10]
+    decisions = defaultdict(FeedbackState)
+    if notices:
+        decisions.update((r.task_id, r) for r in await repos.subscriptions.decisions(task.scope_id, sub.id))
     return {
         "subscription": sub.model_dump(mode="json", include={"id", "goal", "focus", "proactivity", "quiet_hours", "version"}),
         "preferences": await _preferences(memory, actor, by_kind[MemoryKind.PREFERENCE], terms),
         "recent_days": _recent_days(by_kind[MemoryKind.EPISODE], sub.id, now),
-        "recent_notices": [i.model_dump(mode="json", include={"dedup_key", "topic", "created_at", "status"})
-                           for i in notices[:10]],
+        "recent_notices": [_notice_view(item, decisions[item.task_id]) for item in notices],
         "long_term_index": {"items": [{"ref": _ref(r), "title": r.summary[:40], "tags": r.tags} for r in facts[:20]],
                             "truncated": max(0, len(facts) - 20), "total": len(facts)},
         **specific,

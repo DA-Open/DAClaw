@@ -8,8 +8,12 @@ from fastapi import APIRouter, Header, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from ..contracts import DeliveryMode, ErrorCode, Event, EventType, Limits, ProactivityLevel, Subscription, TaskStatus, Usage
+from ..contracts import (
+    DeliveryMode, ErrorCode, Event, EventType, FeedbackLabel, FeedbackReason, Limits, ProactivityLevel,
+    Subscription, TaskStatus, Usage,
+)
 from ..personal.analysis_types import SourceChangedEvent, VERSION_SOURCE, watch_candidates
+from ..personal.silent_digest import check_feedback_target, silent_digest
 from ..proactive_types import DataEvent, default_daily_budget
 from ..storage.runtime_controls import pause_keys
 from ..tasks.scheduler import HEARTBEAT_FILE
@@ -44,24 +48,40 @@ class CreateEvent(BaseModel):
     data: DataEvent | SourceChangedEvent
 
 
-FeedbackLabel = Literal["useful", "not_useful", "harmful"]
-
-
-class Ack(BaseModel):
+class FeedbackEdit(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    status: Literal["read", "handled", "ignored"] | None = None
     label: FeedbackLabel | None = None
+    feedback_reason: FeedbackReason | None = None
+    clear_feedback: bool = False
+    expected_feedback_version: int | None = Field(None, ge=0)
 
     @model_validator(mode="after")
-    def require_status_or_label(self):
-        if self.status is None and self.label is None:
-            raise ValueError("ack requires status or an explicit label")
+    def validate_feedback(self):
+        if self.clear_feedback and (self.label is not None or self.feedback_reason is not None):
+            raise ValueError("clear_feedback cannot be combined with a label or reason")
+        if self.feedback_reason is not None and self.label != "not_useful":
+            raise ValueError("feedback_reason requires an explicit not_useful label")
         return self
 
 
-class DecisionLabel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    label: FeedbackLabel
+class Ack(FeedbackEdit):
+    status: Literal["read", "handled", "ignored"] | None = None
+
+    @model_validator(mode="after")
+    def require_ack_action(self):
+        if self.status is None and self.label is None and not self.clear_feedback:
+            raise ValueError("ack requires status, an explicit label or clear_feedback")
+        if self.feedback_reason == "missed_alert":
+            raise ValueError("missed_alert is available only on a model-silent decision")
+        return self
+
+
+class DecisionLabel(FeedbackEdit):
+    @model_validator(mode="after")
+    def require_explicit_feedback(self):
+        if self.label is None and not self.clear_feedback:
+            raise ValueError("an explicit label or clear_feedback is required")
+        return self
 
 
 class Pause(BaseModel):
@@ -185,10 +205,20 @@ def routes(system):
         rows = await system.repos.subscriptions.decisions(request.state.actor.scope_id, subscription_id)
         return Response("".join(r.model_dump_json() + "\n" for r in rows), media_type="application/x-ndjson")
 
+    @router.get("/subscriptions/{subscription_id}/silent-digest")
+    async def read_silent_digest(subscription_id: str, request: Request):
+        return await silent_digest(system, request.state.actor.scope_id, subscription_id)
+
     @router.post("/subscriptions/{subscription_id}/decisions/{task_id}/label")
     async def label_decision(subscription_id: str, task_id: str, payload: DecisionLabel, request: Request):
+        scope_id = request.state.actor.scope_id
+        try:
+            await check_feedback_target(system.delivery, scope_id, subscription_id, task_id, payload.feedback_reason)
+        except ValueError as exc:
+            raise ApiError(400, ErrorCode.INVALID_REQUEST, str(exc)) from exc
         return await system.repos.subscriptions.label_decision(
-            request.state.actor.scope_id, subscription_id, task_id, payload.label, system.delivery.clock()
+            scope_id, subscription_id, task_id, payload.label, system.delivery.clock(),
+            **payload.model_dump(exclude={"label"}),
         )
 
     @router.post("/events", status_code=202)
@@ -230,13 +260,14 @@ def routes(system):
 
     @router.post("/inbox/{item_id}/ack")
     async def ack(item_id: str, payload: Ack, request: Request):
-        if payload.label is not None:
+        if payload.label is not None or payload.clear_feedback:
             label, source = payload.label, "explicit"
         else:
             label, source = {"read": (None, None), "handled": ("useful", "behavior"),
                              "ignored": ("not_useful", "behavior")}[payload.status]
         return await system.repos.delivery.ack(
-            request.state.actor.scope_id, item_id, payload.status, label, label_source=source, now=system.delivery.clock()
+            request.state.actor.scope_id, item_id, payload.status, label, label_source=source, now=system.delivery.clock(),
+            **payload.model_dump(exclude={"status", "label"}),
         )
 
     return router

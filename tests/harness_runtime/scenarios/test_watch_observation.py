@@ -179,4 +179,6 @@ async def test_recent_notices_show_seven_days_for_this_subscription(tmp_path, re
     notices = observation(await case.build())["recent_notices"]
     assert [n["dedup_key"] for n in notices] == [f"notice-{i}" for i in range(min(count, 10))]
     assert all(n["status"] == "handled" and n["topic"] == n["dedup_key"] for n in notices)
+    assert all((n["label"], n["label_source"], n["feedback_reason"], n["feedback_version"]) == (None, None, None, 0)
+               for n in notices)
     assert datetime.fromisoformat(notices[0]["created_at"]) == now

@@ -4,9 +4,21 @@ from datetime import timedelta
 from ..contracts import (
     AgentRole, Event, EventType, NotFound, SubscriptionStatus, TaskStatus, Usage,
 )
+from ..delivery.rules import change_feedback
+from ..tasks.proactive_controller import active
 from .memory import _copy, _replace
 from .runtime_controls import pause_keys
 from ..personal.analysis_types import VERSION_SOURCE
+
+
+def update_feedback(store, subscription_id, task_id, label, label_source, now, **edit):
+    for key, record in store.subscription_events.items():
+        if record.subscription_id == subscription_id and record.task_id == task_id:
+            updated = change_feedback(record, label, label_source, now, **edit)
+            if updated is not record:
+                store.subscription_events[key] = updated
+            return updated
+    raise NotFound("admission decision not found")
 
 
 def current_versions(store, scope_id, paths):
@@ -64,15 +76,11 @@ class InMemorySubscriptionRepository:
             order = {event.id: index for index, event in enumerate(self._s.events)}
             return [_copy(r) for r in sorted(found, key=lambda r: (r.decided_at, order.get(r.event_id, 0)))]
 
-    async def label_decision(self, scope_id, subscription_id, task_id, label, now):
+    async def label_decision(self, scope_id, subscription_id, task_id, label, now, **edit):
         async with self._s.lock:
-            self._get(scope_id, subscription_id)
-            for key, record in self._s.subscription_events.items():
-                if record.subscription_id == subscription_id and record.task_id == task_id:
-                    updated = _replace(record, backfill_label=label, label_source="explicit", backfilled_at=now)
-                    self._s.subscription_events[key] = updated
-                    return _copy(updated)
-            raise NotFound("admission decision not found")
+            if not active(self._get(scope_id, subscription_id), now):
+                raise NotFound("background result is unavailable")
+            return _copy(update_feedback(self._s, subscription_id, task_id, label, "explicit", now, **edit))
 
     async def event(self, scope_id, event_id):
         async with self._s.lock:
