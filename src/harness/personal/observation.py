@@ -119,7 +119,7 @@ async def build_observation(repos, memory, task, sub, record, recomputer, now):
                         "old_sha256": snapshot["old_sha256"], "new_sha256": snapshot["new_sha256"]},
             "baseline": {**body.model_dump(mode="json"), "ref": snapshot["baseline_ref"]},
             "recompute": json.loads(result.content),
-            "threshold": sub.watch,
+            "threshold": snapshot.get("watch", sub.watch),
         }
         words = _keywords(sub, baseline.tags)
 

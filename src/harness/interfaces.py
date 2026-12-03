@@ -231,11 +231,12 @@ class MemoryStore(Protocol):
 
     async def list(
         self, scope_id: str, *, now: datetime, kinds: list[MemoryKind] | None = None,
-        statuses: list[MemoryStatus] | None = None, include_ended: bool = False,
+        statuses: list[MemoryStatus] | None = None, include_ended: bool = False, include_expired: bool = False,
         end_reasons: list[str] | None = None, source_ref: str | None = None, limit: int = 200,
     ) -> list[MemoryRecord]:
         """List records for the user API and deduplication, newest updated_at first.
-        Only current records qualify unless include_ended is set. Omitted filters impose no restriction.
+        By default only current records qualify. include_expired admits unended records past their TTL.
+        include_ended also admits ended records for audit.
         """
 
     async def supersede(

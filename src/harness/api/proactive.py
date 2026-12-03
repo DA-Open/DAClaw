@@ -71,9 +71,17 @@ class Pause(BaseModel):
 
 class Preferences(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    expected_version: int | None = None
+    goal: str | None = Field(None, min_length=1, max_length=32768)
+    focus: list[str] | None = Field(None, max_length=64)
     proactivity: ProactivityLevel | None = None
     delivery_mode: DeliveryMode | None = None
     quiet_hours: tuple[int, int] | None = None
+    schedule: str | None = None
+    watch: dict | None = None
+    expires_at: datetime | None = None
+    daily_budget: Usage = Field(default_factory=Usage)
+    result_ttl_seconds: int | None = Field(None, gt=0)
 
 
 def routes(system):
@@ -107,9 +115,15 @@ def routes(system):
 
     @router.patch("/subscriptions/{subscription_id}")
     async def update_preferences(subscription_id: str, payload: Preferences, request: Request):
+        changes = payload.model_dump(exclude_unset=True, exclude={"expected_version"})
+        for key in ("proactivity", "delivery_mode", "quiet_hours"):
+            if changes.get(key) is None:
+                changes.pop(key, None)
         try:
-            return await system.repos.subscriptions.preferences(request.state.actor.scope_id, subscription_id,
-                payload.model_dump(exclude_none=True), system.clock())
+            return await system.proactive.update_preferences(request.state.actor.scope_id, subscription_id, changes,
+                                                             expected_version=payload.expected_version)
+        except PermissionError as exc:
+            raise ApiError(403, ErrorCode.FORBIDDEN, str(exc)) from exc
         except ValueError as exc:
             raise ApiError(400, ErrorCode.INVALID_REQUEST, str(exc)) from exc
 

@@ -56,13 +56,11 @@ class PgSubscriptionRepository:
         async with self._db.engine.connect() as conn:
             return await self._get(conn, scope_id, subscription_id)
 
-    async def preferences(self, scope_id, subscription_id, changes, now):
+    async def preferences(self, scope_id, subscription_id, changes, now, *, expected_version=None):
         async with self._db.engine.begin() as conn:
             await lock_scope(conn, scope_id)
             sub = await self._get(conn, scope_id, subscription_id)
-            if sub.status == SubscriptionStatus.REVOKED:
-                raise ValueError("subscription has been revoked")
-            updated = Subscription.model_validate(sub.model_dump() | changes | {"version": sub.version + 1, "updated_at": now})
+            updated = sub.revised(changes, now, expected_version=expected_version)
             await conn.execute(update(s.subscriptions).where(s.subscriptions.c.id == sub.id).values(body=_dump(updated)))
             return updated
 

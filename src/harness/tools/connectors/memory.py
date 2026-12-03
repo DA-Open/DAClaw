@@ -3,7 +3,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from ...contracts import ErrorCode, NotFound, ToolResult, ToolSpec, ToolStatus, canonical_json
+from ...contracts import AgentRole, ErrorCode, MemoryKind, NotFound, ToolResult, ToolSpec, ToolStatus, canonical_json
 from ...storage.memory_store import is_current
 from .files import _Base, _failed
 
@@ -36,8 +36,12 @@ class MemorySearchConnector(_Base):
     async def execute(self, call):
         try:
             args = SearchArgs.model_validate(call.args)
+            kinds = args.kinds
+            if call.agent_role != AgentRole.PROACTIVE:
+                requested = MemoryKind if kinds is None else kinds
+                kinds = [kind for kind in requested if kind != MemoryKind.EPISODE]
             records = await self.memory.memories.search(call.scope_id, args.query, now=self.memory.clock(),
-                                                        kinds=args.kinds, limit=args.limit)
+                                                        kinds=kinds, limit=args.limit)
         except ValueError as exc:
             return _failed(ErrorCode.INVALID_REQUEST, str(exc))
         items = [{**_view(r), "updated_at": r.updated_at.isoformat()} for r in records]
@@ -55,7 +59,8 @@ class MemoryReadConnector(_Base):
         args = ReadArgs.model_validate(call.args)
         memory_id, version = args.ref.removeprefix("memory:").split("@")
         try:
-            record, text = await self.memory.read(call.scope_id, "harness", memory_id)
+            record, text = await self.memory.read(call.scope_id, "harness", memory_id,
+                                                  include_episode=call.agent_role == AgentRole.PROACTIVE)
             if not is_current(record, self.memory.clock()) or record.version != int(version):
                 raise NotFound("memory is not current")
         except NotFound:

@@ -3,7 +3,7 @@ from sqlalchemy import case, insert, or_, select, update
 
 from ..contracts import InvalidTransition, MemoryRecord, NotFound
 from . import schema as s
-from .memory_store import changed, is_current, query_terms, replacement_version
+from .memory_store import can_end, changed, query_terms, replacement_version
 
 
 def _values(record):
@@ -13,11 +13,12 @@ def _values(record):
             "body": record.model_dump(mode="json")}
 
 
-def _query(scope_id, now, kinds, include_ended=False):
+def _query(scope_id, now, kinds, *, include_ended=False, include_expired=False):
     query = select(s.memories.c.body).where(s.memories.c.scope_id == scope_id)
     if not include_ended:
-        query = query.where(s.memories.c.ended_at.is_(None),
-                            or_(s.memories.c.expires_at.is_(None), s.memories.c.expires_at > now))
+        query = query.where(s.memories.c.ended_at.is_(None))
+        if not include_expired:
+            query = query.where(or_(s.memories.c.expires_at.is_(None), s.memories.c.expires_at > now))
     if kinds is not None:
         query = query.where(s.memories.c.kind.in_(kinds))
     return query
@@ -45,9 +46,9 @@ class PgMemoryStore:
             rows = (await conn.execute(query.limit(limit))).scalars().all()
         return [MemoryRecord.model_validate(row) for row in rows]
 
-    async def list(self, scope_id, *, now, kinds=None, statuses=None, include_ended=False,
+    async def list(self, scope_id, *, now, kinds=None, statuses=None, include_ended=False, include_expired=False,
                    end_reasons=None, source_ref=None, limit=200):
-        query = _query(scope_id, now, kinds, include_ended)
+        query = _query(scope_id, now, kinds, include_ended=include_ended, include_expired=include_expired)
         if statuses is not None:
             query = query.where(s.memories.c.status.in_(statuses))
         if end_reasons is not None:
@@ -72,13 +73,13 @@ class PgMemoryStore:
         statement = _query(scope_id, now, kinds).where(or_(*matches))
         return await self._read(statement.order_by(score.desc(), s.memories.c.updated_at.desc()), limit)
 
-    async def _lock(self, conn, scope_id, memory_id, now):
+    async def _lock(self, conn, scope_id, memory_id, now, *, reason="superseded"):
         body = (await conn.execute(select(s.memories.c.body).where(s.memories.c.scope_id == scope_id,
             s.memories.c.id == memory_id).with_for_update())).scalar_one_or_none()
         if body is None:
             raise InvalidTransition("memory is not current in this scope")
         record = MemoryRecord.model_validate(body)
-        if not is_current(record, now):
+        if not can_end(record, now, reason):
             raise InvalidTransition("memory is no longer current")
         return record
 
@@ -98,5 +99,5 @@ class PgMemoryStore:
 
     async def retract(self, scope_id, memory_id, reason, now):
         async with self._db.engine.begin() as conn:
-            old = await self._lock(conn, scope_id, memory_id, now)
+            old = await self._lock(conn, scope_id, memory_id, now, reason=reason)
             return await self._end(conn, old, reason, now)

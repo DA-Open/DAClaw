@@ -412,6 +412,7 @@ class ToolGateway:
             task_id=task.id,
             attempt_id=lease.attempt_id,
             scope_id=task.scope_id,
+            agent_role=task.agent_role,
             tool=call.tool,
             args=args,
             logical_key=call.logical_key,

@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 # ---------------------------------------------------------------------------
 # helpers
@@ -794,6 +794,16 @@ class ContextSizes(_Model):
     est_tokens: int = Field(0, ge=0)
 
 
+class FeatureFlags(_Model):
+    model_config = ConfigDict(frozen=True)
+
+    silent_digest: StrictBool = False
+    guided_actions: StrictBool = False
+    pattern_in_observation: StrictBool = False
+    main_preferences_in_context: StrictBool = False
+    main_memory_lookup: StrictBool = False
+
+
 class ContextBuiltRecord(_Model):
     """Payload of a `context_built` event: what one model call was sent.
 
@@ -805,6 +815,7 @@ class ContextBuiltRecord(_Model):
     call_id: str
     wrap_up: bool = False
     sizes: ContextSizes
+    features: FeatureFlags = Field(default_factory=FeatureFlags)
 
 
 class BudgetReminderRecord(_Model):
@@ -911,6 +922,7 @@ class AuthorizedCall(_Model):
     tool: str
     args: dict[str, Any] = Field(default_factory=dict)
     logical_key: str
+    agent_role: AgentRole | None = None
     credential_ref: str | None = None
     deadline: datetime | None = None
     # Directories the policy allows this call to touch. Filled by ToolGateway
@@ -1260,6 +1272,17 @@ class Subscription(_Model):
         if any(not 0 <= hour <= 23 for hour in self.quiet_hours):
             raise ValueError("quiet_hours must contain UTC hours in 0..23")
         return self
+
+    def revised(self, changes: dict, now: datetime, *, expected_version: int | None = None) -> Subscription:
+        if expected_version is not None and self.version != expected_version:
+            raise VersionConflict("subscription version has changed")
+        if self.status == SubscriptionStatus.REVOKED:
+            raise ValueError("subscription has been revoked")
+        if "daily_budget" in changes:
+            changes = changes | {"daily_budget": self.daily_budget.model_dump() | changes["daily_budget"]}
+        return Subscription.model_validate(self.model_dump() | changes | {
+            "version": self.version + 1, "updated_at": now,
+        })
 
 
 class Approval(_Model):

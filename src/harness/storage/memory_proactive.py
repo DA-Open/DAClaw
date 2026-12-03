@@ -41,12 +41,10 @@ class InMemorySubscriptionRepository:
         async with self._s.lock:
             return _copy(self._get(scope_id, subscription_id))
 
-    async def preferences(self, scope_id, subscription_id, changes, now):
+    async def preferences(self, scope_id, subscription_id, changes, now, *, expected_version=None):
         async with self._s.lock:
             sub = self._get(scope_id, subscription_id)
-            if sub.status == SubscriptionStatus.REVOKED:
-                raise ValueError("subscription has been revoked")
-            updated = _replace(sub, **changes, version=sub.version + 1, updated_at=now)
+            updated = sub.revised(changes, now, expected_version=expected_version)
             self._s.subscriptions[sub.id] = updated
             return _copy(updated)
 

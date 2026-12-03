@@ -30,7 +30,7 @@ from __future__ import annotations
 import inspect
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -50,6 +50,7 @@ from ..contracts import (
     Event,
     EventType,
     ExecutionContext,
+    FeatureFlags,
     HarnessError,
     ModelCallRecord,
     RemainingBudget,
@@ -127,6 +128,7 @@ class AgentRunner:
         model_limits=None,
         model_retries: int = 2,
         clock: Callable[[], datetime] = utcnow,
+        features: Mapping[str, FeatureFlags] | None = None,
     ) -> None:
         self._repos = repos
         self._model = model
@@ -137,6 +139,7 @@ class AgentRunner:
         self._reminders = BudgetReminders(reminders or BudgetReminderConfig())
         self._model_retries = model_retries
         self._clock = clock
+        self._features = features or {}
         self._max_output = int(getattr(model, "max_output_tokens", 4096))
         self._pass_max_output = "max_output_tokens" in inspect.signature(model.next_step).parameters
 
@@ -298,7 +301,8 @@ class AgentRunner:
                 f"no budget for another model call ({', '.join(reservation.exceeded)})",
             )
         run.steps += 1
-        built = ContextBuiltRecord(call_id=reservation.call_id, wrap_up=wrap_up, sizes=sizes)
+        built = ContextBuiltRecord(call_id=reservation.call_id, wrap_up=wrap_up, sizes=sizes,
+                                   features=self._features.get(task.scope_id, FeatureFlags()))
         await self._event(task, run, EventType.CONTEXT_BUILT, built.model_dump(mode="json"))
         input_ref = await self._store_json(
             task,

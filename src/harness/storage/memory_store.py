@@ -1,9 +1,13 @@
 """Versioned memories, with one store lock for each in-memory transaction."""
-from ..contracts import InvalidTransition, MemoryRecord, NotFound
+from ..contracts import InvalidTransition, MemoryKind, MemoryRecord, NotFound
 
 
-def is_current(record, now):
-    return record.ended_at is None and (record.expires_at is None or record.expires_at > now)
+def is_current(record, now, *, include_expired=False):
+    return record.ended_at is None and (include_expired or record.expires_at is None or record.expires_at > now)
+
+
+def can_end(record, now, reason):
+    return is_current(record, now, include_expired=reason == "retracted" and record.kind == MemoryKind.EPISODE)
 
 
 def changed(record, **updates):
@@ -54,20 +58,20 @@ class InMemoryMemoryStore:
                 raise NotFound("memory not found")
             return record.model_copy(deep=True)
 
-    def _list(self, scope_id, *, now, kinds=None, statuses=None, include_ended=False,
+    def _list(self, scope_id, *, now, kinds=None, statuses=None, include_ended=False, include_expired=False,
               end_reasons=None, source_ref=None, limit=200):
         rows = [r for r in self._s.memories.values() if r.scope_id == scope_id
-                and (include_ended or is_current(r, now))
+                and (include_ended or is_current(r, now, include_expired=include_expired))
                 and (kinds is None or r.kind in kinds) and (statuses is None or r.status in statuses)
                 and (end_reasons is None or r.end_reason in end_reasons)
                 and (source_ref is None or r.source_ref == source_ref)]
         return [r.model_copy(deep=True) for r in sorted(rows, key=lambda r: r.updated_at, reverse=True)[:limit]]
 
-    async def list(self, scope_id, *, now, kinds=None, statuses=None, include_ended=False,
+    async def list(self, scope_id, *, now, kinds=None, statuses=None, include_ended=False, include_expired=False,
                    end_reasons=None, source_ref=None, limit=200):
         async with self._s.lock:
             return self._list(scope_id, now=now, kinds=kinds, statuses=statuses, include_ended=include_ended,
-                              end_reasons=end_reasons, source_ref=source_ref, limit=limit)
+                              include_expired=include_expired, end_reasons=end_reasons, source_ref=source_ref, limit=limit)
 
     async def current(self, scope_id, *, now, kinds, subject_ref=None, limit=50):
         async with self._s.lock:
@@ -83,9 +87,9 @@ class InMemoryMemoryStore:
             scored.sort(key=lambda pair: (pair[0], pair[1].updated_at), reverse=True)
             return [r for score, r in scored if score > 0][:limit]
 
-    def _changing(self, scope_id, memory_id, now):
+    def _changing(self, scope_id, memory_id, now, *, reason="superseded"):
         record = self._s.memories.get(memory_id)
-        if record is None or record.scope_id != scope_id or not is_current(record, now):
+        if record is None or record.scope_id != scope_id or not can_end(record, now, reason):
             raise InvalidTransition("memory is not current in this scope")
         return record
 
@@ -103,7 +107,7 @@ class InMemoryMemoryStore:
 
     async def retract(self, scope_id, memory_id, reason, now):
         async with self._s.lock:
-            old = self._changing(scope_id, memory_id, now)
+            old = self._changing(scope_id, memory_id, now, reason=reason)
             ended = changed(old, ended_at=now, end_reason=reason)
             self._s.memories[old.id] = ended
             return ended.model_copy(deep=True)
