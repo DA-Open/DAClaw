@@ -2,7 +2,10 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { createRoot } from "react-dom/client";
 import { Activity, Bell, Database, LogOut, Settings } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { clearIdentity, HarnessApi, identityKey, idempotencyKey, pendingSubmission, type Runtime, type Task } from "./harnessApi";
+import {
+  clearIdentity, conversationKey, HarnessApi, identityKey, idempotencyKey, pendingSubmission, startConversation,
+  type AnalysisWatch, type Runtime, type Suggestion, type Task, type WatchCandidate, type WatchSelection,
+} from "./harnessApi";
 import "./workbench.css";
 
 const SESSION = "daraos:harness:login";
@@ -10,6 +13,9 @@ const sessionPrefix = (runtime: Runtime) => "daraos:harness:" + JSON.stringify([
 const taskPath = (id: string) => "/tasks/" + encodeURIComponent(id);
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 const time = (value: string | null) => value ? new Date(value).toLocaleString() : "—";
+const evidenceTime = (value: string) => new Date(value).toLocaleString("zh-CN", {
+  dateStyle: "medium", timeStyle: "short", timeZone: "UTC",
+}) + " UTC";
 const stopped = (task: Task) => ["succeeded", "failed", "cancelled"].includes(task.status);
 const taskState: Record<Task["status"], string> = {
   queued: "已排队", running: "执行中", cancelling: "正在取消", waiting: "等待处理",
@@ -111,6 +117,8 @@ function Workbench({ api, identity, signOut }: { api: HarnessApi; identity: Runt
 }
 
 function Analysis({ api, prefix }: { api: HarnessApi; prefix: string }) {
+  const [activeConversationId, setActiveConversationId] = useState(() =>
+    sessionStorage.getItem(conversationKey(prefix)) ?? startConversation(prefix));
   const [id, setId] = useState(() => sessionStorage.getItem(identityKey(prefix)) || "");
   const [task, setTask] = useState<Task | null>(null);
   const [status, setStatus] = useState("");
@@ -182,11 +190,11 @@ function Analysis({ api, prefix }: { api: HarnessApi; prefix: string }) {
   function submit(event: FormEvent) {
     event.preventDefault();
     const body = { goal: goal.trim(), capability_ref: capability, acceptance: acceptance[capability],
-      input_refs: file.trim() ? [`file:${file.trim()}`] : [] };
+      input_refs: file.trim() ? [`file:${file.trim()}`] : [], conversation_id: activeConversationId };
     const pending = pendingSubmission(prefix, body);
     void action(async () => {
       const created = await api.send<{ task_id: string }>("/tasks", "POST", body, pending.key);
-      if (api.signal.aborted) return;
+      if (api.signal.aborted || sessionStorage.getItem(conversationKey(prefix)) !== activeConversationId) return;
       pending.clear();
       if (created.task_id !== id) {
         setTask(null);
@@ -198,6 +206,19 @@ function Analysis({ api, prefix }: { api: HarnessApi; prefix: string }) {
     });
   }
 
+  function newConversation() {
+    setActiveConversationId(startConversation(prefix));
+    sessionStorage.removeItem(identityKey(prefix));
+    if (id) sessionStorage.removeItem(identityKey(prefix, id));
+    setId("");
+    setTask(null);
+    setGoal("");
+    setResult("");
+    setStatus("");
+    setError("");
+    setApproval(null);
+  }
+
   async function taskAction(path: string, body?: unknown) {
     await api.send(taskPath(id) + path, "POST", body);
     if (!api.signal.aborted) {
@@ -207,7 +228,9 @@ function Analysis({ api, prefix }: { api: HarnessApi; prefix: string }) {
   }
 
   return <>
-    <h1>分析任务</h1>
+    <header className="row"><h1>分析任务</h1>
+      <Button variant="outline" onClick={newConversation} disabled={busy}>新建会话</Button>
+    </header>
     <div className="harness-grid">
       <section className="panel">
         <h2>提交任务</h2>
@@ -340,32 +363,100 @@ function Inbox({ api }: { api: HarnessApi }) {
 }
 
 type Preference = { quiet_hours: [number, number]; proactivity: string; delivery_mode: string };
-type Subscription = Preference & { id: string; goal: string; subject_ref: string; status: string };
+type Subscription = Preference & { id: string; goal: string; subject_ref: string; status: string; watch: AnalysisWatch | null };
 type Baseline = { id: string; version: number; summary: string; subject_ref: string };
-type BaselineBody = { sources: { path: string }[]; queries: { columns: string[]; row_count: number }[] };
+type BaselineBody = { sources: { path: string }[] };
 const subscriptionState: Record<string, string> = {
   not_due: "未到检查时间或等待更新", silent: "无变化或静默", paused: "已暂停或额度不足",
   failed: "执行失败", checking: "正在检查", result_ready: "有待看结果", revoked: "已撤销",
 };
+
+const watchValue = ({ query_index, column }: WatchSelection) => `${query_index}:${column}`;
+
+function WatchPicker({ candidates, selected, select, busy }: {
+  candidates: WatchCandidate[]; selected: WatchSelection | null; select: (value: WatchSelection | null) => void; busy: boolean;
+}) {
+  const options = candidates.flatMap(({ query_index, numeric_columns }) =>
+    numeric_columns.map((column) => ({ query_index, column })));
+  const query = selected && candidates.find((entry) => entry.query_index === selected.query_index);
+  return <>
+    <label>监测指标<select value={selected ? watchValue(selected) : ""} disabled={busy || options.length === 0}
+      onChange={(event) => select(options.find((option) => watchValue(option) === event.target.value) ?? null)}>
+      <option value="">选择数值列</option>
+      {candidates.map((entry) => entry.monitorable
+        ? <optgroup label={`查询 ${entry.query_index + 1}`} key={entry.query_index}>
+          {entry.numeric_columns.map((column) =>
+            <option key={column} value={watchValue({ query_index: entry.query_index, column })}>{column}</option>)}
+        </optgroup>
+        : <option disabled key={entry.query_index}>查询 {entry.query_index + 1} · 当前不可直接监控</option>)}
+    </select></label>
+    {options.length === 0 && <p className="muted">当前不可直接监控。需要包含数值列的单行查询。</p>}
+    {query && <details className="query-details"><summary>查看所选查询 SQL</summary><pre>{query.sql}</pre></details>}
+  </>;
+}
+
+function SuggestionCard({ suggestion, busy, accept, dismiss }: {
+  suggestion: Suggestion;
+  busy: boolean;
+  accept: (body: { watch: AnalysisWatch; schedule: string | null; only_this_week: boolean }) => void;
+  dismiss: () => void;
+}) {
+  const [selected, setSelected] = useState<WatchSelection | null>(null);
+  const [schedule, setSchedule] = useState(suggestion.draft.schedule ?? "");
+  const [onlyThisWeek, setOnlyThisWeek] = useState(false);
+  const [threshold, setThreshold] = useState(String((suggestion.draft.watch?.min_relative_change ?? 0.05) * 100));
+  const relative = Number(threshold) / 100;
+  const watch = selected && suggestion.watch_candidates.some((candidate) =>
+    candidate.query_index === selected.query_index && candidate.numeric_columns.includes(selected.column))
+    ? { ...selected, min_relative_change: relative } : null;
+  return <article className="suggestion-card">
+    <p className="suggestion-text">{suggestion.text}</p>
+    <ul className="suggestion-evidence">
+      {suggestion.evidence.map((entry) => <li key={entry.task_id}>
+        <time className="muted" dateTime={entry.created_at}>{evidenceTime(entry.created_at)}</time><span>{entry.question}</span>
+      </li>)}
+    </ul>
+    <form onSubmit={(event) => {
+      event.preventDefault();
+      if (watch && relative > 0) accept({ watch, schedule: schedule.trim() || null, only_this_week: onlyThisWeek });
+    }}>
+      <WatchPicker candidates={suggestion.watch_candidates} selected={selected} select={setSelected} busy={busy} />
+      <div className="harness-grid">
+        <label>变化阈值（%）<input type="number" min="0.01" step="0.01" required value={threshold}
+          onChange={(event) => setThreshold(event.target.value)} /></label>
+        <label>定时巡检（UTC cron，可选）<input value={schedule} placeholder="例如 0 9 * * *"
+          onChange={(event) => setSchedule(event.target.value)} /></label>
+      </div>
+      <label className="checkbox-label"><input type="checkbox" checked={onlyThisWeek}
+        onChange={(event) => setOnlyThisWeek(event.target.checked)} />仅本周</label>
+      <div className="row actions">
+        <Button type="submit" className="primary" disabled={busy || !watch || !(relative > 0)}>接受建议</Button>
+        <Button type="button" variant="outline" disabled={busy} onClick={dismiss}>忽略</Button>
+      </div>
+    </form>
+  </article>;
+}
 
 function Subscriptions({ api }: { api: HarnessApi }) {
   const [runtime, setRuntime] = useState<Runtime | null>(null);
   const [subscriptions, setSubscriptions] = useState<Subscription[]>([]);
   const [baselines, setBaselines] = useState<Baseline[]>([]);
   const [baseline, setBaseline] = useState<BaselineBody | null>(null);
+  const [suggestions, setSuggestions] = useState<Suggestion[] | null>(null);
   const [memoryId, setMemoryId] = useState("");
-  const [query, setQuery] = useState(0);
-  const [column, setColumn] = useState("");
+  const [candidates, setCandidates] = useState<WatchCandidate[]>([]);
+  const [selected, setSelected] = useState<WatchSelection | null>(null);
   const [goal, setGoal] = useState("");
   const [threshold, setThreshold] = useState("5");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   async function reload() {
-    const [status, subs, memory] = await Promise.all([
+    const [status, subs, memory, pending] = await Promise.all([
       api.get<Runtime>("/runtime/status"), api.get<Subscription[]>("/subscriptions"),
       api.get<{ items: Baseline[] }>("/memories?kind=analysis"),
+      api.get<Suggestion[]>("/suggestions?status=pending"),
     ]);
-    setRuntime(status); setSubscriptions(subs); setBaselines(memory.items);
+    setRuntime(status); setSubscriptions(subs); setBaselines(memory.items); setSuggestions(pending);
   }
   async function run(work: () => Promise<unknown>) {
     setBusy(true);
@@ -374,7 +465,8 @@ function Subscriptions({ api }: { api: HarnessApi }) {
     finally { if (!api.signal.aborted) setBusy(false); }
   }
   useEffect(() => { void reload().catch((err) => { if (!api.signal.aborted) setError(errorText(err)); }); }, [api]);
-  const valid = baseline?.queries[query]?.row_count === 1 && column;
+  const item = baselines.find((entry) => entry.id === memoryId);
+  const relative = Number(threshold) / 100;
 
   return <>
     <header className="row"><h1>订阅与偏好</h1><Button variant="outline" disabled={busy} onClick={() => void run(reload)}>刷新</Button></header>
@@ -387,48 +479,53 @@ function Subscriptions({ api }: { api: HarnessApi }) {
         {runtime.disk_free_bytes !== null && ` · 磁盘剩余 ${(runtime.disk_free_bytes / 1024 ** 3).toFixed(1)} GiB`}
         {runtime.global_paused && " · 服务已全局暂停"}</p>
     </section>}
+    <section className="panel" aria-labelledby="pending-suggestions">
+      <h2 id="pending-suggestions">待确认建议</h2>
+      {suggestions?.length === 0 && <p className="muted">暂无待确认建议。</p>}
+      {suggestions?.map((suggestion) => {
+        const path = `/suggestions/${encodeURIComponent(suggestion.id)}`;
+        return <SuggestionCard key={suggestion.id} suggestion={suggestion} busy={busy}
+          accept={(body) => void run(async () => { await api.send(path + "/accept", "POST", body); await reload(); })}
+          dismiss={() => void run(async () => { await api.send(path + "/dismiss", "POST"); await reload(); })} />;
+      })}
+    </section>
     <div className="harness-grid">
       <section className="panel">
         <h2>创建分析监测</h2>
         <form onSubmit={(event) => {
           event.preventDefault();
-          const item = baselines.find((entry) => entry.id === memoryId);
-          if (!item || !baseline || !valid) return;
+          if (!item || !baseline || !selected || !(relative > 0)) return;
           void run(async () => {
             await api.send("/subscriptions", "POST", {
               goal, subject_ref: baseline.sources[0].path, resources: baseline.sources.map((entry) => entry.path),
               event_filter: { kind: "source_changed" }, capability_ref: "analysis_watch@1",
               baseline_ref: `memory:${item.id}@${item.version}`,
-              watch: { query_index: query, column, min_relative_change: Number(threshold) / 100 },
+              watch: { ...selected, min_relative_change: relative },
             });
             setGoal(""); await reload();
           });
         }}>
           <label>分析基线<select value={memoryId} disabled={busy} onChange={(event) => {
             const id = event.target.value;
-            setMemoryId(id); setBaseline(null); setColumn(""); setQuery(0);
-            if (id) void run(async () => {
-              const result = await api.get<{ text: string }>(`/memories/${encodeURIComponent(id)}`);
-              const body = JSON.parse(result.text) as BaselineBody;
-              setBaseline(body);
-              const first = body.queries.findIndex((entry) => entry.row_count === 1);
-              if (first >= 0) { setQuery(first); setColumn(body.queries[first].columns[0] ?? ""); }
+            const next = baselines.find((entry) => entry.id === id);
+            setMemoryId(id); setBaseline(null); setSelected(null); setCandidates([]);
+            if (next) void run(async () => {
+              const ref = encodeURIComponent(`memory:${id}@${next.version}`);
+              const [result, available] = await Promise.all([
+                api.get<{ text: string }>(`/memories/${encodeURIComponent(id)}`),
+                api.get<WatchCandidate[]>(`/subscriptions/watch-candidates?baseline_ref=${ref}`),
+              ]);
+              setBaseline(JSON.parse(result.text) as BaselineBody);
+              setCandidates(available);
             });
           }}><option value="">选择已核验的分析</option>{baselines.map((entry) =>
             <option key={entry.id} value={entry.id}>{entry.summary}</option>)}</select></label>
           {baselines.length === 0 && <p className="muted">完成一项有查询证据的数据分析后，可从结果创建监测。</p>}
-          {baseline && <>
-            <label>查询<select value={query} onChange={(event) => {
-              const index = Number(event.target.value); setQuery(index); setColumn(baseline.queries[index].columns[0] ?? "");
-            }}>{baseline.queries.map((entry, index) =>
-              <option value={index} disabled={entry.row_count !== 1} key={index}>查询 {index + 1} · {entry.columns.join(", ")}</option>)}</select></label>
-            <label>监测列<select value={column} onChange={(event) => setColumn(event.target.value)}>
-              {baseline.queries[query]?.columns.map((name) => <option key={name}>{name}</option>)}</select></label>
-          </>}
+          {baseline && <WatchPicker candidates={candidates} selected={selected} select={setSelected} busy={busy} />}
           <label>变化阈值（%）<input type="number" min="0.01" step="0.01" required value={threshold}
             onChange={(event) => setThreshold(event.target.value)} /></label>
           <label>监测目标<input required value={goal} onChange={(event) => setGoal(event.target.value)} /></label>
-          <Button className="primary" disabled={busy || !valid || !goal.trim()}>创建监测</Button>
+          <Button className="primary" disabled={busy || !selected || !item || !goal.trim() || !(relative > 0)}>创建监测</Button>
         </form>
       </section>
       <div>
@@ -437,6 +534,7 @@ function Subscriptions({ api }: { api: HarnessApi }) {
           const path = `/subscriptions/${encodeURIComponent(sub.id)}`;
           return <section className="panel inbox-item" key={sub.id}>
             <h2>{sub.goal}</h2><p className="muted source">{sub.subject_ref}</p>
+            {sub.watch && <p className="muted">监测 {sub.watch.column} · 变化阈值 {sub.watch.min_relative_change * 100}%</p>}
             {data && <p>{subscriptionState[data.state]} · 最近检查 {time(data.last_check)}</p>}
             {data?.reason && ["failed", "paused"].includes(data.state) && <p className="muted">{data.reason}</p>}
             {sub.status !== "revoked" && <>
