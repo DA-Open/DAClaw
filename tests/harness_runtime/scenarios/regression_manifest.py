@@ -16,6 +16,12 @@ class RegressionCase:
 
 
 BASE_REVISION = "accdc848"
+PROMPT_CHANGES = {
+    "src/harness/prompts/data_analysis_v2.md": {
+        "date": "2026-12-03",
+        "summary": "Added general business grain and join cardinality checks after the C6 baseline.",
+    },
+}
 KNOWN_BASELINE_ISSUES = {
     "D2": {
         "model": "deepseek-v4-flash",

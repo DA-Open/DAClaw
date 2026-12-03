@@ -13,7 +13,7 @@ pytest.importorskip("sqlalchemy")
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from harness.app import HarnessSystem, build_system
-from harness.config import HarnessConfig
+from harness.config import HarnessConfig, PilotClock
 from harness.runtime.models import ScriptedModelAdapter
 from harness.storage.memory import InMemoryRepositories
 from harness.storage.postgres import PgRepositories
@@ -55,6 +55,21 @@ async def test_no_dsn_uses_memory_without_constructing_postgres(tmp_path, monkey
     async with system.lifespan():
         assert isinstance(system.repos, InMemoryRepositories)
     factory.assert_not_called()
+
+
+async def test_pilot_clock_logs_the_isolated_identity_only_when_enabled(tmp_path, caplog):
+    clock_file = tmp_path / "business-time.txt"
+    clock_file.write_text("2026-12-03T08:00:00Z\n", encoding="utf-8")
+    pilot = PilotClock("pilot-scope", "pilot-user", clock_file)
+    observed = []
+    with caplog.at_level("WARNING", logger="harness.app"):
+        for clock in (None, pilot):
+            caplog.clear()
+            config = HarnessConfig(artifact_root=tmp_path / "artifacts", pilot_clock=clock)
+            async with build_system(config, ScriptedModelAdapter([])).lifespan():
+                observed.append([record.getMessage() for record in caplog.records
+                                 if record.name == "harness.app" and record.getMessage().startswith("pilot clock active")])
+    assert observed == [[], ["pilot clock active for pilot-scope/pilot-user"]]
 
 
 @pytest.mark.parametrize("postgres", [False, True])

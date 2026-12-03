@@ -26,6 +26,7 @@ no entry gets no tools (spec: access is opt-in per user).
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -71,6 +72,8 @@ from .tools.connectors import MemoryReadConnector, MemorySearchConnector
 
 if TYPE_CHECKING:
     from .storage.postgres import PgRepositories
+
+log = logging.getLogger(__name__)
 
 _POLICY_KEYS = {"disabled_tools", "users", "tokens"}
 _GRANT_KEYS = {"paths", "tools", "ref", "recipients"}
@@ -185,6 +188,9 @@ class HarnessSystem:
         try:
             if self._owned_pg is not None:
                 await self._owned_pg.check_ready()
+            pilot = self.config.pilot_clock
+            if pilot is not None:
+                log.warning("pilot clock active for %s/%s", pilot.scope_id, pilot.actor_id)
             yield self
         finally:
             self._data.close()
