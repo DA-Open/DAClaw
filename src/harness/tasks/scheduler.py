@@ -54,7 +54,7 @@ class Scheduler:
         return recovered
 
     async def _analysis_digest(self, sub, due, now):
-        """A scheduled analysis_watch re-checks its files once per due time."""
+        """Check registered versions or unmanaged files once per due time."""
         if not resources_allowed(sub, self.controller.policy):
             log.warning("Analysis subscription %s skipped: resources not allowed", sub.id)
             return
@@ -69,6 +69,11 @@ class Scheduler:
             return
         seen = await self._last_seen(sub)
         if not seen:
+            return
+        versions = await self.repos.subscriptions.current_versions(sub.scope_id, sub.resources)
+        if versions:
+            await self._registered_digest(sub, due, now, versions, seen)
+            await self.repos.subscriptions.mark_processed(sub.scope_id, marker.id, now)
             return
         for path in sub.resources:
             file = Path(path).expanduser()
@@ -87,6 +92,23 @@ class Scheduler:
                 occurred_at=due, received_at=now))
         await self.repos.subscriptions.mark_processed(sub.scope_id, marker.id, now)
 
+    async def _registered_digest(self, sub, due, now, versions, seen):
+        if any(version.received_at > due for version in versions.values()):
+            return
+        latest = max(
+            (version for path, version in versions.items()
+             if not version.payload["initial"] and version.payload["sha256"] != seen.get(path)),
+            key=lambda version: version.seq, default=None,
+        )
+        if latest is None:
+            return
+        # One event per subscription and revision, even if a scan or admission is retried.
+        await self.controller.on_event(Event(
+            scope_id=sub.scope_id, type=EventType.EXTERNAL, source="scheduler",
+            source_event_id=f"{sub.id}:version:{latest.id}", subject_ref=sub.subject_ref,
+            payload={**latest.payload, "subscription_id": sub.id, "source_revision": latest.seq},
+            occurred_at=due, received_at=now))
+
     async def _last_seen(self, sub) -> dict[str, str]:
         """The sha256 recorded per file: the baseline plus every admitted change."""
         seen: dict[str, str] = {}
@@ -98,7 +120,9 @@ class Scheduler:
             pass
         for record in await self.repos.subscriptions.decisions(sub.scope_id, sub.id):
             snapshot = record.input_snapshot
-            if record.decision == "admit" and snapshot.get("path") and snapshot.get("new_sha256"):
+            if record.decision == "admit" and snapshot.get("source_versions"):
+                seen.update({path: version["sha256"] for path, version in snapshot["source_versions"].items()})
+            elif record.decision == "admit" and snapshot.get("path") and snapshot.get("new_sha256"):
                 seen[snapshot["path"]] = snapshot["new_sha256"]
             # A version already judged unchanged (for example a file put back to
             # its baseline) must not be re-examined ahead of the files after it.

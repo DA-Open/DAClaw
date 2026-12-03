@@ -1,6 +1,7 @@
 """Deterministic D gate. No model-based scores or external delivery."""
 from datetime import timedelta
 
+from ..contracts import InvalidTransition
 from ..proactive_types import InboxItem
 from ..tasks.proactive_controller import active
 
@@ -24,9 +25,11 @@ def versions_are_current(item, current):
 def ack_transition(current, requested, label, label_source):
     """Return whether to advance status and the feedback permitted by this ack."""
     if current == "cancelled":
-        return False, None
+        raise InvalidTransition("cannot acknowledge a cancelled inbox item")
     allowed = {"pending": {"read", "handled", "ignored"}, "read": {"handled", "ignored"}}
-    advance = requested in allowed.get(current, ())
+    advance = requested is not None and requested != current
+    if advance and requested not in allowed.get(current, ()):
+        raise InvalidTransition(f"cannot acknowledge an inbox item from {current} to {requested}")
     return advance, label if advance or label_source == "explicit" else None
 
 

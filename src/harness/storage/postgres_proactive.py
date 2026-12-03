@@ -9,7 +9,7 @@ from ..contracts import (
 from ..personal.analysis_types import VERSION_SOURCE
 from . import schema as s
 from .memory_proactive import INTERNAL_SOURCES
-from .postgres import _dump, _event, _task, _task_row
+from .postgres import _dump, _event, _latest_event_seqs, _task, _task_row
 from .runtime_controls import pause_keys
 
 
@@ -139,9 +139,11 @@ class PgSubscriptionRepository:
     async def _current_versions(self, conn, scope_id, paths):
         if not paths:
             return {}
-        rows = (await conn.execute(select(s.events).where(
+        latest_seqs = _latest_event_seqs(
             s.events.c.scope_id == scope_id, s.events.c.source == VERSION_SOURCE, s.events.c.subject_ref.in_(paths),
-        ).distinct(s.events.c.subject_ref).order_by(s.events.c.subject_ref, s.events.c.seq.desc()))).mappings()
+        )
+        rows = (await conn.execute(select(s.events).where(s.events.c.seq.in_(latest_seqs))
+                                    .order_by(s.events.c.subject_ref))).mappings()
         return {row["subject_ref"]: _event(row) for row in rows}
 
     async def current_versions(self, scope_id, paths):

@@ -305,8 +305,9 @@ function Inbox({ api }: { api: HarnessApi }) {
   }
   useEffect(() => { void reload().catch((err) => { if (!api.signal.aborted) setError(errorText(err)); }); }, [api]);
 
-  const feedback = (item: InboxItem, status: string, label?: string) => api.send(
-    `/inbox/${encodeURIComponent(item.id)}/ack`, "POST", { status, label });
+  const feedback = (item: InboxItem, ack: { status: "read" | "handled" | "ignored" }
+    | { label: "useful" | "not_useful" | "harmful" }) =>
+    api.send(`/inbox/${encodeURIComponent(item.id)}/ack`, "POST", ack);
 
   return <>
     <header className="row"><h1>待看区</h1><Button variant="outline" disabled={busy} onClick={() => void run(reload)}>刷新</Button></header>
@@ -321,15 +322,15 @@ function Inbox({ api }: { api: HarnessApi }) {
           const result = await api.get<InboxResult>(`/inbox/${encodeURIComponent(item.id)}/result`);
           setExpanded({ id: item.id, text: result.decision?.draft?.body || result.decision?.rationale
             || JSON.stringify(result.card, null, 2) });
-          await feedback(item, "read");
+          if (item.status === "pending") await feedback(item, { status: "read" });
           await reload();
         })}>查看详情</Button>
         {["pending", "read"].includes(item.status) && <>
-          <Button variant="outline" disabled={busy} onClick={() => void run(async () => { await feedback(item, "handled"); await reload(); })}>标记已处理</Button>
-          <Button variant="outline" disabled={busy} onClick={() => void run(async () => { await feedback(item, "ignored"); await reload(); })}>忽略</Button>
+          <Button variant="outline" disabled={busy} onClick={() => void run(async () => { await feedback(item, { status: "handled" }); await reload(); })}>标记已处理</Button>
+          <Button variant="outline" disabled={busy} onClick={() => void run(async () => { await feedback(item, { status: "ignored" }); await reload(); })}>忽略</Button>
         </>}
         {(["useful", "not_useful", "harmful"] as const).map((label, index) => <Button key={label} variant="ghost" disabled={busy}
-          onClick={() => void run(async () => { await feedback(item, "read", label); await reload(); })}>
+          onClick={() => void run(async () => { await feedback(item, { label }); await reload(); })}>
           {["有帮助", "无帮助", "有负面影响"][index]}</Button>)}
       </div>
       <p className="muted">{({ pending: "未读", read: "已读", handled: "已处理", ignored: "已忽略" })[item.status]}</p>

@@ -108,6 +108,13 @@ def read_local_request():
     return request
 
 
+def load_seccomp():
+    try:
+        return ctypes.CDLL("libseccomp.so.2")
+    except OSError as exc:
+        raise OSError("SQL network sandbox requires libseccomp.so.2; install libseccomp2") from exc
+
+
 def _wait_for_windows_process(pid):
     # A blocking CRT stdin read can prevent Python on Windows from exiting.
     # Wait on the parent's kernel object without holding the stdin descriptor.

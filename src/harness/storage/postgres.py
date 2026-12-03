@@ -162,6 +162,11 @@ def _reservation_result(row: RowMapping) -> ReservationResult:
 from .runtime_controls import CONTROL_SCOPE, GLOBAL, PAUSE_SOURCE, day_start, model_exceeded, pause_event, pause_keys
 
 
+def _latest_event_seqs(*filters):
+    events = s.events
+    return select(func.max(events.c.seq)).where(*filters).group_by(events.c.subject_ref)
+
+
 class _Db:
     def __init__(self, engine: AsyncEngine) -> None:
         self.engine = engine
@@ -345,9 +350,9 @@ class _Db:
 
     async def pauses(self, conn):
         events = s.events
-        latest = (await conn.execute(select(events.c.subject_ref, events.c.payload).where(
-            events.c.scope_id == CONTROL_SCOPE, events.c.source == PAUSE_SOURCE,
-        ).distinct(events.c.subject_ref).order_by(events.c.subject_ref, events.c.seq.desc()))).all()
+        latest_seqs = _latest_event_seqs(events.c.scope_id == CONTROL_SCOPE, events.c.source == PAUSE_SOURCE)
+        latest = (await conn.execute(select(events.c.subject_ref, events.c.payload)
+                                     .where(events.c.seq.in_(latest_seqs)))).all()
         return {subject for subject, payload in latest if payload["paused"]}
 
 

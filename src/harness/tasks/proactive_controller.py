@@ -27,6 +27,8 @@ def active(sub: Subscription, now: datetime) -> bool:
 def matches(sub: Subscription, event: Event) -> bool:
     if event.payload.get("kind") == "source_changed" and sub.capability_ref != "analysis_watch@1":
         return False
+    if event.source == VERSION_SOURCE and sub.schedule:
+        return False
     companion = (event.source == VERSION_SOURCE and sub.capability_ref == "analysis_watch@1"
                  and event.subject_ref in sub.resources)
     if sub.subject_ref != event.subject_ref and not companion:
@@ -218,8 +220,7 @@ class ProactiveController:
         elif event.payload.get("kind") == "source_changed":
             # A scheduled digest targets one subscription, so its payload also
             # carries ``subscription_id`` for ``matches``; validate only our fields.
-            SourceChangedEvent.model_validate(
-                {k: event.payload[k] for k in SourceChangedEvent.model_fields})
+            SourceChangedEvent.model_validate(event.payload, extra="ignore")
         else:
             DataEvent.model_validate({k: event.payload.get(k) for k in DataEvent.model_fields})
         event = await self.repos.events.append(event)

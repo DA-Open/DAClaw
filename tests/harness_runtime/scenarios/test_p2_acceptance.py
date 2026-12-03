@@ -707,21 +707,22 @@ async def test_d6_label_sources(tmp_path, repos):
     silent_task = await c.task_of(silent)
     assert (await c.label_of(first_item.task_id))[0] is None and await notice_count(c) == 0
 
-    async def ack(item, body):
+    async def ack(item, body, *, status_code=200):
         async with client(c) as api:
             response = await api.post(f"/inbox/{item.id}/ack", json=body)
-        assert response.status_code == 200, response.text
+        assert response.status_code == status_code, response.text
 
     await ack(first_item, {"status": "ignored"})
     assert await c.label_of(first_item.task_id) == ("not_useful", "behavior")
-    await ack(other_item, {"status": "handled", "label": "useful"})
+    await ack(other_item, {"status": "read", "label": "useful"})
     assert await c.label_of(other_item.task_id) == ("useful", "explicit")
     counted = await notice_count(c)
     await post(c, f"/subscriptions/{silent.id}/decisions/{silent_task.id}/label", {"label": "not_useful"})
     assert await c.label_of(silent_task.id) == ("not_useful", "explicit")
     assert await notice_count(c) == counted == 2
-    # A plain "ignored" never replaces an explicit rating.
+    # A forward status change never replaces an explicit rating.
     await ack(other_item, {"status": "ignored"})
+    await ack(other_item, {"status": "handled", "label": "harmful"}, status_code=409)
     assert await c.label_of(other_item.task_id) == ("useful", "explicit")
     assert (await c.repos.delivery.get("s1", other_item.id)).status == "ignored"
 

@@ -44,11 +44,14 @@ def decide_analysis(
     revoked permission, which outranks "nothing changed" and every defer.
     """
     # A scheduled digest adds ``subscription_id`` for routing; admit on its fields.
-    data = SourceChangedEvent.model_validate(
-        {k: event.payload[k] for k in SourceChangedEvent.model_fields})
+    data = SourceChangedEvent.model_validate(event.payload, extra="ignore")
     own = [t for t in tasks if t.subscription_id == sub.id]
     versions = versions or {}
-    managed = event.source == VERSION_SOURCE
+    uploaded = event.source == VERSION_SOURCE
+    scheduled_revision = event.payload.get("source_revision") if event.source == "scheduler" else None
+    managed = uploaded or scheduled_revision is not None
+    revision = event.seq if uploaded else scheduled_revision
+    version = versions.get(data.path)
     sources = (baseline or {}).get("sources", [])
     source = next((s for s in sources if s["path"] == data.path), None)
     last_admit = next(
@@ -67,7 +70,9 @@ def decide_analysis(
         decision, reason = "skip", "resource_permission_revoked"
     elif source is None:
         decision, reason = "skip", "source_not_in_baseline"
-    elif data.path in versions and (not managed or versions[data.path].id != event.id):
+    elif versions and (not managed or version is None or version.seq != revision
+                       or (scheduled_revision is not None
+                           and any(v.received_at > event.occurred_at for v in versions.values()))):
         decision, reason = "skip", "source_revision_superseded"
     elif managed and data.initial:
         decision, reason = "skip", "initial_source_version"
@@ -95,7 +100,7 @@ def decide_analysis(
             path: {"path": version.payload["version_path"], "sha256": version.payload["sha256"], "revision": version.seq}
             for path, version in versions.items()
         }
-        snapshot["source_revision"] = event.seq
+        snapshot["source_revision"] = revision
     return AdmissionDecision(
         subscription_id=sub.id,
         event_id=event.id,

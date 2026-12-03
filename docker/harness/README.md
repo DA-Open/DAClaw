@@ -28,6 +28,7 @@ docker compose -p daraos-pilot -f docker-compose.harness.yml ps
 
 - 默认每个运行进程最多 3 个 PG 连接。四个长期 Harness 进程共可占用 12 个连接。通过 `HARNESS_DB_POOL_SIZE` 和 `HARNESS_DB_MAX_OVERFLOW` 调整。
 - Worker 各自有 2 GiB cgroup 内存上限及自动重启。试用配置的两个 Worker 最多并行执行两个本地 SQL 子进程。SQL 子进程启用 Linux seccomp 网络限制、DuckDB 512 MB 内存配置和 1 GiB 临时文件上限。数据文件上限为 500 MiB。查询和复算的进程截止时间上限为 120 秒，任务截止时间更短时按任务截止时间结束。
+- Linux SQL 子进程依赖 `libseccomp2` 提供的 `libseccomp.so.2`。`docker/harness/Dockerfile` 已在运行镜像安装该包。自建运行环境也需安装，库缺失时 SQL 执行报出依赖错误。
 - 引擎内存错误从任务错误或工具轨迹读取。进程被内核杀死时用 `docker inspect` 的 `State.OOMKilled`、容器退出日志和宿主机 OOM 记录核对。
 - 模型并发及每日 token 上限分别由 `HARNESS_MODEL_MAX_CONCURRENT_CALLS`、`HARNESS_SCOPE_DAILY_MODEL_TOKENS` 和 `HARNESS_GLOBAL_DAILY_MODEL_TOKENS` 配置。每日窗口按 UTC 计算。调用前预留，完成后在同一 usage 账本结算。调用已发出时按实际计量或保守预留额结算。
 - 工作台可暂停单个订阅或当前 scope。部署全局暂停和恢复使用以下命令。恢复后 Scheduler 会重新处理已登记的延迟事件，Worker 会继续领取已排队任务。
@@ -36,6 +37,8 @@ docker compose -p daraos-pilot -f docker-compose.harness.yml ps
 docker compose -p daraos-pilot -f docker-compose.harness.yml exec api /opt/harness/.venv/bin/python -m harness.control pause
 docker compose -p daraos-pilot -f docker-compose.harness.yml exec api /opt/harness/.venv/bin/python -m harness.control resume
 ```
+
+暂停和恢复写入 `events` 表的 `harness:operations` scope，事件来源为 `harness:pause`。运行时按 `subject_ref` 分别读取 `global`、`scope:<id>` 和 `subscription:<id>` 最后一个 `seq` 的状态。试用环境默认保留控制历史。需要裁剪时，先在维护窗口停止写入并备份，再按审计留存期限清理每个键较旧的控制事件，始终保留该键最新一条暂停或恢复记录，并保留事件序列。恢复服务后通过工作台运行状态核对各级开关。
 
 ## PostgreSQL 和引用文件备份
 

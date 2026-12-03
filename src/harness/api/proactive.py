@@ -6,7 +6,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Header, Request
 from fastapi.responses import Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ..contracts import DeliveryMode, ErrorCode, Event, EventType, Limits, ProactivityLevel, Subscription, TaskStatus, Usage
 from ..personal.analysis_types import SourceChangedEvent, VERSION_SOURCE
@@ -49,8 +49,14 @@ FeedbackLabel = Literal["useful", "not_useful", "harmful"]
 
 class Ack(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    status: Literal["read", "handled", "ignored"]
+    status: Literal["read", "handled", "ignored"] | None = None
     label: FeedbackLabel | None = None
+
+    @model_validator(mode="after")
+    def require_status_or_label(self):
+        if self.status is None and self.label is None:
+            raise ValueError("ack requires status or an explicit label")
+        return self
 
 
 class DecisionLabel(BaseModel):

@@ -183,10 +183,8 @@ async def test_ack_label_source(repos, tmp_path):
         for body, status, label, source in [
             ({"status": "read"}, "read", None, None),
             ({"status": "handled"}, "handled", "useful", "behavior"),
-            ({"status": "ignored"}, "handled", "useful", "behavior"),
-            ({"status": "read"}, "handled", "useful", "behavior"),
             ({"status": "handled", "label": "harmful"}, "handled", "harmful", "explicit"),
-            ({"status": "ignored", "label": "not_useful"}, "handled", "not_useful", "explicit"),
+            ({"label": "not_useful"}, "handled", "not_useful", "explicit"),
             ({"status": "handled"}, "handled", "not_useful", "explicit"),
         ]:
             response = await client.post(f"/inbox/{item.id}/ack", json=body)
@@ -195,6 +193,32 @@ async def test_ack_label_source(repos, tmp_path):
             record, = await repos.subscriptions.decisions("s1", item.subscription_id)
             assert (record.backfill_label, record.label_source) == (label, source)
     assert await notice_count(repos) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("current", "requested"), [
+    ("handled", "read"), ("handled", "ignored"), ("ignored", "handled"), ("ignored", "read"),
+    ("cancelled", "read"), ("cancelled", None),
+])
+async def test_invalid_ack_cannot_change_status_or_feedback(repos, tmp_path, current, requested):
+    s, item = await published_card(tmp_path, repos)
+    url = f"/inbox/{item.id}/ack"
+    async with api_client(s) as client:
+        if current == "cancelled":
+            await s.proactive.revoke("s1", item.subscription_id)
+        else:
+            response = await client.post(url, json={"status": current, "label": "useful"})
+            assert response.status_code == 200, response.text
+        before = await repos.subscriptions.decisions("s1", item.subscription_id)
+        stored = await repos.delivery.get("s1", item.id)
+        notices = await notice_count(repos)
+        body = {"label": "harmful"} if requested is None else {"status": requested, "label": "harmful"}
+        response = await client.post(url, json=body)
+        assert response.status_code == 409, response.text
+    assert stored.status == current
+    assert await repos.delivery.get("s1", item.id) == stored
+    assert await repos.subscriptions.decisions("s1", item.subscription_id) == before
+    assert await notice_count(repos) == notices
 
 
 @pytest.mark.asyncio

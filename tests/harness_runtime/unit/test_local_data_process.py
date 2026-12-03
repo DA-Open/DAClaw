@@ -4,7 +4,18 @@ import sys
 import pytest
 
 from harness.tools import local_process
-from harness.tools.connectors import data_profile
+from harness.tools.connectors import data_profile, data_sql
+
+
+def test_missing_seccomp_dependency_is_named(monkeypatch):
+    def missing(name):
+        assert name == "libseccomp.so.2"
+        raise OSError("shared object was not found")
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(local_process.ctypes, "CDLL", missing)
+    with pytest.raises(OSError, match="libseccomp2"):
+        data_sql.disable_network()
 
 
 @pytest.mark.asyncio

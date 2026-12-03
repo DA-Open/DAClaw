@@ -7,7 +7,7 @@ import sys
 import duckdb
 from pydantic import TypeAdapter
 
-from ..local_process import read_local_request
+from ..local_process import load_seccomp, read_local_request
 from .data import ReadonlySource, _render, _to_csv, file_digest, open_readonly, register_source, run_readonly
 
 REPLY = TypeAdapter(dict)
@@ -18,7 +18,7 @@ def disable_network():
     """The Linux deployment also denies new sockets below Python and DuckDB."""
     if sys.platform != "linux":
         raise ValueError("The SQL network sandbox requires Linux")
-    seccomp = ctypes.CDLL("libseccomp.so.2")
+    seccomp = load_seccomp()
     seccomp.seccomp_init.argtypes = (ctypes.c_uint32,)
     seccomp.seccomp_init.restype = ctypes.c_void_p
     seccomp.seccomp_syscall_resolve_name.argtypes = (ctypes.c_char_p,)
