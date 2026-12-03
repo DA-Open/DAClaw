@@ -286,6 +286,22 @@ async def test_only_this_week_keeps_overrides(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_only_this_week_on_a_sunday_ends_that_evening(tmp_path):
+    # 2026-11-15 is a Sunday: "this week" is already almost over, and the deadline
+    # is still the coming Sunday 23:59:59 UTC, which is that same day.
+    world = World(tmp_path)
+    await world.habit()
+    suggestion = (await world.detect())[0]
+    world.clock.now = datetime(2026, 11, 15, 9, 0, tzinfo=UTC)
+
+    subscription = await world.system.suggestions.only_this_week(
+        "s1", Actor(scope_id="s1", actor_id="u1"), suggestion.id)
+
+    assert subscription.expires_at == datetime(2026, 11, 15, 23, 59, 59, tzinfo=UTC)
+    assert subscription.expires_at - world.clock() < timedelta(days=1)
+
+
+@pytest.mark.asyncio
 async def test_accept_is_claimed_once(tmp_path):
     world = World(tmp_path)
     await world.habit()

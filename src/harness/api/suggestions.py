@@ -2,7 +2,7 @@
 from typing import Any
 
 from fastapi import APIRouter, Request
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from ..contracts import ErrorCode
 from .errors import ApiError
@@ -10,9 +10,19 @@ from .errors import ApiError
 
 class AcceptSuggestion(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    watch: dict[str, Any] | None = None
-    schedule: str | None = None
-    only_this_week: bool = False
+    watch: dict[str, Any] | None = Field(
+        None, description="Replaces the suggested watch: query_index, column and min_relative_change.")
+    schedule: str | None = Field(
+        None, description=(
+            "Five-field UTC cron expression for analysis_watch@1. It sets when the scheduler "
+            "compares the watched files' digests and, only if a file changed, re-runs the baseline "
+            "queries. It does not run SQL on a timer by itself, so a frequent expression does not "
+            "recompute a value whose files did not change."))
+    only_this_week: bool = Field(
+        False, description=(
+            "Accept with expires_at set to the coming Sunday 23:59:59 UTC. Accepted on a Sunday, "
+            "the subscription ends that same evening; show the returned expires_at rather than "
+            "a fixed 'one week' label."))
 
 
 def _view(suggestion) -> dict[str, Any]:
