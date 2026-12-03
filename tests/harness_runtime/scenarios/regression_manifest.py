@@ -1,0 +1,86 @@
+"""Grey-pilot acceptance targets at accdc848 and the tests that support them."""
+
+from collections.abc import Collection
+from dataclasses import dataclass
+from typing import Literal
+
+
+@dataclass(frozen=True)
+class RegressionCase:
+    case_id: str
+    category: str
+    status: Literal["active_now", "pending_by_card"]
+    owner_card: str
+    gate_stage: Literal["pilot_seams", "pre_gray", "feature_enable"]
+    evidence_tests: tuple[str, ...] = ()
+
+
+BASE_REVISION = "accdc848"
+KNOWN_BASELINE_ISSUES = {
+    "D2": {
+        "model": "deepseek-v4-flash",
+        "evidence": "docs/plans/p2-acceptance.md",
+        "status": "fail",
+        "issue": "Main overcounted after joining detail rows without deduplicating at the order grain.",
+        "initial_runs": "Incorrect baseline persisted. No subscription was created and Watch did not run.",
+        "2026-12-03": "Budget exhausted after 14 calls (100,000 tokens). No baseline or Watch run.",
+        "scripted_status": "pass (fixed SQL; deterministic runtime coverage)",
+    },
+}
+
+SCENARIOS = "tests/harness_runtime/scenarios"
+P2 = f"{SCENARIOS}/test_p2_acceptance.py"
+WATCH = f"{SCENARIOS}/test_watch_delivery.py"
+CHECKS = f"{SCENARIOS}/test_watch_checks.py"
+FEEDBACK = f"{SCENARIOS}/test_delivery_feedback.py"
+
+REGRESSION_MANIFEST = (
+    RegressionCase("analysis-baseline-recompute", "analysis", "active_now", "INT-1", "pilot_seams", (
+        f"{P2}::test_d1_main_leaves_one_baseline",
+        f"{WATCH}::test_analysis_notify_reaches_inbox",
+        f"{CHECKS}::test_claims_must_match_recompute",
+    )),
+    RegressionCase("calendar-and-data-remind-or-silent", "watch", "active_now", "INT-1", "pilot_seams", (
+        f"{P2}::test_m1_preference_decides_to_notify",
+        f"{P2}::test_m2_preference_decides_to_stay_silent",
+        f"{P2}::test_d2_revision_over_threshold_notifies",
+        f"{P2}::test_d3_same_data_stays_silent",
+    )),
+    RegressionCase("recompute-failure-and-suppression", "delivery", "active_now", "INT-1", "pilot_seams", (
+        f"{WATCH}::test_failed_recompute_visible_while_auto_delivery_suppressed",
+        f"{WATCH}::test_quiet_hours_force_silent",
+    )),
+    RegressionCase("proactive-memory-validity", "memory", "active_now", "INT-1", "pilot_seams", (
+        f"{P2}::test_m3_fact_is_corrected",
+        f"{P2}::test_m6_forget_and_dedup",
+        f"{WATCH}::test_proposals_become_candidates",
+        f"{CHECKS}::test_evidence_must_resolve",
+    )),
+    RegressionCase("explicit-feedback-and-ack-conflict", "feedback", "active_now", "INT-1", "pilot_seams", (
+        f"{FEEDBACK}::test_ack_label_source",
+        f"{FEEDBACK}::test_invalid_ack_cannot_change_status_or_feedback",
+    )),
+    RegressionCase("tenant-isolation-and-revocation", "isolation", "active_now", "INT-1", "pilot_seams", (
+        f"{SCENARIOS}/test_api.py::test_other_scope_sees_404_for_tasks_and_artifacts",
+        f"{P2}::test_d7_revoked_before_delivery",
+    )),
+    RegressionCase("scheduled-version-recompute", "scheduling", "active_now", "INT-1", "pilot_seams", (
+        f"{WATCH}::test_scheduled_managed_version_recomputes_once_across_restart",
+    )),
+    RegressionCase("versioned-feedback-reasons-and-readback", "feedback", "pending_by_card", "FB-1", "pre_gray"),
+    RegressionCase("three-persona-discrete-clock-replay", "simulation", "pending_by_card", "SIM-1", "pre_gray"),
+    RegressionCase("real-feishu-http-receipt", "delivery", "pending_by_card", "SIM-1", "pre_gray"),
+    RegressionCase("real-postgres-trajectory-export", "simulation", "pending_by_card", "SIM-1", "pre_gray"),
+    RegressionCase("postgres-atomic-version-race", "storage", "pending_by_card", "OPS-HARDEN", "pre_gray"),
+    RegressionCase("unknown-feishu-send-outcome", "delivery", "pending_by_card", "OPS-HARDEN", "pre_gray"),
+    RegressionCase("revocation-artifact-export-recovery", "isolation", "pending_by_card", "OPS-HARDEN", "pre_gray"),
+    RegressionCase("main-fact-and-analysis-no-stale-numbers", "memory", "pending_by_card", "S4b", "feature_enable"),
+)
+
+active_now = tuple(case for case in REGRESSION_MANIFEST if case.status == "active_now")
+pending_by_card = tuple(case for case in REGRESSION_MANIFEST if case.status == "pending_by_card")
+
+
+def count_active_passes(passed_case_ids: Collection[str]) -> int:
+    """Count verified current cases by ID, regardless of any future cases in the input."""
+    return sum(case.case_id in passed_case_ids for case in active_now)
