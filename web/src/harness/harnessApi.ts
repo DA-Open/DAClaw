@@ -44,8 +44,12 @@ export function identityKey(prefix: string, taskId?: string) {
 
 export const conversationKey = (prefix: string) => `${prefix}:conversation`;
 
+function conversationId(): string {
+  return `conv_${randomHex()}`;
+}
+
 export function startConversation(prefix: string) {
-  const id = idempotencyKey();
+  const id = conversationId();
   sessionStorage.setItem(conversationKey(prefix), id);
   return id;
 }
@@ -135,9 +139,13 @@ export class HarnessApi {
   }
 }
 
-export function idempotencyKey(): string {
+function randomHex(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(16));
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+export function idempotencyKey(): string {
+  return randomHex();
 }
 
 export function pendingSubmission(prefix: string, body: unknown) {

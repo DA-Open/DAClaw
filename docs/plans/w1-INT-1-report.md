@@ -1,6 +1,6 @@
 # W1 INT-1 收口验收
 
-2026-12-03。独立分支 `feat/harness-int1-pilot-seams` 基于 `origin/DaraOS@accdc848`。工作台验收使用受控脚本模型、真实 Harness API／Worker／Scheduler、DuckDB 和 Docker PostgreSQL 16，入口使用仓库的 Nginx 配置。
+2026-12-03。原 INT-1 以 `origin/DaraOS@accdc848` 为基线。复审分支 `feat/harness-int1-workbench` 叠在 `feat/harness-int1-backend` 的收口提交上。原工作台验收使用受控脚本模型、真实 Harness API／Worker／Scheduler、DuckDB 和 Docker PostgreSQL 16，入口使用仓库的 Nginx 配置。
 
 ## 分轨回归清单
 
@@ -19,7 +19,7 @@
 | 粒度反例 | 托运保费目标按托运单汇总为 85.84，连接后直接汇总为 124.05，评分拒绝。合法搬运明细合计 80.24，盲目 `DISTINCT` 得到 62.92，评分同样拒绝。四种 SQL 在两端分别执行，评分只读取 Main 已生成的基线和正文。 |
 | 双时钟 | 将隔离用户业务时间拨快 7 天，任务与基线按业务时间记账。模型调用事件和任务更新时间仍走系统时间。另一条在途任务保留原 attempt 和 deadline，未被 Scheduler 取回，Worker 心跳按系统时间续租。 |
 
-先红记录见 `int1-backend-red.log` 中的会话与业务时钟断言，以及 `int1-watch-red.log` 中的选列断言。修复后 `int1-backend-focused.log` 为 66 项通过。通用粒度提示要求核查连接键、业务粒度和连接基数，并保留合法重复。防撞题检查覆盖真实 D2 和两个新夹具的表名、字段名与金额。模型可读取授权数据和普通业务提问，参考金额由运行后的评分端使用。自动化中的 SQL 由脚本指定，因此粒度反例只验证运行链路和评分判据。
+先红记录见 `int1-backend-red.log` 中的会话与业务时钟断言，以及 `int1-watch-red.log` 中的选列断言。修复后 `int1-backend-focused.log` 为 66 项通过。`src/harness/prompts/data_analysis_v2.md` 于 2026-12-03 加入通用粒度提示，要求核查连接键、业务粒度和连接基数，并保留合法重复。防撞题检查覆盖真实 D2 和两个新夹具的表名、字段名与金额。模型可读取授权数据和普通业务提问，参考金额由运行后的评分端使用。自动化中的 SQL 由脚本指定，因此粒度反例只验证运行链路和评分判据。
 
 隔离业务时钟默认关闭。试用实例可同时设置 `DARAOS_HARNESS_PILOT_CLOCK_SCOPE_ID`、`DARAOS_HARNESS_PILOT_CLOCK_ACTOR_ID`、`DARAOS_HARNESS_PILOT_CLOCK_FILE` 来指定一位测试用户。时钟文件使用绝对路径，内容为一行带时区的 ISO 8601 时间。推进时将同目录的新文件原子替换为该文件，等当前分析落库后再跳到下一天。巡检到期、租约、心跳、超时与计费继续按真实时间运行。
 
@@ -54,6 +54,12 @@ Chromium 中，用户 A 从空分析基线和空建议列表开始。第 1、4 �
 
 ## 复跑与证据
 
+复审使用 `origin/DaraOS` 的 `accdc8487f474d3628e729ccd18c1571ba7d5289` 作为对照基线。#49 在 `da85db9512ecf6ccef7dc9844cab4494e56da9b5` 上追加 `4ee2c59083e594e149c24d259a2d4a12bb2f4011`。#50 以这笔 #49 收口为直接基点，将原 `43338251199a1a47a64daf8aae40722c1d4c80f0` 重放为 `0e1bd56025ed385a1b54b43f2e36fb493e800e85`。
+
+#49 定向回归通过 65 项，其中 C6 在内存和 PostgreSQL 16 各通过 15 项。PilotClock 启用时的启动日志包含 scope 和 actor，关闭时不输出该行。C6 的分析订阅均以单行查询中的净销售额或订单数作为监测值。
+
+复审构建和全量回归使用以该重放提交为基点的 Git 树 `231ea51980fe51c7196c7662ae8cac2f9f63f12a`，其中已包含会话 ID 与 CI 收口。#50 本地收口提交与实测树仅相差本报告的验收记录，可用 `git log -1 --format=%H -- docs/plans/w1-INT-1-report.md` 查看提交 SHA。
+
 双端回归在 WSL Ubuntu 和 Docker PostgreSQL 16.16 中执行。
 
 ```bash
@@ -65,10 +71,13 @@ python -m pytest tests/harness_runtime -q -n0 -o addopts="" -m "integration or n
 | `accdc848` 基线 | 982 | 368 | 1,350 | 0／0／0 |
 | 第 2 笔后端回归 | 999 | 380 | 1,379 | 0／0／0 |
 | 第 3 笔原样复跑 | 999 | 380 | 1,379 | 0／0／0 |
+| #49／#50 复审全量回归 | 1,000 | 380 | 1,380 | 0／0／0 |
 
-基线归档的 Git tree 与 `accdc848` 完全一致。JUnit 逐项对照确认两次候选回归均保留原有 1,350 项，新增 29 项，两次候选的用例集合也完全一致。回归快照与最终提交的 Harness 源码、Python 测试和脚本一致。最终 UTC 显示通过独立构建和浏览器复验。
+原 INT-1 的两次回归均保留 `accdc848` 的 1,350 项，新增 29 项。复审 JUnit 逐项对照保留原 INT-1 的 1,379 项，另新增 1 项 PilotClock 启动日志单测。复审全量用时 12 分 24 秒。
 
 - 迁移 `PYTHONPATH=src python -m harness.storage.migrate heads` 返回单一 `0006`。本分支无迁移改动。
-- 前端 `cd web && npm run build:harness` 通过，分别执行了 TypeScript 检查与独立 Vite 构建。构建默认输出的 HTML、JS 与 CSS 的 SHA-256 和浏览器验收所用输出一致。
-- 第 2、3 笔相对 `origin/DaraOS` 的指定 GNU grep 返回 1，输出 0 命中。第 3 笔只包含工作台前端与本报告。
-- 本机可复验记录位于 `E:/Desktop/研0/outputs/int1-pilot-seams-2026-12-03`。双端回归有 `int1-commit2-full.log` 和 `int1-commit3-full.log` 及对应 JUnit XML。浏览器验收见 `workbench-e2e-final.log`、`workbench-e2e-final/suggestion.png`、`workbench-e2e-final/inbox.png`，重跑工具为同目录的 `workbench-smoke.py`。
+- 原 INT-1 的 TypeScript 检查与独立 Vite 构建通过，当时的 HTML、JS 与 CSS 构建产物与浏览器验收所用产物的 SHA-256 一致。
+- 复审在 Node `v22.23.5` 上运行 `npm ci` 和 `npm run build:harness`，TypeScript 与 Vite 均通过。安装审计列出锁定依赖中的 25 项告警，其中 1 项为 critical。CI 仅在相关 PR 路径变更时触发，权限为 `contents: read`。
+- Node 定向验证覆盖新会话的 `conv_` 前缀、身份间的存储隔离和请求重试键复用。已保存的会话沿用原 ID。
+- #49 与 #50 相对 `origin/DaraOS` 的指定 GNU grep 均返回 1，输出 0 命中。复审后的 #50 相对 #49 共 5 个文件，均属工作台前端、构建 CI 与本报告。
+- 复审证据包括 `pr49-targeted.log`、`pr50-build.log`、`pr50-full.log` 和对应的测试 JUnit XML。原工作台浏览器验收保留了日志、建议区与待看区截图，以及重跑脚本 `workbench-smoke.py`。

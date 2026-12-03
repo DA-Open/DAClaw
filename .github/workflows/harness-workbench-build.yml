@@ -1,0 +1,24 @@
+name: Harness Workbench Build
+
+on:
+  pull_request:
+    paths:
+      - 'web/**'
+      - '.github/workflows/harness-workbench-build.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4
+        with:
+          node-version: '22'
+      - run: npm ci
+      - run: npm run build:harness

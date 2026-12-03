@@ -117,7 +117,7 @@ function Workbench({ api, identity, signOut }: { api: HarnessApi; identity: Runt
 }
 
 function Analysis({ api, prefix }: { api: HarnessApi; prefix: string }) {
-  const [conversationId, setConversationId] = useState(() =>
+  const [activeConversationId, setActiveConversationId] = useState(() =>
     sessionStorage.getItem(conversationKey(prefix)) ?? startConversation(prefix));
   const [id, setId] = useState(() => sessionStorage.getItem(identityKey(prefix)) || "");
   const [task, setTask] = useState<Task | null>(null);
@@ -190,11 +190,11 @@ function Analysis({ api, prefix }: { api: HarnessApi; prefix: string }) {
   function submit(event: FormEvent) {
     event.preventDefault();
     const body = { goal: goal.trim(), capability_ref: capability, acceptance: acceptance[capability],
-      input_refs: file.trim() ? [`file:${file.trim()}`] : [], conversation_id: conversationId };
+      input_refs: file.trim() ? [`file:${file.trim()}`] : [], conversation_id: activeConversationId };
     const pending = pendingSubmission(prefix, body);
     void action(async () => {
       const created = await api.send<{ task_id: string }>("/tasks", "POST", body, pending.key);
-      if (api.signal.aborted || sessionStorage.getItem(conversationKey(prefix)) !== conversationId) return;
+      if (api.signal.aborted || sessionStorage.getItem(conversationKey(prefix)) !== activeConversationId) return;
       pending.clear();
       if (created.task_id !== id) {
         setTask(null);
@@ -207,7 +207,7 @@ function Analysis({ api, prefix }: { api: HarnessApi; prefix: string }) {
   }
 
   function newConversation() {
-    setConversationId(startConversation(prefix));
+    setActiveConversationId(startConversation(prefix));
     sessionStorage.removeItem(identityKey(prefix));
     if (id) sessionStorage.removeItem(identityKey(prefix, id));
     setId("");
