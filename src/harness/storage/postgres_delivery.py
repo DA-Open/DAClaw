@@ -68,8 +68,11 @@ class PgDeliveryRepository:
                 body=_dump(notice)).on_conflict_do_update(index_elements=["scope_id", "dedup_key"], set_={"body": _dump(notice)}))
             if label:
                 rows = (await conn.execute(select(s.subscription_events).where(s.subscription_events.c.task_id == item.task_id))).mappings().all()
-                for row in rows:
-                    record = AdmissionDecision.model_validate(row["body"])
+                records = [AdmissionDecision.model_validate(row["body"]) for row in rows]
+                # A label derived from the status never replaces an explicit rating.
+                if label_source == "behavior" and any(r.label_source == "explicit" for r in records):
+                    records = []
+                for record in records:
                     record.backfill_label, record.label_source, record.backfilled_at = label, label_source, now
                     await conn.execute(update(s.subscription_events).where(
                         s.subscription_events.c.subscription_id == record.subscription_id,

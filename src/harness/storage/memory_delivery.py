@@ -42,7 +42,10 @@ class InMemoryDeliveryRepository:
             if item is None or item.scope_id != scope_id:
                 raise NotFound("inbox item not found")
             item = _replace(item, status=status)
-            if label:
+            # A label derived from the status never replaces an explicit rating.
+            if label and not (label_source == "behavior" and any(
+                    r.task_id == item.task_id and r.label_source == "explicit"
+                    for r in self._s.subscription_events.values())):
                 for key, record in self._s.subscription_events.items():
                     if record.task_id == item.task_id:
                         self._s.subscription_events[key] = _replace(

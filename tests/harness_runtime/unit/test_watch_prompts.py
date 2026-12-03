@@ -16,6 +16,8 @@ def test_prompts_and_tool_descriptions_do_not_leak_eval_cases():
         "219912.81", "232944.31", "13031.5", "march sales", "march revenue",
         "completed order", "group meeting", "presentation order", "friday to thursday",
         "moved to thursday", "room description", "组会", "汇报",
+        # blind samples
+        "安全培训", "safety training", "10892.80", "12012.30", "RF-1001", "退款", "refund",
     )
     sources = {
         path.name: path.read_text(encoding="utf-8")
