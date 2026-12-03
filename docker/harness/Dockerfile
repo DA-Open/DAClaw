@@ -1,0 +1,26 @@
+FROM ghcr.io/astral-sh/uv:0.11.6-python3.13-trixie@sha256:b3c543b6c4f23a5f2df22866bd7857e5d304b67a564f4feab6ac22044dde719b AS uv_source
+FROM python:3.11-slim AS runtime
+COPY --from=uv_source /usr/local/bin/uv /usr/local/bin/uv
+RUN apt-get update && apt-get install -y --no-install-recommends libodbc2 libseccomp2 && rm -rf /var/lib/apt/lists/*
+RUN useradd --create-home --uid 10000 harness
+WORKDIR /opt/harness
+COPY pyproject.toml uv.lock README.md ./
+RUN uv sync --locked --extra harness --extra data --no-install-project
+COPY src ./src
+COPY agent ./agent
+COPY tools ./tools
+COPY daclaw_constants.py ./
+ENV PYTHONPATH=/opt/harness/src:/opt/harness PYTHONUNBUFFERED=1
+USER harness
+ENTRYPOINT ["/opt/harness/.venv/bin/python", "-m"]
+
+FROM node:22-bookworm-slim AS frontend
+WORKDIR /work
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
+COPY web/ ./
+RUN npm run build:harness
+
+FROM nginx:1.28-alpine AS ingress
+COPY docker/harness/nginx.conf /etc/nginx/conf.d/default.conf
+COPY --from=frontend /work/dist/harness/ /usr/share/nginx/html/

@@ -159,6 +159,14 @@ def _reservation_result(row: RowMapping) -> ReservationResult:
 # -- shared helpers (run inside the caller's transaction) -----------------------------
 
 
+from .runtime_controls import CONTROL_SCOPE, GLOBAL, PAUSE_SOURCE, day_start, model_exceeded, pause_event, pause_keys
+
+
+def _latest_event_seqs(*filters):
+    events = s.events
+    return select(func.max(events.c.seq)).where(*filters).group_by(events.c.subject_ref)
+
+
 class _Db:
     def __init__(self, engine: AsyncEngine) -> None:
         self.engine = engine
@@ -292,6 +300,7 @@ class _Db:
         kind: UsageKind,
         amount: Usage,
         now: datetime,
+        *, model_limits=None,
     ) -> ReservationResult:
         task = await self.lock_task(conn, task_id)
         existing = (
@@ -301,6 +310,20 @@ class _Db:
             return _reservation_result(existing)
         projected = task.usage + await self.open_usage(conn, task_id) + amount
         exceeded = projected.exceeded(task.limits)
+        if kind == UsageKind.MODEL:
+            await self.lock_model_calls(conn)
+            if (await self.pauses(conn)).intersection(pause_keys(task.scope_id, task.subscription_id)):
+                exceeded.append("paused")
+            if model_limits and any((model_limits.max_concurrent_calls, model_limits.scope_daily_tokens,
+                                     model_limits.global_daily_tokens)):
+                ledger = s.usage_reservations
+                rows = await conn.execute(select(s.tasks.c.scope_id, ledger.c.status, ledger.c.reserved, ledger.c.settled)
+                    .select_from(ledger.join(s.tasks, ledger.c.task_id == s.tasks.c.id)).where(
+                        ledger.c.kind == UsageKind.MODEL.value, ledger.c.granted.is_(True),
+                        or_(ledger.c.status == ReservationStatus.RESERVED.value,
+                            ledger.c.settled.is_not(None) & (ledger.c.settled_at >= day_start(now))),
+                    ))
+                exceeded.extend(model_exceeded(rows, task.scope_id, amount, model_limits))
         row = (
             await conn.execute(
                 s.usage_reservations.insert()
@@ -321,6 +344,16 @@ class _Db:
             )
         ).mappings().one()
         return _reservation_result(row)
+
+    async def lock_model_calls(self, conn):
+        await conn.execute(select(func.pg_advisory_xact_lock(func.hashtextextended("harness:model-calls", 0))))
+
+    async def pauses(self, conn):
+        events = s.events
+        latest_seqs = _latest_event_seqs(events.c.scope_id == CONTROL_SCOPE, events.c.source == PAUSE_SOURCE)
+        latest = (await conn.execute(select(events.c.subject_ref, events.c.payload)
+                                     .where(events.c.seq.in_(latest_seqs)))).all()
+        return {subject for subject, payload in latest if payload["paused"]}
 
 
 # -- repositories --------------------------------------------------------------------
@@ -397,6 +430,11 @@ class PgTaskRepository:
         *, background_scope_limit: int = 2,
     ) -> AttemptLease | None:
         async with self._db.engine.begin() as conn:
+            pauses = await self._db.pauses(conn)
+            if GLOBAL in pauses:
+                return None
+            paused_scopes = [key.removeprefix("scope:") for key in pauses if key.startswith("scope:")]
+            paused_subs = [key.removeprefix("subscription:") for key in pauses if key.startswith("subscription:")]
             running = s.tasks.alias("running")
             scope_count = select(func.count()).where(running.c.scope_id == s.tasks.c.scope_id,
                 running.c.agent_role == "proactive", running.c.status.in_(_LEASED)).correlate(s.tasks).scalar_subquery()
@@ -406,6 +444,8 @@ class PgTaskRepository:
                     .where(
                         s.tasks.c.status == TaskStatus.QUEUED.value,
                         s.tasks.c.run_lane.in_([RunLane(lane).value for lane in lanes]),
+                        s.tasks.c.scope_id.not_in(paused_scopes),
+                        or_(s.tasks.c.subscription_id.is_(None), s.tasks.c.subscription_id.not_in(paused_subs)),
                         or_(s.tasks.c.agent_role != "proactive", scope_count < background_scope_limit),
                     )
                     .order_by(s.tasks.c.priority.desc(), s.tasks.c.created_at, s.tasks.c.id)
@@ -525,12 +565,19 @@ class PgTaskRepository:
                 unsettled = await conn.scalar(select(unsettled_actions.exists()))
                 status, error = recovery_status(task, now, max_attempts, unsettled)
                 assert_transition(task.status, status)
+                ledger = s.usage_reservations
+                charged = (await conn.execute(update(ledger).where(
+                    ledger.c.task_id == task.id, ledger.c.kind == UsageKind.MODEL.value, ledger.c.granted.is_(True),
+                    ledger.c.status == ReservationStatus.RESERVED.value,
+                ).values(status=ReservationStatus.SETTLED.value, settled=ledger.c.reserved, settled_at=now)
+                    .returning(ledger.c.reserved))).scalars()
+                usage = task.usage + sum((Usage.model_validate(row) for row in charged), Usage())
                 updated = (await conn.execute(
                     update(s.tasks).where(s.tasks.c.id == task.id).values(
                         status=status.value, current_attempt_id=None,
                         wait_condition=WaitCondition.RECONCILIATION.value if status is TaskStatus.WAITING else None,
                         error=_dump(error) if error is not None else None,
-                        version=task.version + 1, updated_at=now,
+                        version=task.version + 1, updated_at=now, usage=_dump(usage),
                     ).returning(*s.tasks.c)
                 )).mappings().one()
                 if attempt_id is not None:
@@ -896,6 +943,15 @@ class PgEventRepository:
     def __init__(self, db: _Db) -> None:
         self._db = db
 
+    async def pauses(self):
+        async with self._db.engine.connect() as conn:
+            return await self._db.pauses(conn)
+
+    async def set_pause(self, key, paused, now):
+        async with self._db.engine.begin() as conn:
+            await self._db.lock_model_calls(conn)
+            await self._db.append_event(conn, pause_event(key, paused, now))
+
     async def append(self, event: Event) -> Event:
         async with self._db.engine.begin() as conn:
             return await self._db.append_event(conn, event)
@@ -1143,9 +1199,10 @@ class PgUsageRepository:
         kind: UsageKind,
         amount: Usage,
         now: datetime,
+        *, model_limits=None,
     ) -> ReservationResult:
         async with self._db.engine.begin() as conn:
-            return await self._db.reserve(conn, task_id, attempt_id, call_id, kind, amount, now)
+            return await self._db.reserve(conn, task_id, attempt_id, call_id, kind, amount, now, model_limits=model_limits)
 
     async def _granted(self, conn: AsyncConnection, call_id: str) -> RowMapping:
         row = (

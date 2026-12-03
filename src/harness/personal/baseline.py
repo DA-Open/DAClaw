@@ -123,8 +123,14 @@ class BaselineWriter:
                 log.warning("task %s connected %s before digests were recorded", task.id, args.get("path"))
                 return None
             path = args["path"]
-            if any(source["path"] == path for source in sources):
-                # Connecting the same file twice is one source.
+            subscriptions = self._repos.subscriptions
+            subject = await subscriptions.version_subject(task.scope_id, path) if subscriptions else None
+            path = subject or path
+            prior = next((source for source in sources if source["path"] == path), None)
+            if prior is not None:
+                if prior["sha256"] != data["sha256"]:
+                    log.warning("task %s used multiple revisions of the same baseline source", task.id)
+                    return None
                 continue
             sources.append({
                 "path": path,

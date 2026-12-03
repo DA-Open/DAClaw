@@ -5,7 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:harness": "vite --config vite.harness.config.ts --open /harness.html",
     "build": "tsc -b && vite build",
+    "build:harness": "tsc -b && vite build --config vite.harness.config.ts",
     "lint": "eslint .",
     "preview": "vite preview"
   },

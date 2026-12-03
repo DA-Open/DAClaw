@@ -1,6 +1,10 @@
 """tools/connectors/data.py: connect, query, and the SQL gate."""
 
+import ast
+import csv
+import io
 import json
+from pathlib import Path
 
 import pytest
 
@@ -8,7 +12,7 @@ from harness.contracts import AuthorizedCall, ErrorCode, ToolStatus
 from harness.storage.memory import InMemoryRepositories
 from harness.tools.connectors import data_connectors
 
-from ..fakes import MemoryArtifactStore
+from ..fakes import ACTOR, MemoryArtifactStore
 
 pytestmark = pytest.mark.asyncio
 
@@ -166,7 +170,7 @@ async def test_list_finds_data_files_under_the_allowed_dirs(tmp_path):
     _connect, _query, lister = data_connectors(store)
     out = await lister.execute(listing([root]))
     assert out.status is ToolStatus.SUCCEEDED
-    names = [f.rsplit("/", 1)[-1] for f in out.data["files"]]
+    names = [Path(f).name for f in out.data["files"]]
     assert names == ["a.csv", "b.parquet"]
     assert out.data["truncated"] is False
     assert "a.csv" in out.summary and "Pass one of these paths" in out.summary
@@ -180,7 +184,7 @@ async def test_list_filters_by_pattern_and_limit(tmp_path):
     store = MemoryArtifactStore(InMemoryRepositories())
     _connect, _query, lister = data_connectors(store)
     only = await lister.execute(listing([root], pattern="sales"))
-    assert [f.rsplit("/", 1)[-1] for f in only.data["files"]] == ["sales_2025.csv", "sales_2026.csv"]
+    assert [Path(f).name for f in only.data["files"]] == ["sales_2025.csv", "sales_2026.csv"]
     capped = await lister.execute(listing([root], limit=1))
     assert len(capped.data["files"]) == 1 and capped.data["truncated"] is True
 
@@ -204,18 +208,19 @@ async def test_list_with_no_data_files_says_so(tmp_path):
 
 
 async def test_adding_a_second_source_retains_views_and_limits_engine_files(tmp_path):
-    path, _store, connect, query = session(tmp_path)
+    path, store, connect, query = session(tmp_path)
     other = tmp_path / "orders.csv"
     other.write_text("region,orders\nnorth,2\n", encoding="utf-8")
     first = await connect.execute(call("data.connect", path=str(path)))
     second = await connect.execute(call("data.connect", path=str(other)))
     assert first.status is second.status is ToolStatus.SUCCEEDED
-    connection, views = connect.source(call("data.query"), first.data["table"])
-    assert views == {"sales": "sales"}
-    external, allowed = connection.execute(
-        "SELECT current_setting('enable_external_access'), current_setting('allowed_paths')"
-    ).fetchone()
-    assert not external and set(allowed) == {str(path), str(other)}
+    assert first.data["tables"] == {"sales": "sales"}
+    settings = await query.execute(call("data.query", sql="SELECT current_setting('enable_external_access') AS external, "
+                                        "current_setting('allowed_paths') AS paths"))
+    assert settings.status is ToolStatus.SUCCEEDED
+    stored = await store.read(settings.artifact_refs[1], ACTOR)
+    _, (external, allowed) = list(csv.reader(io.StringIO(stored.content.decode("utf-8"))))
+    assert external == "False" and {Path(value) for value in ast.literal_eval(allowed)} == {path, other}
     result = await query.execute(call("data.query", sql="select * from sales join orders using (region)"))
     assert result.status is ToolStatus.SUCCEEDED and result.data["row_count"] == 2
     assert (await query.execute(call("data.query", sql="select 1").model_copy(
@@ -233,9 +238,9 @@ async def test_duckdb_source_exposes_registered_view_names(tmp_path):
     connect, query, _list = data_connectors(store)
     registered = await connect.execute(call("data.connect", path=str(db)))
     assert registered.status is ToolStatus.SUCCEEDED
-    conn, names = connect.source(call("data.query"), registered.data["table"])
-    assert names == {"first table": "metrics", "second table": "metrics_second_table"}
-    assert conn.execute("SELECT * FROM metrics_second_table").fetchall() == [(2,)]
+    assert registered.data["tables"] == {"first table": "metrics", "second table": "metrics_second_table"}
+    result = await query.execute(call("data.query", sql="SELECT * FROM metrics_second_table"))
+    assert result.status is ToolStatus.SUCCEEDED and "2" in result.summary
     connect.close()
 
 
@@ -246,8 +251,13 @@ async def test_listing_ignores_symlinks_outside_user_directory(tmp_path):
     other.mkdir()
     outside_file = other / "scores.csv"
     outside_file.write_text("score\n7\n", encoding="utf-8")
-    (allowed / "linked.csv").symlink_to(outside_file)
-    (allowed / "linked_directory").symlink_to(other, target_is_directory=True)
+    try:
+        (allowed / "linked.csv").symlink_to(outside_file)
+        (allowed / "linked_directory").symlink_to(other, target_is_directory=True)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        pytest.skip("Windows test process lacks permission to create symbolic links")
     store = MemoryArtifactStore(InMemoryRepositories())
     _connect, _query, lister = data_connectors(store)
     result = await lister.execute(listing([allowed]))

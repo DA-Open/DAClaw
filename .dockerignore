@@ -11,6 +11,7 @@ scripts/whatsapp-bridge/node_modules
 
 # Build artifacts (the web UI is rebuilt inside the image)
 daclaw_cli/web_dist
+web/dist
 dist
 *.egg-info
 **/__pycache__

@@ -166,6 +166,7 @@ class EventType(StrEnum):
     CONTEXT_BUILT = "context_built"
     APPROVAL_REQUESTED = "approval_requested"
     APPROVAL_DECIDED = "approval_decided"
+    RUNTIME_CONTROL_CHANGED = "runtime_control_changed"
 
 
 class ErrorCode(StrEnum):

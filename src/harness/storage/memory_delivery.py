@@ -1,7 +1,9 @@
 """Atomic inbox, notice deduplication and feedback in the memory store."""
 from ..contracts import Event, EventType, NoticeReservation, NotFound
+from ..delivery.rules import accepts_feedback, ack_transition, auto_delivery_allowed, versions_are_current
 from ..proactive_types import NoticeRecord
 from .memory import _copy, _replace
+from .runtime_controls import pause_keys
 
 
 class InMemoryDeliveryRepository:
@@ -27,6 +29,12 @@ class InMemoryDeliveryRepository:
             from ..tasks.proactive_controller import active
             if not active(sub, now) or item.valid_until <= now or item.status == "cancelled":
                 return NoticeReservation(outcome="suppressed", dedup_key=item.dedup_key, reason="inactive or expired")
+            if not auto_delivery_allowed(item, sub, now):
+                return NoticeReservation(outcome="suppressed", dedup_key=item.dedup_key, reason="automatic delivery disabled")
+            if self._s.pauses().intersection(pause_keys(item.scope_id, item.subscription_id)):
+                return NoticeReservation(outcome="suppressed", dedup_key=item.dedup_key, reason="delivery is paused")
+            if item.source_versions and not _is_current(self._s, item):
+                return NoticeReservation(outcome="suppressed", dedup_key=item.dedup_key, reason="dataset version superseded")
             key = (item.scope_id, item.dedup_key)
             previous = self._s.notices.get(key)
             if previous and previous.valid_until > now and previous.severity >= item.score:
@@ -41,20 +49,19 @@ class InMemoryDeliveryRepository:
             item = self._s.inbox.get(item_id)
             if item is None or item.scope_id != scope_id:
                 raise NotFound("inbox item not found")
-            item = _replace(item, status=status)
-            # A label derived from the status never replaces an explicit rating.
-            if label and not (label_source == "behavior" and any(
-                    r.task_id == item.task_id and r.label_source == "explicit"
-                    for r in self._s.subscription_events.values())):
+            advance, label = ack_transition(item.status, status, label, label_source)
+            if label:
                 for key, record in self._s.subscription_events.items():
-                    if record.task_id == item.task_id:
+                    if record.task_id == item.task_id and accepts_feedback(record, label_source):
                         self._s.subscription_events[key] = _replace(
                             record, backfill_label=label, label_source=label_source, backfilled_at=now
                         )
-            self._s.inbox[item.id] = item
-            self._s.notices[(scope_id, item.dedup_key)] = NoticeRecord(scope_id=scope_id,
-                dedup_key=item.dedup_key, task_id=item.task_id, channel="inbox",
-                severity=item.score, valid_until=item.valid_until)
+            if advance:
+                item = _replace(item, status=status)
+                self._s.inbox[item.id] = item
+                self._s.notices[(scope_id, item.dedup_key)] = NoticeRecord(scope_id=scope_id,
+                    dedup_key=item.dedup_key, task_id=item.task_id, channel="inbox",
+                    severity=item.score, valid_until=item.valid_until)
             return _copy(item)
 
 
@@ -63,6 +70,8 @@ def publish(store, item, now):
     sub = store.subscriptions[item.subscription_id]
     if not active(sub, now):
         return
+    if item.source_versions and not _is_current(store, item):
+        item = _replace(item, mode="silent", suppressed_by="superseded")
     previous = store.notices.get((item.scope_id, item.dedup_key))
     if previous and previous.valid_until > now and previous.severity >= item.score:
         item = _replace(item, mode="silent")
@@ -71,3 +80,10 @@ def publish(store, item, now):
         subject_ref=item.subject_ref, payload={"inbox_id": item.id, "result_ref": item.result_ref,
         "mode": item.mode, "score": item.score, "policy_version": "proactive-delivery@1",
         "valid_until": item.valid_until.isoformat()}, occurred_at=now, received_at=now))
+
+
+def _is_current(store, item):
+    from .memory_proactive import current_versions
+
+    current = current_versions(store, item.scope_id, set(item.source_versions))
+    return versions_are_current(item, current)

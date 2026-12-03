@@ -1,0 +1,84 @@
+x-runtime: &runtime
+  image: ${HARNESS_RUNTIME_IMAGE:-daraos-harness:local}
+  build:
+    context: .
+    dockerfile: docker/harness/Dockerfile
+    target: runtime
+  environment: &settings
+    DARAOS_HARNESS_DATABASE_DSN: postgresql://harness:${HARNESS_PG_PASSWORD:?Set a URL-safe password}@postgres:5432/harness
+    DARAOS_HARNESS_POLICY_FILE: /etc/harness/policy.yaml
+    DARAOS_HARNESS_ARTIFACT_ROOT: /state/artifacts
+    DARAOS_HARNESS_DATA_VERSION_ROOT: /state/versions
+    DARAOS_HARNESS_DB_POOL_SIZE: ${HARNESS_DB_POOL_SIZE:-2}
+    DARAOS_HARNESS_DB_MAX_OVERFLOW: ${HARNESS_DB_MAX_OVERFLOW:-1}
+    DARAOS_HARNESS_MODEL_MAX_CONCURRENT_CALLS: ${HARNESS_MODEL_MAX_CONCURRENT_CALLS:-2}
+    DARAOS_HARNESS_SCOPE_DAILY_MODEL_TOKENS: ${HARNESS_SCOPE_DAILY_MODEL_TOKENS:-200000}
+    DARAOS_HARNESS_GLOBAL_DAILY_MODEL_TOKENS: ${HARNESS_GLOBAL_DAILY_MODEL_TOKENS:-800000}
+  volumes:
+    - ${HARNESS_PILOT_CONFIG:?Set a config directory}:/etc/harness:ro
+    - ${HARNESS_PILOT_DATA:?Set the dataset directory}:/data:ro
+    - ${HARNESS_PILOT_STATE:?Set a separate state directory}/artifacts:/state/artifacts
+    - ${HARNESS_PILOT_STATE:?Set a separate state directory}/versions:/state/versions:ro
+  restart: unless-stopped
+  depends_on:
+    migrate: { condition: service_completed_successfully }
+
+x-worker: &worker
+  <<: *runtime
+  env_file:
+    - ${HARNESS_MODEL_ENV:?Set the worker credentials file}
+  environment:
+    <<: *settings
+    DARAOS_HARNESS_SQL_NETWORK_ISOLATION: "1"
+  mem_limit: 2g
+  pids_limit: 128
+  tmpfs: ["/tmp:size=1200m,mode=1777"]
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: harness
+      POSTGRES_DB: harness
+      POSTGRES_PASSWORD: ${HARNESS_PG_PASSWORD:?Set a URL-safe password}
+    volumes: [postgres_data:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U harness -d harness"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+  migrate:
+    <<: *runtime
+    command: ["harness.storage.migrate", "upgrade"]
+    restart: "no"
+    depends_on:
+      postgres: { condition: service_healthy }
+  api:
+    <<: *runtime
+    command: ["harness.api", "--host", "0.0.0.0", "--port", "8090"]
+    volumes:
+      - ${HARNESS_PILOT_CONFIG:?Set a config directory}:/etc/harness:ro
+      - ${HARNESS_PILOT_DATA:?Set the dataset directory}:/data:ro
+      - ${HARNESS_PILOT_STATE:?Set a separate state directory}/artifacts:/state/artifacts
+      - ${HARNESS_PILOT_STATE:?Set a separate state directory}/versions:/state/versions
+  foreground:
+    <<: *worker
+    command: ["harness.worker", "--lanes", "foreground", "--model-config", "/etc/harness/model.yaml"]
+  background:
+    <<: *worker
+    command: ["harness.worker", "--lanes", "background", "--model-config", "/etc/harness/model.yaml"]
+  scheduler:
+    <<: *runtime
+    command: ["harness.scheduler"]
+  ingress:
+    image: ${HARNESS_INGRESS_IMAGE:-daraos-harness-ingress:local}
+    build:
+      context: .
+      dockerfile: docker/harness/Dockerfile
+      target: ingress
+    depends_on: [api]
+    ports: ["127.0.0.1:${HARNESS_INGRESS_PORT:-8088}:8080"]
+    restart: unless-stopped
+volumes:
+  postgres_data:

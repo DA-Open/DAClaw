@@ -14,7 +14,7 @@ from harness.api import TokenAuth, create_app
 from harness.app import build_system
 from harness.config import HarnessConfig
 from harness.contracts import (
-    Actor, AgentRole, Event, EventType, ExecutionContext, Limits, NotFound, RunLane, Task,
+    Actor, AgentRole, ArtifactInput, Event, EventType, ExecutionContext, Limits, NotFound, RunLane, Task,
     StaleLease, Subscription, TaskOrigin, TaskOutcome, TaskRequest, ToolCall, Usage,
     UsageKind, utcnow,
 )
@@ -52,8 +52,8 @@ def scripted(path, *, corrupt=False, before=()):
     return ScriptedModelAdapter([*before, tool_step(("data.profile", {"path": str(path)})), write, submit])
 
 
-def system(tmp_path, repos, *, model=None, clock=utcnow, limit=2):
-    return build_system(HarnessConfig(artifact_root=tmp_path / "artifacts", background_scope_limit=limit),
+def system(tmp_path, repos, *, model=None, clock=utcnow, limit=2, **settings):
+    return build_system(HarnessConfig(artifact_root=tmp_path / "artifacts", background_scope_limit=limit, **settings),
         model or ScriptedModelAdapter(), repos=repos, clock=clock,
         policy_spec={"users": {"s1": {role: {"paths": [str(tmp_path)]} for role in ("main", "proactive")}}})
 
@@ -199,6 +199,10 @@ async def test_data_card_end_to_end_and_tamper_failure(repos, tmp_path, corrupt)
              ToolCall(tool="artifacts.read", args={"artifact_id": item.result_ref}, logical_key="read-artifact")]
     for call in calls:
         assert (await s.gateway.invoke(execution, call)).status == "succeeded"
+    intermediate = await s.artifacts.put(ArtifactInput(scope_id="s1", task_id=task_id, name="intermediate",
+                                                       media_type="text/plain", content=b"working data"))
+    unverified = ToolCall(tool="artifacts.read", args={"artifact_id": intermediate.id}, logical_key="not-result")
+    assert (await s.gateway.invoke(execution, unverified)).status == "denied"
     await s.proactive.revoke("s1", sub.id)
     for call in calls:
         assert (await s.gateway.invoke(execution, call)).status == "denied"

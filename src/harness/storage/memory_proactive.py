@@ -5,6 +5,13 @@ from ..contracts import (
     AgentRole, Event, EventType, NotFound, SubscriptionStatus, TaskStatus, Usage,
 )
 from .memory import _copy, _replace
+from .runtime_controls import pause_keys
+from ..personal.analysis_types import VERSION_SOURCE
+
+
+def current_versions(store, scope_id, paths):
+    return {e.subject_ref: _copy(e) for e in store.events if e.scope_id == scope_id
+            and e.source == VERSION_SOURCE and e.subject_ref in paths}
 
 # Bookkeeping rows in the events table. They are never business events, so the
 # scheduler must not replay them, and their own retry is driven by the scheduler.
@@ -33,6 +40,15 @@ class InMemorySubscriptionRepository:
     async def get(self, scope_id, subscription_id):
         async with self._s.lock:
             return _copy(self._get(scope_id, subscription_id))
+
+    async def preferences(self, scope_id, subscription_id, changes, now):
+        async with self._s.lock:
+            sub = self._get(scope_id, subscription_id)
+            if sub.status == SubscriptionStatus.REVOKED:
+                raise ValueError("subscription has been revoked")
+            updated = _replace(sub, **changes, version=sub.version + 1, updated_at=now)
+            self._s.subscriptions[sub.id] = updated
+            return _copy(updated)
 
     async def list_for_scope(self, scope_id, *, status=None):
         async with self._s.lock:
@@ -79,6 +95,26 @@ class InMemorySubscriptionRepository:
                       and e.type == EventType.EXTERNAL and e.source == source and since < e.occurred_at <= until]
             return [_copy(e) for e in sorted(events, key=lambda e: (e.occurred_at, e.seq))]
 
+    def _current_versions(self, scope_id, paths):
+        return current_versions(self._s, scope_id, paths)
+
+    async def current_versions(self, scope_id, paths):
+        async with self._s.lock:
+            return self._current_versions(scope_id, set(paths))
+
+    async def version_subject(self, scope_id, version_path):
+        async with self._s.lock:
+            return next((e.subject_ref for e in reversed(self._s.events) if e.scope_id == scope_id
+                         and e.source == VERSION_SOURCE and e.payload["version_path"] == version_path), None)
+
+    async def register_version(self, event):
+        async with self._s.lock:
+            if event.payload["initial"]:
+                previous = self._current_versions(event.scope_id, {event.subject_ref}).get(event.subject_ref)
+                if previous is not None:
+                    return previous
+            return _copy(self._s.append_event(event))
+
     async def pending_events(self):
         async with self._s.lock:
             deferred = {r.event_id for r in self._s.subscription_events.values() if r.decision == "defer"}
@@ -99,7 +135,7 @@ class InMemorySubscriptionRepository:
                     return
             raise NotFound("event not found")
 
-    async def admit(self, event, subscription_id, evaluate, now):
+    async def admit(self, event, subscription_id, evaluate, now, *, with_runtime_state=False):
         async with self._s.lock:
             sub = self._get(event.scope_id, subscription_id)
             key = (subscription_id, event.id)
@@ -113,7 +149,12 @@ class InMemorySubscriptionRepository:
             for r in self._s.reservations.values():
                 if r.task_id in own and r.settled is not None and r.settled_at.date() == now.date():
                     usage += r.settled
-            record, task = evaluate(_copy(sub), [_copy(t) for t in tasks], [_copy(r) for r in records], usage)
+            args = (_copy(sub), [_copy(t) for t in tasks], [_copy(r) for r in records], usage)
+            if with_runtime_state:
+                versions = self._current_versions(event.scope_id, set(sub.resources)) if sub.capability_ref == "analysis_watch@1" else {}
+                paused = bool(self._s.pauses().intersection(pause_keys(sub.scope_id, sub.id)))
+                args += (versions, paused)
+            record, task = evaluate(*args)
             from ..tasks.proactive_controller import retain_evaluations
             record = retain_evaluations(record, prior)
             if task is not None:

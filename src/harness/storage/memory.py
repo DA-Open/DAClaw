@@ -69,6 +69,9 @@ def _replace(model: M, **updates: Any) -> M:
     return type(model).model_validate(data)
 
 
+from .runtime_controls import CONTROL_SCOPE, GLOBAL, PAUSE_SOURCE, day_start, model_exceeded, pause_event, pause_keys
+
+
 class _Store:
     def __init__(self) -> None:
         self.lock = asyncio.Lock()
@@ -175,12 +178,23 @@ class _Store:
         kind: UsageKind,
         amount: Usage,
         now: datetime,
+        *, model_limits=None,
     ) -> ReservationResult:
         if call_id in self.reservation_results:
             return self.reservation_results[call_id]
         task = self.task(task_id)
         projected = task.usage + self.open_usage(task_id) + amount
         exceeded = projected.exceeded(task.limits)
+        if kind == UsageKind.MODEL:
+            if self.pauses().intersection(pause_keys(task.scope_id, task.subscription_id)):
+                exceeded.append("paused")
+            if model_limits and any((model_limits.max_concurrent_calls, model_limits.scope_daily_tokens,
+                                     model_limits.global_daily_tokens)):
+                start = day_start(now)
+                rows = ((self.task(r.task_id).scope_id, r.status, r.reserved, r.settled)
+                        for r in self.reservations.values() if r.kind == UsageKind.MODEL
+                        and (r.status == ReservationStatus.RESERVED or (r.settled is not None and r.settled_at >= start)))
+                exceeded.extend(model_exceeded(rows, task.scope_id, amount, model_limits))
         if exceeded:
             result = ReservationResult(granted=False, exceeded=exceeded)
         else:
@@ -196,6 +210,11 @@ class _Store:
             result = ReservationResult(granted=True, reservation=_copy(reservation))
         self.reservation_results[call_id] = result
         return result
+
+    def pauses(self):
+        latest = {e.subject_ref: e.payload["paused"] for e in self.events
+                  if e.scope_id == CONTROL_SCOPE and e.source == PAUSE_SOURCE}
+        return {key for key, value in latest.items() if value}
 
 
 class InMemoryTaskRepository:
@@ -257,10 +276,14 @@ class InMemoryTaskRepository:
         *, background_scope_limit: int = 2,
     ) -> AttemptLease | None:
         async with self._s.lock:
+            pauses = self._s.pauses()
+            if GLOBAL in pauses:
+                return None
             candidates = [
                 t
                 for t in self._s.tasks.values()
                 if t.status is TaskStatus.QUEUED and t.run_lane in lanes
+                and not pauses.intersection(pause_keys(t.scope_id, t.subscription_id))
                 and (t.agent_role != "proactive" or sum(
                     running.agent_role == "proactive" and running.scope_id == t.scope_id
                     and running.status in _LEASED for running in self._s.tasks.values()) < background_scope_limit)
@@ -342,10 +365,17 @@ class InMemoryTaskRepository:
                 )
                 status, error = recovery_status(task, now, max_attempts, unsettled)
                 assert_transition(task.status, status)
+                charged = task.usage
+                for call_id, reservation in self._s.reservations.items():
+                    if (reservation.task_id == task.id and reservation.kind == UsageKind.MODEL
+                            and reservation.status == ReservationStatus.RESERVED):
+                        charged += reservation.reserved
+                        self._s.reservations[call_id] = _replace(reservation, settled=reservation.reserved,
+                            status=ReservationStatus.SETTLED, settled_at=now)
                 updated = _replace(
                     task, status=status, current_attempt_id=None,
                     wait_condition=WaitCondition.RECONCILIATION if status is TaskStatus.WAITING else None,
-                    error=error, version=task.version + 1, updated_at=now,
+                    error=error, version=task.version + 1, updated_at=now, usage=charged,
                 )
                 if attempt is not None and attempt.ended_at is None:
                     self._s.attempts[attempt.id] = _replace(attempt, ended_at=now, exit_reason="lease_expired")
@@ -633,6 +663,14 @@ class InMemoryEventRepository:
     def __init__(self, store: _Store) -> None:
         self._s = store
 
+    async def pauses(self):
+        async with self._s.lock:
+            return self._s.pauses()
+
+    async def set_pause(self, key, paused, now):
+        async with self._s.lock:
+            self._s.append_event(pause_event(key, paused, now))
+
     async def append(self, event: Event) -> Event:
         async with self._s.lock:
             return _copy(self._s.append_event(event))
@@ -836,9 +874,10 @@ class InMemoryUsageRepository:
         kind: UsageKind,
         amount: Usage,
         now: datetime,
+        *, model_limits=None,
     ) -> ReservationResult:
         async with self._s.lock:
-            return _copy(self._s.reserve(task_id, attempt_id, call_id, kind, amount, now))
+            return _copy(self._s.reserve(task_id, attempt_id, call_id, kind, amount, now, model_limits=model_limits))
 
     async def settle(self, call_id: str, actual: Usage, now: datetime) -> UsageReservation:
         async with self._s.lock:

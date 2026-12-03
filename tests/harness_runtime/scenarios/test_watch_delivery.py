@@ -1,5 +1,6 @@
 """Verified watch decisions, durable inbox records and post-commit memory on both stores."""
 import json
+import asyncio
 from datetime import timedelta
 from pathlib import Path
 
@@ -7,11 +8,13 @@ import pytest
 
 from harness.contracts import (
     Event, EventType, ExecutionContext, MemoryKind, NotFound, RunLane, TaskOrigin,
-    TaskOutcome, TaskRequest, ToolCall,
+    TaskOutcome, TaskRequest, ToolCall, TriggerType,
 )
 from ..fakes import ACTOR
+from ..fixtures.analysis.build import write
+from .test_delivery_feedback import api_client
 from ..unit.test_repositories import repos
-from ..watch_kit import analysis_case, calendar_case
+from ..watch_kit import WatchCase, analysis_case, calendar_case
 from .test_personal_window import FIXTURE
 
 pytestmark = pytest.mark.asyncio
@@ -70,6 +73,136 @@ async def test_recompute_error_notifies(repos, tmp_path):
     version = c.record.input_snapshot["new_sha256"]
     assert item["data_version"] == version
     assert item["dedup_key"] == f"{c.sub.id}:{c.sub.baseline_ref}:{version}:error"
+
+
+@pytest.mark.parametrize("delivery_mode", ["digest", "silent"])
+async def test_failed_recompute_visible_while_auto_delivery_suppressed(repos, tmp_path, delivery_mode):
+    c = await analysis_case(tmp_path, repos, broken=True, quiet_hours=(9, 10), delivery_mode=delivery_mode)
+
+    def keep_valid(decision, _observation):
+        decision["valid_until"] = (c.clock() + timedelta(hours=2)).isoformat()
+
+    assert (await c.run(edit=keep_valid)).status == "succeeded"
+    item, = await c.inbox()
+    assert item["mode"] == "digest"
+    assert item["suppressed_by"] == ("quiet_hours" if delivery_mode == "digest" else "subscription_silent")
+    main = await main_task(c.system, "查看销售额")
+    assert await c.system.delivery.materials(main) == []
+    assert (await c.system.delivery.mention("s1", item["id"]))["notice"] == "suppressed"
+    assert (await c.system.delivery.read("s1", item["id"], explicit=True))["decision"]["claims"] == []
+    c.clock.advance(3600)
+    expected = "reserved" if delivery_mode == "digest" else "suppressed"
+    assert (await c.system.delivery.mention("s1", item["id"]))["notice"] == expected
+    grant = c.system.policy.users["s1"].pop("main")
+    assert await c.inbox() == []
+    c.system.policy.users["s1"]["main"] = grant
+    await c.system.proactive.revoke("s1", c.sub.id)
+    assert await c.inbox() == []
+
+
+async def test_managed_version_pins_recompute_and_supersedes_notice(repos, tmp_path, monkeypatch):
+    from harness.personal import recompute
+
+    c = await analysis_case(tmp_path, repos, managed=True)
+    original = c.path.read_bytes()
+    changed = write(tmp_path / "changed", "v2").read_bytes()
+    entered, resume = asyncio.Event(), asyncio.Event()
+    real_query = recompute.query_readonly
+
+    async def hold(sources, *args, **kwargs):
+        entered.set()
+        await resume.wait()
+        return await real_query(sources, *args, **kwargs)
+
+    monkeypatch.setattr(recompute, "query_readonly", hold)
+    async with api_client(c.system) as client:
+        async def upload(key, data):
+            return await client.put("/datasets/versions", params={"source_path": str(c.path)},
+                                    headers={"Idempotency-Key": key}, content=data)
+
+        v2 = await upload("v2", changed)
+        assert v2.status_code == 202, v2.text
+        assert (await upload("v2", changed)).json() == v2.json()
+        assert (await upload("v2", original)).status_code == 409
+        assert c.path.read_bytes() == original
+        assert Path(v2.json()["version_path"]).read_bytes() == changed
+        await c.admitted(c.sub, c.path)
+        work = asyncio.create_task(c.run())
+        try:
+            await asyncio.wait_for(entered.wait(), 10)
+            v3 = await upload("v3", original)
+            assert v3.status_code == 202, v3.text
+            assert v3.json()["revision"] > v2.json()["revision"]
+            assert v3.json()["tasks"] == []
+        finally:
+            resume.set()
+            task = await work
+        assert task.status == "succeeded", task.error
+        old, = await repos.delivery.list("s1")
+        assert old.suppressed_by == "superseded"
+        assert await c.inbox() == []
+        assert (await c.system.delivery.read("s1", old.id, explicit=True))["decision"]["claims"][0]["delta"] != 0
+        await c.system.scheduler.tick()
+        records = await repos.subscriptions.decisions("s1", c.sub.id)
+        latest = next(record for record in records if record.event_id == v3.json()["event_id"])
+        assert latest.decision == "admit" and latest.task_id != task.id
+        assert latest.input_snapshot["source_versions"][str(c.path)]["revision"] == v3.json()["revision"]
+
+
+@pytest.mark.parametrize("paused", [False, True], ids=["normal", "paused-at-due"])
+async def test_scheduled_managed_version_recomputes_once_across_restart(repos, tmp_path, paused):
+    c = await analysis_case(tmp_path, repos, managed=True, schedule="0 10 * * *")
+    due = (c.clock() + timedelta(days=1)).replace(hour=10, minute=0, second=0, microsecond=0)
+    c.clock.now = due - timedelta(minutes=5)
+    v1 = (await repos.subscriptions.current_versions("s1", [str(c.path)]))[str(c.path)]
+    assert v1.payload["initial"] is True
+    new_bytes = write(tmp_path / "upload", "v2").read_bytes()
+    async with api_client(c.system) as client:
+        upload = await client.put("/datasets/versions", params={"source_path": str(c.path)},
+                                  headers={"Idempotency-Key": "scheduled-v2"}, content=new_bytes)
+    assert upload.status_code == 202, upload.text
+    registered = upload.json()
+    assert registered["revision"] > v1.seq
+    assert registered["tasks"] == []
+    await c.system.scheduler.tick()
+    assert await repos.subscriptions.decisions("s1", c.sub.id) == []
+
+    # A local edit to the logical path cannot replace the uploaded physical version.
+    c.path.write_bytes(b"unregistered local edit")
+    pause_key = f"subscription:{c.sub.id}"
+    if paused:
+        await repos.events.set_pause(pause_key, True, c.clock())
+    c.clock.now = due
+    await c.system.scheduler.tick()
+    first, = await repos.subscriptions.decisions("s1", c.sub.id)
+    assert first.decision == ("defer" if paused else "admit")
+    if paused:
+        assert first.reason == "paused"
+
+    restarted = WatchCase(tmp_path, repos, c.clock, data_version_root=tmp_path / "versions")
+    if paused:
+        await repos.events.set_pause(pause_key, False, c.clock())
+    await restarted.system.scheduler.tick()
+    await restarted.admitted(c.sub, c.path)
+    assert restarted.task.trigger_type is TriggerType.SCHEDULE
+    snapshot = restarted.record.input_snapshot
+    assert snapshot["source_revision"] == registered["revision"]
+    assert snapshot["source_versions"][str(c.path)] == {
+        "path": registered["version_path"], "sha256": registered["sha256"], "revision": registered["revision"],
+    }
+    task = await restarted.run()
+    assert task.status == "succeeded", task.error
+    assert (await restarted.checks())["recompute_replay"].status == "passed"
+    claim, = restarted.decision["claims"]
+    assert (claim["old"], claim["new"]) == (219912.81, 232944.31)
+    item, = await restarted.inbox()
+    assert item["task_id"] == task.id and item["data_version"] == registered["sha256"]
+
+    c.clock.now = due + timedelta(days=1)
+    await restarted.system.scheduler.tick()
+    assert await restarted.system.worker(lanes=[RunLane.BACKGROUND]).run_once() is None
+    delivered, = await repos.delivery.list("s1")
+    assert delivered.task_id == task.id
 
 
 async def test_silent_is_recorded_not_listed(repos, tmp_path):

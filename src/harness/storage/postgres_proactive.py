@@ -6,9 +6,11 @@ from ..contracts import (
     AdmissionDecision, Event, EventType, Limits, NotFound, Subscription,
     SubscriptionStatus, TaskStatus, Usage,
 )
+from ..personal.analysis_types import VERSION_SOURCE
 from . import schema as s
 from .memory_proactive import INTERNAL_SOURCES
-from .postgres import _dump, _event, _task, _task_row
+from .postgres import _dump, _event, _latest_event_seqs, _task, _task_row
+from .runtime_controls import pause_keys
 
 
 def _subscription(body):
@@ -53,6 +55,16 @@ class PgSubscriptionRepository:
     async def get(self, scope_id, subscription_id):
         async with self._db.engine.connect() as conn:
             return await self._get(conn, scope_id, subscription_id)
+
+    async def preferences(self, scope_id, subscription_id, changes, now):
+        async with self._db.engine.begin() as conn:
+            await lock_scope(conn, scope_id)
+            sub = await self._get(conn, scope_id, subscription_id)
+            if sub.status == SubscriptionStatus.REVOKED:
+                raise ValueError("subscription has been revoked")
+            updated = Subscription.model_validate(sub.model_dump() | changes | {"version": sub.version + 1, "updated_at": now})
+            await conn.execute(update(s.subscriptions).where(s.subscriptions.c.id == sub.id).values(body=_dump(updated)))
+            return updated
 
     async def list_for_scope(self, scope_id, *, status=None):
         query = select(s.subscriptions.c.body).where(s.subscriptions.c.scope_id == scope_id)
@@ -124,6 +136,36 @@ class PgSubscriptionRepository:
             ).order_by(s.events.c.occurred_at, s.events.c.seq))).mappings()
             return [_event(r) for r in rows]
 
+    async def _current_versions(self, conn, scope_id, paths):
+        if not paths:
+            return {}
+        latest_seqs = _latest_event_seqs(
+            s.events.c.scope_id == scope_id, s.events.c.source == VERSION_SOURCE, s.events.c.subject_ref.in_(paths),
+        )
+        rows = (await conn.execute(select(s.events).where(s.events.c.seq.in_(latest_seqs))
+                                    .order_by(s.events.c.subject_ref))).mappings()
+        return {row["subject_ref"]: _event(row) for row in rows}
+
+    async def current_versions(self, scope_id, paths):
+        async with self._db.engine.connect() as conn:
+            return await self._current_versions(conn, scope_id, paths)
+
+    async def version_subject(self, scope_id, version_path):
+        async with self._db.engine.connect() as conn:
+            return await conn.scalar(select(s.events.c.subject_ref).where(
+                s.events.c.scope_id == scope_id, s.events.c.source == VERSION_SOURCE,
+                s.events.c.payload["version_path"].astext == version_path,
+            ).order_by(s.events.c.seq.desc()).limit(1))
+
+    async def register_version(self, event):
+        async with self._db.engine.begin() as conn:
+            await lock_scope(conn, event.scope_id)
+            if event.payload["initial"]:
+                previous = await self._current_versions(conn, event.scope_id, [event.subject_ref])
+                if previous:
+                    return previous[event.subject_ref]
+            return await self._db.append_event(conn, event)
+
     async def pending_events(self):
         async with self._db.engine.connect() as conn:
             deferred = select(s.subscription_events.c.event_id).where(s.subscription_events.c.decision == "defer")
@@ -137,7 +179,7 @@ class PgSubscriptionRepository:
             await conn.execute(update(s.events).where(s.events.c.id == event_id, s.events.c.scope_id == scope_id)
                                .values(processed_at=now))
 
-    async def admit(self, event, subscription_id, evaluate, now):
+    async def admit(self, event, subscription_id, evaluate, now, *, with_runtime_state=False):
         async with self._db.engine.begin() as conn:
             await lock_scope(conn, event.scope_id)
             sub = await self._get(conn, event.scope_id, subscription_id)
@@ -156,7 +198,12 @@ class PgSubscriptionRepository:
                 s.usage_reservations.c.task_id.in_(own), s.usage_reservations.c.settled_at >= start,
                 s.usage_reservations.c.settled.is_not(None)))).scalars():
                 usage += Usage.model_validate(body)
-            record, task = evaluate(sub, tasks, records, usage)
+            args = (sub, tasks, records, usage)
+            if with_runtime_state:
+                versions = await self._current_versions(conn, event.scope_id, sub.resources) if sub.capability_ref == "analysis_watch@1" else {}
+                paused = bool((await self._db.pauses(conn)).intersection(pause_keys(sub.scope_id, sub.id)))
+                args += (versions, paused)
+            record, task = evaluate(*args)
             from ..tasks.proactive_controller import retain_evaluations
             record = retain_evaluations(record, prior)
             if task is not None:

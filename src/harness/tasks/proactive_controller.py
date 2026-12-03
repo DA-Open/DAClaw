@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime
 from pathlib import Path
 
-from ..personal.analysis_types import AnalysisWatch, BaselineBody, SourceChangedEvent
+from ..personal.analysis_types import AnalysisWatch, BaselineBody, SourceChangedEvent, VERSION_SOURCE
 from ..personal.analysis_admission import decide_analysis
 from ..personal.memory import is_current
 from ..contracts import (
@@ -25,7 +25,13 @@ def active(sub: Subscription, now: datetime) -> bool:
 
 
 def matches(sub: Subscription, event: Event) -> bool:
-    if sub.subject_ref != event.subject_ref:
+    if event.payload.get("kind") == "source_changed" and sub.capability_ref != "analysis_watch@1":
+        return False
+    if event.source == VERSION_SOURCE and sub.schedule:
+        return False
+    companion = (event.source == VERSION_SOURCE and sub.capability_ref == "analysis_watch@1"
+                 and event.subject_ref in sub.resources)
+    if sub.subject_ref != event.subject_ref and not companion:
         return False
     if event.source == "scheduler":
         return event.payload.get("subscription_id") == sub.id
@@ -100,9 +106,10 @@ def decide(sub, event, tasks, records, daily_usage, now, scope_limit, allowed):
 
 
 class ProactiveController:
-    def __init__(self, repos, tasks, policy, *, memories=None, scope_limit=2, clock=utcnow):
+    def __init__(self, repos, tasks, policy, *, memories=None, versions=None, scope_limit=2, clock=utcnow):
         self.repos, self.tasks, self.policy = repos, tasks, policy
         self.memories = memories
+        self.versions = versions
         self.scope_limit, self.clock = scope_limit, clock
 
     async def create_subscription(self, sub: Subscription) -> Subscription:
@@ -159,6 +166,8 @@ class ProactiveController:
                 if not self.policy.check_path(Path(path).expanduser().resolve(), scope_id=sub.scope_id,
                                               role=role).allowed:
                     raise PermissionError("subscription resources exceed both whitelists")
+        if self.versions is not None:
+            await self.versions.seed(sub.scope_id, body.sources)
 
     async def _baseline(self, sub: Subscription) -> BaselineBody:
         if self.memories is None:
@@ -211,8 +220,7 @@ class ProactiveController:
         elif event.payload.get("kind") == "source_changed":
             # A scheduled digest targets one subscription, so its payload also
             # carries ``subscription_id`` for ``matches``; validate only our fields.
-            SourceChangedEvent.model_validate(
-                {k: event.payload[k] for k in SourceChangedEvent.model_fields})
+            SourceChangedEvent.model_validate(event.payload, extra="ignore")
         else:
             DataEvent.model_validate({k: event.payload.get(k) for k in DataEvent.model_fields})
         event = await self.repos.events.append(event)
@@ -233,11 +241,16 @@ class ProactiveController:
                     # The baseline ended: record it for this subscription and keep
                     # going, the other subscriptions still need their decision.
                     baseline = None
-            def evaluate(current, tasks, records, usage):
+            def evaluate(current, tasks, records, usage, versions, paused):
                 if current.capability_ref == "analysis_watch@1":
                     baseline_body = baseline.model_dump() if baseline is not None else None
+                    allowed = resources_allowed(current, self.policy) and all(
+                        self.policy.check_path(Path(v.payload["version_path"]).resolve(),
+                                               scope_id=current.scope_id, role=role).allowed
+                        for v in versions.values() for role in (AgentRole.MAIN, AgentRole.PROACTIVE)
+                    )
                     record = decide_analysis(current, event, baseline_body, tasks, records, usage, now,
-                                             self.scope_limit, resources_allowed(current, self.policy))
+                                             self.scope_limit, allowed, versions=versions)
                 elif current.capability_ref == "personal_watch@1":
                     record = decide_personal(current, event, window, changes, tasks, usage, now, self.scope_limit,
                                              resources_allowed(current, self.policy))
@@ -245,6 +258,8 @@ class ProactiveController:
                     record = decide(current, event, tasks, records, usage, now, self.scope_limit,
                                     resources_allowed(current, self.policy))
                 task = None
+                if record.decision == "admit" and paused:
+                    return record.model_copy(update={"decision": "defer", "reason": "paused", "kind": None}), None
                 if record.decision == "admit":
                     task = self.tasks.prepare(self._request(current, event.id),
                         Actor(scope_id=current.scope_id, actor_id=current.owner_id), self._origin(current, event.id))
@@ -255,7 +270,7 @@ class ProactiveController:
                         task.trigger_type = TriggerType.SCHEDULE
                     record.task_id = task.id
                 return record, task
-            record = await self.repos.subscriptions.admit(event, sub.id, evaluate, now)
+            record = await self.repos.subscriptions.admit(event, sub.id, evaluate, now, with_runtime_state=True)
             if record.task_id:
                 out.append(TaskRef.of(await self.repos.tasks.get(event.scope_id, record.task_id)))
         await self.repos.subscriptions.mark_processed(event.scope_id, event.id, self.clock())

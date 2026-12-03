@@ -45,8 +45,9 @@ class ModelReservation:
 class ModelBudget:
     """Reserve and settle model calls through ``UsageRepository``."""
 
-    def __init__(self, usage: UsageRepository) -> None:
+    def __init__(self, usage: UsageRepository, limits=None) -> None:
         self._usage = usage
+        self._options = {"model_limits": limits} if limits is not None else {}
 
     async def reserve(
         self,
@@ -65,7 +66,7 @@ class ModelBudget:
         Returns the refused ``ReservationResult`` otherwise.
         """
         amount = Usage(model_calls=1, input_tokens=input_tokens, output_tokens=max_output_tokens)
-        result = await self._usage.reserve(task.id, attempt_id, call_id, UsageKind.MODEL, amount, now)
+        result = await self._usage.reserve(task.id, attempt_id, call_id, UsageKind.MODEL, amount, now, **self._options)
         if result.granted:
             return ModelReservation(call_id, max_output_tokens, amount)
         if result.exceeded != ["max_total_tokens"]:
@@ -78,7 +79,7 @@ class ModelBudget:
             return result
         smaller = amount.model_copy(update={"output_tokens": left})
         retry_id = f"{call_id}.fit"
-        result = await self._usage.reserve(task.id, attempt_id, retry_id, UsageKind.MODEL, smaller, now)
+        result = await self._usage.reserve(task.id, attempt_id, retry_id, UsageKind.MODEL, smaller, now, **self._options)
         if result.granted:
             return ModelReservation(retry_id, left, smaller)
         return result

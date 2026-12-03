@@ -3,15 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import json
-import os
 from pathlib import Path
-import sys
-from tempfile import TemporaryDirectory
 
 from ...contracts import ArtifactInput, AuthorizedCall, ErrorCode, ToolResult, ToolSpec, ToolStatus, canonical_json
 from ...interfaces import ArtifactStore
-from .data import DataConnector
+from ..local_process import read_local_request, run_local_module
+from .data import MAX_SOURCE_BYTES, ReadonlySource, _SUFFIXES, open_readonly, register_source
 from .files import _Base, _failed
 
 PROFILE_TIMEOUT_SECONDS = 30
@@ -70,36 +67,10 @@ class DataProfileConnector(_Base):
 
 
 async def _profile_dataset(path: Path) -> dict:
-    # Both data loading and statistics can block inside native code. The
-    # disposable process keeps heartbeat/cancellation running and can be killed.
-    env = dict(os.environ)
-    package_root = Path(__file__).resolve().parents[3]
-    import_roots = [package_root]
-    # A source checkout has harness under src and agent alongside src. An
-    # installed distribution has both packages in the same import root.
-    if (package_root.parent / "agent" / "data_agent" / "engine.py").is_file():
-        import_roots.append(package_root.parent)
-    env["PYTHONPATH"] = os.pathsep.join(map(str, import_roots))
-    request = canonical_json({"path": str(path.resolve())}).encode()
-    with TemporaryDirectory(prefix="daraos-profile-") as scratch:
-        process = await asyncio.create_subprocess_exec(
-            sys.executable, "-m", "harness.tools.connectors.data_profile",
-            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE, env=env, cwd=scratch,
-        )
-        try:
-            stdout, stderr = await asyncio.wait_for(process.communicate(request), PROFILE_TIMEOUT_SECONDS)
-        except (TimeoutError, asyncio.CancelledError):
-            if process.returncode is None:
-                try:
-                    process.kill()
-                except ProcessLookupError:
-                    pass
-            await process.communicate()
-            raise
-    if process.returncode:
-        raise ValueError(stderr.decode("utf-8", errors="replace")[-2000:])
-    return json.loads(stdout)
+    return await run_local_module(
+        "harness.tools.connectors.data_profile", {"path": str(path.resolve())},
+        timeout=PROFILE_TIMEOUT_SECONDS, prefix="daraos-profile-",
+    )
 
 
 async def _profile_file(path: Path) -> dict:
@@ -108,25 +79,13 @@ async def _profile_file(path: Path) -> dict:
     if path.suffix.lower() in _EXCEL_SUFFIXES | _SQLITE_SUFFIXES | {".txt", ".pq"}:
         return _profile_legacy_file(path)
 
-    from ...results.artifacts import FileArtifactStore
-    from ...storage.memory import InMemoryRepositories
-
-    # This child only connects the authorized source. No query artifacts or
-    # attempt-local aliases are visible to it. Any spill files are disposable.
-    connect = DataConnector(FileArtifactStore(Path.cwd(), InMemoryRepositories().artifacts))
-    try:
-        call = AuthorizedCall(
-            scope_id="profile", task_id="profile", attempt_id="profile", action_id="profile",
-            tool="data.connect", args={"path": str(path)}, logical_key="profile",
-        )
-        connected = await connect.execute(call)
-        if connected.status != ToolStatus.SUCCEEDED:
-            raise ValueError(connected.error.message if connected.error else "could not connect the source")
-        assert connected.data is not None
-        connection, views = connect.source(call, connected.data["table"])
-        return _statistics(DataEngine(restore_sources=False, connection=connection), views)
-    finally:
-        connect.close()
+    kind = _SUFFIXES.get(path.suffix.lower())
+    if kind is None:
+        raise ValueError(f"unsupported file type {path.suffix!r}")
+    meta = register_source(path, kind, path.stem, [], None)
+    source = ReadonlySource(path, kind, meta["primary"], meta["tables"])
+    with open_readonly([source]) as connection:
+        return _statistics(DataEngine(restore_sources=False, connection=connection), source.tables)
 
 
 def _profile_legacy_file(path: Path) -> dict:
@@ -137,6 +96,8 @@ def _profile_legacy_file(path: Path) -> dict:
         engine.con.execute("SET memory_limit='512MB'")
         engine.con.execute("SET threads=2")
         path = path.resolve(strict=True)
+        if path.stat().st_size > MAX_SOURCE_BYTES:
+            raise ValueError(f"file is larger than {MAX_SOURCE_BYTES} bytes")
         source = engine.connect_source(str(path), persist=False)
         engine.con.execute("SET allowed_paths = ?", [[str(path)]])
         engine.con.execute("SET enable_external_access=false")
@@ -186,5 +147,5 @@ def _statistics(engine, views: dict[str, str]) -> dict:
 
 
 if __name__ == "__main__":
-    request = json.load(sys.stdin)
+    request = read_local_request()
     print(canonical_json(asyncio.run(_profile_file(Path(request["path"])))))

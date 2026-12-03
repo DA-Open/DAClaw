@@ -68,9 +68,23 @@ class BudgetReminderConfig:
 
 
 @dataclass(frozen=True)
+class ModelCallLimits:
+    max_concurrent_calls: int = 0
+    scope_daily_tokens: int = 0
+    global_daily_tokens: int = 0
+
+    def __post_init__(self):
+        if min(self.max_concurrent_calls, self.scope_daily_tokens, self.global_daily_tokens) < 0:
+            raise ValueError("shared model limits must be non-negative (0 disables a limit)")
+
+
+@dataclass(frozen=True)
 class HarnessConfig:
     database_dsn: str | None = field(default=None, repr=False)
+    db_pool_size: int = 2
+    db_max_overflow: int = 1
     artifact_root: Path = Path("./harness_artifacts")
+    data_version_root: Path | None = None
     # Permissions YAML (user whitelist, deployment deny list); see app.py.
     policy_file: Path | None = None
     lease_ttl_sec: int = 60
@@ -82,6 +96,7 @@ class HarnessConfig:
     default_limits: Limits = field(default_factory=Limits)
     caps: DeploymentCaps = field(default_factory=DeploymentCaps)
     budget_reminder: BudgetReminderConfig = field(default_factory=BudgetReminderConfig)
+    model_limits: ModelCallLimits = field(default_factory=ModelCallLimits)
     reconcile_grace_sec: int = 60
     approval_ttl_sec: int = 86400
     habit_suggestions: bool = True
@@ -92,6 +107,10 @@ class HarnessConfig:
     feishu_timeout_sec: float = 10.0
 
     def __post_init__(self) -> None:
+        if self.db_pool_size <= 0 or self.db_max_overflow < 0:
+            raise ValueError("db_pool_size must be positive and db_max_overflow must be non-negative")
+        if self.data_version_root is not None and not self.data_version_root.is_absolute():
+            raise ValueError("data_version_root must be an absolute path")
         if self.background_scope_limit <= 0:
             raise ValueError("background_scope_limit must be positive")
         if self.lease_ttl_sec <= 0 or self.heartbeat_interval_sec <= 0:
@@ -124,7 +143,10 @@ class HarnessConfig:
         """Config for logs: the DSN is reduced to whether it is set."""
         return {
             "database_dsn": "<set>" if self.database_dsn else None,
+            "db_pool_size": self.db_pool_size,
+            "db_max_overflow": self.db_max_overflow,
             "artifact_root": str(self.artifact_root),
+            "data_version_root": str(self.data_version_root) if self.data_version_root else None,
             "policy_file": str(self.policy_file) if self.policy_file else None,
             "lease_ttl_sec": self.lease_ttl_sec,
             "heartbeat_interval_sec": self.heartbeat_interval_sec,
@@ -132,6 +154,7 @@ class HarnessConfig:
             "sse_max_connections": self.sse_max_connections,
             "sse_max_connections_per_scope": self.sse_max_connections_per_scope,
             "background_scope_limit": self.background_scope_limit,
+            "model_limits": {f.name: getattr(self.model_limits, f.name) for f in fields(self.model_limits)},
             "default_limits": self.default_limits.model_dump(),
             "caps": {f.name: getattr(self.caps, f.name) for f in fields(self.caps)},
             "budget_reminder": {
@@ -194,10 +217,18 @@ class HarnessConfig:
 
         return cls(
             database_dsn=get("DATABASE_DSN"),
+            db_pool_size=get_int("DB_POOL_SIZE", cls.db_pool_size),
+            db_max_overflow=get_int("DB_MAX_OVERFLOW", cls.db_max_overflow),
             artifact_root=Path(get("ARTIFACT_ROOT") or "./harness_artifacts"),
+            data_version_root=Path(get("DATA_VERSION_ROOT")) if get("DATA_VERSION_ROOT") else None,
             policy_file=Path(get("POLICY_FILE")) if get("POLICY_FILE") else None,
             lease_ttl_sec=get_int("LEASE_TTL_SEC", 60),
             background_scope_limit=get_int("BACKGROUND_SCOPE_LIMIT", 2),
+            model_limits=ModelCallLimits(
+                max_concurrent_calls=get_int("MODEL_MAX_CONCURRENT_CALLS", 0),
+                scope_daily_tokens=get_int("SCOPE_DAILY_MODEL_TOKENS", 0),
+                global_daily_tokens=get_int("GLOBAL_DAILY_MODEL_TOKENS", 0),
+            ),
             heartbeat_interval_sec=get_int("HEARTBEAT_INTERVAL_SEC", 15),
             max_attempts=get_int("MAX_ATTEMPTS", 3),
             sse_max_connections=get_int("SSE_MAX_CONNECTIONS", 64),

@@ -6,6 +6,7 @@ from harness.contracts import (
     ActionConflict,
     ActionStatus,
     AgentRole,
+    ArtifactInput,
     ErrorCode,
     EventType,
     Limits,
@@ -111,6 +112,16 @@ async def test_write_then_read_an_artifact(tmp_path):
     assert read.status is ToolStatus.SUCCEEDED and "hello" in read.summary
     by_tool = {a.tool: a for a in await s.actions()}
     assert not by_tool["artifacts.write"].read_only and by_tool["artifacts.read"].read_only
+
+
+async def test_main_model_cannot_read_internal_artifacts(tmp_path):
+    s = await Setup(tmp_path).start()
+    for name in ("model_input", "checkpoint", "memory_body"):
+        artifact = await s.store.put(ArtifactInput(scope_id=ACTOR.scope_id, name=name,
+            media_type="text/plain", content=b"internal"))
+        outcome = await s.call("artifacts.read", key=name, artifact_id=artifact.id)
+        assert outcome.status == ToolStatus.DENIED and outcome.error.code == ErrorCode.FORBIDDEN
+        assert (await s.store.read(artifact.id, ACTOR)).content == b"internal"
 
 
 async def test_tool_action_event_is_recorded(tmp_path):

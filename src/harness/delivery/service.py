@@ -10,7 +10,30 @@ from ..personal.memory import MemoryService
 from ..personal.observation import WATCH_CAPABILITIES, watch_keywords
 from ..personal.watch_delivery import watch_item
 from ..tasks.proactive_controller import active, resources_allowed
-from .rules import delivery_item
+from ..storage.runtime_controls import pause_keys
+from .rules import auto_delivery_allowed, delivery_item, versions_are_current
+
+
+async def verified_result(repos, task, result_ref):
+    if task.status != TaskStatus.SUCCEEDED or task.result_ref != result_ref:
+        return None
+    verified = await repos.verifications.list_for_task(task.id)
+    return next((v for v in verified if v.status == "passed" and v.result_ref == result_ref), None)
+
+
+async def result_sources_allowed(repos, policy, task):
+    if task.capability_ref != "analysis_watch@1":
+        return True
+    records = await repos.subscriptions.decisions(task.scope_id, task.subscription_id)
+    record = next((r for r in records if r.task_id == task.id), None)
+    if record is None:
+        return False
+    return paths_allowed(policy, task.scope_id, (v["path"] for v in record.input_snapshot.get("source_versions", {}).values()))
+
+
+def paths_allowed(policy, scope_id, paths):
+    return all(policy.check_path(Path(path).resolve(), scope_id=scope_id, role=role).allowed
+               for path in paths for role in (AgentRole.PROACTIVE, AgentRole.MAIN))
 
 
 class DeliveryService:
@@ -49,17 +72,19 @@ class DeliveryService:
             return False
         if not self.policy.check_path(Path(item.subject_ref).resolve(), scope_id=scope_id, role=AgentRole.MAIN).allowed:
             return False
-        task = await self.repos.tasks.get(scope_id, item.task_id)
-        if task.status != TaskStatus.SUCCEEDED or task.result_ref != item.result_ref:
+        if not paths_allowed(self.policy, scope_id, (version.path for version in item.source_versions.values())):
             return False
-        verified = await self.repos.verifications.list_for_task(task.id)
-        verdict = next((v for v in verified if v.status == "passed" and v.result_ref == item.result_ref), None)
+        task = await self.repos.tasks.get(scope_id, item.task_id)
+        verdict = await verified_result(self.repos, task, item.result_ref)
         if verdict is None:
             return False
         if explicit:
             return True
         if item.valid_until <= now or task.result_expires_at is None or task.result_expires_at <= now:
             return False
+        if item.source_versions:
+            current = await self.repos.subscriptions.current_versions(scope_id, list(item.source_versions))
+            return versions_are_current(item, current)
         if task.capability_ref == "personal_watch@1":
             evidence = next(c.evidence_refs for c in verdict.checks if c.id == "decision_evidence")
             return await self._calendar_current(item, sub, evidence, now)
@@ -112,13 +137,20 @@ class DeliveryService:
 
     async def materials(self, task):
         out = []
+        pauses = await self.repos.events.pauses()
+        if pauses.intersection(pause_keys(task.scope_id)):
+            return out
         recent = await self.repos.tasks.recent_conversation(task.scope_id, task.conversation_id) if task.conversation_id else []
         sources = {ref for t in [task, *recent] for ref in [t.subject_ref, *t.input_refs] if ref}
         text = "\n".join(t.goal for t in [task, *recent]).casefold()
         for item in await self.repos.delivery.list(task.scope_id):
-            if item.mode == "silent" or item.status == "cancelled" or not await self.accessible(task.scope_id, item):
+            if f"subscription:{item.subscription_id}" in pauses:
+                continue
+            if item.status != "pending" or item.notice_reserved or not await self.accessible(task.scope_id, item):
                 continue
             sub = await self.repos.subscriptions.get(task.scope_id, item.subscription_id)
+            if not auto_delivery_allowed(item, sub, self.clock()):
+                continue
             words = item.keywords
             if sub.capability_ref not in WATCH_CAPABILITIES:
                 words = [Path(item.subject_ref).stem, *sub.focus, *item.keywords]

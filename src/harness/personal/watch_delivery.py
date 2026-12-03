@@ -19,7 +19,8 @@ def watch_item(task, sub, record, decision, recompute, now, *, keywords, allowed
     else:
         # A failed C3 recompute carries no digest, but admission recorded the triggering version.
         version = snapshot["new_sha256"]
-        key = f"{sub.id}:{snapshot['baseline_ref']}:{version}"
+        revision = snapshot.get("source_revision", version)
+        key = f"{sub.id}:{snapshot['baseline_ref']}:{revision}"
         if failed_recompute:
             key += ":error"
 
@@ -30,12 +31,18 @@ def watch_item(task, sub, record, decision, recompute, now, *, keywords, allowed
     else:
         mode, topic, score, keywords = "silent", decision.observation_digest[:80], 0, []
         valid_until = now + timedelta(seconds=sub.result_ttl_seconds)
-    if not allowed or not active(sub, now) or quiet(sub, now) or sub.delivery_mode == "silent":
-        mode = "silent"
+    suppressed_by = None
+    if not allowed or not active(sub, now):
+        mode, suppressed_by = "silent", "unavailable"
+    elif sub.delivery_mode == "silent":
+        mode, suppressed_by = "digest" if failed_recompute else "silent", "subscription_silent"
+    elif quiet(sub, now):
+        mode, suppressed_by = "digest" if failed_recompute else "silent", "quiet_hours"
     return InboxItem(
         scope_id=task.scope_id, subscription_id=sub.id, task_id=task.id, result_ref=task.result_ref,
         subject_ref=sub.subject_ref, data_version=version, dedup_key=key, created_at=now, mode=mode,
-        topic=topic, score=score, keywords=keywords, valid_until=valid_until,
+        topic=topic, score=score, keywords=keywords, valid_until=valid_until, suppressed_by=suppressed_by,
+        source_versions=snapshot.get("source_versions", {}),
     )
 
 

@@ -1,8 +1,10 @@
 """UTC cron triggers, durable deferred events and the shared recovery tick."""
 import asyncio
+import json
 import logging
 from datetime import datetime, timedelta
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from ..contracts import Event, EventType, NotFound, utcnow
 from ..personal.analysis_types import BaselineBody
@@ -12,14 +14,16 @@ from .proactive_controller import active, resources_allowed
 from .recovery import Recovery
 
 log = logging.getLogger(__name__)
+HEARTBEAT_FILE = ".scheduler-heartbeat.json"
 
 
 class Scheduler:
     def __init__(self, repos, controller, recovery: Recovery, calendar: MockCalendarSource, *,
-                 habits=None, clock=utcnow):
+                 habits=None, clock=utcnow, heartbeat_root: Path | None = None):
         self.repos, self.controller, self.recovery, self.clock = repos, controller, recovery, clock
         self.calendar = calendar
         self.habits = habits
+        self.heartbeat_root = heartbeat_root
 
     async def tick(self):
         now = self.clock()
@@ -50,7 +54,7 @@ class Scheduler:
         return recovered
 
     async def _analysis_digest(self, sub, due, now):
-        """A scheduled analysis_watch re-checks its files once per due time."""
+        """Check registered versions or unmanaged files once per due time."""
         if not resources_allowed(sub, self.controller.policy):
             log.warning("Analysis subscription %s skipped: resources not allowed", sub.id)
             return
@@ -65,6 +69,11 @@ class Scheduler:
             return
         seen = await self._last_seen(sub)
         if not seen:
+            return
+        versions = await self.repos.subscriptions.current_versions(sub.scope_id, sub.resources)
+        if versions:
+            await self._registered_digest(sub, due, now, versions, seen)
+            await self.repos.subscriptions.mark_processed(sub.scope_id, marker.id, now)
             return
         for path in sub.resources:
             file = Path(path).expanduser()
@@ -83,6 +92,23 @@ class Scheduler:
                 occurred_at=due, received_at=now))
         await self.repos.subscriptions.mark_processed(sub.scope_id, marker.id, now)
 
+    async def _registered_digest(self, sub, due, now, versions, seen):
+        if any(version.received_at > due for version in versions.values()):
+            return
+        latest = max(
+            (version for path, version in versions.items()
+             if not version.payload["initial"] and version.payload["sha256"] != seen.get(path)),
+            key=lambda version: version.seq, default=None,
+        )
+        if latest is None:
+            return
+        # One event per subscription and revision, even if a scan or admission is retried.
+        await self.controller.on_event(Event(
+            scope_id=sub.scope_id, type=EventType.EXTERNAL, source="scheduler",
+            source_event_id=f"{sub.id}:version:{latest.id}", subject_ref=sub.subject_ref,
+            payload={**latest.payload, "subscription_id": sub.id, "source_revision": latest.seq},
+            occurred_at=due, received_at=now))
+
     async def _last_seen(self, sub) -> dict[str, str]:
         """The sha256 recorded per file: the baseline plus every admitted change."""
         seen: dict[str, str] = {}
@@ -94,7 +120,9 @@ class Scheduler:
             pass
         for record in await self.repos.subscriptions.decisions(sub.scope_id, sub.id):
             snapshot = record.input_snapshot
-            if record.decision == "admit" and snapshot.get("path") and snapshot.get("new_sha256"):
+            if record.decision == "admit" and snapshot.get("source_versions"):
+                seen.update({path: version["sha256"] for path, version in snapshot["source_versions"].items()})
+            elif record.decision == "admit" and snapshot.get("path") and snapshot.get("new_sha256"):
                 seen[snapshot["path"]] = snapshot["new_sha256"]
             # A version already judged unchanged (for example a file put back to
             # its baseline) must not be re-examined ahead of the files after it.
@@ -129,8 +157,28 @@ class Scheduler:
 
     async def run_forever(self, *, stop, interval=5):
         while not stop.is_set():
-            await self.tick()
+            try:
+                await self.tick()
+            except Exception as exc:
+                self._heartbeat(error=type(exc).__name__)
+                log.exception("Scheduler tick failed")
+            else:
+                self._heartbeat()
             try:
                 await asyncio.wait_for(stop.wait(), interval)
             except asyncio.TimeoutError:
                 continue
+
+    def _heartbeat(self, *, error=None):
+        if self.heartbeat_root is None:
+            return
+        self.heartbeat_root.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=self.heartbeat_root, mode="w", encoding="utf-8", delete=False) as file:
+            path = Path(file.name)
+            try:
+                json.dump({"at": self.clock().isoformat(), "error": error}, file)
+                file.close()
+                path.replace(self.heartbeat_root / HEARTBEAT_FILE)
+            finally:
+                file.close()
+                path.unlink(missing_ok=True)

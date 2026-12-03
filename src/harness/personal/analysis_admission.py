@@ -13,7 +13,7 @@ from ..contracts import (
     Subscription,
     TaskStatus,
 )
-from .analysis_types import SourceChangedEvent
+from .analysis_types import SourceChangedEvent, VERSION_SOURCE
 
 POLICY_VERSION = "analysis-admission@1"
 UNFINISHED = {TaskStatus.QUEUED, TaskStatus.RUNNING, TaskStatus.CANCELLING, TaskStatus.WAITING}
@@ -35,6 +35,8 @@ def decide_analysis(
     now: datetime,
     scope_limit: int,
     allowed: bool,
+    *,
+    versions=None,
 ) -> AdmissionDecision:
     """Admit, skip or defer; the reason string is what tests and traces read.
 
@@ -42,10 +44,14 @@ def decide_analysis(
     revoked permission, which outranks "nothing changed" and every defer.
     """
     # A scheduled digest adds ``subscription_id`` for routing; admit on its fields.
-    data = SourceChangedEvent.model_validate(
-        {k: event.payload[k] for k in SourceChangedEvent.model_fields})
+    data = SourceChangedEvent.model_validate(event.payload, extra="ignore")
     own = [t for t in tasks if t.subscription_id == sub.id]
-    prior = [r for r in records if r.task_id and any(t.id == r.task_id for t in own)]
+    versions = versions or {}
+    uploaded = event.source == VERSION_SOURCE
+    scheduled_revision = event.payload.get("source_revision") if event.source == "scheduler" else None
+    managed = uploaded or scheduled_revision is not None
+    revision = event.seq if uploaded else scheduled_revision
+    version = versions.get(data.path)
     sources = (baseline or {}).get("sources", [])
     source = next((s for s in sources if s["path"] == data.path), None)
     last_admit = next(
@@ -64,7 +70,15 @@ def decide_analysis(
         decision, reason = "skip", "resource_permission_revoked"
     elif source is None:
         decision, reason = "skip", "source_not_in_baseline"
-    elif data.sha256 == source["sha256"] or data.sha256 == old_sha:
+    elif versions and (not managed or version is None or version.seq != revision
+                       or (scheduled_revision is not None
+                           and any(v.received_at > event.occurred_at for v in versions.values()))):
+        decision, reason = "skip", "source_revision_superseded"
+    elif managed and data.initial:
+        decision, reason = "skip", "initial_source_version"
+    elif managed and any(src["path"] not in versions for src in sources):
+        decision, reason = "defer", "source_version_missing"
+    elif not managed and (data.sha256 == source["sha256"] or data.sha256 == old_sha):
         decision, reason = "skip", "unchanged_source"
     elif any(t.status in UNFINISHED for t in own):
         decision, reason = "defer", "subscription_busy"
@@ -75,6 +89,18 @@ def decide_analysis(
     elif sum(t.agent_role.value == "proactive" and t.status in UNFINISHED for t in tasks) >= scope_limit:
         decision, reason = "defer", "scope_capacity"
 
+    snapshot = {
+        "kind": "source_changed", "baseline_ref": sub.baseline_ref, "path": data.path,
+        "old_sha256": source["sha256"] if source else None, "new_sha256": data.sha256,
+        "watch": sub.watch, "subscription_version": sub.version, "daily_usage": daily_usage.model_dump(),
+        "daily_budget": sub.daily_budget.model_dump(), "scope_limit": scope_limit, "resources_allowed": allowed,
+    }
+    if managed and decision == "admit":
+        snapshot["source_versions"] = {
+            path: {"path": version.payload["version_path"], "sha256": version.payload["sha256"], "revision": version.seq}
+            for path, version in versions.items()
+        }
+        snapshot["source_revision"] = revision
     return AdmissionDecision(
         subscription_id=sub.id,
         event_id=event.id,
@@ -82,19 +108,7 @@ def decide_analysis(
         reason=reason,
         policy_version=POLICY_VERSION,
         decided_at=now,
-        input_snapshot={
-            "kind": "source_changed",
-            "baseline_ref": sub.baseline_ref,
-            "path": data.path,
-            "old_sha256": source["sha256"] if source else None,
-            "new_sha256": data.sha256,
-            "watch": sub.watch,
-            "subscription_version": sub.version,
-            "daily_usage": daily_usage.model_dump(),
-            "daily_budget": sub.daily_budget.model_dump(),
-            "scope_limit": scope_limit,
-            "resources_allowed": allowed,
-        },
+        input_snapshot=snapshot,
     )
 
 

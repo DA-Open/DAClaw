@@ -36,8 +36,9 @@ import csv
 import io
 import hashlib
 import json
+import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -59,12 +60,14 @@ from ...contracts import (
     utcnow,
 )
 from ...interfaces import ArtifactStore
+from ..local_process import run_local_module
 
 INLINE_ROWS = 20
 MAX_ROWS = 10_000
 INLINE_CHARS = 6_000
 MAX_SQL_CHARS = 20_000
-MAX_SOURCE_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB, a sanity bound only
+MAX_SOURCE_BYTES = 500 * 1024 * 1024
+SQL_TIMEOUT_SECONDS = 120
 # data.list: how deep to walk a user directory and how many entries to look at.
 LIST_DEPTH = 3
 LIST_LIMIT = 50
@@ -135,9 +138,8 @@ def _literal(path: Path) -> str:
 
 @dataclass
 class _Session:
-    """One task's DuckDB connection and the views registered in it."""
+    """One attempt's authorized catalog. Connections live in the SQL child."""
 
-    connection: duckdb.DuckDBPyConnection
     views: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
@@ -182,16 +184,29 @@ def open_readonly(sources: list[ReadonlySource]) -> duckdb.DuckDBPyConnection:
     checked separately by run_readonly. Views are rebuilt from the recorded
     mapping, so the SQL a baseline stored still resolves.
     """
-    paths = [str(source.path) for source in sources]
-    allowed = paths + [p + ".wal" for p in paths if Path(p).suffix.lower() in (".duckdb", ".ddb")]
-    con = duckdb.connect(":memory:", config={"threads": "2", "memory_limit": "2GB",
+    con = _restricted_connection([source.path for source in sources])
+    try:
+        for index, source in enumerate(sources):
+            _create_source_views(con, source, index)
+    except (duckdb.Error, ValueError, OSError):
+        con.close()
+        raise
+    return con
+
+
+def _restricted_connection(paths: list[Path]):
+    for path in paths:
+        if path.stat().st_size > MAX_SOURCE_BYTES:
+            raise ValueError(f"file is larger than {MAX_SOURCE_BYTES} bytes")
+    allowed = [str(path) for path in paths]
+    allowed.extend(f"{path}.wal" for path in paths if path.suffix.lower() in (".duckdb", ".ddb"))
+    con = duckdb.connect(":memory:", config={"threads": "2", "memory_limit": "512MB",
+                                             "max_temp_directory_size": "1024MB",
                                              "allow_persistent_secrets": "false"})
     try:
         con.execute("SET allowed_paths = ?", [allowed])
         con.execute("SET enable_external_access = false")
-        for index, source in enumerate(sources):
-            _create_source_views(con, source, index)
-    except (duckdb.Error, ValueError, OSError):
+    except duckdb.Error:
         con.close()
         raise
     return con
@@ -222,6 +237,52 @@ def _create_source_views(con: duckdb.DuckDBPyConnection, source: ReadonlySource,
     )
 
 
+def _source(meta: dict) -> ReadonlySource:
+    return ReadonlySource(Path(meta["path"]), meta["kind"], meta["primary"], meta["tables"])
+
+
+def register_source(path: Path, kind: str, hint: str, catalog: list[dict], registration: dict | None) -> dict:
+    existing = [_source(meta) for meta in catalog]
+    used = {view for source in existing for view in source.tables.values()}
+    name = _view_name(hint, used) if registration is None else registration["table"]
+    if registration is not None and name in used:
+        raise ValueError("previously registered table name is already in use")
+    used.add(name)
+    index = len(existing)
+    with _restricted_connection([source.path for source in existing] + [path]) as con:
+        for i, source in enumerate(existing):
+            _create_source_views(con, source, i)
+        tables = {name: name}
+        if kind == "duckdb":
+            alias = f"source_db_{index}"
+            con.execute(f"ATTACH {_literal(path)} AS {alias} (READ_ONLY)")
+            rows = con.execute("SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = ? "
+                               "ORDER BY schema_name, table_name", [alias]).fetchall()
+            if not rows:
+                raise ValueError("the database has no tables")
+            tables = {}
+            previous = registration["tables"] if registration else None
+            for schema, table in rows:
+                label = table if schema == "main" else f"{schema}.{table}"
+                if previous is None:
+                    view = _view_name(f"{name}_{label}", used) if tables else name
+                else:
+                    view = previous.get(label)
+                    if view is None or (view != name and view in used):
+                        raise ValueError("the source tables no longer match the previous connection")
+                    used.add(view)
+                tables[label] = view
+                con.execute(f"CREATE VIEW {_quoted(view)} AS SELECT * FROM {alias}.{_quoted(schema)}.{_quoted(table)}")
+            if previous is not None and tables != previous:
+                raise ValueError("the source tables no longer match the previous connection")
+        else:
+            _create_source_views(con, ReadonlySource(path, kind, name, tables), index)
+        digest = file_digest(path)
+        columns, rows = _describe(con, name)
+    return {"path": str(path), "kind": kind, "primary": name, "tables": tables,
+            "columns": columns, "row_count": rows, "sha256": digest, "size_bytes": path.stat().st_size}
+
+
 def run_readonly(con: duckdb.DuckDBPyConnection, sql: str) -> ReadonlyResult:
     """Run one read-only statement under the same gate as data.query."""
     problem = _check_select(con, sql)
@@ -230,6 +291,24 @@ def run_readonly(con: duckdb.DuckDBPyConnection, sql: str) -> ReadonlyResult:
     rows, columns = _run(con, sql, MAX_ROWS)
     total, capped = _count(con, sql, len(rows))
     return ReadonlyResult(columns=columns, rows=rows, row_count=total, capped=capped)
+
+
+async def query_readonly(sources, statements, *, preview=None, rows=None, digests=None):
+    return await _sql_process({
+        "sources": [asdict(source) | {"path": str(source.path)} for source in sources],
+        "statements": statements, "preview": preview, "rows": rows, "digests": digests or {},
+    })
+
+
+async def _sql_process(request):
+    request["isolate_network"] = os.environ.get("DARAOS_HARNESS_SQL_NETWORK_ISOLATION") == "1"
+    result = await run_local_module("harness.tools.connectors.data_sql", request,
+                                    timeout=SQL_TIMEOUT_SECONDS, prefix="daraos-sql-")
+    if "invalid" in result:
+        raise ValueError(result["invalid"])
+    if "error" in result:
+        raise duckdb.Error(result["error"])
+    return result["result"]
 
 
 DATA_LIST = ToolSpec(
@@ -327,10 +406,6 @@ class DataConnector(_Base):
 
     # -- session -----------------------------------------------------------
 
-    def source(self, call: AuthorizedCall, name: str) -> tuple[duckdb.DuckDBPyConnection, dict[str, str]]:
-        session = self._sessions[call.scope_id, call.task_id, call.attempt_id]
-        return session.connection, session.views[name]["tables"]
-
     def has_session(self, lease: AttemptLease) -> bool:
         return (lease.scope_id, lease.task_id, lease.attempt_id) in self._sessions
 
@@ -351,13 +426,9 @@ class DataConnector(_Base):
                 self.release(lease)
 
     def release(self, lease: AttemptLease) -> None:
-        session = self._sessions.pop((lease.scope_id, lease.task_id, lease.attempt_id), None)
-        if session is not None:
-            session.connection.close()
+        self._sessions.pop((lease.scope_id, lease.task_id, lease.attempt_id), None)
 
     def close(self) -> None:
-        for session in self._sessions.values():
-            session.connection.close()
         self._sessions.clear()
 
     # -- one entry point for both tools ------------------------------------
@@ -368,7 +439,7 @@ class DataConnector(_Base):
         return await self._connect(call)
 
     async def _connect(self, call: AuthorizedCall, source: DataRegistration | None = None) -> ToolResult:
-        path = Path(str(call.args.get("path", ""))).expanduser()
+        path = Path(str(call.args.get("path", ""))).expanduser().resolve()
         if not path.is_file():
             return _failed(ErrorCode.NOT_FOUND, f"no such file: {call.args.get('path')}")
         kind = _SUFFIXES.get(path.suffix.lower())
@@ -386,80 +457,17 @@ class DataConnector(_Base):
             if meta["path"] == str(path):
                 return _connected(name, meta, reused=True)
 
-        # DuckDB freezes the allow-list when external access is disabled. Rebuild
-        # the catalog when a new authorized file arrives, replaying only trusted
-        # view definitions. Existing source data and statistics are not recopied.
-        paths = [meta["path"] for meta in sources.values()] + [str(path)]
-        allowed = paths + [p + ".wal" for p in paths if Path(p).suffix.lower() in (".duckdb", ".ddb")]
-        con = duckdb.connect(":memory:", config={"threads": "2", "memory_limit": "2GB",
-                                                "allow_persistent_secrets": "false"})
         try:
-            con.execute("SET allowed_paths = ?", [allowed])
-            con.execute("SET enable_external_access = false")
-            for meta in sources.values():
-                for statement in meta["setup"]:
-                    con.execute(statement)
-            used = {view for meta in sources.values() for view in meta["tables"].values()}
-            if source is None:
-                name = _view_name(str(call.args.get("name") or path.stem), used)
-            else:
-                name = source.table
-                if name in used:
-                    raise duckdb.Error("previously registered table name is already in use")
-                used.add(name)
-            meta = self._register(con, name, path, kind, used, len(sources), source.tables if source else None)
-        except duckdb.Error as exc:
-            con.close()
+            meta = await _sql_process({
+                "path": str(path), "kind": kind, "name": str(call.args.get("name") or path.stem),
+                "catalog": list(sources.values()),
+                "registration": {"table": source.table, "tables": source.tables} if source else None,
+            })
+        except (duckdb.Error, OSError, ValueError) as exc:
             return _failed(ErrorCode.INVALID_REQUEST, _short(f"cannot connect {path.name}: {exc}"))
-        self._sessions[key] = _Session(con, {**sources, name: meta})
-        if previous is not None:
-            previous.connection.close()
+        name = meta["primary"]
+        self._sessions[key] = _Session({**sources, name: meta})
         return _connected(name, meta, reused=False)
-
-    def _register(
-        self, con, name: str, path: Path, kind: str, used: set[str], index: int,
-        previous_tables: dict[str, str] | None,
-    ) -> dict[str, Any]:
-        setup = []
-        tables = {}
-        if kind == "duckdb":
-            alias = f"source_db_{index}"
-            attach = f"ATTACH {_literal(path)} AS {alias} (READ_ONLY)"
-            con.execute(attach)
-            setup.append(attach)
-            rows = con.execute("SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = ? "
-                               "ORDER BY schema_name, table_name", [alias]).fetchall()
-            if not rows:
-                raise duckdb.Error("the database has no tables")
-            for schema, table in rows:
-                label = table if schema == "main" else f"{schema}.{table}"
-                if previous_tables is not None:
-                    view = previous_tables.get(label)
-                    if view is None or (view != name and view in used):
-                        raise duckdb.Error("the source tables no longer match the previous connection")
-                    used.add(view)
-                else:
-                    view = _view_name(f"{name}_{label}", used) if tables else name
-                tables[label] = view
-                setup.append(f"CREATE VIEW {_quoted(view)} AS SELECT * FROM {alias}.{_quoted(schema)}.{_quoted(table)}")
-            if previous_tables is not None and tables != previous_tables:
-                raise duckdb.Error("the source tables no longer match the previous connection")
-            view_statements = setup[1:]
-        else:
-            reader = {"csv": "read_csv_auto", "tsv": "read_csv_auto", "parquet": "read_parquet"}[kind]
-            options = ", delim='\t'" if kind == "tsv" else ""
-            tables[name] = name
-            setup.append(f"CREATE VIEW {_quoted(name)} AS SELECT * FROM {reader}({_literal(path)}{options})")
-            view_statements = setup
-        digest = file_digest(path)
-        for statement in view_statements:
-            con.execute(statement)
-        columns, rows = _describe(con, name)
-        return {"path": str(path), "kind": kind, "tables": tables, "primary": name,
-                "columns": columns, "row_count": rows, "setup": setup,
-                # Recorded at connect time, not at commit: a file swapped while
-                # the task runs must not get its old numbers paired with a new hash.
-                "sha256": digest, "size_bytes": path.stat().st_size}
 
     # -- data.query --------------------------------------------------------
 
@@ -473,21 +481,20 @@ class DataConnector(_Base):
         if session is None or not session.views:
             return _failed(ErrorCode.INVALID_REQUEST, "connect a table with data.connect before querying")
         try:
-            result = run_readonly(session.connection, sql)
+            result, = await query_readonly([_source(meta) for meta in session.views.values()], [sql], preview=limit)
         except ValueError as exc:
             return _failed(ErrorCode.INVALID_REQUEST, str(exc))
-        except duckdb.Error as exc:
+        except (duckdb.Error, OSError) as exc:
             return _failed(ErrorCode.TOOL_ERROR, _short(f"query failed: {exc}"))
-        rows, columns, total, capped = result.rows, result.columns, result.row_count, result.capped
+        columns, total, capped = result["columns"], result["row_count"], result["capped"]
         query_id = new_id("q")
-        preview = rows[:limit]
         csv_ref = await self._artifacts.put(
             ArtifactInput(
                 scope_id=call.scope_id,
                 task_id=call.task_id,
                 name=f"query/{query_id}.csv",
                 media_type="text/csv",
-                content=_to_csv(columns, rows).encode("utf-8"),
+                content=result["csv"].encode("utf-8"),
                 source_refs=[f"sql:{query_id}"],
             )
         )
@@ -511,7 +518,7 @@ class DataConnector(_Base):
             )
         )
         # The model needs the reference to cite it; the preview alone does not carry it.
-        summary = f"query_ref: {json_ref.id}\n" + _render(columns, preview, total, capped)
+        summary = f"query_ref: {json_ref.id}\n" + result["preview"]
         if len(summary) > INLINE_CHARS:
             summary = summary[:INLINE_CHARS] + "\n[preview truncated; read the csv artifact for the rows]"
         return ToolResult(

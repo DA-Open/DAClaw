@@ -26,12 +26,12 @@ def observation(bundle):
 
 
 class WatchCase:
-    def __init__(self, tmp_path, repos, clock):
+    def __init__(self, tmp_path, repos, clock, *, data_version_root=None):
         self.clock = clock
         self.repos = repos
         self.steps = deque()
         self.model = ScriptedModelAdapter([self.next_step], repeat_last=True)
-        self.system = system(tmp_path, repos, clock=clock, model=self.model)
+        self.system = system(tmp_path, repos, clock=clock, model=self.model, data_version_root=data_version_root)
 
     def next_step(self, context):
         step = self.steps.popleft()
@@ -116,7 +116,8 @@ async def calendar_case(tmp_path, repos, *, quiet_hours=(0, 0), focus=("组会",
     return await case.admitted(sub, path)
 
 
-async def analysis_case(tmp_path, repos, *, broken=False):
+async def analysis_case(tmp_path, repos, *, broken=False, quiet_hours=(0, 0), delivery_mode="digest",
+                        managed=False, schedule=None):
     kit = Kit(tmp_path, repos)
     path = write(tmp_path / "dataset", "v1")
     try:
@@ -125,13 +126,17 @@ async def analysis_case(tmp_path, repos, *, broken=False):
     finally:
         kit.close_sessions()
     baseline, = await repos.memories.current("s1", now=kit.clock(), kinds=["analysis"])
-    case = WatchCase(tmp_path, repos, kit.clock)
+    case = WatchCase(tmp_path, repos, kit.clock, data_version_root=tmp_path / "versions" if managed else None)
     sub = await case.system.proactive.create_subscription(Subscription(
         scope_id=ACTOR.scope_id, owner_id=ACTOR.actor_id, goal="监测三月销售额", focus=["销售额"],
         subject_ref=str(path), resources=[str(path)], capability_ref="analysis_watch@1",
         event_filter={"kind": "source_changed"}, baseline_ref=f"memory:{baseline.id}@{baseline.version}",
+        quiet_hours=quiet_hours, delivery_mode=delivery_mode, schedule=schedule,
         watch={"query_index": 0, "column": "revenue", "min_relative_change": 0.05},
         created_at=kit.clock(), updated_at=kit.clock()))
+    if managed:
+        case.sub, case.path = sub, path
+        return case
     write(path.parent, "v2")
     if broken:
         with duckdb.connect(str(path)) as con:
