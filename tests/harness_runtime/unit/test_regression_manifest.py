@@ -1,0 +1,36 @@
+from collections import Counter
+
+from ..scenarios.regression_manifest import (
+    BASE_REVISION,
+    KNOWN_BASELINE_ISSUES,
+    REGRESSION_MANIFEST,
+    active_now,
+    count_active_passes,
+    pending_by_card,
+)
+
+
+def test_manifest_freezes_fifteen_distinct_targets_at_the_merge_base():
+    assert BASE_REVISION == "accdc848"
+    assert len(REGRESSION_MANIFEST) == len({case.case_id for case in REGRESSION_MANIFEST}) == 15
+    assert len(active_now) == 7
+    assert all(case.gate_stage == "pilot_seams" and case.evidence_tests for case in active_now)
+    assert Counter(case.owner_card for case in pending_by_card) == {
+        "FB-1": 1, "SIM-1": 3, "OPS-HARDEN": 3, "S4b": 1,
+    }
+    assert all(case.gate_stage == ("feature_enable" if case.owner_card == "S4b" else "pre_gray")
+               and not case.evidence_tests for case in pending_by_card)
+
+
+def test_pass_count_excludes_pending_targets_even_if_reported_as_passing():
+    pending_ids = {case.case_id for case in pending_by_card}
+    assert count_active_passes(pending_ids) == 0
+    assert count_active_passes(pending_ids | {active_now[0].case_id}) == 1
+    assert count_active_passes({case.case_id for case in REGRESSION_MANIFEST}) == 7
+
+
+def test_scripted_d2_pass_does_not_change_the_real_model_baseline_failure():
+    issue = KNOWN_BASELINE_ISSUES["D2"]
+    assert issue["status"] == "fail"
+    assert issue["scripted_status"].startswith("pass")
+    assert "No baseline or Watch run" in issue["2026-12-03"]

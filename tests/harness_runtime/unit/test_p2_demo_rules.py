@@ -98,17 +98,27 @@ def test_d2_correct_recompute_with_silent_watch_fails(tmp_path, run_demo):
     assert "- result: FAIL\n" in (tmp_path / "summary.md").read_text(encoding="utf-8")
 
 
-def test_d2_written_baseline_missing_the_deduplicated_value_is_known(tmp_path, run_demo, monkeypatch):
+@pytest.fixture
+def uncorrected_march(tmp_path, monkeypatch):
     monkeypatch.setattr(c6, "REVENUE_SQL",
                         "SELECT round(sum(quantity * unit_price), 2) AS revenue "
                         "FROM {items} JOIN {orders} o USING (order_id) "
                         "WHERE o.status='completed' AND o.order_date LIKE '{month}'")
-    code, verdict = run_demo("D2", march_steps(tmp_path))
+    return march_steps(tmp_path)
+
+
+def test_d2_written_baseline_missing_the_deduplicated_value_is_known(tmp_path, run_demo, uncorrected_march):
+    code, verdict = run_demo("D2", uncorrected_march)
 
     baseline = json.loads((tmp_path / "baseline.json").read_text(encoding="utf-8"))
     assert baseline["queries"][1]["values"] == [["221417.69"]]
     assert (code, verdict["matched"], verdict["known_issue"]) == (0, False, True)
     assert "FAIL (known issue:" in (tmp_path / "summary.md").read_text(encoding="utf-8")
+
+
+def test_d2_strict_gate_rejects_the_known_issue(run_demo, uncorrected_march):
+    code, verdict = run_demo("D2", uncorrected_march, "--strict")
+    assert (code, verdict["matched"], verdict["known_issue"]) == (1, False, True)
 
 
 def test_d2_main_failure_without_a_baseline_is_not_known(tmp_path, run_demo):

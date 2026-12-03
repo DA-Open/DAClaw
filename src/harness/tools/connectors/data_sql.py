@@ -1,6 +1,7 @@
 """The disposable DuckDB executor. Receives only the admitted catalog and SQL."""
 import ctypes
 import errno
+from decimal import Decimal
 from pathlib import Path
 import sys
 
@@ -61,6 +62,10 @@ def execute(request):
             if request["preview"] is not None:
                 output["preview"] = _render(result.columns, result.rows[:request["preview"]],
                                             result.row_count, result.capped)
+                # Preserve the distinction before CSV turns numbers and numeric-looking text into identical cells.
+                values = result.rows[0] if len(result.rows) == 1 else ()
+                output["numeric_columns"] = [name for name, value in zip(result.columns, values)
+                                             if type(value) in (int, float, Decimal)]
             if request["rows"] is not None:
                 output["rows"] = result.rows[:request["rows"]]
             if request["preview"] is not None or request["rows"] is not None:

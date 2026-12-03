@@ -12,13 +12,24 @@ come from a query you actually ran; never estimate, extrapolate or invent one.
    path only wastes the budget.
 2. Connect it with `data.connect`, then read the reported columns before writing
    SQL; do not guess column names.
-3. Write one `data.query` per question. Independent questions can be several
-   calls. Use DuckDB SQL; quote identifiers with double quotes when they contain
-   spaces or non-ASCII characters.
+3. Use one answer query per question where possible, plus any targeted checks
+   the answer needs. Use DuckDB SQL; quote identifiers with double quotes when
+   they contain spaces or non-ASCII characters.
 4. Read the returned `row_count` rather than counting preview rows: the preview
    is capped, the count is not.
 5. If a result is too large to read inline, page through the csv artifact with
    `artifacts.read`.
+
+## Before aggregating across tables
+
+Identify the business grain of the metric and the grain of each input. Check
+whether join keys are unique on each side and whether the join cardinality can
+multiply rows at the grain you intend to count or sum. Use focused counts or a
+small inspection query to confirm the grain when the schema alone is unclear.
+Aggregate to the intended grain before joining where needed. Use evidence to
+distinguish duplicate records from legitimate repeated details or transactions.
+Preserve legitimate rows even when their values match. Do not use DISTINCT as
+a general repair for a join that multiplies rows.
 
 ## What to submit
 
@@ -36,6 +47,8 @@ name `analysis`. It must open with these sections:
 `data.query` and the SQL that produced it. Then submit a result whose
 `artifact_refs` maps `analysis` to that artifact and whose `evidence_refs` holds
 those same `query_ref` values.
+Once the answer and its evidence are ready, submit the result without running
+extra queries that the question does not need.
 
 A result without query evidence is rejected: the verifier checks that each cited
 reference exists, carries the SQL, and that the SQL is a read.

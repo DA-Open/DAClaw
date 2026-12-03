@@ -47,6 +47,7 @@ UTC = timezone.utc
 BASE = datetime(2026, 11, 2, 9, 0, tzinfo=UTC)
 QUESTION = "3 月已完成订单的销售额和订单数是多少？"
 REVENUE_SQL = "SELECT sum(amount) AS revenue, count(*) AS orders FROM orders WHERE month='2025-03'"
+SINGLE_METRIC_SQL = "SELECT sum(amount) AS revenue FROM orders WHERE month='2025-03'"
 PATH = "/data/sales.duckdb"
 COLUMNS = ["revenue", "orders"]
 
@@ -90,7 +91,8 @@ def test_detect_habit_h1():
     assert len(habits) == 1
     habit = habits[0]
     assert [e.created_at for e in habit.evidence] == sorted(e.created_at for e in habit.evidence)
-    assert habit.watch == {"query_index": 0, "column": "revenue", "min_relative_change": 0.05}
+    assert habit.watch is None
+    assert habit.watch_candidates[0].numeric_columns == COLUMNS
     assert habit.baseline_ref.startswith("memory:m3@")
 
 
@@ -146,8 +148,8 @@ class World:
         self.clock.now = BASE + timedelta(days=day)
         return await self.system.habits.maybe_run(self.clock.now)
 
-    async def baseline(self, at, conversation, *, question=QUESTION, sql=REVENUE_SQL,
-                       columns=COLUMNS, values=(("219912.81", "169"),), row_count=1,
+    async def baseline(self, at, conversation, *, question=QUESTION, sql=SINGLE_METRIC_SQL,
+                       columns=("revenue",), values=(("219912.81",),), row_count=1,
                        path=None, paths=None, actor="u1"):
         self.sequence += 1
         path = path or self.path
@@ -273,7 +275,7 @@ async def test_only_this_week_h5(tmp_path):
 @pytest.mark.asyncio
 async def test_only_this_week_keeps_overrides(tmp_path):
     world = World(tmp_path)
-    await world.habit()
+    await world.habit(sql=REVENUE_SQL, columns=COLUMNS, values=(("219912.81", "169"),))
     suggestion = (await world.detect())[0]
     watch = {"query_index": 0, "column": "orders", "min_relative_change": 0.2}
     subscription = await world.system.suggestions.only_this_week(
@@ -485,9 +487,11 @@ async def test_suggestions_scope_isolated(tmp_path):
 
 def test_card_text_templates():
     habit = detect_habits(_four(), [], [], BASE + timedelta(days=10), "s1")[0]
-    assert "revenue" in card_text(habit) and "5%" in card_text(habit)
+    assert "选一个指标" in card_text(habit)
+    unique = detect_habits(_four(columns=["revenue"], values=(("219912.81",),)), [], [], BASE + timedelta(days=10), "s1")[0]
+    assert "revenue" in card_text(unique) and "5%" in card_text(unique)
     plain = detect_habits(_four(row_count=2), [], [], BASE + timedelta(days=10), "s1")[0]
-    assert plain.watch is None and "选一个指标" in card_text(plain)
+    assert plain.watch is None and "当前不可直接监控" in card_text(plain)
 
 
 OWNER = Actor(scope_id="s1", actor_id="u1")

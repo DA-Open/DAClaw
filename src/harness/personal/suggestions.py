@@ -8,10 +8,11 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from ..config import PilotClock
 from ..contracts import (Actor, HarnessError, InvalidTransition, NotFound, Subscription, new_id,
                          utcnow)
-from .analysis_types import BaselineBody
-from .habits import Habit
+from .analysis_types import watch_candidates
+from .habits import Habit, unique_watch
 from .memory import MemoryRevision, MemoryService
 
 log = logging.getLogger(__name__)
@@ -40,8 +41,9 @@ class Suggestion(BaseModel):
 
 class SuggestionService:
     def __init__(self, repos, memory: MemoryService, *, controller: Callable[[], Any],
-                 clock: Callable[[], datetime] = utcnow):
+                 clock: Callable[[], datetime] = utcnow, pilot_clock: PilotClock | None = None):
         self.repos, self.memory, self._controller, self.clock = repos, memory, controller, clock
+        self._pilot_clock = pilot_clock
 
     @property
     def controller(self):
@@ -69,12 +71,12 @@ class SuggestionService:
         suggestion = await self._open(scope_id, suggestion_id, actor)
         overrides = overrides or {}
         draft = suggestion.body["draft"]
-        memory_id, _, _version = draft["baseline_ref"].removeprefix("memory:").partition("@")
-        _, text = await self.memory.read(scope_id, "harness", memory_id)
-        baseline = BaselineBody.model_validate_json(text)
-        watch = overrides.get("watch") or draft.get("watch")
-        if not watch:
-            raise ValueError("this suggestion needs a watch column before it can be accepted")
+        baseline = await self.controller.analysis_baseline(scope_id, draft["baseline_ref"])
+        watch = overrides.get("watch")
+        if watch is None:
+            watch = unique_watch(watch_candidates(baseline.queries))
+            if watch is None:
+                raise ValueError("select a monitorable metric and specify watch to accept this suggestion")
         schedule = overrides.get("schedule") if overrides.get("schedule") is not None else draft.get("schedule")
         now = self.clock()
         subscription = Subscription(
@@ -145,26 +147,29 @@ class SuggestionService:
         suggestion = await self._owned(scope_id, suggestion_id, actor)
         # Dismissed first: an accept that claimed the suggestion wins the race
         # and keeps its candidate memory confirmed.
-        suggestion = await self.repos.suggestions.decide(
-            scope_id, suggestion.id, "dismissed", self.clock())
+        pilot = self._pilot_clock
+        now = pilot.read() if pilot and pilot.matches(scope_id, actor.actor_id) else self.clock()
+        suggestion = await self.repos.suggestions.decide(scope_id, suggestion.id, "dismissed", now)
         try:
-            await self.memory.reject(scope_id, actor.actor_id, suggestion.memory_id)
+            await self.memory.reject(scope_id, actor.actor_id, suggestion.memory_id, ended_at=now)
         except (HarnessError, ValueError) as exc:
             log.warning("suggestion %s: candidate not rejected: %s", suggestion.id, exc)
         return suggestion
 
-    async def expire_stale(self, now: datetime) -> list[Suggestion]:
+    async def expire_stale(self, now: datetime, *, pilot_now: datetime | None = None) -> list[Suggestion]:
         expired = []
+        pilot = self._pilot_clock
         for suggestion in await self.repos.suggestions.list_all(statuses=["pending"]):
-            if now - suggestion.created_at <= timedelta(days=14):
+            at = pilot_now if pilot and pilot_now and pilot.matches(suggestion.scope_id, suggestion.actor_id) else now
+            if at - suggestion.created_at <= timedelta(days=14):
                 continue
             try:
                 expired.append(await self.repos.suggestions.decide(
-                    suggestion.scope_id, suggestion.id, "expired", now))
+                    suggestion.scope_id, suggestion.id, "expired", at))
             except InvalidTransition:
                 continue
             try:
-                await self.memory.reject(suggestion.scope_id, "harness", suggestion.memory_id)
+                await self.memory.reject(suggestion.scope_id, "harness", suggestion.memory_id, ended_at=at)
             except (HarnessError, ValueError) as exc:
                 log.warning("suggestion %s: candidate not rejected: %s", suggestion.id, exc)
         return expired
@@ -184,7 +189,22 @@ class SuggestionService:
                    actor: Actor | None = None) -> dict[str, Any]:
         suggestion = await self._open(scope_id, suggestion_id, actor)
         return {"notice": "requested" if explicit else "read",
-                **{key: suggestion.body.get(key) for key in ("text", "evidence", "draft")}}
+                "text": suggestion.body.get("text"), "evidence": suggestion.body.get("evidence"),
+                **await self.watch_options(suggestion)}
+
+    async def watch_options(self, suggestion: Suggestion) -> dict:
+        draft = suggestion.body.get("draft", {})
+        candidates = []
+        if draft:
+            try:
+                baseline = await self.controller.analysis_baseline(suggestion.scope_id, draft["baseline_ref"])
+            except (NotFound, ValueError):
+                # A missing or ended baseline is no longer a monitoring option, even for an old card.
+                pass
+            else:
+                candidates = watch_candidates(baseline.queries)
+            draft = {**draft, "watch": unique_watch(candidates)}
+        return {"draft": draft, "watch_candidates": [candidate.model_dump() for candidate in candidates]}
 
     async def mention(self, scope_id: str, suggestion_id: str, *,
                       actor: Actor | None = None) -> dict[str, Any]:

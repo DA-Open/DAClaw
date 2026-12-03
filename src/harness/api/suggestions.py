@@ -11,7 +11,7 @@ from .errors import ApiError
 class AcceptSuggestion(BaseModel):
     model_config = ConfigDict(extra="forbid")
     watch: dict[str, Any] | None = Field(
-        None, description="Replaces the suggested watch: query_index, column and min_relative_change.")
+        None, description="Select query_index, column and min_relative_change. Required for multiple metrics.")
     schedule: str | None = Field(
         None, description=(
             "Five-field UTC cron expression for analysis_watch@1. It sets when the scheduler "
@@ -25,10 +25,10 @@ class AcceptSuggestion(BaseModel):
             "a fixed 'one week' label."))
 
 
-def _view(suggestion) -> dict[str, Any]:
+async def _view(suggestion, service) -> dict[str, Any]:
     return {"id": suggestion.id, "status": suggestion.status,
             "text": suggestion.body.get("text"), "evidence": suggestion.body.get("evidence", []),
-            "draft": suggestion.body.get("draft", {}),
+            **await service.watch_options(suggestion),
             "created_at": suggestion.created_at.isoformat(),
             "decided_at": suggestion.decided_at.isoformat() if suggestion.decided_at else None}
 
@@ -41,7 +41,7 @@ def routes(system):
         actor = request.state.actor
         rows = await system.repos.suggestions.list(
             actor.scope_id, statuses=[status] if status else None)
-        return [_view(row) for row in rows if row.actor_id == actor.actor_id]
+        return [await _view(row, system.suggestions) for row in rows if row.actor_id == actor.actor_id]
 
     @router.post("/suggestions/{suggestion_id}/accept")
     async def accept(suggestion_id: str, payload: AcceptSuggestion, request: Request):
@@ -59,13 +59,13 @@ def routes(system):
         except ValueError as exc:
             raise ApiError(400, ErrorCode.INVALID_REQUEST, str(exc)) from exc
         return {"subscription": subscription,
-                "suggestion": _view(await system.repos.suggestions.get(actor.scope_id, suggestion_id))}
+                "suggestion": await _view(await system.repos.suggestions.get(actor.scope_id, suggestion_id), service)}
 
     @router.post("/suggestions/{suggestion_id}/dismiss")
     async def dismiss(suggestion_id: str, request: Request):
         actor = request.state.actor
         try:
-            return _view(await system.suggestions.dismiss(actor.scope_id, actor, suggestion_id))
+            return await _view(await system.suggestions.dismiss(actor.scope_id, actor, suggestion_id), system.suggestions)
         except PermissionError as exc:
             raise ApiError(403, ErrorCode.FORBIDDEN, str(exc)) from exc
 

@@ -26,6 +26,7 @@ no entry gets no tools (spec: access is opt-in per user).
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -71,6 +72,8 @@ from .tools.connectors import MemoryReadConnector, MemorySearchConnector
 
 if TYPE_CHECKING:
     from .storage.postgres import PgRepositories
+
+log = logging.getLogger(__name__)
 
 _POLICY_KEYS = {"disabled_tools", "users", "tokens"}
 _GRANT_KEYS = {"paths", "tools", "ref", "recipients"}
@@ -185,6 +188,9 @@ class HarnessSystem:
         try:
             if self._owned_pg is not None:
                 await self._owned_pg.check_ready()
+            pilot = self.config.pilot_clock
+            if pilot is not None:
+                log.warning("pilot clock active for %s/%s", pilot.scope_id, pilot.actor_id)
             yield self
         finally:
             self._data.close()
@@ -245,7 +251,8 @@ def build_system(
     artifacts = FileArtifactStore(config.artifact_root, repos.artifacts)
     memory = MemoryService(repos.memories, artifacts, clock)
     controller: list = []
-    suggestions = SuggestionService(repos, memory, controller=lambda: controller[0], clock=clock)
+    suggestions = SuggestionService(repos, memory, controller=lambda: controller[0], clock=clock,
+                                    pilot_clock=config.pilot_clock)
     delivery = DeliveryService(repos, artifacts, policy, memory=memory, suggestions=suggestions, clock=clock)
     connect, *other_data = data_connectors(artifacts)
     profile = DataProfileConnector(artifacts)
@@ -298,7 +305,8 @@ def build_system(
                          model_limits=config.model_limits, clock=clock)
     tasks = TaskService(
         repos.tasks, config, artifacts=artifacts, capabilities=capabilities, agents=agents, clock=clock,
-        delivery=delivery, after_commit=[BaselineWriter(repos, memory, artifacts, clock=clock),
+        delivery=delivery, after_commit=[BaselineWriter(repos, memory, artifacts, clock=clock,
+                                                        pilot_clock=config.pilot_clock),
                                         WatchAfterCommit(memory, artifacts)],
     )
     versions = DatasetVersions(config.data_version_root, repos.subscriptions, policy, clock=clock) if config.data_version_root else None

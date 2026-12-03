@@ -40,6 +40,7 @@ from ..contracts import (
     TaskOrigin,
     TaskOutcome,
     TaskRequest,
+    TriggerType,
     canonical_json,
     utcnow,
 )
@@ -94,7 +95,11 @@ class TaskService:
         self._config.caps.check(request.limits)
         self._check_capability(request)
         self._check_profile(origin)
-        return Task.new(request, actor, origin, now=self._clock())
+        task = Task.new(request, actor, origin, now=self._clock())
+        pilot = self._config.pilot_clock
+        if pilot and origin.trigger_type is TriggerType.USER and pilot.matches(actor.scope_id, actor.actor_id):
+            return task.model_copy(update={"created_at": pilot.read()})
+        return task
 
     def _check_capability(self, request: TaskRequest) -> None:
         if self._capabilities is None:
