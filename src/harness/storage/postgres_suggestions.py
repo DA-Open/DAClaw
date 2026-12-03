@@ -1,10 +1,13 @@
 """PostgreSQL suggestions; the partial unique index keeps one pending row."""
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import datetime
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.engine import Connection
 from sqlalchemy.exc import IntegrityError
 
 from ..contracts import HarnessError, InvalidTransition, NotFound
@@ -98,6 +101,19 @@ class PgSuggestionRepository:
         if current is None:
             raise NotFound(f"suggestion {suggestion_id} not found")
         raise InvalidTransition(f"suggestion {suggestion_id} is already {current['status']}")
+
+    @asynccontextmanager
+    async def accept_lock(self, suggestion_id: str) -> AsyncIterator[None]:
+        key = func.hashtextextended(f"harness.suggestions:{suggestion_id}", 0)
+        async with self._db.engine.connect() as conn:
+            # Detaching frees the pool slot for accept's queries and closes the
+            # lock-owning session when the context exits, even on cancellation.
+            await conn.run_sync(Connection.detach)
+            acquired = await conn.scalar(select(func.pg_try_advisory_lock(key)))
+            await conn.rollback()  # The session lock spans the separate write transactions.
+            if not acquired:
+                raise InvalidTransition(f"suggestion {suggestion_id} is already accepting")
+            yield
 
     async def claim(self, scope_id: str, suggestion_id: str, now: datetime) -> Suggestion:
         """pending -> accepting in one statement, so concurrent accepts create one subscription."""

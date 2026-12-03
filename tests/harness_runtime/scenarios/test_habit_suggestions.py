@@ -125,12 +125,12 @@ def test_rejected_cooldown_h6():
 
 
 class World:
-    """A full system over the in-memory store, with baselines written directly."""
+    """A full system with baselines written directly."""
 
-    def __init__(self, tmp_path, *, habit_suggestions=True):
+    def __init__(self, tmp_path, *, habit_suggestions=True, repos=None):
         self.tmp_path = tmp_path
         self.clock = Clock(BASE)
-        self.repos = InMemoryRepositories()
+        self.repos = repos if repos is not None else InMemoryRepositories()
         config = HarnessConfig(artifact_root=tmp_path / "artifacts", habit_suggestions=habit_suggestions)
         spec = {"users": {"s1": {"main": {"paths": [str(tmp_path)]},
                                  "proactive": {"paths": [str(tmp_path)]}},
@@ -496,6 +496,54 @@ OWNER = Actor(scope_id="s1", actor_id="u1")
 async def _suggestion(world):
     await world.habit()
     return (await world.detect())[0]
+
+
+async def assert_accept_excludes_a_failing_request(world, peer, monkeypatch):
+    suggestion = await _suggestion(world)
+    peer.clock.now = world.clock()
+    controller = world.system.proactive
+    create = controller.create_subscription
+    claimed, resume = asyncio.Event(), asyncio.Event()
+
+    async def pause_before_create(sub):
+        claimed.set()
+        await resume.wait()
+        return await create(sub)
+
+    monkeypatch.setattr(controller, "create_subscription", pause_before_create)
+    auth = TokenAuth([{"sha256": token_digest("owner"), "scope_id": "s1", "actor_id": "u1"}])
+    accept_url = f"/suggestions/{suggestion.id}/accept"
+    dismiss_url = f"/suggestions/{suggestion.id}/dismiss"
+    invalid_watch = {"query_index": 0, "column": "missing", "min_relative_change": 0.05}
+    async with (
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(world.system, auth)),
+                          base_url="http://harness", headers={"Authorization": "Bearer owner"}) as first,
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(peer.system, auth)),
+                          base_url="http://harness", headers={"Authorization": "Bearer owner"}) as second,
+    ):
+        accepting = asyncio.create_task(first.post(accept_url, json={}))
+        try:
+            await asyncio.wait_for(claimed.wait(), timeout=5)
+            assert (await peer.repos.suggestions.get("s1", suggestion.id)).status == "accepting"
+            invalid = await asyncio.wait_for(second.post(accept_url, json={"watch": invalid_watch}), timeout=5)
+            dismiss = await asyncio.wait_for(second.post(dismiss_url), timeout=5)
+        finally:
+            resume.set()
+            accepted = await asyncio.wait_for(accepting, timeout=5)
+
+    card = await world.repos.suggestions.get("s1", suggestion.id)
+    subscriptions = await world.repos.subscriptions.list_for_scope("s1")
+    assert [(sub.id, sub.status) for sub in subscriptions] == [
+        (subscription_id_for(suggestion.id), SubscriptionStatus.ACTIVE)]
+    assert (accepted.status_code, invalid.status_code, dismiss.status_code, card.status) == (
+        200, 409, 409, "accepted")
+
+
+@pytest.mark.asyncio
+async def test_concurrent_invalid_accept_cannot_release_another_request(tmp_path, monkeypatch):
+    world = World(tmp_path)
+    peer = World(tmp_path, repos=world.repos)
+    await assert_accept_excludes_a_failing_request(world, peer, monkeypatch)
 
 
 @pytest.mark.asyncio

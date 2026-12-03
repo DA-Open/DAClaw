@@ -1,6 +1,8 @@
 """In-memory suggestions, sharing the store lock with the other repositories."""
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import datetime
 
 from ..contracts import HarnessError, InvalidTransition, NotFound
@@ -10,6 +12,7 @@ from ..personal.suggestions import Suggestion
 class InMemorySuggestionRepository:
     def __init__(self, store) -> None:
         self._s = store
+        self._accepting_ids: set[str] = set()
         store.suggestions, store.suggestion_mentions = {}, set()
 
     @staticmethod
@@ -72,6 +75,17 @@ class InMemorySuggestionRepository:
             updated = found.model_copy(update={"status": target, "decided_at": now})
             self._s.suggestions[found.id] = updated
             return self._copy(updated)
+
+    @asynccontextmanager
+    async def accept_lock(self, suggestion_id: str) -> AsyncIterator[None]:
+        # This reservation has no await points and is shared by services using the store.
+        if suggestion_id in self._accepting_ids:
+            raise InvalidTransition(f"suggestion {suggestion_id} is already accepting")
+        self._accepting_ids.add(suggestion_id)
+        try:
+            yield
+        finally:
+            self._accepting_ids.remove(suggestion_id)
 
     async def claim(self, scope_id: str, suggestion_id: str, now: datetime) -> Suggestion:
         """pending -> accepting under the store lock, so one accept wins."""

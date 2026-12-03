@@ -6,10 +6,11 @@ import asyncio
 import pytest
 
 from harness.contracts import HarnessError, InvalidTransition
-from harness.personal.suggestions import Suggestion
+from harness.personal.suggestions import Suggestion, subscription_id_for
 
 from ..fakes import T0
-from .test_postgres import pools  # noqa: F401
+from ..scenarios.test_habit_suggestions import OWNER, World, _suggestion, assert_accept_excludes_a_failing_request
+from .test_postgres import PgRepositories, pools  # noqa: F401
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
@@ -50,6 +51,42 @@ async def test_concurrent_claim_accepts_once(pools):
     )
     assert sum(isinstance(r, Suggestion) for r in results) == 1
     assert sum(isinstance(r, InvalidTransition) for r in results) == 3
+
+
+async def test_concurrent_invalid_accept_cannot_release_another_request(pools, pg_dsn, tmp_path, monkeypatch):
+    # The checkout that holds the accept lock must leave a pool slot for the write.
+    primary = PgRepositories.from_dsn(pg_dsn, pool_size=1, max_overflow=0)
+    try:
+        world = World(tmp_path, repos=primary)
+        peer = World(tmp_path, repos=pools[1])
+        await assert_accept_excludes_a_failing_request(world, peer, monkeypatch)
+    finally:
+        await primary.close()
+
+
+@pytest.mark.parametrize("stored, interrupted_status", [(False, "pending"), (True, "accepting")])
+async def test_interrupted_accept_can_retry_from_another_pool(pools, tmp_path, monkeypatch, stored, interrupted_status):
+    world = World(tmp_path, repos=pools[0])
+    peer = World(tmp_path, repos=pools[1])
+    suggestion = await _suggestion(world)
+    peer.clock.now = world.clock()
+    controller = world.system.proactive
+    create = controller.create_subscription
+
+    async def interrupt(sub):
+        if stored:
+            await create(sub)
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(controller, "create_subscription", interrupt)
+    with pytest.raises(asyncio.CancelledError):
+        await world.system.suggestions.accept("s1", OWNER, suggestion.id)
+    assert (await peer.repos.suggestions.get("s1", suggestion.id)).status == interrupted_status
+
+    accepted = await peer.system.suggestions.accept("s1", OWNER, suggestion.id)
+    assert accepted.id == subscription_id_for(suggestion.id)
+    assert (await peer.repos.suggestions.get("s1", suggestion.id)).status == "accepted"
+    assert len(await peer.repos.subscriptions.list_for_scope("s1")) == 1
 
 
 async def test_one_pending_suggestion_per_person_and_fingerprint(pools):

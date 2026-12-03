@@ -60,9 +60,13 @@ class SuggestionService:
 
     async def accept(self, scope_id: str, actor: Actor, suggestion_id: str,
                      overrides: dict[str, Any] | None = None) -> Subscription:
-        suggestion = await self._owned(scope_id, suggestion_id, actor)
-        if suggestion.status not in OPEN_STATUSES:
-            raise InvalidTransition(f"suggestion {suggestion_id} is already {suggestion.status}")
+        await self._open(scope_id, suggestion_id, actor)
+        async with self.repos.suggestions.accept_lock(suggestion_id):
+            return await self._accept(scope_id, actor, suggestion_id, overrides)
+
+    async def _accept(self, scope_id: str, actor: Actor, suggestion_id: str,
+                      overrides: dict[str, Any] | None) -> Subscription:
+        suggestion = await self._open(scope_id, suggestion_id, actor)
         overrides = overrides or {}
         draft = suggestion.body["draft"]
         memory_id, _, _version = draft["baseline_ref"].removeprefix("memory:").partition("@")
@@ -122,8 +126,7 @@ class SuggestionService:
         try:
             return await self.controller.create_subscription(subscription)
         except Exception:
-            # A concurrent retry of the same suggestion may have stored it first;
-            # otherwise the creation error stands.
+            # The write may have committed before it reported an error.
             stored = await self._stored(subscription)
             if stored is not None:
                 return stored
