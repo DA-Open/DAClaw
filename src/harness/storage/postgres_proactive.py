@@ -7,6 +7,7 @@ from ..contracts import (
     SubscriptionStatus, TaskStatus, Usage,
 )
 from . import schema as s
+from .memory_proactive import INTERNAL_SOURCES
 from .postgres import _dump, _event, _task, _task_row
 
 
@@ -127,6 +128,7 @@ class PgSubscriptionRepository:
         async with self._db.engine.connect() as conn:
             deferred = select(s.subscription_events.c.event_id).where(s.subscription_events.c.decision == "defer")
             rows = (await conn.execute(select(s.events).where(s.events.c.type == "external",
+                    s.events.c.source.not_in(INTERNAL_SOURCES),
                     s.events.c.processed_at.is_(None) | s.events.c.id.in_(deferred)).order_by(s.events.c.seq))).mappings()
             return [_event(r) for r in rows]
 

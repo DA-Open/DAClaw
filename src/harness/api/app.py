@@ -452,8 +452,10 @@ def create_app(
         )
 
     from .proactive import routes
+    from .suggestions import routes as suggestion_routes
     app.include_router(routes(system))
     app.include_router(memory_routes(system))
+    app.include_router(suggestion_routes(system))
     return app
 
 

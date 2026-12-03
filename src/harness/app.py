@@ -60,8 +60,10 @@ from .tasks.recovery import Recovery
 from .tasks.scheduler import Scheduler
 from .personal.baseline import BaselineWriter
 from .personal.decision import WatchChecks
+from .personal.habits import HabitDetector
 from .personal.memory import MemoryService
 from .personal.recompute import Recomputer
+from .personal.suggestions import SuggestionService
 from .personal.watch_delivery import WatchAfterCommit
 from .personal.calendar_source import MockCalendarSource
 from .tools.connectors import MemoryReadConnector, MemorySearchConnector
@@ -165,6 +167,8 @@ class HarnessSystem:
     delivery: DeliveryService
     scheduler: Scheduler
     memory: MemoryService
+    suggestions: SuggestionService
+    habits: HabitDetector
     _data: DataConnector
     _owned_pg: PgRepositories | None = field(default=None, repr=False)
     clock: Callable[[], datetime] = utcnow
@@ -238,7 +242,9 @@ def build_system(
             repos = InMemoryRepositories()
     artifacts = FileArtifactStore(config.artifact_root, repos.artifacts)
     memory = MemoryService(repos.memories, artifacts, clock)
-    delivery = DeliveryService(repos, artifacts, policy, memory=memory, clock=clock)
+    controller: list = []
+    suggestions = SuggestionService(repos, memory, controller=lambda: controller[0], clock=clock)
+    delivery = DeliveryService(repos, artifacts, policy, memory=memory, suggestions=suggestions, clock=clock)
     connect, *other_data = data_connectors(artifacts)
     profile = DataProfileConnector(artifacts)
     connectors = [
@@ -247,8 +253,8 @@ def build_system(
         connect,
         *other_data,
         profile,
-        BackgroundResultsConnector(delivery),
-        BackgroundResultsMentionConnector(delivery),
+        BackgroundResultsConnector(delivery, suggestions, repos.tasks),
+        BackgroundResultsMentionConnector(delivery, suggestions, repos.tasks),
         MemorySearchConnector(memory),
         MemoryReadConnector(memory),
     ]
@@ -261,6 +267,7 @@ def build_system(
         clock=clock,
         delivery=delivery,
         data_sessions=connect,
+        suggestions=suggestions,
     )
     data_checks = DataCardChecks(repos, policy, clock, profile)
     watch_checks = WatchChecks(repos, artifacts, repos.memories)
@@ -293,6 +300,9 @@ def build_system(
     )
     proactive = ProactiveController(repos, tasks, policy, memories=memory,
                                     scope_limit=config.background_scope_limit, clock=clock)
+    controller.append(proactive)
+    habits = HabitDetector(repos, memory, suggestions, config,
+                           scopes=lambda: sorted(policy.users), clock=clock)
     recovery = Recovery(repos.tasks, config, clock, gateway=gateway, actions=repos.actions, events=repos.events)
     return HarnessSystem(
         config=config,
@@ -308,8 +318,10 @@ def build_system(
         tasks=tasks,
         proactive=proactive,
         delivery=delivery,
-        scheduler=Scheduler(repos, proactive, recovery, MockCalendarSource(), clock=clock),
+        scheduler=Scheduler(repos, proactive, recovery, MockCalendarSource(), habits=habits, clock=clock),
         memory=memory,
+        suggestions=suggestions,
+        habits=habits,
         _data=connect,
         _owned_pg=owned_pg,
         clock=clock,

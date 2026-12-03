@@ -41,7 +41,9 @@ def decide_analysis(
     Order follows the task card: a dead subscription or baseline outranks a
     revoked permission, which outranks "nothing changed" and every defer.
     """
-    data = SourceChangedEvent.model_validate(event.payload)
+    # A scheduled digest adds ``subscription_id`` for routing; admit on its fields.
+    data = SourceChangedEvent.model_validate(
+        {k: event.payload[k] for k in SourceChangedEvent.model_fields})
     own = [t for t in tasks if t.subscription_id == sub.id]
     prior = [r for r in records if r.task_id and any(t.id == r.task_id for t in own)]
     sources = (baseline or {}).get("sources", [])

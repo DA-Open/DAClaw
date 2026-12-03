@@ -6,6 +6,10 @@ from ..contracts import (
 )
 from .memory import _copy, _replace
 
+# Bookkeeping rows in the events table. They are never business events, so the
+# scheduler must not replay them, and their own retry is driven by the scheduler.
+INTERNAL_SOURCES = frozenset({"scheduler-digest"})
+
 
 class InMemorySubscriptionRepository:
     def __init__(self, store):
@@ -79,13 +83,19 @@ class InMemorySubscriptionRepository:
         async with self._s.lock:
             deferred = {r.event_id for r in self._s.subscription_events.values() if r.decision == "defer"}
             return [_copy(e) for e in self._s.events if e.type == EventType.EXTERNAL
+                    and e.source not in INTERNAL_SOURCES
                     and (e.processed_at is None or e.id in deferred)]
 
     async def mark_processed(self, scope_id, event_id, now):
         async with self._s.lock:
             for i, event in enumerate(self._s.events):
                 if event.id == event_id and event.scope_id == scope_id:
-                    self._s.events[i] = _replace(event, processed_at=now)
+                    updated = _replace(event, processed_at=now)
+                    self._s.events[i] = updated
+                    # ``append`` answers a repeated source_event_id from event_keys,
+                    # so both indexes must see the update.
+                    if event.source_event_id is not None:
+                        self._s.event_keys[(event.scope_id, event.source, event.source_event_id)] = updated
                     return
             raise NotFound("event not found")
 

@@ -148,6 +148,7 @@ class ToolGateway:
         clock: Callable[[], datetime] = utcnow,
         delivery=None,
         data_sessions: DataConnector | None = None,
+        suggestions=None,
     ) -> None:
         self._repos = repos
         self._artifacts = artifacts
@@ -157,6 +158,7 @@ class ToolGateway:
         self._clock = clock
         self._delivery = delivery
         self._data_sessions = data_sessions
+        self._suggestions = suggestions
 
     @property
     def specs(self) -> list[ToolSpec]:
@@ -178,6 +180,10 @@ class ToolGateway:
             try:
                 if call.tool == "artifacts.read":
                     artifact = await self._repos.artifacts.get(task.scope_id, call.args["artifact_id"])
+                elif str(call.args["id"]).startswith("sug_"):
+                    if self._suggestions is None or not await self._suggestions.accessible(
+                            task.scope_id, call.args["id"], actor_id=task.actor_id):
+                        return _refused(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "suggestion is no longer available")
                 elif self._delivery is not None:
                     item = await self._repos.delivery.get(task.scope_id, call.args["id"])
                     if not await self._delivery.accessible(task.scope_id, item, explicit=call.args.get("explicit", False)):

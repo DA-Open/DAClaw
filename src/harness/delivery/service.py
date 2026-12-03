@@ -2,8 +2,10 @@
 import json
 from pathlib import Path
 
-from ..contracts import Actor, AgentRole, EventType, InjectedMaterial, NotFound, TaskStatus, utcnow
+from ..contracts import Actor, AgentRole, EventType, InjectedMaterial, MemoryKind, NotFound, TaskStatus, utcnow
+from ..personal.analysis_types import BaselineBody
 from ..personal.decision import read_decision, read_recompute
+from ..personal.habits import query_fingerprint
 from ..personal.memory import MemoryService
 from ..personal.observation import WATCH_CAPABILITIES, watch_keywords
 from ..personal.watch_delivery import watch_item
@@ -12,9 +14,10 @@ from .rules import delivery_item
 
 
 class DeliveryService:
-    def __init__(self, repos, artifacts, policy, *, memory: MemoryService, clock=utcnow):
+    def __init__(self, repos, artifacts, policy, *, memory: MemoryService, suggestions=None, clock=utcnow):
         self.repos, self.artifacts, self.policy, self.clock = repos, artifacts, policy, clock
         self.memory = memory
+        self.suggestions = suggestions
 
     async def prepare(self, task, outcome):
         if not task.subscription_id or outcome.status != TaskStatus.SUCCEEDED:
@@ -124,7 +127,33 @@ class DeliveryService:
                 continue
             out.append(InjectedMaterial(source_task_id=item.task_id, count=1, topic=item.topic[:40],
                 importance="high" if item.score >= 7 else "medium" if item.score >= 4 else "low", ref_ids=[item.id]))
+        if self.suggestions is not None and len(out) < 3 and task.conversation_id:
+            pointer = await self._suggestion_pointer(task, recent)
+            if pointer is not None:
+                out.append(pointer)
         return out[:3]
+
+    async def _suggestion_pointer(self, task, recent):
+        """Inject at most one pending suggestion the user just asked about again."""
+        # Only this user's suggestions, and only for a question this user asked.
+        pending = await self.suggestions.pending(task.scope_id, Actor(
+            scope_id=task.scope_id, actor_id=task.actor_id))
+        for previous in [task, *recent] if pending else []:
+            found = await self.memory.memories.list(
+                task.scope_id, now=self.clock(), kinds=[MemoryKind.ANALYSIS],
+                source_ref=f"task:{previous.id}", include_ended=True, limit=1)
+            if not found:
+                continue
+            baseline = BaselineBody.model_validate_json(
+                (await self.memory.read(task.scope_id, "harness", found[0].id))[1])
+            if baseline.actor_id != task.actor_id:
+                continue
+            fingerprint = query_fingerprint(
+                [source.path for source in baseline.sources], [query.sql for query in baseline.queries])
+            match = next((row for row in pending if row.fingerprint == fingerprint), None)
+            if match is not None:
+                return InjectedMaterial(source_task_id=previous.id, count=1,
+                    topic=f"订阅建议：{baseline.question[:30]}", importance="low", ref_ids=[match.id])
 
     async def read(self, scope_id, item_id, *, explicit=False):
         item = await self.repos.delivery.get(scope_id, item_id)

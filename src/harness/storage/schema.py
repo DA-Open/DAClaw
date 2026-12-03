@@ -260,6 +260,17 @@ Index("ix_memories_scope_subject", memories.c.scope_id, memories.c.subject_ref,
 Index("uq_memories_task", memories.c.scope_id, memories.c.source_ref, memories.c.kind, unique=True,
       postgresql_where=text("source_ref LIKE 'task:%'"))
 
+suggestions = Table("suggestions", metadata,
+    Column("id", Text, primary_key=True), Column("scope_id", Text, nullable=False),
+    Column("actor_id", Text, nullable=False), Column("memory_id", Text, nullable=False),
+    Column("fingerprint", Text, nullable=False), Column("status", Text, nullable=False),
+    Column("body", JSONB, nullable=False), Column("created_at", TS, nullable=False),
+    Column("decided_at", TS))
+Index("ix_suggestions_scope_status", suggestions.c.scope_id, suggestions.c.status)
+Index("uq_suggestions_pending_fingerprint", suggestions.c.scope_id, suggestions.c.actor_id,
+      suggestions.c.fingerprint, unique=True,
+      postgresql_where=text("status IN ('pending', 'accepting')"))
+
 __all__ = [
     "actions",
     "approvals",
@@ -267,6 +278,7 @@ __all__ = [
     "attempts",
     "events",
     "metadata",
+    "suggestions",
     "tasks",
     "usage_reservations",
     "verifications",
