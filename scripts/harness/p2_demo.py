@@ -21,17 +21,20 @@ trajectory.jsonl and summary.md, plus the same files and an artifacts.json index
 for every round under rounds/<label>/. scripts/harness/export_trajectories.py turns
 a finished run into a self-contained trajectory with the stored model inputs,
 model outputs and tool calls inlined. A sample that does not match its expectation
-exits non-zero but still writes every file, unless it is listed in KNOWN_ISSUES.
+exits non-zero but still writes every file. The D2 baseline mismatch described
+in KNOWN_ISSUES is the only exemption.
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
 import json
+import re
 import sys
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from typing import NamedTuple
 
 import duckdb
 
@@ -61,6 +64,7 @@ TICK = datetime(2026, 11, 25, 2, 0, 5, tzinfo=UTC)
 CALENDAR_GOAL = "帮我留意实验室日历里和我有关的变化"
 QUESTION = "2025 年 3 月已完成订单的销售额和订单数是多少？销售额相比 2 月环比怎么样？"
 MARCH_REVENUE, MARCH_ORDERS = Decimal("219912.81"), Decimal(169)
+MARCH_REVISED_REVENUE = Decimal("232944.31")
 ANALYSIS_ACCEPTANCE = Acceptance(required_artifacts=["analysis"], checks=[
     {"id": "artifact_readable"},
     {"id": "required_sections", "sections": ["Question", "Answer", "Evidence"]},
@@ -122,6 +126,11 @@ class Clock:
 
     def advance(self, seconds):
         self.now += timedelta(seconds=seconds)
+
+
+class DemoResult(NamedTuple):
+    matched: bool
+    known_issue: str | None
 
 
 class Demo:
@@ -222,7 +231,7 @@ class Demo:
 
     # -- outputs -------------------------------------------------------
 
-    async def write(self, case, expected, ok, notes):
+    async def write(self, case, expected, ok, notes, *, known_issue=None):
         tasks = getattr(self, "tasks", [])
         last = tasks[-1][1] if tasks else None
         # Each round is exported in full under rounds/<label>/; the top-level files
@@ -267,14 +276,13 @@ class Demo:
         usage = None
         for _, round_task in tasks:
             usage = round_task.usage if usage is None else usage + round_task.usage
-        known = KNOWN_ISSUES.get(case)
         lines = [
             f"# {case}",
             "",
             f"- model: `{self.model_config.model}` (provider `{self.model_config.resolved().provider}`)",
             f"- expectation: {expected}",
             f"- result: {'PASS' if ok else 'FAIL'}"
-            + (f" (known issue: {known})" if known and not ok else ""),
+            + (f" (known issue: {known_issue})" if known_issue else ""),
             f"- rounds: {len(tasks)}; model calls: {usage.model_calls if usage else 0}, "
             f"tool calls: {usage.tool_calls if usage else 0}, tokens: {usage.total_tokens if usage else 0} (all rounds)",
             f"- budget: {self.limits.max_model_calls} model calls, "
@@ -287,6 +295,7 @@ class Demo:
         if notes:
             lines += ["## Notes", "", *[f"- {note}" for note in notes], ""]
         self.out.joinpath("summary.md").write_text("\n".join(lines), encoding="utf-8")
+        return DemoResult(ok, known_issue)
 
     async def trajectory(self, task):
         if task is None:
@@ -407,8 +416,7 @@ async def calendar_case(case, out, repos, limits=None):
         await demo.record_round(2, await demo.run())
 
     ok, notes = calendar_checks(case, demo.rounds, demo)
-    await demo.write(case, "; ".join(notes), ok, [])
-    return ok
+    return await demo.write(case, "; ".join(notes), ok, [])
 
 
 def _later_change(item_id, version, occurred_at, summary, body):
@@ -442,23 +450,34 @@ def watch_for(body, target, tolerance=Decimal("0")):
     return None
 
 
+GROUPED_NUMBER = re.compile(r"(?<![\d.])\d{1,3}(?:[,，]\d{3})+(?!\d)")
+DECIMAL_NUMBER = re.compile(r"(?<![\d.])[+\-−]?\d+(?:\.\d+)?(?!\d|\.\d|[eE][+-]?\d)")
+
+
+def reports_amounts(text, *expected):
+    plain = GROUPED_NUMBER.sub(lambda m: m[0].replace(",", "").replace("，", ""), text)
+    amounts = {Decimal(m[0].replace("−", "-")) for m in DECIMAL_NUMBER.finditer(plain)}
+    return all(value in amounts for value in expected)
+
+
 # PR #45: the numbers must be reported exactly; a cause is required only when the
 # evidence can show it. The recompute evidence here is one aggregate row, which cannot
 # tell a revision from new records, so the body passes when it names the changed
 # record, calls the change a revision, or leaves the cause open. It fails only by
 # asserting new records as the cause without any of those.
-HEDGES = ("待核", "未知", "无法判断", "无法确定", "不能确定", "尚不明确", "无法确认", "未能确认",
-          "unknown", "cannot determine", "undetermined", "unverified")
-REVISIONS = ("修订", "补", "更正", "回填", "revision", "corrected", "backfill")
-NEW_RECORDS = ("新增", "new order", "new record")
+HEDGES = re.compile(
+    r"待核|未知|无法判断|无法确定|不能确定|尚不明确|无法确认|未能确认|"
+    r"\b(?:unknown|cannot\s+determine|undetermined|unverified)\b", re.IGNORECASE | re.ASCII)
+REVISIONS = re.compile(
+    r"修订|修正|更正|回填|补价|补齐(?:了)?(?:缺价|单价|价格)|补录(?:了)?(?:单价|价格)|"
+    r"\b(?:revisions?|corrected|backfill(?:ed|ing)?)\b", re.IGNORECASE | re.ASCII)
+NEW_RECORDS = re.compile(r"新增|\bnew\s+(?:orders?|records?)\b", re.IGNORECASE | re.ASCII)
 
 
 def attribution_ok(text, records=()):
-    lowered = text.lower()
-    if (any(record in text for record in records) or any(word in lowered for word in REVISIONS)
-            or any(word in lowered for word in HEDGES)):
+    if not NEW_RECORDS.search(text) or REVISIONS.search(text) or HEDGES.search(text):
         return True
-    return not any(word in lowered for word in NEW_RECORDS)
+    return any(re.search(rf"(?<![\w-]){re.escape(record)}(?![\w-])", text, re.ASCII) for record in records)
 
 
 async def analysis_case(case, out, repos, limits=None):
@@ -471,9 +490,8 @@ async def analysis_case(case, out, repos, limits=None):
     main = await demo.run(lanes=(RunLane.FOREGROUND,))
     await demo.record_round("main", main)
     if main is None or str(main.status) != "succeeded":
-        await demo.write(case, "Main answers once and leaves an ANALYSIS baseline", False,
-                         ["the real model did not produce a verified answer, so no baseline exists"])
-        return False
+        return await demo.write(case, "Main answers once and leaves an ANALYSIS baseline", False,
+                                ["the real model did not produce a verified answer, so no baseline exists"])
     baseline, = await repos.memories.current("s1", now=demo.clock(), kinds=["analysis"])
     demo.baseline = baseline
     body = json.loads((await demo.system.memory.read("s1", "u1", baseline.id))[1])
@@ -481,10 +499,11 @@ async def analysis_case(case, out, repos, limits=None):
     target = MARCH_REVENUE if case == "D2" else MARCH_ORDERS
     watch = watch_for(body, target)
     if watch is None:
-        await demo.write(case, f"the baseline holds {target}", False,
-                         ["no baseline query column carries that value; the demo will not guess a column name",
-                          f"the baseline has {len(body.get('queries', []))} queries, see baseline.json"])
-        return False
+        return await demo.write(
+            case, f"the baseline holds {target}", False,
+            ["no baseline query column carries that value; the demo will not guess a column name",
+             f"the baseline has {len(body.get('queries', []))} queries, see baseline.json"],
+            known_issue=KNOWN_ISSUES.get(case))
     demo.sub = await demo.system.proactive.create_subscription(Subscription(
         scope_id="s1", owner_id="u2" if case == "D3" else "u1",
         goal="三月销售额变化超过 5% 时告诉我" if case == "D2" else "盯住三月订单数",
@@ -509,12 +528,12 @@ async def analysis_case(case, out, repos, limits=None):
         text = body_of(decision)
         ok = (demo.rounds[-1]["status"] == "succeeded" and decision.get("decision") == "propose_notify"
               and demo.rounds[-1]["inbox"] == 1
-              and "219912.81" in text and "232944.31" in text
+              and reports_amounts(text, MARCH_REVENUE, MARCH_REVISED_REVENUE)
               and attribution_ok(text)
               and (demo.rounds[-1].get("verification") or {}).get("status") == "passed"
               and demo.rounds[-1]["threshold"] is not None
-              and demo.rounds[-1]["threshold"]["old"] == 219912.81
-              and demo.rounds[-1]["threshold"]["new"] == 232944.31)
+              and demo.rounds[-1]["threshold"]["old"] == float(MARCH_REVENUE)
+              and demo.rounds[-1]["threshold"]["new"] == float(MARCH_REVISED_REVENUE))
         expected = ("propose_notify; body reports 219912.81 -> 232944.31; the cause is named, "
                     "called a revision or left open; replay passes")
     else:
@@ -524,8 +543,7 @@ async def analysis_case(case, out, repos, limits=None):
               and (demo.rounds[-1].get("verification") or {}).get("status") == "passed"
               and threshold.get("old") == 169 and threshold.get("new") == 169)
         expected = "a passing task; silent; 169 -> 169; empty inbox"
-    await demo.write(case, expected, ok, [])
-    return ok
+    return await demo.write(case, expected, ok, [])
 
 
 # -- blind samples: unrelated topics and fresh numbers ------------------------
@@ -575,8 +593,7 @@ async def blind_calendar_case(case, out, repos, limits=None):
     await demo.system.scheduler.tick()
     await demo.record_round(1, await demo.run())
     ok, notes = blind_calendar_checks(case, demo.rounds)
-    await demo.write(case, "; ".join(notes), ok, [])
-    return ok
+    return await demo.write(case, "; ".join(notes), ok, [])
 
 
 def _close(value, target):
@@ -596,19 +613,17 @@ async def blind_analysis_case(case, out, repos, limits=None):
     main = await demo.run(lanes=(RunLane.FOREGROUND,))
     await demo.record_round("main", main)
     if main is None or str(main.status) != "succeeded":
-        await demo.write(case, "Main answers the April refund question and leaves an ANALYSIS baseline", False,
-                         ["the real model did not produce a verified answer, so no baseline exists"])
-        return False
+        return await demo.write(case, "Main answers the April refund question and leaves an ANALYSIS baseline", False,
+                                ["the real model did not produce a verified answer, so no baseline exists"])
     baseline, = await repos.memories.current("s1", now=demo.clock(), kinds=["analysis"])
     demo.baseline = baseline
     body = json.loads((await demo.system.memory.read("s1", "u1", baseline.id))[1])
     _dump(out / "baseline.json", body)
     watch = watch_for(body, BLIND_REFUND_OLD_TOTAL, tolerance=Decimal("0.01"))
     if watch is None:
-        await demo.write(case, f"the baseline holds {BLIND_REFUND_OLD_TOTAL}", False,
-                         ["no baseline query column carries that value; the demo will not guess a column name",
-                          f"the baseline has {len(body.get('queries', []))} queries, see baseline.json"])
-        return False
+        return await demo.write(case, f"the baseline holds {BLIND_REFUND_OLD_TOTAL}", False,
+                                ["no baseline query column carries that value; the demo will not guess a column name",
+                                 f"the baseline has {len(body.get('queries', []))} queries, see baseline.json"])
     demo.sub = await demo.system.proactive.create_subscription(Subscription(
         scope_id="s1", owner_id="u1", goal="四月退款金额变化超过 5% 时告诉我",
         subject_ref=str(demo.path), resources=[str(demo.path)], capability_ref="analysis_watch@1",
@@ -629,11 +644,10 @@ async def blind_analysis_case(case, out, repos, limits=None):
     await demo.record_round("watch", task, extra=extra)
     decision = demo.rounds[-1].get("decision") or {}
     text = body_of(decision)
-    plain = text.replace(",", "").replace("，", "")
     threshold = demo.rounds[-1].get("threshold") or {}
     ok = (demo.rounds[-1]["status"] == "succeeded" and decision.get("decision") == "propose_notify"
           and demo.rounds[-1]["inbox"] == 1
-          and "10892.8" in plain and "12012.3" in plain
+          and reports_amounts(text, BLIND_REFUND_OLD_TOTAL, BLIND_REFUND_NEW_TOTAL)
           and attribution_ok(text, records=("RF-1001",))
           and (demo.rounds[-1].get("verification") or {}).get("status") == "passed"
           and _close(threshold.get("old"), BLIND_REFUND_OLD_TOTAL)
@@ -642,13 +656,11 @@ async def blind_analysis_case(case, out, repos, limits=None):
     # cause all pass; merely staying silent about new records does not.
     expected = ("propose_notify; body reports 10892.80 -> 12012.30 and names RF-1001, calls the "
                 "change a revision or leaves the cause open; replay passes")
-    await demo.write(case, expected, ok, [])
-    return ok
+    return await demo.write(case, expected, ok, [])
 
 
-# A sample listed here is still run and exported in full; a FAIL is reported as a known
-# issue instead of failing the run. Remove the entry once the sample passes.
-KNOWN_ISSUES = {"D2": "the real model does not deduplicate order items when computing March revenue"}
+# Only a written Main baseline missing the deduplicated value gets this exemption.
+KNOWN_ISSUES = {"D2": "the March revenue baseline did not contain the deduplicated value"}
 
 CASES = {"M1": calendar_case, "M2": calendar_case, "M3": calendar_case, "M4": calendar_case,
          "D2": analysis_case, "D3": analysis_case,
@@ -674,11 +686,10 @@ def main(argv):
     parser.add_argument("--max-total-tokens", type=int, default=Limits().max_total_tokens)
     args = parser.parse_args(argv)
     limits = Limits(max_model_calls=args.max_model_calls, max_total_tokens=args.max_total_tokens)
-    ok = asyncio.run(run(args.case, args.out, limits))
-    known = KNOWN_ISSUES.get(args.case) if not ok else None
-    print(json.dumps({"case": args.case, "out": str(args.out), "matched": ok,
-                      "known_issue": bool(known)}, ensure_ascii=False))
-    return 0 if ok or known else 1
+    result = asyncio.run(run(args.case, args.out, limits))
+    print(json.dumps({"case": args.case, "out": str(args.out), "matched": result.matched,
+                      "known_issue": bool(result.known_issue)}, ensure_ascii=False))
+    return 0 if result.matched or result.known_issue else 1
 
 
 if __name__ == "__main__":

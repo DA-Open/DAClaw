@@ -162,15 +162,20 @@ def main(argv):
     if not runs:
         parser.error("no run directory with a trajectory.jsonl was found")
     secret_values = secrets()
-    cases = [export_case(run, args.out / run.name, secret_values) for run in runs]
+    duplicate_names = len({run.name.casefold() for run in runs}) < len(runs)
+    cases = []
+    for number, run in enumerate(runs, 1):
+        folder = Path(f"{number:02d}-{run.name}" if duplicate_names else run.name)
+        case = export_case(run, args.out / folder, secret_values)
+        cases.append({**case, "trajectory": (folder / "trajectory.jsonl").as_posix()})
+    complete = all(not c["missing"] and not c["corrupt"] for c in cases)
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "index.json").write_text(
-        json.dumps({"cases": cases, "complete": all(not c["missing"] and not c["corrupt"] for c in cases)},
-                   ensure_ascii=False, indent=2), encoding="utf-8")
+        json.dumps({"cases": cases, "complete": complete}, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps({"out": str(args.out), "cases": len(cases),
                       "missing": sum(c["missing"] for c in cases),
                       "corrupt": sum(c["corrupt"] for c in cases)}, ensure_ascii=False))
-    return 0 if all(not c["missing"] and not c["corrupt"] for c in cases) else 1
+    return 0 if complete else 1
 
 
 if __name__ == "__main__":

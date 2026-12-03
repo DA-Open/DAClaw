@@ -71,7 +71,8 @@ def test_refs_are_inlined_and_gaps_are_reported(tmp_path, monkeypatch):
     assert index["complete"] is False
     # One redaction (the key); the run path is replaced too but is not counted as a secret.
     assert index["cases"] == [{"run": "M1", "result": "FAIL", "rounds": ["1", "2"], "redactions": 1,
-                               "events": 2, "resolved": 2, "missing": 1, "corrupt": 1}]
+                               "events": 2, "resolved": 2, "missing": 1, "corrupt": 1,
+                               "trajectory": "M1/trajectory.jsonl"}]
     assert KEY not in (out / "M1" / "trajectory.jsonl").read_text(encoding="utf-8")
 
 
@@ -109,6 +110,27 @@ def test_key_shaped_strings_are_redacted_without_the_environment(tmp_path, monke
     assert exporter.main([str(run_dir), "--out", str(tmp_path / "export")]) == 0
 
     assert leaked not in (tmp_path / "export" / "M1" / "trajectory.jsonl").read_text(encoding="utf-8")
+
+
+def test_batch_keeps_both_trajectories_for_the_same_scenario(tmp_path):
+    first, second = tmp_path / "first" / "runs", tmp_path / "second" / "runs"
+    for root, result, call in [(first, "FAIL", "first-call"), (second, "PASS", "second-call")]:
+        case = root / "D2"
+        case.mkdir(parents=True)
+        (case / "summary.md").write_text(f"# D2\n\n- result: {result}\n", encoding="utf-8")
+        (case / "trajectory.jsonl").write_text(
+            json.dumps({"type": "model_call", "call_id": call, "round": "main"}) + "\n",
+            encoding="utf-8")
+    out = tmp_path / "export"
+
+    assert exporter.main([str(first), str(second), "--out", str(out)]) == 0
+
+    index = json.loads((out / "index.json").read_text(encoding="utf-8"))
+    assert index["complete"] is True
+    assert [(case["run"], case["result"]) for case in index["cases"]] == [("D2", "FAIL"), ("D2", "PASS")]
+    assert len(list(out.rglob("trajectory.jsonl"))) == 2
+    assert [json.loads((out / case["trajectory"]).read_text(encoding="utf-8"))["call_id"]
+            for case in index["cases"]] == ["first-call", "second-call"]
 
 
 def test_no_run_is_an_error(tmp_path):
