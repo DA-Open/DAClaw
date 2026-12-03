@@ -22,7 +22,8 @@ for every round under rounds/<label>/. scripts/harness/export_trajectories.py tu
 a finished run into a self-contained trajectory with the stored model inputs,
 model outputs and tool calls inlined. A sample that does not match its expectation
 exits non-zero but still writes every file. The D2 baseline mismatch described
-in KNOWN_ISSUES is the only exemption.
+in KNOWN_ISSUES is the only exemption. Pass --strict for a candidate gate that
+returns nonzero even when a failure matches the known issue.
 """
 from __future__ import annotations
 
@@ -684,12 +685,13 @@ def main(argv):
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--max-model-calls", type=int, default=Limits().max_model_calls)
     parser.add_argument("--max-total-tokens", type=int, default=Limits().max_total_tokens)
+    parser.add_argument("--strict", action="store_true", help="Fail even for a known issue")
     args = parser.parse_args(argv)
     limits = Limits(max_model_calls=args.max_model_calls, max_total_tokens=args.max_total_tokens)
     result = asyncio.run(run(args.case, args.out, limits))
     print(json.dumps({"case": args.case, "out": str(args.out), "matched": result.matched,
                       "known_issue": bool(result.known_issue)}, ensure_ascii=False))
-    return 0 if result.matched or result.known_issue else 1
+    return 0 if result.matched or (result.known_issue and not args.strict) else 1
 
 
 if __name__ == "__main__":

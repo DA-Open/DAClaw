@@ -502,6 +502,7 @@ class DataConnector(_Base):
             "query_id": query_id,
             "sql": sql,
             "columns": columns,
+            "numeric_columns": result["numeric_columns"],
             "row_count": total,
             "row_count_capped": capped,
             "csv_ref": csv_ref.id,

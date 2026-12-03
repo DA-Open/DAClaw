@@ -120,6 +120,7 @@ def task_view(task: Task) -> dict[str, Any]:
         "agent_role": str(task.agent_role),
         "run_lane": str(task.run_lane),
         "goal": task.goal,
+        "conversation_id": task.conversation_id,
         "capability_ref": task.capability_ref,
         "wait_condition": str(task.wait_condition) if task.wait_condition else None,
         "result_ref": task.result_ref,

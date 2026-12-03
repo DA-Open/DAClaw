@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime
 from pathlib import Path
 
-from ..personal.analysis_types import AnalysisWatch, BaselineBody, SourceChangedEvent, VERSION_SOURCE
+from ..personal.analysis_types import AnalysisWatch, BaselineBody, SourceChangedEvent, VERSION_SOURCE, watch_candidates
 from ..personal.analysis_admission import decide_analysis
 from ..personal.memory import is_current
 from ..contracts import (
@@ -148,15 +148,13 @@ class ProactiveController:
             raise ValueError("analysis_watch requires baseline_ref and watch")
         if sub.event_filter != {"kind": "source_changed"}:
             raise ValueError('analysis_watch requires event_filter {"kind": "source_changed"}')
-        body = await self._baseline(sub)
+        body = await self.analysis_baseline(sub.scope_id, sub.baseline_ref)
         spec = AnalysisWatch.model_validate(sub.watch)
-        if spec.query_index >= len(body.queries):
+        candidates = watch_candidates(body.queries)
+        if spec.query_index >= len(candidates):
             raise ValueError("watch.query_index is not in the baseline")
-        query = body.queries[spec.query_index]
-        if spec.column not in query.columns:
-            raise ValueError(f"watch.column {spec.column!r} is not in that query")
-        if query.row_count != 1:
-            raise ValueError("analysis_watch can only watch a query with exactly one row")
+        if spec.column not in candidates[spec.query_index].numeric_columns:
+            raise ValueError(f"watch.column {spec.column!r} must be a numeric column in an exact single-row query")
         if sub.subject_ref != body.sources[0].path:
             raise ValueError("subject_ref must be the baseline's first source")
         if sorted(sub.resources) != sorted(source.path for source in body.sources):
@@ -169,17 +167,23 @@ class ProactiveController:
         if self.versions is not None:
             await self.versions.seed(sub.scope_id, body.sources)
 
-    async def _baseline(self, sub: Subscription) -> BaselineBody:
+    async def analysis_baseline(self, scope_id: str, baseline_ref: str) -> BaselineBody:
         if self.memories is None:
             raise ValueError("analysis_watch needs the memory service")
-        memory_id, _, version = (sub.baseline_ref or "").removeprefix("memory:").partition("@")
-        record, text = await self.memories.read(sub.scope_id, "harness", memory_id)
+        memory_id, _, version = baseline_ref.removeprefix("memory:").partition("@")
+        record, text = await self.memories.read(scope_id, "harness", memory_id)
         if record.kind.value != "analysis" or str(record.version) != version:
             raise ValueError("baseline_ref must name a current ANALYSIS memory")
         if not is_current(record, self.clock()):
             raise ValueError("baseline_ref must name a current ANALYSIS memory")
         body = BaselineBody.model_validate_json(text)
-        if not body.sources or sub.subject_ref not in {source.path for source in body.sources}:
+        if not body.sources:
+            raise ValueError("baseline has no sources")
+        return body
+
+    async def _baseline(self, sub: Subscription) -> BaselineBody:
+        body = await self.analysis_baseline(sub.scope_id, sub.baseline_ref or "")
+        if sub.subject_ref not in {source.path for source in body.sources}:
             raise ValueError("baseline does not depend on this subject")
         return body
 

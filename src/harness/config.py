@@ -11,6 +11,7 @@ import math
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -79,6 +80,28 @@ class ModelCallLimits:
 
 
 @dataclass(frozen=True)
+class PilotClock:
+    """Operator-controlled business time for one isolated test identity."""
+
+    scope_id: str
+    actor_id: str
+    path: Path
+
+    def __post_init__(self):
+        if not self.scope_id or not self.actor_id or not self.path.is_absolute():
+            raise ValueError("pilot clock needs a scope, an actor, and an absolute clock file path")
+
+    def matches(self, scope_id: str, actor_id: str) -> bool:
+        return (scope_id, actor_id) == (self.scope_id, self.actor_id)
+
+    def read(self) -> datetime:
+        instant = datetime.fromisoformat(self.path.read_text(encoding="utf-8").strip())
+        if instant.tzinfo is None:
+            raise ValueError("pilot clock file must contain an ISO 8601 timestamp with an offset")
+        return instant.astimezone(timezone.utc)
+
+
+@dataclass(frozen=True)
 class HarnessConfig:
     database_dsn: str | None = field(default=None, repr=False)
     db_pool_size: int = 2
@@ -100,6 +123,7 @@ class HarnessConfig:
     reconcile_grace_sec: int = 60
     approval_ttl_sec: int = 86400
     habit_suggestions: bool = True
+    pilot_clock: PilotClock | None = None
     feishu_base_url: str = "https://open.feishu.cn"
     feishu_app_id_env: str = "DARAOS_HARNESS_FEISHU_APP_ID"
     feishu_app_secret_env: str = "DARAOS_HARNESS_FEISHU_APP_SECRET"
@@ -166,6 +190,7 @@ class HarnessConfig:
             "reconcile_grace_sec": self.reconcile_grace_sec,
             "approval_ttl_sec": self.approval_ttl_sec,
             "habit_suggestions": self.habit_suggestions,
+            "pilot_clock_enabled": self.pilot_clock is not None,
             "feishu_base_url": self.feishu_base_url,
             "feishu_credential_env_names": (self.feishu_app_id_env, self.feishu_app_secret_env),
             "feishu_allowed_recipient_count": len(self.feishu_allowed_recipients),
@@ -215,6 +240,13 @@ class HarnessConfig:
                     f"{ENV_PREFIX}BUDGET_REMINDER_THRESHOLDS must be comma-separated numbers"
                 ) from None
 
+        pilot_scope, pilot_actor, pilot_file = (get(f"PILOT_CLOCK_{part}") for part in ("SCOPE_ID", "ACTOR_ID", "FILE"))
+        pilot_clock = None
+        if pilot_scope or pilot_actor or pilot_file:
+            if not (pilot_scope and pilot_actor and pilot_file):
+                raise ValueError("set PILOT_CLOCK_SCOPE_ID, PILOT_CLOCK_ACTOR_ID, and PILOT_CLOCK_FILE together")
+            pilot_clock = PilotClock(pilot_scope, pilot_actor, Path(pilot_file))
+
         return cls(
             database_dsn=get("DATABASE_DSN"),
             db_pool_size=get_int("DB_POOL_SIZE", cls.db_pool_size),
@@ -256,6 +288,7 @@ class HarnessConfig:
             reconcile_grace_sec=get_int("RECONCILE_GRACE_SEC", 60),
             approval_ttl_sec=get_int("APPROVAL_TTL_SEC", 86400),
             habit_suggestions=get_bool("HABIT_SUGGESTIONS", True),
+            pilot_clock=pilot_clock,
             feishu_base_url=get("FEISHU_BASE_URL") or cls.feishu_base_url,
             feishu_app_id_env=get("FEISHU_APP_ID_ENV") or cls.feishu_app_id_env,
             feishu_app_secret_env=get("FEISHU_APP_SECRET_ENV") or cls.feishu_app_secret_env,

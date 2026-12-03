@@ -13,7 +13,10 @@ from harness.tools.connectors.memory import MemoryReadConnector, MemorySearchCon
 
 def test_prompts_and_tool_descriptions_do_not_leak_eval_cases():
     markers = (
-        "219912.81", "232944.31", "13031.5", "march sales", "march revenue",
+        "219912.81", "221417.69", "232944.31", "13031.5", "march sales", "march revenue",
+        "orders.duckdb", "order_items", "order_item_id", "order_id", "product_id", "unit_price",
+        "freight_manifest", "shipment_checkpoints", "consignment_ref", "handling_ledger", "entry_ticket",
+        "85.84", "124.05", "80.24", "62.92",
         "completed order", "group meeting", "presentation order", "friday to thursday",
         "moved to thursday", "room description", "组会", "汇报",
         # blind samples
@@ -33,6 +36,16 @@ def test_prompts_and_tool_descriptions_do_not_leak_eval_cases():
         if re.search(r"\b169\b", normalized):
             matches.append(f"{name}: 169")
     assert not matches, "\n".join(matches)
+
+
+def test_data_analysis_adds_a_short_grain_and_cardinality_check():
+    prompt = (PACKAGE_ROOT / "prompts" / "data_analysis_v2.md").read_text(encoding="utf-8")
+    heading = "## Before aggregating across tables"
+    assert heading in prompt
+    instructions = prompt.split(heading, 1)[1].split("\n## ", 1)[0].strip()
+    assert len(instructions.splitlines()) <= 20
+    for term in ("grain", "cardinality", "legitimate", "distinct"):
+        assert term in instructions.casefold()
 
 
 @pytest.mark.asyncio

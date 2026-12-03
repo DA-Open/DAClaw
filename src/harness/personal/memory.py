@@ -64,12 +64,12 @@ class MemoryService:
         return changed(record, content_ref=ref.id)
 
     async def remember(self, scope_id, actor_id, kind, text, *, status, summary, tags,
-                       source_ref, subject_ref, expires_at):
+                       source_ref, subject_ref, expires_at, created_at=None):
         now = self.clock()
         _expiry(expires_at, now)
         record = MemoryRecord(scope_id=scope_id, kind=kind, status=status, summary=summary,
             tags=_tags(kind, tags, expires_at), source_ref=source_ref, subject_ref=subject_ref,
-            expires_at=expires_at, content_ref="", created_at=now, updated_at=now)
+            expires_at=expires_at, content_ref="", created_at=created_at or now, updated_at=now)
         record = await self._content(record, text)
         try:
             return await self.memories.put(record)
@@ -115,11 +115,11 @@ class MemoryService:
                                         tags=list(map(_normalize_pin_tag, old.tags)))
         return await self.memories.supersede(scope_id, memory_id, replacement, self.clock())
 
-    async def reject(self, scope_id, actor_id, memory_id):
+    async def reject(self, scope_id, actor_id, memory_id, *, ended_at=None):
         old = await self._current(scope_id, memory_id)
         if old.status != MemoryStatus.CANDIDATE:
             raise InvalidTransition("only candidates can be rejected")
-        return await self.memories.retract(scope_id, memory_id, "rejected", self.clock())
+        return await self.memories.retract(scope_id, memory_id, "rejected", ended_at or self.clock())
 
     async def forget(self, scope_id, actor_id, memory_id):
         await self._current(scope_id, memory_id)

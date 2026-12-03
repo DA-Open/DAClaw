@@ -15,6 +15,7 @@ from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
+from ..config import PilotClock
 from ..contracts import (
     ActionStatus,
     Actor,
@@ -25,6 +26,7 @@ from ..contracts import (
     Task,
     TaskOutcome,
     TaskStatus,
+    TriggerType,
     utcnow,
 )
 from ..interfaces import ArtifactStore
@@ -42,11 +44,12 @@ class BaselineWriter:
     """AfterCommit hook: write one ANALYSIS memory per successful analysis task."""
 
     def __init__(self, repos: Repositories, memories, artifacts: ArtifactStore, *,
-                 clock: Callable[[], datetime] = utcnow) -> None:
+                 clock: Callable[[], datetime] = utcnow, pilot_clock: PilotClock | None = None) -> None:
         self._repos = repos
         self._memories = memories
         self._artifacts = artifacts
         self._clock = clock
+        self._pilot_clock = pilot_clock
 
     async def __call__(self, task: Task, outcome: TaskOutcome) -> None:
         try:
@@ -68,6 +71,7 @@ class BaselineWriter:
         body = json.dumps({
             "task_id": task.id,
             "actor_id": task.actor_id,
+            "conversation_id": task.conversation_id,
             "question": task.goal,
             "sources": sources,
             "queries": queries,
@@ -75,6 +79,10 @@ class BaselineWriter:
         }, ensure_ascii=False, sort_keys=True)
         tables = [label for source in sources for label in source["tables"]]
         tags = list(dict.fromkeys([*tables, *[Path(source["path"]).stem for source in sources]]))
+        pilot = self._pilot_clock
+        created_at = self._clock()
+        if pilot and task.trigger_type is TriggerType.USER and pilot.matches(task.scope_id, task.actor_id):
+            created_at = task.created_at
         await self._memories.remember(
             task.scope_id,
             "harness",
@@ -86,6 +94,7 @@ class BaselineWriter:
             source_ref=f"task:{task.id}",
             subject_ref=sources[0]["path"],
             expires_at=None,
+            created_at=created_at,
         )
 
     async def _queries(self, task: Task, outcome: TaskOutcome) -> list[dict]:
@@ -103,6 +112,7 @@ class BaselineWriter:
                 "query_ref": ref,
                 "sql": evidence["sql"],
                 "columns": evidence["columns"],
+                "numeric_columns": evidence.get("numeric_columns"),
                 "row_count": evidence["row_count"],
                 "row_count_capped": evidence.get("row_count_capped", False),
                 "values": rows,

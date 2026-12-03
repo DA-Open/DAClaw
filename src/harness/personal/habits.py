@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 
 from ..contracts import (HarnessError, MemoryKind, MemoryStatus, NotFound, SubscriptionStatus,
                          canonical_json, utcnow)
-from .analysis_types import BaselineBody, BaselineQuery
+from .analysis_types import BaselineBody, BaselineQuery, WatchCandidate, watch_candidates
 from .memory import ALL_RECORDS, MemoryService
 
 log = logging.getLogger(__name__)
@@ -73,6 +73,7 @@ class Habit(BaseModel):
     peak_hour: int = Field(ge=0, le=23)
     interval_days: float
     watch: dict | None = None
+    watch_candidates: list[WatchCandidate] = Field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -88,17 +89,12 @@ class HabitBaseline:
     actor_id: str
 
 
-def _default_watch(queries: list[BaselineQuery]) -> dict | None:
-    for index, query in enumerate(queries):
-        if query.row_count != 1 or not query.values:
-            continue
-        for column, value in zip(query.columns, query.values[0]):
-            try:
-                float(value)
-            except (TypeError, ValueError):
-                continue
-            return {"query_index": index, "column": column, "min_relative_change": DEFAULT_CHANGE}
-    return None
+def unique_watch(candidates: list[WatchCandidate]) -> dict | None:
+    pairs = [(candidate.query_index, column) for candidate in candidates for column in candidate.numeric_columns]
+    if len(pairs) != 1:
+        return None
+    index, column = pairs[0]
+    return {"query_index": index, "column": column, "min_relative_change": DEFAULT_CHANGE}
 
 
 def detect_habits(baselines, subscriptions, rejected, now: datetime, scope: str) -> list[Habit]:
@@ -114,7 +110,7 @@ def detect_habits(baselines, subscriptions, rejected, now: datetime, scope: str)
     # A scope can be shared: one person's questions never count as another's habit.
     groups: dict[tuple[str, str], list[HabitBaseline]] = defaultdict(list)
     for baseline in baselines:
-        if baseline.created_at >= now - WINDOW:
+        if now - WINDOW <= baseline.created_at <= now:
             groups[(baseline.actor_id, query_fingerprint(
                 baseline.sources, [q.sql for q in baseline.queries]))].append(baseline)
     habits = []
@@ -129,6 +125,7 @@ def detect_habits(baselines, subscriptions, rejected, now: datetime, scope: str)
                     and now - rejected_at[(actor_id, fingerprint)] < COOLDOWN)):
             continue
         hours = Counter(b.created_at.hour for b in items)
+        candidates = watch_candidates(latest.queries)
         habits.append(Habit(
             scope_id=scope, actor_id=actor_id, fingerprint=fingerprint,
             question=latest.question,
@@ -139,7 +136,7 @@ def detect_habits(baselines, subscriptions, rejected, now: datetime, scope: str)
             peak_hour=max(sorted(hours), key=lambda hour: hours[hour]),
             interval_days=round((latest.created_at - first.created_at).total_seconds() / 86400
                                 / (len(items) - 1), 1),
-            watch=_default_watch(latest.queries)))
+            watch=unique_watch(candidates), watch_candidates=candidates))
     habits.sort(key=lambda h: (-len(h.evidence), -h.evidence[-1].created_at.timestamp()))
     return habits
 
@@ -149,6 +146,8 @@ def card_text(habit: Habit) -> str:
     first = (f"你最近 14 天问了 {len(habit.evidence)} 次「{habit.question[:40]}」"
              f"（{dates}，大多在 {habit.peak_hour}:00 前后）。")
     if habit.watch is None:
+        if not any(query.monitorable for query in habit.watch_candidates):
+            return first + "\n这个分析的查询当前不可直接监控。"
         return first + "\n要不要我帮你盯着？可以选一个指标和阈值，数据有变化时提醒你。"
     pct = int(round(habit.watch["min_relative_change"] * 100))
     return (first + f"\n要不要我帮你盯着？数据有变化、而且{habit.watch['column']}变动超过 {pct}% 时，"
@@ -168,42 +167,70 @@ class HabitDetector:
 
     async def maybe_run(self, now: datetime | None = None) -> list:
         now = now or self.clock()
-        if not self.config.habit_suggestions or self._day == now.date():
+        if not self.config.habit_suggestions:
             return []
-        latest = await self.repos.suggestions.latest_created_at()
-        self._day = now.date()
-        # Expiry still runs on a day that has already produced a suggestion.
-        await self.suggestions.expire_stale(now)
+        pilot = self.config.pilot_clock
+        pilot_now = pilot.read() if pilot else None
+        created = []
+        if self._day != now.date():
+            self._day = now.date()
+            # Expiry still runs on a day that already produced a suggestion.
+            await self.suggestions.expire_stale(now, pilot_now=pilot_now)
+            created.extend(await self._regular_scan(now))
+        if pilot_now is not None:
+            # A tick can precede the worker's baseline commit on the same simulated day.
+            made = await self._scan_scope(pilot.scope_id, pilot_now, pilot_only=True)
+            if made is not None:
+                created.append(made)
+        return created
+
+    def _includes(self, scope, actor_id, pilot_only):
+        pilot = self.config.pilot_clock
+        return bool(pilot and pilot.matches(scope, actor_id)) == pilot_only
+
+    async def _regular_scan(self, now):
+        if self.config.pilot_clock:
+            latest = max((row.created_at for row in await self.repos.suggestions.list_all()
+                          if self._includes(row.scope_id, row.actor_id, False)), default=None)
+        else:
+            latest = await self.repos.suggestions.latest_created_at()
         if latest is not None and latest.date() == now.date():
             return []
         scopes = set(self._scopes()) | {sub.scope_id for sub in await self.repos.subscriptions.list_all()}
         created = []
         for scope in sorted(scopes):
-            try:
-                habits = await self._candidates(scope, now)
-                if habits and not await self._too_soon(scope, now):
-                    made = await self._suggest(habits[0], now)
-                    if made is not None:
-                        created.append(made)
-            except (HarnessError, ValueError) as exc:
-                log.warning("habit detection for scope %s skipped: %s", scope, exc)
+            made = await self._scan_scope(scope, now)
+            if made is not None:
+                created.append(made)
         return created
 
-    async def _candidates(self, scope: str, now: datetime) -> list[Habit]:
+    async def _scan_scope(self, scope, now, *, pilot_only=False):
+        try:
+            if not await self._too_soon(scope, now, pilot_only=pilot_only):
+                habits = await self._candidates(scope, now, pilot_only=pilot_only)
+                if habits:
+                    return await self._suggest(habits[0], now)
+        except (HarnessError, ValueError) as exc:
+            log.warning("habit detection for scope %s skipped: %s", scope, exc)
+        return None
+
+    async def _candidates(self, scope: str, now: datetime, *, pilot_only=False) -> list[Habit]:
         records = await self.memory.memories.list(
             scope, now=now, kinds=[MemoryKind.ANALYSIS], include_ended=True, limit=ALL_RECORDS)
         baselines = []
         for record in records:
-            if record.created_at >= now - WINDOW:
+            if now - WINDOW <= record.created_at <= now:
                 _, text = await self.memory.read(scope, "harness", record.id)
                 body = BaselineBody.model_validate_json(text)
+                if not self._includes(scope, body.actor_id, pilot_only):
+                    continue
                 try:
                     task = await self.repos.tasks.get(scope, body.task_id)
                 except NotFound:
                     task = None
                 baselines.append(HabitBaseline(
                     memory_id=record.id, version=record.version, task_id=body.task_id,
-                    conversation_id=task.conversation_id if task else None,
+                    conversation_id=body.conversation_id or (task.conversation_id if task else None),
                     created_at=task.created_at if task else record.created_at, question=body.question,
                     sources=[source.path for source in body.sources], queries=body.queries,
                     actor_id=body.actor_id))
@@ -216,8 +243,8 @@ class HabitDetector:
                    await self.repos.suggestions.list(scope, statuses=["pending", "accepting"])}
         return [habit for habit in habits if (habit.actor_id, habit.fingerprint) not in pending]
 
-    async def _too_soon(self, scope: str, now: datetime) -> bool:
-        rows = await self.repos.suggestions.list(scope)
+    async def _too_soon(self, scope: str, now: datetime, *, pilot_only=False) -> bool:
+        rows = [row for row in await self.repos.suggestions.list(scope) if self._includes(scope, row.actor_id, pilot_only)]
         dismissed = [row.decided_at for row in rows if row.status == "dismissed"
                      and row.decided_at and now - row.decided_at <= COOLDOWN]
         return (any(now - row.created_at < timedelta(days=7) for row in rows)
@@ -235,4 +262,4 @@ class HabitDetector:
 
 
 __all__ = ["Habit", "HabitBaseline", "HabitDetector", "HabitEvidence", "canonical_sql",
-           "card_text", "candidate_summary", "detect_habits", "query_fingerprint"]
+           "card_text", "candidate_summary", "detect_habits", "query_fingerprint", "unique_watch"]

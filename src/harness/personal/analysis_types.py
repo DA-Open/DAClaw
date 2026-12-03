@@ -1,6 +1,7 @@
 """Types for analysis watch: the source event, the baseline body, the recompute."""
 from __future__ import annotations
 
+import math
 from typing import Any, Literal
 
 from pydantic import Field
@@ -46,6 +47,37 @@ class BaselineQuery(_Model):
     row_count: int
     row_count_capped: bool = False
     values: list[list[Any]] = Field(default_factory=list)
+    numeric_columns: list[str] | None = None
+
+
+class WatchCandidate(_Model):
+    query_index: int
+    sql: str
+    monitorable: bool
+    numeric_columns: list[str]
+
+
+def _finite_numeric(value: Any) -> bool:
+    if isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def watch_candidates(queries: list[BaselineQuery]) -> list[WatchCandidate]:
+    """List each query with the independently watchable scalars it contains."""
+    choices = []
+    for index, query in enumerate(queries):
+        columns = []
+        if query.row_count == 1 and not query.row_count_capped and len(query.values) == 1:
+            # Older evidence stores only CSV cells. New evidence also records the numeric types.
+            declared = query.numeric_columns if query.numeric_columns is not None else query.columns
+            columns = [name for name, value in zip(query.columns, query.values[0])
+                       if name in declared and query.columns.count(name) == 1 and _finite_numeric(value)]
+        choices.append(WatchCandidate(query_index=index, sql=query.sql, monitorable=bool(columns), numeric_columns=columns))
+    return choices
 
 
 class BaselineBody(_Model):
@@ -53,6 +85,7 @@ class BaselineBody(_Model):
 
     task_id: str
     actor_id: str
+    conversation_id: str | None = None
     question: str
     sources: list[BaselineSource]
     queries: list[BaselineQuery]
@@ -93,4 +126,6 @@ __all__ = [
     "RecomputeResult",
     "RecomputeThreshold",
     "SourceChangedEvent",
+    "WatchCandidate",
+    "watch_candidates",
 ]

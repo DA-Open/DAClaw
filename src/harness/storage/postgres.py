@@ -406,8 +406,8 @@ class PgTaskRepository:
                         "run_lane": str(stored.run_lane),
                         "status": str(stored.status),
                     },
-                    occurred_at=stored.created_at,
-                    received_at=stored.created_at,
+                    occurred_at=stored.updated_at,
+                    received_at=stored.updated_at,
                 ),
             )
             return CreateResult(task=stored, created=True)

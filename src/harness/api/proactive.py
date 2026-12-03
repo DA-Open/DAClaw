@@ -9,7 +9,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ..contracts import DeliveryMode, ErrorCode, Event, EventType, Limits, ProactivityLevel, Subscription, TaskStatus, Usage
-from ..personal.analysis_types import SourceChangedEvent, VERSION_SOURCE
+from ..personal.analysis_types import SourceChangedEvent, VERSION_SOURCE, watch_candidates
 from ..proactive_types import DataEvent, default_daily_budget
 from ..storage.runtime_controls import pause_keys
 from ..tasks.scheduler import HEARTBEAT_FILE
@@ -96,6 +96,14 @@ def routes(system):
     @router.get("/subscriptions")
     async def subscriptions(request: Request):
         return await system.repos.subscriptions.list_for_scope(request.state.actor.scope_id)
+
+    @router.get("/subscriptions/watch-candidates")
+    async def analysis_watch_candidates(baseline_ref: str, request: Request):
+        try:
+            baseline = await system.proactive.analysis_baseline(request.state.actor.scope_id, baseline_ref)
+            return watch_candidates(baseline.queries)
+        except ValueError as exc:
+            raise ApiError(400, ErrorCode.INVALID_REQUEST, str(exc)) from exc
 
     @router.patch("/subscriptions/{subscription_id}")
     async def update_preferences(subscription_id: str, payload: Preferences, request: Request):
