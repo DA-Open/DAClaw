@@ -4,6 +4,7 @@ export type Task = {
   task_id: string;
   status: "queued" | "running" | "cancelling" | "waiting" | "succeeded" | "failed" | "cancelled";
   version: number;
+  conversation_id: string | null;
   wait_condition?: "approval" | "input" | "reconciliation";
   result_ref?: string;
   error?: { message: string; code: string };
@@ -21,8 +22,32 @@ export type Runtime = {
   subscriptions: { id: string; state: string; last_check: string | null; reason: string | null; paused: boolean }[];
 };
 
+export type WatchSelection = { query_index: number; column: string };
+export type AnalysisWatch = WatchSelection & { min_relative_change: number };
+export type WatchCandidate = {
+  query_index: number;
+  sql: string;
+  monitorable: boolean;
+  numeric_columns: string[];
+};
+export type Suggestion = {
+  id: string;
+  text: string;
+  evidence: { task_id: string; created_at: string; question: string }[];
+  draft: { watch: AnalysisWatch | null; schedule: string | null };
+  watch_candidates: WatchCandidate[];
+};
+
 export function identityKey(prefix: string, taskId?: string) {
   return taskId ? `${prefix}:cursor:${taskId}` : `${prefix}:task`;
+}
+
+export const conversationKey = (prefix: string) => `${prefix}:conversation`;
+
+export function startConversation(prefix: string) {
+  const id = idempotencyKey();
+  sessionStorage.setItem(conversationKey(prefix), id);
+  return id;
 }
 
 export class HarnessApi {
@@ -48,7 +73,7 @@ export class HarnessApi {
     const response = await fetch(API + path, { ...init, headers, signal, cache: "no-store", redirect: "error" });
     if (!response.ok) {
       const payload = await response.json().catch(() => ({}));
-      throw new Error(payload.error?.message || `请求失败（${response.status}）`);
+      throw new Error(payload.message || `请求失败（${response.status}）`);
     }
     return response;
   }
