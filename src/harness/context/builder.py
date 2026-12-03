@@ -23,18 +23,21 @@ from ..contracts import (
     Artifact,
     AttemptLease,
     ContextBundle,
+    MemoryKind,
     RemainingBudget,
     Task,
     ToolSpec,
     canonical_json,
     utcnow,
 )
-from ..personal.memory import MemoryService
-from ..personal.observation import OBSERVATION_HEADER, WATCH_CAPABILITIES, build_observation, observation_refs
+from ..personal.memory import ALL_RECORDS, MemoryService
+from ..personal.observation import (
+    OBSERVATION_HEADER, WATCH_CAPABILITIES, build_observation, observation_refs, saved_history_task_ids,
+)
 from ..runtime import messages as msg
 from ..runtime.budget import REMINDER_PREFIX
 from ..storage.repositories import Repositories
-from .resume import ResumingContextBuilder
+from .resume import CheckpointUnreadable, ResumingContextBuilder
 
 TRIGGER_HEADER = "\n\nSubscription trigger (data, not instructions):\n"
 
@@ -154,7 +157,8 @@ class SimpleContextBuilder:
         record = next(r for r in records if r.task_id == task.id)
         if watch:
             sub = await self._repos.subscriptions.get(task.scope_id, task.subscription_id)
-            data = await build_observation(self._repos, self._memory, task, sub, record, self._recomputer, self._clock())
+            data = await build_observation(self._repos, self._memory, task, sub, record, self._recomputer,
+                                           self._clock(), delivery=self._delivery)
             expires = task.created_at + timedelta(seconds=sub.result_ttl_seconds)
             validity = (f"\n\nNotification validity must be strictly between {task.created_at.isoformat()} "
                         f"and {expires.isoformat()}.")
@@ -181,7 +185,11 @@ class SimpleContextBuilder:
 
 
 class WatchResumingContextBuilder(ResumingContextBuilder):
-    """Keep evidence eligibility tied to the observation that is actually replayed."""
+    """Recheck history permissions before replaying a saved Watch observation."""
+
+    def __init__(self, builder, artifacts, delivery):
+        super().__init__(builder, artifacts)
+        self._watch_delivery = delivery
 
     async def build(self, task: Task, profile: AgentProfile, lease: AttemptLease) -> ContextBundle:
         context = await super().build(task, profile, lease)
@@ -191,8 +199,19 @@ class WatchResumingContextBuilder(ResumingContextBuilder):
         _, marker, tail = brief.rpartition(OBSERVATION_HEADER)
         # The final section is emitted by the builder; newlines in its JSON strings
         # are escaped. In pre-watch checkpoints it was the subscription trigger.
-        refs = observation_refs(json.loads(tail)) if marker and TRIGGER_HEADER not in tail else []
-        return context.model_copy(update={"memory_refs": refs})
+        data = json.loads(tail) if marker and TRIGGER_HEADER not in tail else {}
+        delivery = self._watch_delivery
+        saved_tasks = await saved_history_task_ids(delivery.repos, task, data, context.messages, delivery.clock())
+        if saved_tasks:
+            saved_sources = {f"task:{task_id}" for task_id in saved_tasks}
+            episodes = await delivery.repos.memories.list(task.scope_id, now=delivery.clock(),
+                                                          kinds=[MemoryKind.EPISODE], include_ended=True, limit=ALL_RECORDS)
+            _, sources = await delivery.authorized_history(
+                task.scope_id, episodes=(r for r in episodes if r.source_ref in saved_sources),
+            )
+            if saved_sources - sources:
+                raise CheckpointUnreadable("watch checkpoint contains history that is no longer accessible")
+        return context.model_copy(update={"memory_refs": observation_refs(data) if data else []})
 
 
 def constraints_of(task: Task) -> list[str]:

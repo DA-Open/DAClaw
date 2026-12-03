@@ -18,7 +18,7 @@ def update_feedback(store, subscription_id, task_id, label, label_source, now, *
             if updated is not record:
                 store.subscription_events[key] = updated
             return updated
-    raise NotFound("admission decision not found")
+    return change_feedback(None, label, label_source, now, **edit)
 
 
 def current_versions(store, scope_id, paths):

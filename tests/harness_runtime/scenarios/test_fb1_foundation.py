@@ -63,12 +63,12 @@ async def test_memory_connectors_keep_episode_proactive_only(repos, tmp_path):
     # Exercise the connector boundary independently of Main's normal tool catalog.
     call = AuthorizedCall(action_id="a", task_id="t", attempt_id="attempt", scope_id="s1",
                           agent_role="main", tool="memory.search", logical_key="key")
-    search = MemorySearchConnector(s.memory)
+    search = MemorySearchConnector(s.memory, s.delivery)
     all_kinds = await search.execute(call.model_copy(update={"args": {"query": "组会"}}))
     assert [row["ref"] for row in json.loads(all_kinds.summary)] == [f"memory:{preference.id}@1"]
     only_episode = await search.execute(call.model_copy(update={"args": {"query": "组会", "kinds": ["episode"]}}))
     assert json.loads(only_episode.summary) == []
-    read = await MemoryReadConnector(s.memory).execute(
+    read = await MemoryReadConnector(s.memory, s.delivery).execute(
         call.model_copy(update={"tool": "memory.read", "args": {"ref": ref}}))
     assert read.error.code == "not_found"
 
@@ -148,7 +148,7 @@ async def test_subscription_patch_freezes_watch_and_has_no_seed_side_effect(repo
     seen = []
 
     def capture(decision, obs):
-        seen.append((obs["threshold"], obs["recompute"]["threshold"]))
+        seen.append((obs["threshold"], obs["recompute"]["threshold"], obs["subscription"]))
 
     async with api_client(c.system) as client:
         version = await upload(c, client, "v2", changed.read_bytes())
@@ -156,18 +156,23 @@ async def test_subscription_patch_freezes_watch_and_has_no_seed_side_effect(repo
         path = f"/subscriptions/{c.sub.id}"
         bad_watch = await client.patch(path, json={"watch": {**orders, "column": "not-a-column"}})
         assert bad_watch.status_code == 400
-        revision = await client.patch(path, json={"watch": orders, "expected_version": c.sub.version})
+        revision = await client.patch(path, json={"goal": "只看订单数", "focus": ["订单数"], "watch": orders,
+                                                  "expected_version": c.sub.version})
         assert revision.status_code == 200, revision.text
         assert revision.json()["version"] == c.sub.version + 1
         assert revision.json()["watch"] == orders
         stale = await client.patch(path, json={"goal": "stale", "expected_version": c.sub.version})
         assert stale.status_code == 409 and stale.json()["error_code"] == "version_conflict"
-        assert (await repos.subscriptions.get("s1", c.sub.id)).goal == c.sub.goal
+        assert (await repos.subscriptions.get("s1", c.sub.id)).goal == "只看订单数"
         assert seed_calls == []
         assert (await c.run(capture)).status == "succeeded"
         assert seen[0][0] == revenue
         assert seen[0][1]["column"] == "revenue"
         assert seen[0][1]["old"] != seen[0][1]["new"]
+        assert {k: seen[0][2][k] for k in ("goal", "focus", "version")} == {
+            "goal": c.sub.goal, "focus": c.sub.focus, "version": c.sub.version,
+        }
+        assert c.task.goal == seen[0][2]["goal"]
         c.clock.advance(300)
         with duckdb.connect(str(changed)) as db:
             db.execute("INSERT INTO orders VALUES (1000000, 1, '2025-03-16', 'web', 'completed')")
@@ -176,6 +181,10 @@ async def test_subscription_patch_freezes_watch_and_has_no_seed_side_effect(repo
         assert (await c.run(capture)).status == "succeeded"
         assert seen[1][0] == orders
         assert seen[1][1]["column"] == "orders" and seen[1][1]["delta"] == 1
+        assert {k: seen[1][2][k] for k in ("goal", "focus", "version")} == {
+            "goal": "只看订单数", "focus": ["订单数"], "version": c.sub.version + 1,
+        }
+        assert c.task.goal == seen[1][2]["goal"]
         c.clock.advance(300)
         latest = await upload(c, client, "v4", c.path.read_bytes())
         await select_task(c, latest)

@@ -419,7 +419,8 @@ class DeliveryRepository(Protocol):
 
     async def ack(self, scope_id: str, item_id: str, status: str | None, label: FeedbackLabel | None,
                   label_source: str | None, now: datetime, *, feedback_reason: FeedbackReason | None = None,
-                  clear_feedback: bool = False, expected_feedback_version: int | None = None) -> InboxAcknowledgement: ...
+                  clear_feedback: bool = False, expected_feedback_version: int | None = None,
+                  authorize: Callable[[Subscription, InboxItem, datetime], bool] | None = None) -> InboxAcknowledgement: ...
 
 
 class ApprovalRepository(Protocol):

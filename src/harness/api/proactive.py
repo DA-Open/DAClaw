@@ -267,7 +267,7 @@ def routes(system):
                              "ignored": ("not_useful", "behavior")}[payload.status]
         return await system.repos.delivery.ack(
             request.state.actor.scope_id, item_id, payload.status, label, label_source=source, now=system.delivery.clock(),
-            **payload.model_dump(exclude={"status", "label"}),
+            authorize=system.delivery.item_permitted, **payload.model_dump(exclude={"status", "label"}),
         )
 
     return router

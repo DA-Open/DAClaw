@@ -81,12 +81,17 @@ class PgDeliveryRepository:
                 ))).scalar_one()
             return body["item_ids"]
 
-    async def ack(self, scope_id, item_id, status, label, label_source, now, **edit):
+    async def ack(self, scope_id, item_id, status, label, label_source, now, *, authorize=None, **edit):
         async with self._db.engine.begin() as conn:
             await lock_scope(conn, scope_id)
             item = await self._get(conn, scope_id, item_id)
             advance, label = ack_transition(item.status, status, label, label_source)
-            record = await PgSubscriptionRepository(self._db)._update_feedback(
+            subscriptions = PgSubscriptionRepository(self._db)
+            if authorize is not None:
+                sub = await subscriptions._get(conn, scope_id, item.subscription_id)
+                if not authorize(sub, item, now):
+                    raise NotFound("background result is unavailable")
+            record = await subscriptions._update_feedback(
                 conn, scope_id, item.subscription_id, item.task_id, label, label_source, now, **edit,
             )
             if advance:

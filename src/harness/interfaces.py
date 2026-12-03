@@ -213,11 +213,13 @@ class MemoryStore(Protocol):
     async def search(
         self, scope_id: str, query: str, *, now: datetime,
         kinds: list[MemoryKind] | None = None, limit: int = 20,
+        episode_sources: set[str] | None = None,
     ) -> list[MemoryRecord]:
         """Return current records matching any whitespace-separated query term.
 
         A term matches a summary substring or a whole tag, case-insensitively.
         Sort by matched term count, then updated_at, both descending.
+        When supplied, episode_sources restricts task-derived episodes before ranking and limiting.
         Raise ValueError if the query contains no terms.
         """
 

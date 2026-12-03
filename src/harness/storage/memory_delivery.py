@@ -51,12 +51,14 @@ class InMemoryDeliveryRepository:
             batch = self._s.notices.setdefault((scope_id, dedup_key), {"item_ids": list(item_ids)})
             return list(batch["item_ids"])
 
-    async def ack(self, scope_id, item_id, status, label, label_source, now, **edit):
+    async def ack(self, scope_id, item_id, status, label, label_source, now, *, authorize=None, **edit):
         async with self._s.lock:
             item = self._s.inbox.get(item_id)
             if item is None or item.scope_id != scope_id:
                 raise NotFound("inbox item not found")
             advance, label = ack_transition(item.status, status, label, label_source)
+            if authorize is not None and not authorize(self._s.subscriptions[item.subscription_id], item, now):
+                raise NotFound("background result is unavailable")
             record = update_feedback(self._s, item.subscription_id, item.task_id, label, label_source, now, **edit)
             if advance:
                 item = _replace(item, status=status)

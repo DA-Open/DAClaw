@@ -78,10 +78,13 @@ class InMemoryMemoryStore:
             rows = self._list(scope_id, now=now, kinds=kinds, limit=len(self._s.memories))
             return [r for r in rows if subject_ref is None or r.subject_ref == subject_ref][:limit]
 
-    async def search(self, scope_id, query, *, now, kinds=None, limit=20):
+    async def search(self, scope_id, query, *, now, kinds=None, limit=20, episode_sources=None):
         terms = query_terms(query)
         async with self._s.lock:
             rows = self._list(scope_id, now=now, kinds=kinds, limit=len(self._s.memories))
+            if episode_sources is not None:
+                rows = [r for r in rows if r.kind != MemoryKind.EPISODE
+                        or not r.source_ref.startswith("task:") or r.source_ref in episode_sources]
             scored = [(sum(t in r.summary.lower() or t in [tag.lower() for tag in r.tags] for t in terms), r)
                       for r in rows]
             scored.sort(key=lambda pair: (pair[0], pair[1].updated_at), reverse=True)

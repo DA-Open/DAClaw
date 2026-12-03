@@ -65,14 +65,38 @@ class DeliveryService:
         return delivery_item(task.model_copy(update={"result_ref": outcome.result_ref}), sub, record,
                              card, self.clock(), allowed=resources_allowed(sub, self.policy))
 
+    def _subject_permitted(self, sub, subject_ref, now):
+        return (active(sub, now) and resources_allowed(sub, self.policy)
+                and self.policy.check_path(Path(subject_ref).resolve(), scope_id=sub.scope_id,
+                                           role=AgentRole.MAIN).allowed)
+
+    def item_permitted(self, sub, item, now):
+        return (self._subject_permitted(sub, item.subject_ref, now)
+                and paths_allowed(self.policy, item.scope_id, (v.path for v in item.source_versions.values())))
+
+    async def authorized_history(self, scope_id, *, subscription_id=None, episodes=()):
+        items = await self.repos.delivery.list(scope_id)
+        subscriptions = await self.repos.subscriptions.list_for_scope(scope_id)
+        by_id = {sub.id: sub for sub in subscriptions if subscription_id is None or sub.id == subscription_id}
+        now = self.clock()
+        visible = [item for item in items if item.subscription_id in by_id and item.status != "cancelled"
+                   and self.item_permitted(by_id[item.subscription_id], item, now)]
+        sources = {f"task:{item.task_id}" for item in visible}
+        calendar_ids = {sub.id for sub in by_id.values() if sub.capability_ref == "personal_watch@1"
+                        and self._subject_permitted(sub, sub.subject_ref, now)}
+        if calendar_ids:
+            # Legacy calendar episodes can predate the Inbox. They have no physical dataset versions.
+            linked = {f"task:{item.task_id}" for item in items}
+            sources.update(row.source_ref for row in episodes
+                           if row.kind == MemoryKind.EPISODE and row.source_ref.startswith("task:")
+                           and row.source_ref not in linked and "watch" in row.tags
+                           and calendar_ids.intersection(row.tags))
+        return visible, sources
+
     async def accessible(self, scope_id, item, *, explicit=False):
         now = self.clock()
         sub = await self.repos.subscriptions.get(scope_id, item.subscription_id)
-        if not active(sub, now) or not resources_allowed(sub, self.policy):
-            return False
-        if not self.policy.check_path(Path(item.subject_ref).resolve(), scope_id=scope_id, role=AgentRole.MAIN).allowed:
-            return False
-        if not paths_allowed(self.policy, scope_id, (version.path for version in item.source_versions.values())):
+        if not self.item_permitted(sub, item, now):
             return False
         task = await self.repos.tasks.get(scope_id, item.task_id)
         verdict = await verified_result(self.repos, task, item.result_ref)

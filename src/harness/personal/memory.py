@@ -86,10 +86,11 @@ class MemoryService:
         """Return current memory metadata without reading or changing the content."""
         return await self.memories.list(scope_id, now=now or self.clock(), limit=ALL_RECORDS)
 
-    async def read(self, scope_id, actor_id, memory_id, *, include_episode=True):
+    async def read(self, scope_id, actor_id, memory_id, *, include_episode=True, authorize_episode=None):
         record = await self.memories.get(scope_id, memory_id)
-        if record.kind == MemoryKind.EPISODE and not include_episode:
-            raise NotFound("memory not found")
+        if record.kind == MemoryKind.EPISODE:
+            if not include_episode or (authorize_episode is not None and not await authorize_episode(record)):
+                raise NotFound("memory not found")
         content = await self.artifacts.read(record.content_ref, Actor(actor_id=actor_id, scope_id=scope_id))
         return record, content.content.decode("utf-8")
 

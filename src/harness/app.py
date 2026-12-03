@@ -285,8 +285,8 @@ def build_system(
         profile,
         BackgroundResultsConnector(delivery, suggestions, repos.tasks),
         BackgroundResultsMentionConnector(delivery, suggestions, repos.tasks),
-        MemorySearchConnector(memory),
-        MemoryReadConnector(memory),
+        MemorySearchConnector(memory, delivery),
+        MemoryReadConnector(memory, delivery),
     ]
     gateway = ToolGateway(
         repos,
@@ -321,7 +321,7 @@ def build_system(
         recomputer=recomputer,
         memory=memory,
     )
-    builder = WatchResumingContextBuilder(builder, artifacts)
+    builder = WatchResumingContextBuilder(builder, artifacts, delivery)
     runner = AgentRunner(repos, model, gateway, verifier, artifacts, reminders=config.budget_reminder,
                          model_limits=config.model_limits, clock=clock, features=features)
     tasks = TaskService(

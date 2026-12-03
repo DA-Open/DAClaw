@@ -1,7 +1,7 @@
 """Read a durable weekly batch of verified Watch outcomes."""
 from datetime import timedelta, timezone
 
-from ..contracts import NotFound
+from ..contracts import FeedbackState, NotFound
 from ..tasks.proactive_controller import active
 from .decision import read_decision
 from .observation import WATCH_CAPABILITIES
@@ -51,6 +51,7 @@ async def silent_digest(system, scope_id, subscription_id):
         scope_id, f"silent_digest:{subscription_id}:{week}", [item.id for item in candidates],
     )
     feedback = {record.task_id: record for record in await repos.subscriptions.decisions(scope_id, subscription_id)}
+    unrated = FeedbackState()
     for item_id in batch:
         item = await repos.delivery.get(scope_id, item_id)
         if item.status == "cancelled" or not await system.delivery.accessible(scope_id, item, explicit=True):
@@ -60,8 +61,9 @@ async def silent_digest(system, scope_id, subscription_id):
             continue
         pointer = {"task_id": item.task_id, "created_at": item.created_at}
         if _model_silent(item, decision):
-            result["model_silent"].append({**pointer, **feedback[item.task_id].feedback(),
-                "summary": decision.observation_digest, "rationale": decision.rationale, "can_mark_missed_alert": True})
+            state = feedback.get(item.task_id, unrated)
+            result["model_silent"].append({**pointer, **state.feedback(), "summary": decision.observation_digest,
+                "rationale": decision.rationale, "can_mark_missed_alert": item.task_id in feedback})
         elif item.suppressed_by in SUPPRESSED:
             result["suppressed"].append({**pointer, "suppressed_by": item.suppressed_by, "can_mark_missed_alert": False})
     return result

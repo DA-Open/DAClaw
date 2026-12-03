@@ -100,7 +100,7 @@ class PgSubscriptionRepository:
         target = (events.c.scope_id == scope_id, events.c.subscription_id == subscription_id, events.c.task_id == task_id)
         body = (await conn.execute(select(events.c.body).where(*target))).scalar_one_or_none()
         if body is None:
-            raise NotFound("admission decision not found")
+            return change_feedback(None, label, label_source, now, **edit)
         record = AdmissionDecision.model_validate(body)
         updated = change_feedback(record, label, label_source, now, **edit)
         if updated is not record:

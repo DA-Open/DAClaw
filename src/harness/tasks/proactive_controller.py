@@ -288,6 +288,8 @@ class ProactiveController:
                 if record.decision == "admit" and paused:
                     return record.model_copy(update={"decision": "defer", "reason": "paused", "kind": None}), None
                 if record.decision == "admit":
+                    if current.capability_ref in {"analysis_watch@1", "personal_watch@1"}:
+                        record.input_snapshot["subscription"] = current.watch_context()
                     task = self.tasks.prepare(self._request(current, event.id),
                         Actor(scope_id=current.scope_id, actor_id=current.owner_id), self._origin(current, event.id))
                     previous = [t for t in tasks if t.subscription_id == current.id and t.status == TaskStatus.SUCCEEDED]

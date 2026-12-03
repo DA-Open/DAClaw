@@ -1,7 +1,7 @@
 """Deterministic D gate. No model-based scores or external delivery."""
 from datetime import timedelta
 
-from ..contracts import FeedbackConflict, InvalidTransition
+from ..contracts import FeedbackConflict, FeedbackState, InvalidTransition, NotFound
 from ..proactive_types import InboxAcknowledgement, InboxItem
 from ..tasks.proactive_controller import active
 
@@ -39,9 +39,14 @@ def accepts_feedback(record, label_source):
 
 def change_feedback(record, label, label_source, now, *, feedback_reason=None, clear_feedback=False,
                     expected_feedback_version=None):
-    current = record.feedback()
-    if expected_feedback_version is not None and expected_feedback_version != record.feedback_version:
+    if record is None and (label_source == "explicit" or clear_feedback):
+        raise NotFound("admission decision not found")
+    state = record if record is not None else FeedbackState()
+    current = state.feedback()
+    if expected_feedback_version is not None and expected_feedback_version != state.feedback_version:
         raise FeedbackConflict(current)
+    if record is None:
+        return state
     if not accepts_feedback(record, label_source) or (label is None and not clear_feedback):
         return record
     desired = dict(backfill_label=label, label_source=label_source, feedback_reason=feedback_reason)

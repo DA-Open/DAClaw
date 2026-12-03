@@ -1,7 +1,7 @@
 """Memory queries and row-locked version transitions in PostgreSQL."""
 from sqlalchemy import case, insert, or_, select, update
 
-from ..contracts import InvalidTransition, MemoryRecord, NotFound
+from ..contracts import InvalidTransition, MemoryKind, MemoryRecord, NotFound
 from . import schema as s
 from .memory_store import can_end, changed, query_terms, replacement_version
 
@@ -63,7 +63,7 @@ class PgMemoryStore:
             query = query.where(s.memories.c.subject_ref == subject_ref)
         return await self._read(query.order_by(s.memories.c.updated_at.desc()), limit)
 
-    async def search(self, scope_id, query, *, now, kinds=None, limit=20):
+    async def search(self, scope_id, query, *, now, kinds=None, limit=20, episode_sources=None):
         matches = []
         for term in query_terms(query):
             escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
@@ -71,6 +71,10 @@ class PgMemoryStore:
                                s.memories.c.tags_lc.any(term)))
         score = sum(case((match, 1), else_=0) for match in matches)
         statement = _query(scope_id, now, kinds).where(or_(*matches))
+        if episode_sources is not None:
+            columns = s.memories.c
+            statement = statement.where(or_(columns.kind != MemoryKind.EPISODE,
+                                           ~columns.source_ref.like("task:%"), columns.source_ref.in_(episode_sources)))
         return await self._read(statement.order_by(score.desc(), s.memories.c.updated_at.desc()), limit)
 
     async def _lock(self, conn, scope_id, memory_id, now, *, reason="superseded"):

@@ -1255,6 +1255,7 @@ class Subscription(_Model):
     event_filter: dict[str, Any] = Field(default_factory=dict)
     # A cron-like expression for time-based checks; evaluated by the Scheduler.
     schedule: str | None = None
+    schedule_effective_at: datetime | None = None
     grant_ref: str | None = None
     capability_ref: str
     limits: Limits = Field(default_factory=Limits)
@@ -1291,6 +1292,9 @@ class Subscription(_Model):
             raise ValueError("quiet_hours must contain UTC hours in 0..23")
         return self
 
+    def watch_context(self) -> dict[str, Any]:
+        return self.model_dump(mode="json", include={"id", "goal", "focus", "proactivity", "quiet_hours", "version"})
+
     def revised(self, changes: dict, now: datetime, *, expected_version: int | None = None) -> Subscription:
         if expected_version is not None and self.version != expected_version:
             raise VersionConflict("subscription version has changed")
@@ -1298,6 +1302,9 @@ class Subscription(_Model):
             raise ValueError("subscription has been revoked")
         if "daily_budget" in changes:
             changes = changes | {"daily_budget": self.daily_budget.model_dump() | changes["daily_budget"]}
+        schedule = changes.get("schedule", self.schedule)
+        if schedule != self.schedule:
+            changes = changes | {"schedule_effective_at": now if schedule else None}
         return Subscription.model_validate(self.model_dump() | changes | {
             "version": self.version + 1, "updated_at": now,
         })
