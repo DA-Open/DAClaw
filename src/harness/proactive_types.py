@@ -5,7 +5,7 @@ from typing import Literal
 
 from pydantic import Field
 
-from .contracts import Usage, _Model, new_id, utcnow
+from .contracts import FeedbackState, Usage, _Model, new_id, utcnow
 
 
 def default_daily_budget() -> Usage:
@@ -35,7 +35,7 @@ class InboxItem(_Model):
     topic: str
     keywords: list[str] = Field(default_factory=list)
     mode: Literal["silent", "digest", "notify"]
-    suppressed_by: Literal["quiet_hours", "subscription_silent", "unavailable", "superseded"] | None = None
+    suppressed_by: Literal["quiet_hours", "subscription_silent", "unavailable", "superseded", "dedup"] | None = None
     source_versions: dict[str, SourceSnapshot] = Field(default_factory=dict)
     score: int = Field(ge=0, le=9)
     dedup_key: str
@@ -43,6 +43,10 @@ class InboxItem(_Model):
     status: Literal["pending", "read", "handled", "ignored", "cancelled"] = "pending"
     notice_reserved: bool = False
     created_at: datetime = Field(default_factory=utcnow)
+
+
+class InboxAcknowledgement(InboxItem, FeedbackState):
+    """An inbox item returned with its linked admission record's current feedback."""
 
 
 class NoticeRecord(_Model):

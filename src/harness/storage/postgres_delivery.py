@@ -2,8 +2,8 @@
 from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert
 
-from ..contracts import AdmissionDecision, Event, EventType, NoticeReservation, NotFound
-from ..delivery.rules import accepts_feedback, ack_transition, auto_delivery_allowed, versions_are_current
+from ..contracts import Event, EventType, NoticeReservation, NotFound
+from ..delivery.rules import acknowledged_item, ack_transition, auto_delivery_allowed, suppress_duplicate, versions_are_current
 from ..proactive_types import InboxItem, NoticeRecord
 from . import schema as s
 from .postgres import _dump
@@ -20,10 +20,12 @@ class PgDeliveryRepository:
     def __init__(self, db):
         self._db = db
 
-    async def list(self, scope_id):
+    async def list(self, scope_id, *, subscription_id=None):
+        query = select(s.inbox_items).where(s.inbox_items.c.scope_id == scope_id)
+        if subscription_id is not None:
+            query = query.where(s.inbox_items.c.subscription_id == subscription_id)
         async with self._db.engine.connect() as conn:
-            return [_item(r) for r in (await conn.execute(select(s.inbox_items).where(
-                    s.inbox_items.c.scope_id == scope_id))).mappings()]
+            return [_item(r) for r in (await conn.execute(query)).mappings()]
 
     async def _get(self, conn, scope_id, item_id):
         row = (await conn.execute(select(s.inbox_items).where(s.inbox_items.c.id == item_id,
@@ -65,11 +67,33 @@ class PgDeliveryRepository:
             await conn.execute(update(s.inbox_items).where(s.inbox_items.c.id == item.id).values(body=_dump(item)))
             return NoticeReservation(outcome="reserved", dedup_key=item.dedup_key, notice_id=item.id, expires_at=item.valid_until)
 
-    async def ack(self, scope_id, item_id, status, label, label_source, now):
+    async def reserve_silent_digest(self, scope_id, dedup_key, item_ids):
+        counters = s.delivery_counters
+        async with self._db.engine.begin() as conn:
+            body = (await conn.execute(
+                insert(counters).values(scope_id=scope_id, dedup_key=dedup_key, body={"item_ids": item_ids})
+                .on_conflict_do_nothing().returning(counters.c.body)
+            )).scalar_one_or_none()
+            if body is None:
+                # The conflicting insert has committed, so the next statement reads its batch.
+                body = (await conn.execute(select(counters.c.body).where(
+                    counters.c.scope_id == scope_id, counters.c.dedup_key == dedup_key
+                ))).scalar_one()
+            return body["item_ids"]
+
+    async def ack(self, scope_id, item_id, status, label, label_source, now, *, authorize=None, **edit):
         async with self._db.engine.begin() as conn:
             await lock_scope(conn, scope_id)
             item = await self._get(conn, scope_id, item_id)
             advance, label = ack_transition(item.status, status, label, label_source)
+            subscriptions = PgSubscriptionRepository(self._db)
+            if authorize is not None:
+                sub = await subscriptions._get(conn, scope_id, item.subscription_id)
+                if not authorize(sub, item, now):
+                    raise NotFound("background result is unavailable")
+            record = await subscriptions._update_feedback(
+                conn, scope_id, item.subscription_id, item.task_id, label, label_source, now, **edit,
+            )
             if advance:
                 item.status = status
                 await conn.execute(update(s.inbox_items).where(s.inbox_items.c.id == item.id).values(status=status, body=_dump(item)))
@@ -77,17 +101,7 @@ class PgDeliveryRepository:
                                       channel="inbox", severity=item.score, valid_until=item.valid_until)
                 await conn.execute(insert(s.delivery_counters).values(scope_id=scope_id, dedup_key=item.dedup_key,
                     body=_dump(notice)).on_conflict_do_update(index_elements=["scope_id", "dedup_key"], set_={"body": _dump(notice)}))
-            if label:
-                rows = (await conn.execute(select(s.subscription_events).where(s.subscription_events.c.task_id == item.task_id))).mappings().all()
-                for row in rows:
-                    record = AdmissionDecision.model_validate(row["body"])
-                    if not accepts_feedback(record, label_source):
-                        continue
-                    record.backfill_label, record.label_source, record.backfilled_at = label, label_source, now
-                    await conn.execute(update(s.subscription_events).where(
-                        s.subscription_events.c.subscription_id == record.subscription_id,
-                        s.subscription_events.c.event_id == record.event_id).values(body=_dump(record)))
-            return item
+            return acknowledged_item(item, record)
 
 
 async def publish(db, conn, item, now):
@@ -99,8 +113,7 @@ async def publish(db, conn, item, now):
     body = (await conn.execute(select(s.delivery_counters.c.body).where(s.delivery_counters.c.scope_id == item.scope_id,
             s.delivery_counters.c.dedup_key == item.dedup_key))).scalar_one_or_none()
     previous = NoticeRecord.model_validate(body) if body else None
-    if previous and previous.valid_until > now and previous.severity >= item.score:
-        item.mode = "silent"
+    item = suppress_duplicate(item, previous, now)
     await conn.execute(s.inbox_items.insert().values(id=item.id, scope_id=item.scope_id,
         subscription_id=item.subscription_id, task_id=item.task_id, status=item.status, body=_dump(item)))
     await db.append_event(conn, Event(scope_id=item.scope_id, task_id=item.task_id, type=EventType.BACKGROUND_RESULT_READY,

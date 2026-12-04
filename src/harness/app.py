@@ -41,7 +41,7 @@ from .capabilities import CapabilityRegistry
 from .config import HarnessConfig
 from .context.builder import SimpleContextBuilder, WatchResumingContextBuilder
 from .context.resume import ResumingContextBuilder
-from .contracts import AgentRole, RunLane, utcnow
+from .contracts import AgentRole, FeatureFlags, RunLane, utcnow
 from .interfaces import ModelAdapter
 from .results import CapabilityVerifier, FileArtifactStore
 from .runtime.runner import AgentRunner
@@ -75,13 +75,25 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-_POLICY_KEYS = {"disabled_tools", "users", "tokens"}
+_POLICY_KEYS = {"disabled_tools", "users", "tokens", "features"}
 _GRANT_KEYS = {"paths", "tools", "ref", "recipients"}
 _TOKEN_KEYS = {"sha256", "scope_id", "actor_id"}
 
 
 class PolicyFileError(ValueError):
     """The permissions file is malformed."""
+
+
+def _read_features(value: Any) -> dict[str, FeatureFlags]:
+    if not isinstance(value, dict) or any(not isinstance(key, str) or not key for key in value):
+        raise PolicyFileError("features must map scope_id to feature flags")
+    features = {}
+    for scope_id, flags in value.items():
+        try:
+            features[scope_id] = FeatureFlags.model_validate(flags)
+        except ValueError as exc:
+            raise PolicyFileError(f"features.{scope_id}: {exc}") from None
+    return features
 
 
 def load_policy_file(path: Path | str | None) -> dict[str, Any]:
@@ -135,7 +147,11 @@ def load_policy_file(path: Path | str | None) -> dict[str, Any]:
         if digest in seen:
             raise PolicyFileError(f"{p.name}: tokens[{i}] repeats a token")
         seen.add(digest)
-    return {"disabled_tools": disabled, "users": users, "tokens": tokens}
+    spec = {"disabled_tools": disabled, "users": users, "tokens": tokens}
+    if "features" in data:
+        _read_features(data["features"])
+        spec["features"] = data["features"]
+    return spec
 
 
 def user_grants(spec: Mapping[str, Any]) -> dict[str, dict[str, UserGrant]]:
@@ -174,8 +190,12 @@ class HarnessSystem:
     suggestions: SuggestionService
     habits: HabitDetector
     _data: DataConnector
+    _features: dict[str, FeatureFlags] = field(default_factory=dict, repr=False)
     _owned_pg: PgRepositories | None = field(default=None, repr=False)
     clock: Callable[[], datetime] = utcnow
+
+    def features_for(self, scope_id: str) -> FeatureFlags:
+        return self._features.get(scope_id, FeatureFlags())
 
     @asynccontextmanager
     async def lifespan(self):
@@ -231,6 +251,7 @@ def build_system(
     agents = AgentRegistry.builtin()
     capabilities = CapabilityRegistry.builtin()
     spec = policy_spec if policy_spec is not None else load_policy_file(config.policy_file)
+    features = _read_features(spec.get("features", {}))
     policy = WhitelistPolicy(
         roles=main_role_whitelist(),
         users=user_grants(spec),
@@ -264,8 +285,8 @@ def build_system(
         profile,
         BackgroundResultsConnector(delivery, suggestions, repos.tasks),
         BackgroundResultsMentionConnector(delivery, suggestions, repos.tasks),
-        MemorySearchConnector(memory),
-        MemoryReadConnector(memory),
+        MemorySearchConnector(memory, delivery),
+        MemoryReadConnector(memory, delivery),
     ]
     gateway = ToolGateway(
         repos,
@@ -300,9 +321,9 @@ def build_system(
         recomputer=recomputer,
         memory=memory,
     )
-    builder = WatchResumingContextBuilder(builder, artifacts)
+    builder = WatchResumingContextBuilder(builder, artifacts, delivery)
     runner = AgentRunner(repos, model, gateway, verifier, artifacts, reminders=config.budget_reminder,
-                         model_limits=config.model_limits, clock=clock)
+                         model_limits=config.model_limits, clock=clock, features=features)
     tasks = TaskService(
         repos.tasks, config, artifacts=artifacts, capabilities=capabilities, agents=agents, clock=clock,
         delivery=delivery, after_commit=[BaselineWriter(repos, memory, artifacts, clock=clock,
@@ -336,6 +357,7 @@ def build_system(
         suggestions=suggestions,
         habits=habits,
         _data=connect,
+        _features=features,
         _owned_pg=owned_pg,
         clock=clock,
     )

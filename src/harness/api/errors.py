@@ -15,7 +15,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException
 
-from ..contracts import ErrorCode, HarnessError, new_id
+from ..contracts import ErrorCode, FeedbackConflict, HarnessError, new_id
 from ..tasks import UnknownCheck
 
 log = logging.getLogger(__name__)
@@ -78,7 +78,10 @@ def install(app) -> None:
         if status == 500:
             log.error("request %s: %s: %s", request_id(request), exc.code, exc.message)
             return JSONResponse(body(request, ErrorCode.INTERNAL, "internal error", exc.retryable), status_code=500)
-        return JSONResponse(body(request, exc.code, exc.message, exc.retryable), status_code=status)
+        payload = body(request, exc.code, exc.message, exc.retryable)
+        if isinstance(exc, FeedbackConflict):
+            payload["current"] = exc.current
+        return JSONResponse(payload, status_code=status)
 
     @app.exception_handler(RequestValidationError)
     async def _validation(request: Request, exc: RequestValidationError):

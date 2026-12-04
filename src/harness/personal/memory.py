@@ -7,7 +7,7 @@ from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.exc import IntegrityError
 
-from ..contracts import Actor, ArtifactInput, InvalidTransition, MemoryKind, MemoryRecord, MemoryStatus, new_id
+from ..contracts import Actor, ArtifactInput, InvalidTransition, MemoryKind, MemoryRecord, MemoryStatus, NotFound, new_id
 from ..interfaces import ArtifactStore, MemoryStore
 from ..storage.memory_store import changed, is_current
 
@@ -82,8 +82,15 @@ class MemoryService:
                 raise
             return prior[0]
 
-    async def read(self, scope_id, actor_id, memory_id):
+    async def snapshot(self, scope_id, *, now=None) -> list[MemoryRecord]:
+        """Return current memory metadata without reading or changing the content."""
+        return await self.memories.list(scope_id, now=now or self.clock(), limit=ALL_RECORDS)
+
+    async def read(self, scope_id, actor_id, memory_id, *, include_episode=True, authorize_episode=None):
         record = await self.memories.get(scope_id, memory_id)
+        if record.kind == MemoryKind.EPISODE:
+            if not include_episode or (authorize_episode is not None and not await authorize_episode(record)):
+                raise NotFound("memory not found")
         content = await self.artifacts.read(record.content_ref, Actor(actor_id=actor_id, scope_id=scope_id))
         return record, content.content.decode("utf-8")
 
@@ -122,7 +129,7 @@ class MemoryService:
         return await self.memories.retract(scope_id, memory_id, "rejected", ended_at or self.clock())
 
     async def forget(self, scope_id, actor_id, memory_id):
-        await self._current(scope_id, memory_id)
+        await self.memories.get(scope_id, memory_id)
         return await self.memories.retract(scope_id, memory_id, "retracted", self.clock())
 
     async def propose(self, scope_id, kind, text, *, summary, tags, source_ref, actor_id=None):

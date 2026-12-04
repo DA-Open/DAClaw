@@ -1,8 +1,9 @@
 """Atomic inbox, notice deduplication and feedback in the memory store."""
 from ..contracts import Event, EventType, NoticeReservation, NotFound
-from ..delivery.rules import accepts_feedback, ack_transition, auto_delivery_allowed, versions_are_current
+from ..delivery.rules import acknowledged_item, ack_transition, auto_delivery_allowed, suppress_duplicate, versions_are_current
 from ..proactive_types import NoticeRecord
 from .memory import _copy, _replace
+from .memory_proactive import update_feedback
 from .runtime_controls import pause_keys
 
 
@@ -11,9 +12,10 @@ class InMemoryDeliveryRepository:
         self._s = store
         store.inbox, store.notices = {}, {}
 
-    async def list(self, scope_id):
+    async def list(self, scope_id, *, subscription_id=None):
         async with self._s.lock:
-            return [_copy(i) for i in self._s.inbox.values() if i.scope_id == scope_id]
+            return [_copy(i) for i in self._s.inbox.values()
+                    if i.scope_id == scope_id and (subscription_id is None or i.subscription_id == subscription_id)]
 
     async def get(self, scope_id, item_id):
         async with self._s.lock:
@@ -44,25 +46,27 @@ class InMemoryDeliveryRepository:
             self._s.inbox[item.id] = _replace(item, notice_reserved=True, mode="digest" if item.mode == "notify" else item.mode)
             return NoticeReservation(outcome="reserved", dedup_key=item.dedup_key, notice_id=item.id, expires_at=item.valid_until)
 
-    async def ack(self, scope_id, item_id, status, label, label_source, now):
+    async def reserve_silent_digest(self, scope_id, dedup_key, item_ids):
+        async with self._s.lock:
+            batch = self._s.notices.setdefault((scope_id, dedup_key), {"item_ids": list(item_ids)})
+            return list(batch["item_ids"])
+
+    async def ack(self, scope_id, item_id, status, label, label_source, now, *, authorize=None, **edit):
         async with self._s.lock:
             item = self._s.inbox.get(item_id)
             if item is None or item.scope_id != scope_id:
                 raise NotFound("inbox item not found")
             advance, label = ack_transition(item.status, status, label, label_source)
-            if label:
-                for key, record in self._s.subscription_events.items():
-                    if record.task_id == item.task_id and accepts_feedback(record, label_source):
-                        self._s.subscription_events[key] = _replace(
-                            record, backfill_label=label, label_source=label_source, backfilled_at=now
-                        )
+            if authorize is not None and not authorize(self._s.subscriptions[item.subscription_id], item, now):
+                raise NotFound("background result is unavailable")
+            record = update_feedback(self._s, item.subscription_id, item.task_id, label, label_source, now, **edit)
             if advance:
                 item = _replace(item, status=status)
                 self._s.inbox[item.id] = item
                 self._s.notices[(scope_id, item.dedup_key)] = NoticeRecord(scope_id=scope_id,
                     dedup_key=item.dedup_key, task_id=item.task_id, channel="inbox",
                     severity=item.score, valid_until=item.valid_until)
-            return _copy(item)
+            return acknowledged_item(item, record)
 
 
 def publish(store, item, now):
@@ -72,9 +76,7 @@ def publish(store, item, now):
         return
     if item.source_versions and not _is_current(store, item):
         item = _replace(item, mode="silent", suppressed_by="superseded")
-    previous = store.notices.get((item.scope_id, item.dedup_key))
-    if previous and previous.valid_until > now and previous.severity >= item.score:
-        item = _replace(item, mode="silent")
+    item = suppress_duplicate(item, store.notices.get((item.scope_id, item.dedup_key)), now)
     store.inbox[item.id] = _copy(item)
     store.append_event(Event(scope_id=item.scope_id, task_id=item.task_id, type=EventType.BACKGROUND_RESULT_READY,
         subject_ref=item.subject_ref, payload={"inbox_id": item.id, "result_ref": item.result_ref,

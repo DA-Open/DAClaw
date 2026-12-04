@@ -33,7 +33,7 @@ class Scheduler:
                 continue
             from croniter import croniter
             due = croniter(sub.schedule, now + timedelta(microseconds=1)).get_prev(type(now))
-            if due < sub.created_at:
+            if due < (sub.schedule_effective_at or sub.created_at):
                 continue
             if sub.capability_ref == "personal_watch@1":
                 await self._personal_window(sub, due, now)

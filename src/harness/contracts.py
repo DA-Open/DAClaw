@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 # ---------------------------------------------------------------------------
 # helpers
@@ -289,6 +289,12 @@ class InvalidRequest(HarnessError):
 
 class VersionConflict(HarnessError):
     code = ErrorCode.VERSION_CONFLICT
+
+
+class FeedbackConflict(VersionConflict):
+    def __init__(self, current: dict[str, Any]) -> None:
+        super().__init__("feedback version has changed", current=current)
+        self.current = current
 
 
 class IdempotencyConflict(HarnessError):
@@ -794,6 +800,16 @@ class ContextSizes(_Model):
     est_tokens: int = Field(0, ge=0)
 
 
+class FeatureFlags(_Model):
+    model_config = ConfigDict(frozen=True)
+
+    silent_digest: StrictBool = False
+    guided_actions: StrictBool = False
+    pattern_in_observation: StrictBool = False
+    main_preferences_in_context: StrictBool = False
+    main_memory_lookup: StrictBool = False
+
+
 class ContextBuiltRecord(_Model):
     """Payload of a `context_built` event: what one model call was sent.
 
@@ -805,6 +821,7 @@ class ContextBuiltRecord(_Model):
     call_id: str
     wrap_up: bool = False
     sizes: ContextSizes
+    features: FeatureFlags = Field(default_factory=FeatureFlags)
 
 
 class BudgetReminderRecord(_Model):
@@ -911,6 +928,7 @@ class AuthorizedCall(_Model):
     tool: str
     args: dict[str, Any] = Field(default_factory=dict)
     logical_key: str
+    agent_role: AgentRole | None = None
     credential_ref: str | None = None
     deadline: datetime | None = None
     # Directories the policy allows this call to touch. Filled by ToolGateway
@@ -1176,7 +1194,21 @@ class ContextBundle(_Model):
 # ---------------------------------------------------------------------------
 
 
-class AdmissionDecision(_Model):
+FeedbackLabel = Literal["useful", "not_useful", "harmful"]
+FeedbackReason = Literal["irrelevant", "bad_timing", "duplicate", "too_frequent", "stale_fact", "missed_alert"]
+
+
+class FeedbackState(_Model):
+    backfill_label: FeedbackLabel | None = None
+    label_source: Literal["explicit", "behavior", "manual"] | None = None
+    feedback_reason: FeedbackReason | None = None
+    feedback_version: int = Field(0, ge=0)
+
+    def feedback(self) -> dict[str, Any]:
+        return self.model_dump(include=set(FeedbackState.model_fields))
+
+
+class AdmissionDecision(FeedbackState):
     """One ProactiveController decision on (subscription, event).
 
     DaraOS addition (review comment 1): policy version, an input snapshot and a
@@ -1196,9 +1228,7 @@ class AdmissionDecision(_Model):
     kind: Literal["baseline", "diff"] | None = None
     task_id: str | None = None
     decided_at: datetime = Field(default_factory=utcnow)
-    backfill_label: Literal["useful", "not_useful", "harmful"] | None = None
     backfilled_at: datetime | None = None
-    label_source: Literal["explicit", "behavior", "manual"] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -1225,6 +1255,7 @@ class Subscription(_Model):
     event_filter: dict[str, Any] = Field(default_factory=dict)
     # A cron-like expression for time-based checks; evaluated by the Scheduler.
     schedule: str | None = None
+    schedule_effective_at: datetime | None = None
     grant_ref: str | None = None
     capability_ref: str
     limits: Limits = Field(default_factory=Limits)
@@ -1260,6 +1291,23 @@ class Subscription(_Model):
         if any(not 0 <= hour <= 23 for hour in self.quiet_hours):
             raise ValueError("quiet_hours must contain UTC hours in 0..23")
         return self
+
+    def watch_context(self) -> dict[str, Any]:
+        return self.model_dump(mode="json", include={"id", "goal", "focus", "proactivity", "quiet_hours", "version"})
+
+    def revised(self, changes: dict, now: datetime, *, expected_version: int | None = None) -> Subscription:
+        if expected_version is not None and self.version != expected_version:
+            raise VersionConflict("subscription version has changed")
+        if self.status == SubscriptionStatus.REVOKED:
+            raise ValueError("subscription has been revoked")
+        if "daily_budget" in changes:
+            changes = changes | {"daily_budget": self.daily_budget.model_dump() | changes["daily_budget"]}
+        schedule = changes.get("schedule", self.schedule)
+        if schedule != self.schedule:
+            changes = changes | {"schedule_effective_at": now if schedule else None}
+        return Subscription.model_validate(self.model_dump() | changes | {
+            "version": self.version + 1, "updated_at": now,
+        })
 
 
 class Approval(_Model):

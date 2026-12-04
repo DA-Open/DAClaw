@@ -6,7 +6,9 @@ from ..contracts import (
     AdmissionDecision, Event, EventType, Limits, NotFound, Subscription,
     SubscriptionStatus, TaskStatus, Usage,
 )
+from ..delivery.rules import change_feedback
 from ..personal.analysis_types import VERSION_SOURCE
+from ..tasks.proactive_controller import active
 from . import schema as s
 from .memory_proactive import INTERNAL_SOURCES
 from .postgres import _dump, _event, _latest_event_seqs, _task, _task_row
@@ -56,13 +58,11 @@ class PgSubscriptionRepository:
         async with self._db.engine.connect() as conn:
             return await self._get(conn, scope_id, subscription_id)
 
-    async def preferences(self, scope_id, subscription_id, changes, now):
+    async def preferences(self, scope_id, subscription_id, changes, now, *, expected_version=None):
         async with self._db.engine.begin() as conn:
             await lock_scope(conn, scope_id)
             sub = await self._get(conn, scope_id, subscription_id)
-            if sub.status == SubscriptionStatus.REVOKED:
-                raise ValueError("subscription has been revoked")
-            updated = Subscription.model_validate(sub.model_dump() | changes | {"version": sub.version + 1, "updated_at": now})
+            updated = sub.revised(changes, now, expected_version=expected_version)
             await conn.execute(update(s.subscriptions).where(s.subscriptions.c.id == sub.id).values(body=_dump(updated)))
             return updated
 
@@ -95,22 +95,24 @@ class PgSubscriptionRepository:
             )).scalars()
             return [AdmissionDecision.model_validate(b) for b in rows]
 
-    async def label_decision(self, scope_id, subscription_id, task_id, label, now):
+    async def _update_feedback(self, conn, scope_id, subscription_id, task_id, label, label_source, now, **edit):
         events = s.subscription_events
+        target = (events.c.scope_id == scope_id, events.c.subscription_id == subscription_id, events.c.task_id == task_id)
+        body = (await conn.execute(select(events.c.body).where(*target))).scalar_one_or_none()
+        if body is None:
+            return change_feedback(None, label, label_source, now, **edit)
+        record = AdmissionDecision.model_validate(body)
+        updated = change_feedback(record, label, label_source, now, **edit)
+        if updated is not record:
+            await conn.execute(update(events).where(*target).values(body=_dump(updated)))
+        return updated
+
+    async def label_decision(self, scope_id, subscription_id, task_id, label, now, **edit):
         async with self._db.engine.begin() as conn:
             await lock_scope(conn, scope_id)
-            result = await conn.execute(
-                update(events).where(events.c.scope_id == scope_id, events.c.subscription_id == subscription_id,
-                                     events.c.task_id == task_id)
-                .values(body=events.c.body.concat({
-                    "backfill_label": label, "label_source": "explicit", "backfilled_at": now.isoformat(),
-                }))
-                .returning(events.c.body)
-            )
-            body = result.scalar_one_or_none()
-            if body is None:
-                raise NotFound("admission decision not found")
-            return AdmissionDecision.model_validate(body)
+            if not active(await self._get(conn, scope_id, subscription_id), now):
+                raise NotFound("background result is unavailable")
+            return await self._update_feedback(conn, scope_id, subscription_id, task_id, label, "explicit", now, **edit)
 
     async def event(self, scope_id, event_id):
         async with self._db.engine.connect() as conn:

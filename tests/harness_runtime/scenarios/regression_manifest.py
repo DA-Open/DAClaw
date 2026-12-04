@@ -39,6 +39,7 @@ P2 = f"{SCENARIOS}/test_p2_acceptance.py"
 WATCH = f"{SCENARIOS}/test_watch_delivery.py"
 CHECKS = f"{SCENARIOS}/test_watch_checks.py"
 FEEDBACK = f"{SCENARIOS}/test_delivery_feedback.py"
+FB1 = f"{SCENARIOS}/test_fb1_feedback.py"
 
 REGRESSION_MANIFEST = (
     RegressionCase("analysis-baseline-recompute", "analysis", "active_now", "INT-1", "pilot_seams", (
@@ -73,7 +74,12 @@ REGRESSION_MANIFEST = (
     RegressionCase("scheduled-version-recompute", "scheduling", "active_now", "INT-1", "pilot_seams", (
         f"{WATCH}::test_scheduled_managed_version_recomputes_once_across_restart",
     )),
-    RegressionCase("versioned-feedback-reasons-and-readback", "feedback", "pending_by_card", "FB-1", "pre_gray"),
+    RegressionCase("versioned-feedback-reasons-and-readback", "feedback", "active_now", "FB-1", "pre_gray", (
+        f"{FB1}::test_concurrent_feedback_uses_one_version_and_rolls_back_losing_ack",
+        f"{FB1}::test_lost_response_and_reordered_feedback_keep_current_version",
+        f"{FB1}::test_feedback_reselect_and_clear_are_atomic_and_have_no_config_side_effects",
+        f"{FB1}::test_next_watch_receives_explicit_feedback_in_actual_model_input",
+    )),
     RegressionCase("three-persona-discrete-clock-replay", "simulation", "pending_by_card", "SIM-1", "pre_gray"),
     RegressionCase("real-feishu-http-receipt", "delivery", "pending_by_card", "SIM-1", "pre_gray"),
     RegressionCase("real-postgres-trajectory-export", "simulation", "pending_by_card", "SIM-1", "pre_gray"),

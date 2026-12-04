@@ -4,6 +4,8 @@ from __future__ import annotations
 from datetime import datetime
 from pathlib import Path
 
+from croniter import croniter
+
 from ..personal.analysis_types import AnalysisWatch, BaselineBody, SourceChangedEvent, VERSION_SOURCE, watch_candidates
 from ..personal.analysis_admission import decide_analysis
 from ..personal.memory import is_current
@@ -52,6 +54,15 @@ def retain_evaluations(record, prior):
     if (record.decision, record.reason, record.input_snapshot) != (prior.decision, prior.reason, prior.input_snapshot):
         record.evaluations.append(prior.model_dump(mode="json", exclude={"evaluations"}))
     return record
+
+
+def _check_timing(sub: Subscription) -> None:
+    if sub.expires_at is not None and sub.expires_at.tzinfo is None:
+        raise ValueError("expires_at must include a timezone")
+    if sub.schedule and (len(sub.schedule.split()) != 5 or not croniter.is_valid(sub.schedule)):
+        raise ValueError("schedule must be a five-field UTC cron expression")
+    if sub.capability_ref == "personal_watch@1" and not sub.schedule:
+        raise ValueError("personal_watch requires schedule")
 
 
 def _daily_budget_at_creation(sub: Subscription) -> Usage:
@@ -113,8 +124,8 @@ class ProactiveController:
         self.scope_limit, self.clock = scope_limit, clock
 
     async def create_subscription(self, sub: Subscription) -> Subscription:
-        if sub.expires_at is not None and sub.expires_at.tzinfo is None:
-            raise ValueError("expires_at must include a timezone")
+        _check_timing(sub)
+        baseline = None
         if sub.grant_ref is not None:
             raise ValueError("grant_ref is reserved; Q1-Q3 use resource whitelists")
         if not sub.subject_ref or not sub.resources or sub.subject_ref not in sub.resources:
@@ -130,20 +141,33 @@ class ProactiveController:
                                           scope_id=sub.scope_id, role=AgentRole.MAIN).allowed:
                 raise PermissionError("subscription resources exceed the user's main whitelist")
         elif sub.capability_ref == "analysis_watch@1":
-            await self._check_analysis_subscription(sub)
+            baseline = await self._check_analysis_subscription(sub)
         elif sub.capability_ref != "data_card@1":
             raise ValueError("Q1-Q3 subscriptions support data_card@1")
         self.tasks.prepare(self._request(sub, "validate"), Actor(scope_id=sub.scope_id, actor_id=sub.owner_id),
                            self._origin(sub, "validate"))
-        if sub.schedule:
-            from croniter import croniter
-            if not croniter.is_valid(sub.schedule) or len(sub.schedule.split()) != 5:
-                raise ValueError("schedule must be a five-field UTC cron expression")
+        versions = self.versions
+        if versions is not None and baseline is not None:
+            await versions.seed(sub.scope_id, baseline.sources)
         return await self.repos.subscriptions.create(sub.model_copy(
             update={"daily_budget": _daily_budget_at_creation(sub)}
         ))
 
-    async def _check_analysis_subscription(self, sub: Subscription) -> None:
+    async def update_preferences(self, scope_id: str, subscription_id: str, changes: dict,
+                                 *, expected_version: int | None = None) -> Subscription:
+        sub = await self.repos.subscriptions.get(scope_id, subscription_id)
+        now = self.clock()
+        candidate = sub.revised(changes, now, expected_version=expected_version)
+        _check_timing(candidate)
+        if "watch" in changes:
+            if sub.capability_ref == "analysis_watch@1":
+                await self._check_analysis_subscription(candidate)
+            elif candidate.watch is not None:
+                raise ValueError("watch is supported only by analysis_watch")
+        return await self.repos.subscriptions.preferences(scope_id, subscription_id, changes, now,
+                                                         expected_version=expected_version)
+
+    async def _check_analysis_subscription(self, sub: Subscription) -> BaselineBody:
         if not sub.baseline_ref or not sub.watch:
             raise ValueError("analysis_watch requires baseline_ref and watch")
         if sub.event_filter != {"kind": "source_changed"}:
@@ -164,8 +188,7 @@ class ProactiveController:
                 if not self.policy.check_path(Path(path).expanduser().resolve(), scope_id=sub.scope_id,
                                               role=role).allowed:
                     raise PermissionError("subscription resources exceed both whitelists")
-        if self.versions is not None:
-            await self.versions.seed(sub.scope_id, body.sources)
+        return body
 
     async def analysis_baseline(self, scope_id: str, baseline_ref: str) -> BaselineBody:
         if self.memories is None:
@@ -265,6 +288,8 @@ class ProactiveController:
                 if record.decision == "admit" and paused:
                     return record.model_copy(update={"decision": "defer", "reason": "paused", "kind": None}), None
                 if record.decision == "admit":
+                    if current.capability_ref in {"analysis_watch@1", "personal_watch@1"}:
+                        record.input_snapshot["subscription"] = current.watch_context()
                     task = self.tasks.prepare(self._request(current, event.id),
                         Actor(scope_id=current.scope_id, actor_id=current.owner_id), self._origin(current, event.id))
                     previous = [t for t in tasks if t.subscription_id == current.id and t.status == TaskStatus.SUCCEEDED]
