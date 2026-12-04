@@ -262,3 +262,23 @@ async def test_listing_ignores_symlinks_outside_user_directory(tmp_path):
     _connect, _query, lister = data_connectors(store)
     result = await lister.execute(listing([allowed]))
     assert result.data["files"] == []
+
+
+async def test_arithmetic_division_between_date_literals_is_a_read(tmp_path):
+    path, _, connect, query = session(tmp_path)
+    await connect.execute(call("data.connect", path=str(path)))
+    out = await query.execute(call("data.query", sql=(
+        "SELECT (DATE '2025-01-03' - DATE '2025-01-01') / 2 AS daily, "
+        "DATE '2025-01-04' AS until"
+    )))
+    assert out.status is ToolStatus.SUCCEEDED, out.error
+    assert "| 1.0 | 2025-01-04 |" in out.summary
+
+
+@pytest.mark.parametrize("literal", ["'exports/payload.csv'", "'档案/payload.csv'", "$$exports/payload.csv$$"])
+async def test_path_in_a_real_sql_string_is_refused(tmp_path, literal):
+    path, _, connect, query = session(tmp_path)
+    await connect.execute(call("data.connect", path=str(path)))
+    out = await query.execute(call("data.query", sql=f"SELECT {literal} AS label"))
+    assert out.status is ToolStatus.FAILED
+    assert out.error.code is ErrorCode.INVALID_REQUEST

@@ -90,10 +90,11 @@ _FILE_FUNCS = re.compile(
     r"iceberg_scan|delta_scan|glob|sniff_csv|parquet_metadata|parquet_schema|query_table)\b",
     re.IGNORECASE,
 )
-_PATH_LITERAL = re.compile(
-    r"'(?:[^']|'')*(?:[/\\~]|\.(?:csv|tsv|parquet|json|jsonl|ndjson|db|duckdb|xlsx|gz|zst))(?:[^']|'')*'",
-    re.IGNORECASE,
+_STRING_LITERAL = re.compile(
+    rb"(?:[eEnN]|[uU]&)?'(?:[^']|'')*'|\$(?P<tag>[a-zA-Z_0-9]*)\$.*?\$(?P=tag)\$",
+    re.DOTALL,
 )
+_PATH_LITERAL = re.compile(rb"[/\\~]|\.(?:csv|tsv|parquet|json|jsonl|ndjson|db|duckdb|xlsx|gz|zst)", re.IGNORECASE)
 
 
 def _failed(code: ErrorCode, message: str) -> ToolResult:
@@ -625,6 +626,18 @@ def _strip_comments(sql: str) -> str:
         text = text[match.end():]
 
 
+def _has_path_literal(sql: str) -> bool:
+    # DuckDB gives UTF-8 offsets for opening string tokens. Starting from a
+    # token prevents a closing quote from capturing arithmetic outside strings.
+    encoded = sql.encode("utf-8")
+    for offset, kind in duckdb.tokenize(sql):
+        if kind == duckdb.token_type.string_const:
+            literal = _STRING_LITERAL.match(encoded, offset)
+            if literal and _PATH_LITERAL.search(literal[0]):
+                return True
+    return False
+
+
 def _check_select(con: duckdb.DuckDBPyConnection, sql: str) -> str | None:
     if not sql:
         return "sql is required"
@@ -635,7 +648,7 @@ def _check_select(con: duckdb.DuckDBPyConnection, sql: str) -> str | None:
         return "only SELECT queries are allowed"
     if _FILE_FUNCS.search(sql):
         return "sql may not read files: query the tables registered by data.connect"
-    if _PATH_LITERAL.search(sql):
+    if _has_path_literal(sql):
         return "sql may not name a file path: query the tables registered by data.connect"
     try:
         statements = con.extract_statements(sql)
