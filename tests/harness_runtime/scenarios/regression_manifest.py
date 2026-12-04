@@ -42,6 +42,8 @@ FEEDBACK = f"{SCENARIOS}/test_delivery_feedback.py"
 FB1 = f"{SCENARIOS}/test_fb1_feedback.py"
 SETTLEMENT = f"{SCENARIOS}/test_sim1_settlement.py::test_settlement_metric_with_declared_rules_and_restart"
 PERSONAS = f"{SCENARIOS}/test_sim1_personas.py"
+W4 = f"{SCENARIOS}/test_w4_ops_recovery.py"
+W4_PG = "tests/harness_runtime/integration/test_w4_pg_ops_harden.py"
 
 REGRESSION_MANIFEST = (
     RegressionCase("analysis-baseline-recompute", "analysis", "active_now", "INT-1", "pilot_seams", (
@@ -93,9 +95,20 @@ REGRESSION_MANIFEST = (
         SETTLEMENT,
         f"{SCENARIOS}/test_sim1_settlement.py::test_scope_trace_export_can_delete_only_target_scope",
     )),
-    RegressionCase("postgres-atomic-version-race", "storage", "pending_by_card", "OPS-HARDEN", "pre_gray"),
-    RegressionCase("unknown-feishu-send-outcome", "delivery", "pending_by_card", "OPS-HARDEN", "pre_gray"),
-    RegressionCase("revocation-artifact-export-recovery", "isolation", "pending_by_card", "OPS-HARDEN", "pre_gray"),
+    RegressionCase("postgres-atomic-version-race", "storage", "active_now", "OPS-HARDEN", "pre_gray", (
+        f"{W4_PG}::test_w4_pg_orders_version_registration_commit_and_delivery",
+        f"{W4}::test_w4_baseline_is_repaired_after_commit_without_another_model_call",
+    )),
+    RegressionCase("unknown-feishu-send-outcome", "delivery", "active_now", "OPS-HARDEN", "pre_gray", (
+        f"{W4}::test_w4_delivery_recovers_http_before_result_commit",
+    )),
+    RegressionCase("revocation-artifact-export-recovery", "isolation", "active_now", "OPS-HARDEN", "pre_gray", (
+        f"{W4}::test_w4_revocation_hides_previous_watch_result_from_normal_api",
+        f"{W4}::test_w4_open_event_stream_stops_at_subscription_revocation",
+        f"{W4}::test_w4_frozen_grant_revocation_blocks_memory_tools_and_trace_export",
+        f"{W4}::test_w4_never_sends_after_reservation_when_a_recipient_grant_is_removed",
+        f"{W4}::test_w4_feishu_rechecks_recipient_after_token_response",
+    )),
     RegressionCase("main-fact-and-analysis-no-stale-numbers", "memory", "pending_by_card", "S4b", "feature_enable"),
 )
 

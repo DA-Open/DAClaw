@@ -56,7 +56,7 @@ from .results.checks.data_card import DataCardChecks
 from .results.checks.feishu import FeishuReceiptCheck
 from .results.verifier import DEFAULT_CHECKERS
 from .delivery.dispatcher import NoticeDispatcher
-from .delivery.service import DeliveryService
+from .delivery.service import AuthorizedArtifactReadConnector, DeliveryService
 from .tasks.proactive_controller import ProactiveController
 from .tasks.recovery import Recovery
 from .tasks.scheduler import Scheduler
@@ -283,7 +283,8 @@ def build_system(
     connect, *other_data = data_connectors(artifacts)
     profile = DataProfileConnector(artifacts)
     connectors = [
-        *p0_connectors(artifacts),
+        *(connector for connector in p0_connectors(artifacts) if connector.spec.name != "artifacts.read"),
+        AuthorizedArtifactReadConnector(artifacts, delivery),
         feishu,
         connect,
         *other_data,
@@ -307,7 +308,7 @@ def build_system(
     )
     data_checks = DataCardChecks(repos, policy, clock, profile)
     watch_checks = WatchChecks(repos, artifacts, repos.memories, clock=runtime_clock, policy=policy)
-    verifier = CapabilityVerifier(repos, artifacts, capabilities, clock=clock, checkers={
+    verifier = CapabilityVerifier(repos, artifacts, capabilities, clock=runtime_clock, checkers={
         **DEFAULT_CHECKERS,
         "data_card_schema": data_checks.schema,
         "stats_replay": data_checks.replay,
@@ -330,11 +331,11 @@ def build_system(
     builder = WatchResumingContextBuilder(builder, artifacts, delivery)
     runner = AgentRunner(repos, model, gateway, verifier, artifacts, reminders=config.budget_reminder,
                          model_limits=config.model_limits, clock=runtime_clock, features=features)
+    baseline_writer = BaselineWriter(repos, memory, artifacts, clock=clock, pilot_clock=config.pilot_clock)
     tasks = TaskService(
         repos.tasks, config, artifacts=artifacts, capabilities=capabilities, agents=agents, clock=clock,
-        system_clock=runtime_clock, delivery=delivery, after_commit=[BaselineWriter(repos, memory, artifacts, clock=clock,
-                                                        pilot_clock=config.pilot_clock),
-                                        WatchAfterCommit(memory, artifacts)],
+        system_clock=runtime_clock, delivery=delivery,
+        after_commit=[baseline_writer, WatchAfterCommit(memory, artifacts)],
     )
     versions = DatasetVersions(config.data_version_root, repos.subscriptions, policy, clock=clock) if config.data_version_root else None
     proactive = ProactiveController(repos, tasks, policy, memories=memory, versions=versions,
@@ -342,8 +343,11 @@ def build_system(
     controller.append(proactive)
     habits = HabitDetector(repos, memory, suggestions, config,
                            scopes=lambda: sorted(policy.users), clock=clock)
-    recovery = Recovery(repos.tasks, config, runtime_clock, gateway=gateway, actions=repos.actions, events=repos.events)
-    dispatcher = NoticeDispatcher(delivery, feishu, system_clock=runtime_clock)
+    dispatcher = NoticeDispatcher(delivery, feishu, system_clock=runtime_clock, max_attempts=config.max_attempts,
+                                  reconcile_grace_sec=config.reconcile_grace_sec)
+    recovery = Recovery(repos.tasks, config, runtime_clock, gateway=gateway, actions=repos.actions,
+                        events=repos.events, repair_baselines=lambda: baseline_writer.recover(policy.users),
+                        recover_notices=dispatcher.recover if config.feishu_auto_dispatch else None)
     return HarnessSystem(
         config=config,
         repos=repos,

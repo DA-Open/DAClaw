@@ -9,7 +9,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ..contracts import (
-    DeliveryMode, ErrorCode, Event, EventType, FeedbackLabel, FeedbackReason, Limits, ProactivityLevel,
+    DeliveryMode, ErrorCode, Event, EventType, FeedbackLabel, FeedbackReason, Limits, NotFound, ProactivityLevel,
     Subscription, TaskStatus, Usage,
 )
 from ..personal.analysis_types import SourceChangedEvent, VERSION_SOURCE, watch_candidates
@@ -127,8 +127,13 @@ def routes(system):
 
     @router.get("/subscriptions/watch-candidates")
     async def analysis_watch_candidates(baseline_ref: str, request: Request):
+        scope_id = request.state.actor.scope_id
+        memory_id = baseline_ref.removeprefix("memory:").partition("@")[0]
+        record = await system.repos.memories.get(scope_id, memory_id)
+        if not await system.delivery.memory_permitted(record):
+            raise NotFound("analysis baseline is unavailable")
         try:
-            baseline = await system.proactive.analysis_baseline(request.state.actor.scope_id, baseline_ref)
+            baseline = await system.proactive.analysis_baseline(scope_id, baseline_ref)
             return watch_candidates(baseline.queries)
         except ValueError as exc:
             raise ApiError(400, ErrorCode.INVALID_REQUEST, str(exc)) from exc
@@ -202,8 +207,16 @@ def routes(system):
 
     @router.get("/subscriptions/{subscription_id}/decisions")
     async def decisions(subscription_id: str, request: Request):
-        rows = await system.repos.subscriptions.decisions(request.state.actor.scope_id, subscription_id)
-        return Response("".join(r.model_dump_json() + "\n" for r in rows), media_type="application/x-ndjson")
+        scope_id = request.state.actor.scope_id
+        sub = await system.repos.subscriptions.get(scope_id, subscription_id)
+        rows = await system.repos.subscriptions.decisions(scope_id, subscription_id)
+        audit = [
+            row if system.delivery.admission_permitted(sub, row) else row.model_copy(update={
+                "input_snapshot": {}, "input_snapshot_ref": None, "evaluations": [],
+            })
+            for row in rows
+        ]
+        return Response("".join(row.model_dump_json() + "\n" for row in audit), media_type="application/x-ndjson")
 
     @router.get("/subscriptions/{subscription_id}/silent-digest")
     async def read_silent_digest(subscription_id: str, request: Request):

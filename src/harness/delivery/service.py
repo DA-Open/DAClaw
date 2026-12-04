@@ -1,8 +1,9 @@
 """Freshness, permission checks and pointer-only handoff to Main."""
 import json
 from pathlib import Path
+import re
 
-from ..contracts import Actor, AgentRole, EventType, InjectedMaterial, MemoryKind, NotFound, TaskStatus, utcnow
+from ..contracts import ActionStatus, Actor, AgentRole, ErrorCode, EventType, InjectedMaterial, MemoryKind, NotFound, TaskStatus, utcnow
 from ..personal.analysis_types import BaselineBody
 from ..personal.decision import read_decision, read_recompute
 from ..personal.habits import query_fingerprint
@@ -12,6 +13,34 @@ from ..personal.watch_delivery import watch_item
 from ..tasks.proactive_controller import active, resources_allowed
 from ..storage.runtime_controls import pause_keys
 from .rules import auto_delivery_allowed, delivery_item, versions_are_current
+from ..tools.connectors.files import ArtifactsReadConnector, _failed
+
+_TASK_ARTIFACT = re.compile(r"^task_[0-9a-f]{32}/")
+
+
+def artifact_tasks(artifact):
+    tasks = {source.removeprefix("task:") for source in artifact.source_refs if source.startswith("task:")}
+    if artifact.task_id:
+        tasks.add(artifact.task_id)
+    if artifact.name and _TASK_ARTIFACT.match(artifact.name):
+        tasks.add(artifact.name.split("/", 1)[0])
+    return tasks
+
+
+class AuthorizedArtifactReadConnector(ArtifactsReadConnector):
+    def __init__(self, artifacts, delivery):
+        super().__init__(artifacts)
+        self.delivery = delivery
+
+    async def execute(self, call):
+        artifact_id = str(call.args.get("artifact_id", ""))
+        try:
+            metadata = await self.delivery.repos.artifacts.get(call.scope_id, artifact_id)
+        except NotFound:
+            return _failed(ErrorCode.NOT_FOUND, f"no such artifact: {artifact_id}")
+        if not await self.delivery.artifact_permitted(metadata):
+            return _failed(ErrorCode.NOT_FOUND, f"no such artifact: {artifact_id}")
+        return await super().execute(call)
 
 
 async def verified_result(repos, task, result_ref):
@@ -73,6 +102,55 @@ class DeliveryService:
     def item_permitted(self, sub, item, now):
         return (self._subject_permitted(sub, item.subject_ref, now)
                 and paths_allowed(self.policy, item.scope_id, (v.path for v in item.source_versions.values())))
+
+    async def task_permitted(self, task):
+        """Recheck grants for a task or artifact, including frozen Watch inputs."""
+        if task.subscription_id:
+            try:
+                sub = await self.repos.subscriptions.get(task.scope_id, task.subscription_id)
+            except NotFound:
+                return False
+            return (self._subject_permitted(sub, task.subject_ref, self.clock())
+                    and await result_sources_allowed(self.repos, self.policy, task))
+        paths = {ref.removeprefix("file:").removeprefix("//")
+                 for ref in task.input_refs if ref.startswith("file:")}
+        actor = Actor(scope_id=task.scope_id, actor_id=task.actor_id)
+        for action in await self.repos.actions.list_for_task(task.id):
+            if (action.tool in {"data.connect", "data.profile", "files.read"} and action.args_ref
+                    and action.status is ActionStatus.SUCCEEDED):
+                try:
+                    arguments = await self.artifacts.read(action.args_ref, actor)
+                except NotFound:
+                    return False
+                paths.add(json.loads(arguments.content)["path"])
+        return all(self.policy.check_path(Path(path).expanduser().resolve(), scope_id=task.scope_id,
+                                          role=task.agent_role).allowed for path in paths)
+
+    async def task_id_permitted(self, scope_id, task_id):
+        try:
+            task = await self.repos.tasks.get(scope_id, task_id)
+        except NotFound:
+            return False
+        return await self.task_permitted(task)
+
+    async def artifact_permitted(self, artifact):
+        for task_id in artifact_tasks(artifact):
+            if not await self.task_id_permitted(artifact.scope_id, task_id):
+                return False
+        return True
+
+    async def memory_permitted(self, record):
+        if not record.source_ref.startswith("task:"):
+            return True
+        if record.kind is MemoryKind.EPISODE:
+            _, sources = await self.authorized_history(record.scope_id, episodes=(record,))
+            return record.source_ref in sources
+        return await self.task_id_permitted(record.scope_id, record.source_ref.removeprefix("task:"))
+
+    def admission_permitted(self, sub, admission):
+        return (self._subject_permitted(sub, sub.subject_ref, self.clock())
+                and paths_allowed(self.policy, sub.scope_id,
+                                  (entry["path"] for entry in admission.input_snapshot.get("source_versions", {}).values())))
 
     async def authorized_history(self, scope_id, *, subscription_id=None, episodes=()):
         items = await self.repos.delivery.list(scope_id)

@@ -12,7 +12,9 @@ from tempfile import NamedTemporaryFile
 from typing import Literal
 
 from .contracts import Actor, EventType, NotFound, Usage, utcnow
+from .delivery.service import DeliveryService, artifact_tasks, paths_allowed
 from .interfaces import ArtifactStore
+from .tasks.proactive_controller import active
 from .results.artifacts import ArtifactIntegrityError
 from .storage.repositories import Repositories
 
@@ -79,8 +81,10 @@ class TraceRedactor:
 
 
 class _Artifacts:
-    def __init__(self, store, scope_id):
+    def __init__(self, store, scope_id, repos, visible_tasks):
         self.store = store
+        self.repos = repos
+        self.visible_tasks = visible_tasks
         self.actor = Actor(scope_id=scope_id, actor_id="harness")
         self.records = {}
         self.counts = dict(resolved=0, missing=0, corrupt=0)
@@ -92,6 +96,9 @@ class _Artifacts:
         if ref in self.records:
             return self.records[ref]
         try:
+            metadata = await self.repos.artifacts.get(self.actor.scope_id, ref)
+            if not artifact_tasks(metadata).issubset(self.visible_tasks):
+                return {"redacted": True}
             content = await self.store.read(ref, self.actor)
             body = content.content
             media_type = content.ref.media_type
@@ -124,10 +131,37 @@ def _source_versions(snapshot):
 class TraceExporter:
     """Read-only runtime export. Deletion applies to generated trace files."""
 
-    def __init__(self, repos: Repositories, artifacts: ArtifactStore, *, secret_values=()):
+    def __init__(self, repos: Repositories, artifacts: ArtifactStore, *, secret_values=(),
+                 delivery: DeliveryService | None = None):
         self.repos = repos
         self.artifacts = artifacts
         self.secret_values = tuple(secret_values)
+        self.delivery = delivery
+
+    def _admission_permitted(self, sub, decision):
+        if self.delivery:
+            return self.delivery.admission_permitted(sub, decision)
+        return active(sub, utcnow())
+
+    async def _task_permitted(self, task, subscriptions):
+        if self.delivery:
+            return await self.delivery.task_permitted(task)
+        sub = subscriptions.get(task.subscription_id)
+        return not task.subscription_id or (sub is not None and active(sub, utcnow()))
+
+    def _event_permitted(self, event, visible_tasks, subscriptions):
+        if event.task_id:
+            return event.task_id in visible_tasks
+        if event.payload.get("task_id") and event.payload["task_id"] not in visible_tasks:
+            return False
+        subscription_id = event.payload.get("subscription_id")
+        if subscription_id and (subscription_id not in subscriptions
+                                or not active(subscriptions[subscription_id], utcnow())):
+            return False
+        if self.delivery and event.payload.get("kind") == "source_changed":
+            paths = (event.payload.get("path"), event.payload.get("version_path"))
+            return paths_allowed(self.delivery.policy, event.scope_id, filter(None, paths))
+        return True
 
     async def _events(self, scope_id):
         events, cursor = [], 0
@@ -148,6 +182,8 @@ class TraceExporter:
                 record = await self.repos.memories.get(scope_id, memory_id)
             except NotFound:
                 visible.append({**row, "record_available": False})
+                continue
+            if self.delivery and not await self.delivery.memory_permitted(record):
                 continue
             if row["version"] == record.version:
                 row |= {"kind": record.kind.value, "content": await artifacts.get(record.content_ref)}
@@ -227,15 +263,12 @@ class TraceExporter:
 
     async def export_scope(self, scope_id: str, out: Path, metadata: TraceMetadata) -> dict[str, int]:
         events = await self._events(scope_id)
-        by_task = defaultdict(list)
-        indexed_events = {}
-        for event in events:
-            indexed_events[event.id] = event
-            if event.task_id:
-                by_task[event.task_id].append(event)
+        subscriptions = {sub.id: sub for sub in await self.repos.subscriptions.list_for_scope(scope_id)}
         admission, unassigned_admissions = {}, []
-        for subscription in await self.repos.subscriptions.list_for_scope(scope_id):
+        for subscription in subscriptions.values():
             for decision in await self.repos.subscriptions.decisions(scope_id, subscription.id):
+                if not self._admission_permitted(subscription, decision):
+                    continue
                 if decision.task_id:
                     admission[decision.task_id] = decision
                 else:
@@ -243,12 +276,22 @@ class TraceExporter:
         items = defaultdict(list)
         for item in await self.repos.delivery.list(scope_id):
             items[item.task_id].append(item)
-        artifacts = _Artifacts(self.artifacts, scope_id)
+        candidates = dict.fromkeys([*(event.task_id for event in events if event.task_id), *admission, *items])
+        tasks = {}
+        for task_id in candidates:
+            task = await self.repos.tasks.get(scope_id, task_id)
+            if await self._task_permitted(task, subscriptions):
+                tasks[task_id] = task
+        events = [event for event in events if self._event_permitted(event, tasks, subscriptions)]
+        indexed_events = {event.id: event for event in events}
+        by_task = defaultdict(list)
+        for event in events:
+            if event.task_id:
+                by_task[event.task_id].append(event)
+        artifacts = _Artifacts(self.artifacts, scope_id, self.repos, tasks)
         usage = Usage()
         traces = []
-        task_ids = list(dict.fromkeys([*by_task, *admission, *items]))
-        for task_id in task_ids:
-            task = await self.repos.tasks.get(scope_id, task_id)
+        for task in tasks.values():
             usage += task.usage
             traces.append(await self._task(task, by_task[task.id], indexed_events.get(task.trigger_ref),
                                            admission.get(task.id), items[task.id], artifacts))
@@ -269,7 +312,7 @@ class TraceExporter:
         })
         filename = _scope_filename(scope_id)
         index_entry = redactor.walk({
-            "scope_id": scope_id, "task_ids": task_ids, "artifact_refs": list(artifacts.records),
+            "scope_id": scope_id, "task_ids": list(tasks), "artifact_refs": list(artifacts.records),
             "event_ids": list(indexed_events), "files": [filename],
         })
         counts = artifacts.counts | {"redactions": redactor.count}

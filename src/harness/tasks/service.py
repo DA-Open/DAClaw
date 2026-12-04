@@ -97,11 +97,12 @@ class TaskService:
         self._config.caps.check(request.limits)
         self._check_capability(request)
         self._check_profile(origin)
-        task = Task.new(request, actor, origin, now=self._business_clock())
         pilot = self._config.pilot_clock
+        created_at = self._business_clock()
         if pilot and origin.trigger_type is TriggerType.USER and pilot.matches(actor.scope_id, actor.actor_id):
-            return task.model_copy(update={"created_at": pilot.read()})
-        return task
+            created_at = pilot.read()
+        # Business time dates the request. Runtime events and leases start in system time.
+        return Task.new(request, actor, origin, now=self._clock()).model_copy(update={"created_at": created_at})
 
     def _check_capability(self, request: TaskRequest) -> None:
         if self._capabilities is None:

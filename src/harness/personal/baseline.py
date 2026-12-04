@@ -57,7 +57,17 @@ class BaselineWriter:
         except (HarnessError, OSError, ValueError) as exc:
             log.warning("baseline for task %s skipped: %s", task.id, exc)
 
-    async def write(self, task: Task, outcome: TaskOutcome) -> None:
+    async def recover(self, scopes) -> None:
+        """Replay committed analysis tasks whose post-commit memory write was interrupted."""
+        for task, verification_ref in await self._repos.tasks.recoverable_baselines(tuple(scopes)):
+            outcome = TaskOutcome(status=TaskStatus.SUCCEEDED, result_ref=task.result_ref,
+                                  verification_ref=verification_ref)
+            try:
+                await self.write(task, outcome, created_at=task.created_at)
+            except (HarnessError, OSError, ValueError) as exc:
+                log.warning("baseline repair for task %s failed: %s", task.id, exc)
+
+    async def write(self, task: Task, outcome: TaskOutcome, *, created_at: datetime | None = None) -> None:
         if not task.capability_ref.startswith("data_analysis@") or task.agent_role is not AgentRole.MAIN:
             return
         if outcome.status is not TaskStatus.SUCCEEDED or outcome.verification_ref is None:
@@ -80,9 +90,9 @@ class BaselineWriter:
         tables = [label for source in sources for label in source["tables"]]
         tags = list(dict.fromkeys([*tables, *[Path(source["path"]).stem for source in sources]]))
         pilot = self._pilot_clock
-        created_at = self._clock()
         if pilot and task.trigger_type is TriggerType.USER and pilot.matches(task.scope_id, task.actor_id):
             created_at = task.created_at
+        created_at = created_at or self._clock()
         await self._memories.remember(
             task.scope_id,
             "harness",

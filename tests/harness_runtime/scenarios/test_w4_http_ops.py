@@ -53,12 +53,13 @@ async def response_json(request):
 
 
 class ApiPilot:
-    def __init__(self, root, peer, backend, *, model=None, clock=lambda: BUSINESS_NOW):
+    def __init__(self, root, peer, backend, *, model=None, clock=lambda: BUSINESS_NOW, runtime_clock=utcnow):
         self.dsn, self.memory = backend
         self.root = root
         self.path = root / "settlements.csv"
         self.path.write_bytes(sales_csv(1))
         self.clock = clock
+        self.runtime_clock = runtime_clock
         self.script = PilotScript()
         self.model = self.script.model if model is None else model
         self.config = HarnessConfig.from_env({
@@ -86,9 +87,9 @@ class ApiPilot:
                 await storage.close()
 
     @asynccontextmanager
-    async def running(self):
+    async def running(self, *, schedule=True):
         system = build_system(self.config, self.model, repos=self.memory, policy_spec=self.policy,
-                              clock=self.clock, system_clock=utcnow)
+                              clock=self.clock, system_clock=self.runtime_clock)
         self.system = system
         auth = TokenAuth([{"sha256": token_digest(TOKEN), **ACTOR}])
         server = Server(Config(create_app(system, auth), log_config=None, access_log=False, lifespan="off"))
@@ -98,7 +99,7 @@ class ApiPilot:
             port = listener.getsockname()[1]
             async with system.lifespan():
                 serving = asyncio.create_task(server.serve(sockets=[listener]))
-                scheduler = asyncio.create_task(system.scheduler.run_forever(stop=stop, interval=0.04))
+                scheduler = asyncio.create_task(system.scheduler.run_forever(stop=stop, interval=0.04)) if schedule else None
                 worker = asyncio.create_task(system.worker(lanes=(RunLane.FOREGROUND, RunLane.BACKGROUND))
                                              .run_forever(stop=stop, idle_sleep_sec=0.04))
                 try:
@@ -115,7 +116,8 @@ class ApiPilot:
                 finally:
                     server.should_exit = True
                     stop.set()
-                    await asyncio.wait_for(asyncio.gather(serving, scheduler, worker), timeout=5)
+                    loops = (serving, worker, scheduler) if schedule else (serving, worker)
+                    await asyncio.wait_for(asyncio.gather(*loops), timeout=5)
 
     async def upload(self, api, key, data):
         return await response_json(api.put("/datasets/versions", params={"source_path": str(self.path)},
@@ -177,6 +179,10 @@ async def test_http_api_watch_has_automatic_delivery_and_verified_silence(backen
             pilot.script.analysis([pilot.path], [SQL])
             main = await pilot.task(api, "main-ledger")
             assert main["status"] == "succeeded", main["error"]
+            assert datetime.fromisoformat(main["created_at"]) == BUSINESS_NOW
+            trace = await response_json(api.get(f"/tasks/{main['task_id']}/trace"))
+            wrong_clock = [(step["type"], step["t"]) for step in trace["steps"] if not 0 <= step["t"] < 60]
+            assert not wrong_clock, wrong_clock
             baseline_ref, baseline = await pilot.baseline(api, main["task_id"])
             assert baseline["queries"][0]["sql"] == SQL
             assert baseline["queries"][0]["values"] == [["50"]]
@@ -186,6 +192,10 @@ async def test_http_api_watch_has_automatic_delivery_and_verified_silence(backen
             assert v2["sha256"] != v1["sha256"]
             proposed = await pilot.verified_watch(api, v2, "propose_notify")
             assert (proposed["claims"][0]["old"], proposed["claims"][0]["new"]) == (50, 69)
+            watch_id = v2["tasks"][0]["task_id"]
+            trace = await response_json(api.get(f"/tasks/{watch_id}/trace"))
+            wrong_clock = [(step["type"], step["t"]) for step in trace["steps"] if not 0 <= step["t"] < 60]
+            assert not wrong_clock, wrong_clock
 
             async def received():
                 return len(peer.messages)

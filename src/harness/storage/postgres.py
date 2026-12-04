@@ -363,6 +363,21 @@ class PgTaskRepository:
     def __init__(self, db: _Db) -> None:
         self._db = db
 
+    async def recoverable_baselines(self, scopes):
+        tasks, memories, verdicts = s.tasks.c, s.memories.c, s.verifications.c
+        has_baseline = select(memories.id).where(memories.scope_id == tasks.scope_id,
+            memories.kind == "analysis", memories.source_ref == "task:" + tasks.id).exists()
+        statement = select(s.tasks, verdicts.id.label("verification_ref")).join(
+            s.verifications, and_(verdicts.task_id == tasks.id, verdicts.result_ref == tasks.result_ref,
+                                  verdicts.status == "passed")).where(
+            tasks.scope_id.in_(scopes), tasks.agent_role == "main", tasks.status == "succeeded",
+            tasks.capability_ref.like("data_analysis@%"), ~has_baseline,
+        ).distinct(tasks.id).order_by(tasks.id, verdicts.created_at.desc())
+        async with self._db.engine.connect() as conn:
+            rows = (await conn.execute(statement)).mappings()
+            return [(_task({column.name: row[column] for column in s.tasks.c}), row["verification_ref"])
+                    for row in rows]
+
     async def recent_conversation(self, scope_id, conversation_id):
         async with self._db.engine.connect() as conn:
             rows = (await conn.execute(select(s.tasks).where(s.tasks.c.scope_id == scope_id,
@@ -942,6 +957,19 @@ class PgTaskRepository:
 class PgEventRepository:
     def __init__(self, db: _Db) -> None:
         self._db = db
+
+    async def unsettled_notices(self, scope_id, sources):
+        events = s.events.c
+        item_id = events.payload["inbox_item_id"].as_string()
+        status = events.payload["status"].as_string()
+        latest = select(s.events).where(events.scope_id == scope_id, events.source.in_(sources),
+            events.payload.has_key("attempt")).distinct(item_id).order_by(
+            item_id, (status == "succeeded").desc(), events.payload["attempt"].as_integer().desc(), events.seq.desc(),
+        ).subquery()
+        async with self._db.engine.connect() as conn:
+            rows = (await conn.execute(select(latest).where(
+                latest.c.payload["status"].as_string().in_(("pending", "unknown"))))).mappings()
+            return [_event(row) for row in rows]
 
     async def pauses(self):
         async with self._db.engine.connect() as conn:

@@ -60,7 +60,8 @@ from ...contracts import (
     utcnow,
 )
 from ...interfaces import ArtifactStore
-from ..local_process import run_local_module
+from ..local_process import LocalProcessTerminated, run_local_module
+from ..sql_container import run_sql_container
 
 INLINE_ROWS = 20
 MAX_ROWS = 10_000
@@ -303,8 +304,14 @@ async def query_readonly(sources, statements, *, preview=None, rows=None, digest
 
 async def _sql_process(request):
     request["isolate_network"] = os.environ.get("DARAOS_HARNESS_SQL_NETWORK_ISOLATION") == "1"
-    result = await run_local_module("harness.tools.connectors.data_sql", request,
-                                    timeout=SQL_TIMEOUT_SECONDS, prefix="daraos-sql-")
+    image = os.environ.get("DARAOS_HARNESS_SQL_CONTAINER_IMAGE")
+    if image:
+        result = await run_sql_container(image, request, timeout=SQL_TIMEOUT_SECONDS)
+    else:
+        result = await run_local_module("harness.tools.connectors.data_sql", request,
+                                        timeout=SQL_TIMEOUT_SECONDS, prefix="daraos-sql-")
+    if "memory_limit" in result:
+        raise duckdb.OutOfMemoryException(result["memory_limit"])
     if "invalid" in result:
         raise ValueError(result["invalid"])
     if "error" in result:
@@ -464,6 +471,12 @@ class DataConnector(_Base):
                 "catalog": list(sources.values()),
                 "registration": {"table": source.table, "tables": source.tables} if source else None,
             })
+        except TimeoutError:
+            return _failed(ErrorCode.DEADLINE_EXCEEDED, "SQL executor exceeded its time limit")
+        except duckdb.OutOfMemoryException as exc:
+            return _failed(ErrorCode.LIMITS_EXCEEDED, str(exc))
+        except LocalProcessTerminated as exc:
+            return _failed(ErrorCode.TOOL_ERROR, str(exc))
         except (duckdb.Error, OSError, ValueError) as exc:
             return _failed(ErrorCode.INVALID_REQUEST, _short(f"cannot connect {path.name}: {exc}"))
         name = meta["primary"]
@@ -485,6 +498,10 @@ class DataConnector(_Base):
             result, = await query_readonly([_source(meta) for meta in session.views.values()], [sql], preview=limit)
         except ValueError as exc:
             return _failed(ErrorCode.INVALID_REQUEST, str(exc))
+        except TimeoutError:
+            return _failed(ErrorCode.DEADLINE_EXCEEDED, "SQL executor exceeded its time limit")
+        except duckdb.OutOfMemoryException as exc:
+            return _failed(ErrorCode.LIMITS_EXCEEDED, str(exc))
         except (duckdb.Error, OSError) as exc:
             return _failed(ErrorCode.TOOL_ERROR, _short(f"query failed: {exc}"))
         columns, total, capped = result["columns"], result["row_count"], result["capped"]

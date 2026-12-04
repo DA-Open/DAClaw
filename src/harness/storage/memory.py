@@ -221,6 +221,16 @@ class InMemoryTaskRepository:
     def __init__(self, store: _Store) -> None:
         self._s = store
 
+    async def recoverable_baselines(self, scopes):
+        async with self._s.lock:
+            baselines = {(row.scope_id, row.source_ref) for row in self._s.memories.values() if row.kind == "analysis"}
+            passed = {(row.task_id, row.result_ref): row.id for row in self._s.verifications.values()
+                      if row.status == "passed"}
+            return [(_copy(task), passed[task.id, task.result_ref]) for task in self._s.tasks.values()
+                    if task.scope_id in scopes and task.agent_role == "main" and task.status == "succeeded"
+                    and task.capability_ref.startswith("data_analysis@") and (task.id, task.result_ref) in passed
+                    and (task.scope_id, f"task:{task.id}") not in baselines]
+
     async def recent_conversation(self, scope_id, conversation_id):
         async with self._s.lock:
             tasks = [t for t in self._s.tasks.values() if t.scope_id == scope_id
@@ -662,6 +672,18 @@ class InMemoryTaskRepository:
 class InMemoryEventRepository:
     def __init__(self, store: _Store) -> None:
         self._s = store
+
+    async def unsettled_notices(self, scope_id, sources):
+        async with self._s.lock:
+            latest = {}
+            for event in self._s.events:
+                if event.scope_id != scope_id or event.source not in sources or "attempt" not in event.payload:
+                    continue
+                key = event.payload["inbox_item_id"]
+                rank = (event.payload["status"] == "succeeded", event.payload["attempt"], event.seq)
+                if key not in latest or rank > latest[key][0]:
+                    latest[key] = rank, event
+            return [_copy(event) for _, event in latest.values() if event.payload["status"] in ("pending", "unknown")]
 
     async def pauses(self):
         async with self._s.lock:

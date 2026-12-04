@@ -168,7 +168,8 @@ class InMemorySubscriptionRepository:
                 self._s.task_keys[(task.scope_id, task.request_key)] = task.id
                 self._s.append_event(Event(scope_id=task.scope_id, task_id=task.id,
                     type=EventType.TASK_CREATED, payload={"agent_role": str(task.agent_role),
-                    "run_lane": str(task.run_lane), "status": str(task.status)}, occurred_at=now, received_at=now))
+                    "run_lane": str(task.run_lane), "status": str(task.status)},
+                    occurred_at=task.updated_at, received_at=task.updated_at))
             self._s.subscription_events[key] = _copy(record)
             return _copy(record)
 
