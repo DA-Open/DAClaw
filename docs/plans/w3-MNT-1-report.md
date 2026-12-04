@@ -13,7 +13,7 @@
 
 ## CI 与依赖
 
-工作流的 `push` 和 `pull_request` 目标均为 `DaraOS`。本地解析验证了两个 job、PG16 服务配置，以及全部 Action 的 40 位 SHA。应用迁移命令输出唯一 head `0006`。
+工作流对 `DaraOS` 和 `hermes_demo` 上的 `push` 以及以这两个分支为目标的 `pull_request` 运行双端 CI。本地解析验证了两个 job、PG16 服务配置，以及全部 Action 的 40 位 SHA。应用迁移命令输出唯一 head `0006`。
 
 ```bash
 PYTHONPATH=src python -m pytest tests/harness_runtime -q -n0 -o addopts="" -m "not integration" --junitxml=junit-memory.xml

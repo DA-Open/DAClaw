@@ -2,9 +2,9 @@ name: Harness tests
 
 "on":
   push:
-    branches: [DaraOS]
+    branches: [DaraOS, hermes_demo]
   pull_request:
-    branches: [DaraOS]
+    branches: [DaraOS, hermes_demo]
 
 permissions:
   contents: read
