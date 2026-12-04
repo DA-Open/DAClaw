@@ -1,5 +1,5 @@
 """Memory queries and row-locked version transitions in PostgreSQL."""
-from sqlalchemy import case, insert, or_, select, update
+from sqlalchemy import any_, case, insert, or_, select, update
 
 from ..contracts import InvalidTransition, MemoryKind, MemoryRecord, NotFound
 from . import schema as s
@@ -68,7 +68,7 @@ class PgMemoryStore:
         for term in query_terms(query):
             escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             matches.append(or_(s.memories.c.summary_lc.like(f"%{escaped}%", escape="\\"),
-                               s.memories.c.tags_lc.any(term)))
+                               term == any_(s.memories.c.tags_lc)))
         score = sum(case((match, 1), else_=0) for match in matches)
         statement = _query(scope_id, now, kinds).where(or_(*matches))
         if episode_sources is not None:

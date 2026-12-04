@@ -1,0 +1,145 @@
+name: Harness tests
+
+"on":
+  push:
+    branches: [DaraOS, hermes_demo]
+  pull_request:
+    branches: [DaraOS, hermes_demo]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: harness-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  OPENAI_API_KEY: ""
+  ANTHROPIC_API_KEY: ""
+  GEMINI_API_KEY: ""
+  GOOGLE_API_KEY: ""
+  DEEPSEEK_API_KEY: ""
+  DASHSCOPE_API_KEY: ""
+  MOONSHOT_API_KEY: ""
+  ZHIPUAI_API_KEY: ""
+  ARK_API_KEY: ""
+  MINIMAX_API_KEY: ""
+  XAI_API_KEY: ""
+  MISTRAL_API_KEY: ""
+  OPENROUTER_API_KEY: ""
+  SILICONFLOW_API_KEY: ""
+  NOUS_API_KEY: ""
+
+jobs:
+  harness-memory:
+    runs-on: ubuntu-latest
+    env:
+      HARNESS_JUNIT: junit-memory.xml
+    steps:
+      - &checkout
+        name: Check out source
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+
+      - &setup_uv
+        name: Install uv
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86
+
+      - &dependencies
+        name: Install Python 3.11 and Harness dependencies
+        run: |
+          uv venv .venv --python 3.11
+          source .venv/bin/activate
+          uv pip install -e ".[harness,dev]"
+          # Legacy SQLite and Excel reads use these packages from the data extra.
+          uv pip install "pandas>=1.5.0,<3" "openpyxl>=3.1.0,<4"
+          python -c 'from importlib.metadata import version; print("openai=" + version("openai"))'
+
+      - name: Check the migration head
+        run: |
+          source .venv/bin/activate
+          heads=$(PYTHONPATH=src python -m harness.storage.migrate heads)
+          printf '%s\n' "$heads"
+          test "$heads" = 0006
+
+      - name: Run memory tests
+        id: pytest
+        run: |
+          source .venv/bin/activate
+          pytest_rc=0
+          PYTHONPATH=src python -m pytest tests/harness_runtime -q -n0 -o addopts="" -m "not integration" --junitxml=junit-memory.xml || pytest_rc=$?
+          printf 'rc=%s\n' "$pytest_rc" >> "$GITHUB_OUTPUT"
+          exit "$pytest_rc"
+
+      - &test_summary
+        name: Summarize and verify tests
+        if: ${{ !cancelled() && (steps.pytest.outcome == 'success' || steps.pytest.outcome == 'failure') }}
+        env:
+          PYTEST_RC: ${{ steps.pytest.outputs.rc }}
+        run: |
+          source .venv/bin/activate
+          python - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          report = Path(os.environ["HARNESS_JUNIT"])
+          pytest_rc = int(os.environ["PYTEST_RC"])
+          if report.is_file():
+              suites = ET.parse(report).getroot().findall("testsuite")
+              tests, failed, errors, skipped = (
+                  sum(int(suite.attrib[key]) for suite in suites)
+                  for key in ("tests", "failures", "errors", "skipped")
+              )
+              executed = tests - skipped
+              passed = executed - failed - errors
+              summary = (f"tests={tests} passed={passed} failed={failed} "
+                         f"errors={errors} skipped={skipped} pytest_rc={pytest_rc}")
+          else:
+              executed = 0
+              failed = errors = skipped = 0
+              summary = f"pytest_rc={pytest_rc}; JUnit report is missing: {report}"
+
+          print(summary)
+          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as stream:
+              print(summary, file=stream)
+          if not (pytest_rc == 0 and executed > 0 and failed == 0 and errors == 0 and skipped == 0):
+              raise SystemExit("Harness test gate failed")
+          PY
+
+  harness-pg16:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: harness_test
+        ports:
+          - "5432:5432"
+        options: >-
+          --health-cmd "pg_isready -U postgres -d harness_test -h 127.0.0.1"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      HARNESS_JUNIT: junit-pg16.xml
+      DARAOS_HARNESS_TEST_DSN: postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/harness_test
+    steps:
+      - *checkout
+      - *setup_uv
+      - *dependencies
+      - name: Run PostgreSQL 16 tests
+        id: pytest
+        run: |
+          source .venv/bin/activate
+          pytest_rc=0
+          PYTHONPATH=src python -m pytest tests/harness_runtime -q -n0 -o addopts="" -m integration --junitxml=junit-pg16.xml || pytest_rc=$?
+          printf 'rc=%s\n' "$pytest_rc" >> "$GITHUB_OUTPUT"
+          exit "$pytest_rc"
+
+      - *test_summary
