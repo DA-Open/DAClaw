@@ -162,7 +162,7 @@ class TraceExporter:
             args = await artifacts.get(action.args_ref)
             result = await artifacts.get(action.result_ref)
             actions.append(action.model_dump(mode="json") | {"args": args, "result": result})
-            if action.tool == "data.connect" and action.status == "succeeded" and "content" in result and "content" in args:
+            if action.tool == "data.connect" and action.status == "succeeded" and (result or {}).get("content") and (args or {}).get("content"):
                 data = result["content"]["data"]
                 connected_sources[args["content"]["path"]] = {
                     "sha256": data["sha256"], "size_bytes": data["size_bytes"],
@@ -233,11 +233,13 @@ class TraceExporter:
             indexed_events[event.id] = event
             if event.task_id:
                 by_task[event.task_id].append(event)
-        admission = {}
+        admission, unassigned_admissions = {}, []
         for subscription in await self.repos.subscriptions.list_for_scope(scope_id):
             for decision in await self.repos.subscriptions.decisions(scope_id, subscription.id):
                 if decision.task_id:
                     admission[decision.task_id] = decision
+                else:
+                    unassigned_admissions.append(decision.model_dump(mode="json"))
         items = defaultdict(list)
         for item in await self.repos.delivery.list(scope_id):
             items[item.task_id].append(item)
@@ -261,6 +263,7 @@ class TraceExporter:
             "model_info": {"provider": metadata.provider, "model": metadata.model},
             "usage": {**usage.model_dump(), "total_tokens": usage.total_tokens, "cost_usd": metadata.cost_usd},
             "exported_at": utcnow().isoformat(), "tasks": traces,
+            "policy_effects": {"admissions_without_task": unassigned_admissions},
             "scope_events": [e.model_dump(mode="json") for e in events if not e.task_id and e.source != "delivery.feishu"],
             "artifacts": artifacts.records,
         })
