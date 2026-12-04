@@ -364,7 +364,7 @@ class Simulation:
 
     async def export(self, name="trace", actor=None, *, secret_values=()):
         actor = actor or self.actor
-        exporter = TraceExporter(self.repos, self.system.artifacts, secret_values=secret_values)
+        exporter = TraceExporter(self.system.delivery, secret_values=secret_values)
         folder = self.root / name
         counts = await exporter.export_scope(actor.scope_id, folder, METADATA)
         index = json.loads((folder / "deletion_index.json").read_text(encoding="utf-8"))

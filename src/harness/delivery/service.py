@@ -3,7 +3,10 @@ import json
 from pathlib import Path
 import re
 
-from ..contracts import ActionStatus, Actor, AgentRole, ErrorCode, EventType, InjectedMaterial, MemoryKind, NotFound, TaskStatus, utcnow
+from ..contracts import (
+    ActionStatus, Actor, AgentRole, ErrorCode, Event, EventType, InjectedMaterial, MemoryKind, NoticeReservation,
+    NotFound, TaskStatus, utcnow,
+)
 from ..personal.analysis_types import BaselineBody
 from ..personal.decision import read_decision, read_recompute
 from ..personal.habits import query_fingerprint
@@ -18,8 +21,14 @@ from ..tools.connectors.files import ArtifactsReadConnector, _failed
 _TASK_ARTIFACT = re.compile(r"^task_[0-9a-f]{32}/")
 
 
+def source_task_id(source_ref: str) -> str:
+    task_ref = source_ref.removeprefix("task:")
+    parent, _, index = task_ref.rpartition(":proposal:")
+    return parent if parent and index.isdecimal() else task_ref
+
+
 def artifact_tasks(artifact):
-    tasks = {source.removeprefix("task:") for source in artifact.source_refs if source.startswith("task:")}
+    tasks = {source_task_id(source) for source in artifact.source_refs if source.startswith("task:")}
     if artifact.task_id:
         tasks.add(artifact.task_id)
     if artifact.name and _TASK_ARTIFACT.match(artifact.name):
@@ -145,10 +154,13 @@ class DeliveryService:
         if record.kind is MemoryKind.EPISODE:
             _, sources = await self.authorized_history(record.scope_id, episodes=(record,))
             return record.source_ref in sources
-        return await self.task_id_permitted(record.scope_id, record.source_ref.removeprefix("task:"))
+        return await self.task_id_permitted(record.scope_id, source_task_id(record.source_ref))
+
+    def subscription_permitted(self, sub):
+        return self._subject_permitted(sub, sub.subject_ref, self.clock())
 
     def admission_permitted(self, sub, admission):
-        return (self._subject_permitted(sub, sub.subject_ref, self.clock())
+        return (self.subscription_permitted(sub)
                 and paths_allowed(self.policy, sub.scope_id,
                                   (entry["path"] for entry in admission.input_snapshot.get("source_versions", {}).values())))
 
@@ -227,15 +239,15 @@ class DeliveryService:
         return [i for i in await self.repos.delivery.list(scope_id) if i.mode != "silent"
                 and i.status != "cancelled" and await self.accessible(scope_id, i)]
 
-    async def reserve_notice(self, request):
-        from ..contracts import NoticeReservation
+    async def reserve_notice(self, request, *, initial_attempt: Event | None = None):
         items = await self.repos.delivery.list(request.scope_id)
         item = next((i for i in items if i.result_ref == request.result_ref), None)
         if item is None or not await self.accessible(request.scope_id, item):
             return NoticeReservation(outcome="suppressed", dedup_key=request.dedup_key, reason="result unavailable")
         if request.dedup_key != item.dedup_key:
             raise ValueError("notice must use the result's cross-channel dedup key")
-        return await self.repos.delivery.reserve_notice(item, request.channel, self.clock())
+        return await self.repos.delivery.reserve_notice(item, request.channel, self.clock(),
+                                                        initial_attempt=initial_attempt)
 
     async def materials(self, task):
         out = []

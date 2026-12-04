@@ -13,10 +13,7 @@ from typing import Literal
 
 from .contracts import Actor, EventType, NotFound, Usage, utcnow
 from .delivery.service import DeliveryService, artifact_tasks, paths_allowed
-from .interfaces import ArtifactStore
-from .tasks.proactive_controller import active
 from .results.artifacts import ArtifactIntegrityError
-from .storage.repositories import Repositories
 
 _SECRET_NAME = re.compile(r"(?:API_KEY|ACCESS_TOKEN|AUTH_TOKEN|APP_SECRET|PASSWORD|_DSN|_BASE_URL)$")
 _SECRET_PATTERN = re.compile(
@@ -131,23 +128,11 @@ def _source_versions(snapshot):
 class TraceExporter:
     """Read-only runtime export. Deletion applies to generated trace files."""
 
-    def __init__(self, repos: Repositories, artifacts: ArtifactStore, *, secret_values=(),
-                 delivery: DeliveryService | None = None):
-        self.repos = repos
-        self.artifacts = artifacts
-        self.secret_values = tuple(secret_values)
+    def __init__(self, delivery: DeliveryService, *, secret_values=()):
         self.delivery = delivery
-
-    def _admission_permitted(self, sub, decision):
-        if self.delivery:
-            return self.delivery.admission_permitted(sub, decision)
-        return active(sub, utcnow())
-
-    async def _task_permitted(self, task, subscriptions):
-        if self.delivery:
-            return await self.delivery.task_permitted(task)
-        sub = subscriptions.get(task.subscription_id)
-        return not task.subscription_id or (sub is not None and active(sub, utcnow()))
+        self.repos = delivery.repos
+        self.artifacts = delivery.artifacts
+        self.secret_values = tuple(secret_values)
 
     def _event_permitted(self, event, visible_tasks, subscriptions):
         if event.task_id:
@@ -155,10 +140,11 @@ class TraceExporter:
         if event.payload.get("task_id") and event.payload["task_id"] not in visible_tasks:
             return False
         subscription_id = event.payload.get("subscription_id")
-        if subscription_id and (subscription_id not in subscriptions
-                                or not active(subscriptions[subscription_id], utcnow())):
-            return False
-        if self.delivery and event.payload.get("kind") == "source_changed":
+        if subscription_id:
+            sub = subscriptions.get(subscription_id)
+            if sub is None or not self.delivery.subscription_permitted(sub):
+                return False
+        if event.payload.get("kind") == "source_changed":
             paths = (event.payload.get("path"), event.payload.get("version_path"))
             return paths_allowed(self.delivery.policy, event.scope_id, filter(None, paths))
         return True
@@ -183,7 +169,7 @@ class TraceExporter:
             except NotFound:
                 visible.append({**row, "record_available": False})
                 continue
-            if self.delivery and not await self.delivery.memory_permitted(record):
+            if not await self.delivery.memory_permitted(record):
                 continue
             if row["version"] == record.version:
                 row |= {"kind": record.kind.value, "content": await artifacts.get(record.content_ref)}
@@ -267,7 +253,7 @@ class TraceExporter:
         admission, unassigned_admissions = {}, []
         for subscription in subscriptions.values():
             for decision in await self.repos.subscriptions.decisions(scope_id, subscription.id):
-                if not self._admission_permitted(subscription, decision):
+                if not self.delivery.admission_permitted(subscription, decision):
                     continue
                 if decision.task_id:
                     admission[decision.task_id] = decision
@@ -280,7 +266,7 @@ class TraceExporter:
         tasks = {}
         for task_id in candidates:
             task = await self.repos.tasks.get(scope_id, task_id)
-            if await self._task_permitted(task, subscriptions):
+            if await self.delivery.task_permitted(task):
                 tasks[task_id] = task
         events = [event for event in events if self._event_permitted(event, tasks, subscriptions)]
         indexed_events = {event.id: event for event in events}

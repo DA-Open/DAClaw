@@ -83,19 +83,20 @@ class NoticeDispatcher:
             return DispatchResult("suppressed")
         if item.mode != "notify" and not item.notice_reserved:
             return DispatchResult("suppressed")
-        if not self._recipient_grant(scope_id, recipient):
+        grant = self._recipient_grant(scope_id, recipient)
+        if grant is None:
             return DispatchResult("denied")
         if item.notice_reserved:
             return DispatchResult("deduplicated")
+        initial = self._pending_event(item, recipient, grant.ref, number=1)
         reservation = await self.delivery.reserve_notice(NoticeRequest(
             scope_id=scope_id, recipient=receive_id, result_ref=item.result_ref,
             channel="feishu", dedup_key=item.dedup_key,
-        ))
+        ), initial_attempt=initial)
         if reservation.outcome != NoticeOutcome.RESERVED:
             status = "deduplicated" if reservation.outcome == NoticeOutcome.ALREADY_RESERVED else "suppressed"
             return DispatchResult(status)
-        now = self.system_clock()
-        return await self._attempt(item, recipient, number=1, first_attempt_at=now)
+        return await self._send_attempt(item, recipient, initial)
 
     async def _authorize_send(self, item, recipient):
         scope_id = item.scope_id
@@ -115,29 +116,26 @@ class NoticeDispatcher:
             return DispatchResult("denied")
         return body, grant.ref
 
-    async def _attempt(self, item, recipient, *, number: int, first_attempt_at: datetime):
-        checked = await self._authorize_send(item, recipient)
-        if isinstance(checked, DispatchResult):
-            return checked
-        _, grant_ref = checked
-        receive_type, receive_id = recipient.split(":", 1)
+    def _pending_event(self, item, recipient, grant_ref, *, number: int, first_attempt_at: datetime | None = None):
         uuid = str(uuid5(NAMESPACE_URL, f"daraos:feishu:{item.scope_id}:{item.dedup_key}"))
         now = self.system_clock()
-        pending = Event(scope_id=item.scope_id, task_id=item.task_id, subject_ref=item.subject_ref,
-                        type=EventType.TOOL_ACTION, source=ATTEMPT_SOURCE,
-                        source_event_id=f"feishu:{item.dedup_key}:attempt:{number}:pending",
-                        occurred_at=now, received_at=now, payload={
-                            "kind": "notice_delivery_attempt", "status": "pending", "channel": "feishu",
-                            "inbox_item_id": item.id, "subscription_id": item.subscription_id,
-                            "dedup_key": item.dedup_key, "receive_id_type": receive_type,
-                            "receive_id": _recipient_digest(recipient), "uuid": uuid,
-                            "first_attempt_at": first_attempt_at.isoformat(), "attempt": number,
-                            "grant_ref": grant_ref,
-                        })
-        stored = await self.delivery.repos.events.append(pending)
-        if stored.id != pending.id:
-            return DispatchResult("deduplicated")
+        return Event(
+            scope_id=item.scope_id, task_id=item.task_id, subject_ref=item.subject_ref,
+            type=EventType.TOOL_ACTION, source=ATTEMPT_SOURCE,
+            source_event_id=f"feishu:{item.dedup_key}:attempt:{number}:pending",
+            occurred_at=now, received_at=now, payload={
+                "kind": "notice_delivery_attempt", "status": "pending", "channel": "feishu",
+                "inbox_item_id": item.id, "subscription_id": item.subscription_id,
+                "dedup_key": item.dedup_key, "receive_id_type": recipient.partition(":")[0],
+                "receive_id": _recipient_digest(recipient), "uuid": uuid,
+                "first_attempt_at": (first_attempt_at or now).isoformat(), "attempt": number,
+                "grant_ref": grant_ref,
+            },
+        )
 
+    async def _send_attempt(self, item, recipient, stored: Event):
+        first_attempt_at = datetime.fromisoformat(stored.payload["first_attempt_at"])
+        receive_type, receive_id = recipient.split(":", 1)
         checked = await self._authorize_send(item, recipient)
         if isinstance(checked, DispatchResult):
             await self._finish(stored, checked)
@@ -166,9 +164,9 @@ class NoticeDispatcher:
             return denial is None
 
         try:
-            reply = await self.connector._send(uuid, {
+            reply = await self.connector._send(stored.payload["uuid"], {
                 "receive_id_type": receive_type, "receive_id": receive_id, "text": text,
-            }, first_attempt_at, reconciling=number > 1, before_send=authorized)
+            }, first_attempt_at, reconciling=stored.payload["attempt"] > 1, before_send=authorized)
             status = "manual_confirmation_required" if reply.status == "unsupported" else reply.status
             result = denial or DispatchResult(status, reply.receipt_ref)
         finally:
@@ -214,8 +212,13 @@ class NoticeDispatcher:
                 except NotFound:
                     await self._finish(event, DispatchResult("suppressed"), terminal=True)
                     continue
-                old = await self._authorize_send(item, recipient)
-                if isinstance(old, DispatchResult):
-                    await self._finish(event, old, terminal=True)
+                checked = await self._authorize_send(item, recipient)
+                if isinstance(checked, DispatchResult):
+                    await self._finish(event, checked, terminal=True)
                     continue
-                await self._attempt(item, recipient, number=record["attempt"] + 1, first_attempt_at=first)
+                _, grant_ref = checked
+                retry = self._pending_event(item, recipient, grant_ref, number=record["attempt"] + 1,
+                                            first_attempt_at=first)
+                stored = await repos.events.append(retry)
+                if stored.id == retry.id:
+                    await self._send_attempt(item, recipient, stored)

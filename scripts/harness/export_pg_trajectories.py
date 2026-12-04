@@ -22,7 +22,7 @@ async def export(args):
         config = replace(HarnessConfig.from_env(), database_dsn=args.dsn, artifact_root=args.artifact_root,
                          policy_file=args.policy)
         system = build_system(config, ScriptedModelAdapter(), repos=repos)
-        exporter = TraceExporter(repos, system.artifacts, secret_values=secrets(), delivery=system.delivery)
+        exporter = TraceExporter(system.delivery, secret_values=secrets())
         counts = await exporter.export_scope(args.scope, args.out, TraceMetadata(
             user_kind=args.user_kind, model_kind=args.model_kind, provider=args.provider,
             model=args.model, cost_usd=args.cost_usd,

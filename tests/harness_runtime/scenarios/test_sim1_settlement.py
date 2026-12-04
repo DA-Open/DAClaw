@@ -96,7 +96,7 @@ async def test_scope_trace_export_can_delete_only_target_scope(repos, tmp_path):
 
     system = build_system(HarnessConfig(artifact_root=tmp_path / "artifacts"), ScriptedModelAdapter([]), repos=repos)
     async with system.lifespan():
-        exporter = TraceExporter(repos, system.artifacts)
+        exporter = TraceExporter(system.delivery)
         meta = TraceMetadata(user_kind="simulated", model_kind="scripted", provider="local", model="fixture")
         target = tmp_path / "out"
         await exporter.export_scope("s1", target, meta)

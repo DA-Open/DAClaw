@@ -222,7 +222,7 @@ async def test_w4_frozen_grant_revocation_blocks_memory_tools_and_trace_export(b
             await pilot.verified_watch(api, version, "propose_notify")
             inbox, = await response_json(api.get("/inbox"))
             task_id = version["tasks"][0]["task_id"]
-            exporter = TraceExporter(system.repos, system.artifacts, delivery=system.delivery)
+            exporter = TraceExporter(system.delivery)
             export_dir = tmp_path / "export"
             await exporter.export_scope(scope, export_dir, TraceMetadata("simulated", "scripted", "offline", "pilot"))
             exported, = export_dir.glob("scope-*.json")
@@ -265,8 +265,8 @@ async def test_w4_never_sends_after_reservation_when_a_recipient_grant_is_remove
             reserve = system.delivery.reserve_notice
             reserved = asyncio.Event()
 
-            async def revoke_after_reserve(request):
-                result = await reserve(request)
+            async def revoke_after_reserve(request, **kwargs):
+                result = await reserve(request, **kwargs)
                 if result.outcome == "reserved":
                     if side == "deployment":
                         system.policy.allowed_recipients["feishu.send_message"] = frozenset()

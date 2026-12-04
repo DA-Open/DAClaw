@@ -24,7 +24,7 @@ class InMemoryDeliveryRepository:
                 raise NotFound("inbox item not found")
             return _copy(item)
 
-    async def reserve_notice(self, item, channel, now):
+    async def reserve_notice(self, item, channel, now, *, initial_attempt: Event | None = None):
         async with self._s.lock:
             item = self._s.inbox[item.id]
             sub = self._s.subscriptions[item.subscription_id]
@@ -41,9 +41,13 @@ class InMemoryDeliveryRepository:
             previous = self._s.notices.get(key)
             if previous and previous.valid_until > now and previous.severity >= item.score:
                 return NoticeReservation(outcome="already_reserved", dedup_key=item.dedup_key)
-            self._s.notices[key] = NoticeRecord(scope_id=item.scope_id, dedup_key=item.dedup_key,
-                task_id=item.task_id, channel=channel, severity=item.score, valid_until=item.valid_until)
-            self._s.inbox[item.id] = _replace(item, notice_reserved=True, mode="digest" if item.mode == "notify" else item.mode)
+            notice = NoticeRecord(scope_id=item.scope_id, dedup_key=item.dedup_key, task_id=item.task_id,
+                                  channel=channel, severity=item.score, valid_until=item.valid_until)
+            reserved = _replace(item, notice_reserved=True, mode="digest" if item.mode == "notify" else item.mode)
+            if initial_attempt is not None and self._s.append_event(initial_attempt).id != initial_attempt.id:
+                return NoticeReservation(outcome="already_reserved", dedup_key=item.dedup_key)
+            self._s.notices[key] = notice
+            self._s.inbox[item.id] = reserved
             return NoticeReservation(outcome="reserved", dedup_key=item.dedup_key, notice_id=item.id, expires_at=item.valid_until)
 
     async def reserve_silent_digest(self, scope_id, dedup_key, item_ids):

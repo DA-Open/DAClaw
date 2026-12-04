@@ -412,7 +412,10 @@ class ProactiveSubscriptionRepository(Protocol):
 class DeliveryRepository(Protocol):
     async def list(self, scope_id: str, *, subscription_id: str | None = None) -> list[InboxItem]: ...
     async def get(self, scope_id: str, item_id: str) -> InboxItem: ...
-    async def reserve_notice(self, item: InboxItem, channel: str, now: datetime) -> NoticeReservation: ...
+    async def reserve_notice(
+        self, item: InboxItem, channel: str, now: datetime, *, initial_attempt: Event | None = None,
+    ) -> NoticeReservation:
+        """Reserve the notice and persist its initial send attempt in the same write."""
 
     async def reserve_silent_digest(self, scope_id: str, dedup_key: str, item_ids: list[str]) -> list[str]:
         """Reserve a weekly batch once and return the persisted IDs on every read."""
