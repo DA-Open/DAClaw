@@ -343,6 +343,7 @@ def build_system(
     habits = HabitDetector(repos, memory, suggestions, config,
                            scopes=lambda: sorted(policy.users), clock=clock)
     recovery = Recovery(repos.tasks, config, runtime_clock, gateway=gateway, actions=repos.actions, events=repos.events)
+    dispatcher = NoticeDispatcher(delivery, feishu, system_clock=runtime_clock)
     return HarnessSystem(
         config=config,
         repos=repos,
@@ -357,9 +358,10 @@ def build_system(
         tasks=tasks,
         proactive=proactive,
         delivery=delivery,
-        dispatcher=NoticeDispatcher(delivery, feishu, system_clock=runtime_clock),
+        dispatcher=dispatcher,
         scheduler=Scheduler(repos, proactive, recovery, MockCalendarSource(), habits=habits, clock=clock,
-                            heartbeat_root=config.artifact_root, system_clock=runtime_clock),
+                            heartbeat_root=config.artifact_root, system_clock=runtime_clock,
+                            dispatch_pending=dispatcher.dispatch_pending if config.feishu_auto_dispatch else None),
         memory=memory,
         suggestions=suggestions,
         habits=habits,

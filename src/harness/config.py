@@ -129,6 +129,7 @@ class HarnessConfig:
     feishu_app_secret_env: str = "DARAOS_HARNESS_FEISHU_APP_SECRET"
     feishu_allowed_recipients: tuple[str, ...] = ()
     feishu_timeout_sec: float = 10.0
+    feishu_auto_dispatch: bool = False
 
     def __post_init__(self) -> None:
         if self.db_pool_size <= 0 or self.db_max_overflow < 0:
@@ -195,6 +196,7 @@ class HarnessConfig:
             "feishu_credential_env_names": (self.feishu_app_id_env, self.feishu_app_secret_env),
             "feishu_allowed_recipient_count": len(self.feishu_allowed_recipients),
             "feishu_timeout_sec": self.feishu_timeout_sec,
+            "feishu_auto_dispatch": self.feishu_auto_dispatch,
         }
 
     @classmethod
@@ -296,4 +298,5 @@ class HarnessConfig:
                 entry.strip() for entry in (get("FEISHU_ALLOWED_RECIPIENTS") or "").split(",") if entry.strip()
             ),
             feishu_timeout_sec=float(get("FEISHU_TIMEOUT_SEC") or cls.feishu_timeout_sec),
+            feishu_auto_dispatch=get_bool("FEISHU_AUTO_DISPATCH", False),
         )

@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from hashlib import sha256
-from typing import Literal
+from typing import Literal, get_args
 from uuid import NAMESPACE_URL, uuid5
 
 from ..contracts import AgentRole, AuthorizedCall, Event, EventType, NoticeOutcome, NoticeRequest, NotFound, utcnow
@@ -12,6 +12,7 @@ from .rules import auto_delivery_allowed
 from .service import DeliveryService
 
 ReceiveIdType = Literal["chat_id", "open_id", "user_id", "union_id", "email"]
+RECEIVE_ID_TYPES = get_args(ReceiveIdType)
 
 
 @dataclass(frozen=True)
@@ -42,11 +43,27 @@ class NoticeDispatcher:
             and policy.check_recipient(tool, recipient, scope_id=scope_id, role=AgentRole.PROACTIVE).allowed
         )
 
+    async def dispatch_pending(self) -> None:
+        policy = self.delivery.policy
+        for scope_id in sorted(policy.users):
+            grant = policy.user_grant(scope_id, AgentRole.PROACTIVE)
+            if grant is None or not grant.recipients:
+                continue
+            recipients = [recipient for recipient in grant.recipients
+                          if recipient.partition(":")[0] in RECEIVE_ID_TYPES
+                          and self._recipient_allowed(scope_id, recipient)]
+            if len(recipients) != 1:
+                continue
+            recipient_type, recipient_id = recipients[0].split(":", 1)
+            for item in await self.delivery.repos.delivery.list(scope_id):
+                if item.mode == "notify" and not item.notice_reserved:
+                    await self.dispatch(scope_id, item.id, recipient_id, recipient_type)
+
     async def dispatch(
         self, scope_id: str, inbox_item_id: str, receive_id: str,
         receive_id_type: ReceiveIdType = "open_id",
     ) -> DispatchResult:
-        if not receive_id or receive_id_type not in {"chat_id", "open_id", "user_id", "union_id", "email"}:
+        if not receive_id or receive_id_type not in RECEIVE_ID_TYPES:
             raise ValueError("a Feishu recipient and supported recipient type are required")
         recipient = f"{receive_id_type}:{receive_id}"
         repos = self.delivery.repos
