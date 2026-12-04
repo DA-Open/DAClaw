@@ -45,12 +45,14 @@ INLINE_ROWS = 100
 
 class Recomputer:
     def __init__(self, repos: Repositories, memories, artifacts: ArtifactStore, policy, *,
-                 clock: Callable[[], datetime] = utcnow) -> None:
+                 clock: Callable[[], datetime] = utcnow,
+                 system_clock: Callable[[], datetime] | None = None) -> None:
         self._repos = repos
         self._memories = memories
         self._artifacts = artifacts
         self._policy = policy
         self._clock = clock
+        self._system_clock = system_clock or clock
 
     async def ensure(self, task: Task) -> str | None:
         """Make sure this task has its recompute artifact; return its id or None."""
@@ -113,7 +115,7 @@ class Recomputer:
                 raise ValueError(f"source is not readable: {path}")
         results = await run_while_active(query_readonly(
             sources, [q.sql for q in body.queries], rows=INLINE_ROWS, digests=digests,
-        ), self._repos, task, self._clock)
+        ), self._repos, task, self._system_clock)
         watch = (record.input_snapshot or {}).get("watch")
         if watch:
             index = AnalysisWatch.model_validate(watch).query_index

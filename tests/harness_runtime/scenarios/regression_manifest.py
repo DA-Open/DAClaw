@@ -40,6 +40,8 @@ WATCH = f"{SCENARIOS}/test_watch_delivery.py"
 CHECKS = f"{SCENARIOS}/test_watch_checks.py"
 FEEDBACK = f"{SCENARIOS}/test_delivery_feedback.py"
 FB1 = f"{SCENARIOS}/test_fb1_feedback.py"
+SETTLEMENT = f"{SCENARIOS}/test_sim1_settlement.py::test_settlement_metric_with_declared_rules_and_restart"
+PERSONAS = f"{SCENARIOS}/test_sim1_personas.py"
 
 REGRESSION_MANIFEST = (
     RegressionCase("analysis-baseline-recompute", "analysis", "active_now", "INT-1", "pilot_seams", (
@@ -80,9 +82,17 @@ REGRESSION_MANIFEST = (
         f"{FB1}::test_feedback_reselect_and_clear_are_atomic_and_have_no_config_side_effects",
         f"{FB1}::test_next_watch_receives_explicit_feedback_in_actual_model_input",
     )),
-    RegressionCase("three-persona-discrete-clock-replay", "simulation", "pending_by_card", "SIM-1", "pre_gray"),
-    RegressionCase("real-feishu-http-receipt", "delivery", "pending_by_card", "SIM-1", "pre_gray"),
-    RegressionCase("real-postgres-trajectory-export", "simulation", "pending_by_card", "SIM-1", "pre_gray"),
+    RegressionCase("three-persona-discrete-clock-replay", "simulation", "active_now", "SIM-1", "pre_gray", (
+        SETTLEMENT,
+        f"{PERSONAS}::test_persona2_existing_subscription_reject_cooldown_and_quiet_failure",
+        f"{PERSONAS}::test_persona3_week_limit_preference_patch_and_tenant_isolation",
+        f"{PERSONAS}::test_memory_changes_watch_choice_at_same_event_data_budget_and_business_time",
+    )),
+    RegressionCase("real-feishu-http-receipt", "delivery", "active_now", "SIM-1", "pre_gray", (SETTLEMENT,)),
+    RegressionCase("real-postgres-trajectory-export", "simulation", "active_now", "SIM-1", "pre_gray", (
+        SETTLEMENT,
+        f"{SCENARIOS}/test_sim1_settlement.py::test_scope_trace_export_can_delete_only_target_scope",
+    )),
     RegressionCase("postgres-atomic-version-race", "storage", "pending_by_card", "OPS-HARDEN", "pre_gray"),
     RegressionCase("unknown-feishu-send-outcome", "delivery", "pending_by_card", "OPS-HARDEN", "pre_gray"),
     RegressionCase("revocation-artifact-export-recovery", "isolation", "pending_by_card", "OPS-HARDEN", "pre_gray"),
