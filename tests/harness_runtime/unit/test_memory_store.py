@@ -30,11 +30,12 @@ async def test_put_get_scope_isolated(repos):
 
 
 async def test_search_any_term_ranked(repos):
-    one = await repos.memories.put(record(updated_at=T0 + timedelta(seconds=3)))
+    one = await repos.memories.put(record(tags=["Ops", "MeeTing"], updated_at=T0 + timedelta(seconds=3)))
     two = await repos.memories.put(record(summary="组会 课程"))
     tie = await repos.memories.put(record(summary="组会", tags=[], updated_at=T0 + timedelta(seconds=1)))
     assert [r.id for r in await repos.memories.search("s1", "组会 课程", now=T0)] == [two.id, one.id, tie.id]
     assert [r.id for r in await repos.memories.search("s1", "MEETING", now=T0, limit=1)] == [one.id]
+    assert [r.id for r in await repos.memories.search("s1", "oPs", now=T0)] == [one.id]
     assert await repos.memories.search("s1", "meet", now=T0) == []
     assert await repos.memories.search("s2", "组会", now=T0) == []
     with pytest.raises(ValueError):
