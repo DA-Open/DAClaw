@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -19,15 +20,17 @@ HEARTBEAT_FILE = ".scheduler-heartbeat.json"
 
 class Scheduler:
     def __init__(self, repos, controller, recovery: Recovery, calendar: MockCalendarSource, *,
-                 habits=None, clock=utcnow, heartbeat_root: Path | None = None):
+                 habits=None, clock=utcnow, heartbeat_root: Path | None = None,
+                 system_clock: Callable[[], datetime] | None = None):
         self.repos, self.controller, self.recovery, self.clock = repos, controller, recovery, clock
+        self.system_clock = system_clock or clock
         self.calendar = calendar
         self.habits = habits
         self.heartbeat_root = heartbeat_root
 
     async def tick(self):
         now = self.clock()
-        recovered = await self.recovery.tick(now)
+        recovered = await self.recovery.tick(self.system_clock())
         for sub in await self.repos.subscriptions.list_all():
             if not sub.schedule or not active(sub, now):
                 continue
@@ -176,7 +179,7 @@ class Scheduler:
         with NamedTemporaryFile(dir=self.heartbeat_root, mode="w", encoding="utf-8", delete=False) as file:
             path = Path(file.name)
             try:
-                json.dump({"at": self.clock().isoformat(), "error": error}, file)
+                json.dump({"at": self.system_clock().isoformat(), "error": error}, file)
                 file.close()
                 path.replace(self.heartbeat_root / HEARTBEAT_FILE)
             finally:

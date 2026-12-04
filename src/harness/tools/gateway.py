@@ -149,6 +149,7 @@ class ToolGateway:
         *,
         profiles: dict[str, str],
         clock: Callable[[], datetime] = utcnow,
+        business_clock: Callable[[], datetime] | None = None,
         delivery=None,
         data_sessions: DataConnector | None = None,
         suggestions=None,
@@ -159,6 +160,7 @@ class ToolGateway:
         self._connectors = {c.spec.name: c for c in connectors}
         self._profiles = dict(profiles)
         self._clock = clock
+        self._business_clock = business_clock or clock
         self._delivery = delivery
         self._data_sessions = data_sessions
         self._suggestions = suggestions
@@ -206,7 +208,7 @@ class ToolGateway:
                     from ..tasks.proactive_controller import active, resources_allowed
 
                     sub = await self._repos.subscriptions.get(task.scope_id, source.subscription_id)
-                    if (not active(sub, self._clock()) or not resources_allowed(sub, self._policy)
+                    if (not active(sub, self._business_clock()) or not resources_allowed(sub, self._policy)
                         or not self._policy.check_path(Path(sub.subject_ref).resolve(), scope_id=task.scope_id,
                                                        role=task.agent_role).allowed
                         or not await verified_result(self._repos, source, artifact.id)
@@ -215,7 +217,7 @@ class ToolGateway:
         if task.subscription_id:
             from ..tasks.proactive_controller import active, resources_allowed
             sub = await self._repos.subscriptions.get(task.scope_id, task.subscription_id)
-            if not active(sub, self._clock()) or not resources_allowed(sub, self._policy):
+            if not active(sub, self._business_clock()) or not resources_allowed(sub, self._policy):
                 return _refused(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "subscription is inactive or its resources were revoked")
             permission = self._policy.check_tool(call.tool, scope_id=task.scope_id, role=task.agent_role,
                 tool_policy_ref=self._profiles[task.agent_profile_ref], capability_ref=task.capability_ref)
@@ -542,7 +544,7 @@ class ToolGateway:
             from ..tasks.proactive_controller import active, resources_allowed
 
             subscription = await self._repos.subscriptions.get(task.scope_id, task.subscription_id)
-            if not active(subscription, self._clock()) or not resources_allowed(subscription, self._policy):
+            if not active(subscription, self._business_clock()) or not resources_allowed(subscription, self._policy):
                 return ToolResult(status=ToolStatus.FAILED, error=TaskError(
                     code=ErrorCode.FORBIDDEN, message="subscription is inactive or its resources were revoked",
                 ))

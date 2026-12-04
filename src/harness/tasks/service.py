@@ -72,6 +72,7 @@ class TaskService:
         capabilities=None,
         agents=None,
         clock: Callable[[], datetime] = utcnow,
+        system_clock: Callable[[], datetime] | None = None,
         delivery=None,
         after_commit: list[AfterCommit],
     ) -> None:
@@ -80,7 +81,8 @@ class TaskService:
         self._artifacts = artifacts
         self._capabilities = capabilities
         self._agents = agents
-        self._clock = clock
+        self._business_clock = clock
+        self._clock = system_clock or clock
         self._delivery = delivery
         self._after_commit = list(after_commit)
 
@@ -95,7 +97,7 @@ class TaskService:
         self._config.caps.check(request.limits)
         self._check_capability(request)
         self._check_profile(origin)
-        task = Task.new(request, actor, origin, now=self._clock())
+        task = Task.new(request, actor, origin, now=self._business_clock())
         pilot = self._config.pilot_clock
         if pilot and origin.trigger_type is TriggerType.USER and pilot.matches(actor.scope_id, actor.actor_id):
             return task.model_copy(update={"created_at": pilot.read()})

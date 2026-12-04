@@ -55,6 +55,7 @@ from .tools.connectors.data_profile import DataProfileConnector
 from .results.checks.data_card import DataCardChecks
 from .results.checks.feishu import FeishuReceiptCheck
 from .results.verifier import DEFAULT_CHECKERS
+from .delivery.dispatcher import NoticeDispatcher
 from .delivery.service import DeliveryService
 from .tasks.proactive_controller import ProactiveController
 from .tasks.recovery import Recovery
@@ -185,6 +186,7 @@ class HarnessSystem:
     tasks: TaskService
     proactive: ProactiveController
     delivery: DeliveryService
+    dispatcher: NoticeDispatcher
     scheduler: Scheduler
     memory: MemoryService
     suggestions: SuggestionService
@@ -242,12 +244,14 @@ def build_system(
     repos: Repositories | None = None,
     policy_spec: Mapping[str, Any] | None = None,
     clock: Callable[[], datetime] = utcnow,
+    system_clock: Callable[[], datetime] | None = None,
 ) -> HarnessSystem:
     """Wire modules over an injected store, configured PostgreSQL, or memory.
 
     Application entry points must enter the returned system's ``lifespan``
     to initialize and close any database pool this function creates.
     """
+    runtime_clock = system_clock or clock
     agents = AgentRegistry.builtin()
     capabilities = CapabilityRegistry.builtin()
     spec = policy_spec if policy_spec is not None else load_policy_file(config.policy_file)
@@ -275,11 +279,12 @@ def build_system(
     suggestions = SuggestionService(repos, memory, controller=lambda: controller[0], clock=clock,
                                     pilot_clock=config.pilot_clock)
     delivery = DeliveryService(repos, artifacts, policy, memory=memory, suggestions=suggestions, clock=clock)
+    feishu = FeishuSendConnector(config, artifacts, runtime_clock)
     connect, *other_data = data_connectors(artifacts)
     profile = DataProfileConnector(artifacts)
     connectors = [
         *p0_connectors(artifacts),
-        FeishuSendConnector(config, artifacts, clock),
+        feishu,
         connect,
         *other_data,
         profile,
@@ -294,13 +299,14 @@ def build_system(
         policy,
         connectors,
         profiles=agents.tool_policies(),
-        clock=clock,
+        clock=runtime_clock,
+        business_clock=clock,
         delivery=delivery,
         data_sessions=connect,
         suggestions=suggestions,
     )
     data_checks = DataCardChecks(repos, policy, clock, profile)
-    watch_checks = WatchChecks(repos, artifacts, repos.memories, clock=clock, policy=policy)
+    watch_checks = WatchChecks(repos, artifacts, repos.memories, clock=runtime_clock, policy=policy)
     verifier = CapabilityVerifier(repos, artifacts, capabilities, clock=clock, checkers={
         **DEFAULT_CHECKERS,
         "data_card_schema": data_checks.schema,
@@ -310,7 +316,7 @@ def build_system(
         "decision_evidence": watch_checks.decision_evidence,
         "recompute_replay": watch_checks.recompute_replay,
     })
-    recomputer = Recomputer(repos, memory, artifacts, policy, clock=clock)
+    recomputer = Recomputer(repos, memory, artifacts, policy, clock=clock, system_clock=runtime_clock)
     builder = SimpleContextBuilder(
         repos,
         instructions=PackageInstructions(),
@@ -323,10 +329,10 @@ def build_system(
     )
     builder = WatchResumingContextBuilder(builder, artifacts, delivery)
     runner = AgentRunner(repos, model, gateway, verifier, artifacts, reminders=config.budget_reminder,
-                         model_limits=config.model_limits, clock=clock, features=features)
+                         model_limits=config.model_limits, clock=runtime_clock, features=features)
     tasks = TaskService(
         repos.tasks, config, artifacts=artifacts, capabilities=capabilities, agents=agents, clock=clock,
-        delivery=delivery, after_commit=[BaselineWriter(repos, memory, artifacts, clock=clock,
+        system_clock=runtime_clock, delivery=delivery, after_commit=[BaselineWriter(repos, memory, artifacts, clock=clock,
                                                         pilot_clock=config.pilot_clock),
                                         WatchAfterCommit(memory, artifacts)],
     )
@@ -336,7 +342,7 @@ def build_system(
     controller.append(proactive)
     habits = HabitDetector(repos, memory, suggestions, config,
                            scopes=lambda: sorted(policy.users), clock=clock)
-    recovery = Recovery(repos.tasks, config, clock, gateway=gateway, actions=repos.actions, events=repos.events)
+    recovery = Recovery(repos.tasks, config, runtime_clock, gateway=gateway, actions=repos.actions, events=repos.events)
     return HarnessSystem(
         config=config,
         repos=repos,
@@ -351,8 +357,9 @@ def build_system(
         tasks=tasks,
         proactive=proactive,
         delivery=delivery,
+        dispatcher=NoticeDispatcher(delivery, feishu, system_clock=runtime_clock),
         scheduler=Scheduler(repos, proactive, recovery, MockCalendarSource(), habits=habits, clock=clock,
-                            heartbeat_root=config.artifact_root),
+                            heartbeat_root=config.artifact_root, system_clock=runtime_clock),
         memory=memory,
         suggestions=suggestions,
         habits=habits,
