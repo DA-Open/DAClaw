@@ -330,7 +330,7 @@ def responses_response(output):
                 "input_tokens": 50,
                 "output_tokens": 10,
                 "total_tokens": 60,
-                "input_tokens_details": {"cached_tokens": 0},
+                "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
                 "output_tokens_details": {"reasoning_tokens": 4},
             },
         }
