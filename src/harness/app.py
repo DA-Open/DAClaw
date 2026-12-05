@@ -51,7 +51,9 @@ from .tasks import TaskService, Worker
 from .tools import PolicyToolCatalog, ToolGateway, UserGrant, WhitelistPolicy
 from .tools.connectors import DataConnector, FeishuSendConnector, data_connectors, p0_connectors
 from .tools.connectors.background_results import BackgroundResultsConnector, BackgroundResultsMentionConnector
+from .tools.connectors.charts import ChartsRenderConnector
 from .tools.connectors.data_profile import DataProfileConnector
+from .tools.connectors.reports import ReportsRenderConnector
 from .results.checks.data_card import DataCardChecks
 from .results.checks.feishu import FeishuReceiptCheck
 from .results.verifier import DEFAULT_CHECKERS
@@ -280,7 +282,7 @@ def build_system(
                                     pilot_clock=config.pilot_clock)
     delivery = DeliveryService(repos, artifacts, policy, memory=memory, suggestions=suggestions, clock=clock)
     feishu = FeishuSendConnector(config, artifacts, runtime_clock)
-    connect, *other_data = data_connectors(artifacts)
+    connect, *other_data = data_connectors(artifacts, tasks=repos.tasks)
     profile = DataProfileConnector(artifacts)
     connectors = [
         *(connector for connector in p0_connectors(artifacts) if connector.spec.name != "artifacts.read"),
@@ -289,6 +291,8 @@ def build_system(
         connect,
         *other_data,
         profile,
+        ChartsRenderConnector(artifacts, repos),
+        ReportsRenderConnector(artifacts, repos),
         BackgroundResultsConnector(delivery, suggestions, repos.tasks),
         BackgroundResultsMentionConnector(delivery, suggestions, repos.tasks),
         MemorySearchConnector(memory, delivery),
@@ -327,6 +331,7 @@ def build_system(
         delivery=delivery,
         recomputer=recomputer,
         memory=memory,
+        features=features,
     )
     builder = WatchResumingContextBuilder(builder, artifacts, delivery)
     runner = AgentRunner(repos, model, gateway, verifier, artifacts, reminders=config.budget_reminder,
