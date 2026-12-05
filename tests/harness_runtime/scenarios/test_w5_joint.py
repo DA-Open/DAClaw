@@ -184,9 +184,9 @@ def receipts(context):
         ref = next((line.removeprefix("query_ref: ") for line in text.splitlines()
                     if line.startswith("query_ref: ")), None)
         if ref is not None:
-            table = [line.split("|")[1:-1] for line in text.splitlines() if line.startswith("| ")]
-            rows = [dict(zip((key.strip() for key in table[0]), (cell.strip() for cell in row), strict=True))
-                    for row in table[2:]]
+            header, *values = [line.split("|")[1:-1] for line in text.splitlines() if line.startswith("| ")]
+            columns = [key.strip() for key in header]
+            rows = [dict(zip(columns, (cell.strip() for cell in row), strict=True)) for row in values]
             out.append((ref, rows))
     return out
 
