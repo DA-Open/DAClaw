@@ -1,52 +1,101 @@
-"""Dispatch a verified Watch inbox item through the approved Feishu connector."""
+"""Dispatch verified notices and reconcile incomplete sends without changing the Feishu UUID."""
 
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from hashlib import sha256
-from typing import Literal
+from typing import Literal, get_args
 from uuid import NAMESPACE_URL, uuid5
 
-from ..contracts import AgentRole, AuthorizedCall, Event, EventType, NoticeOutcome, NoticeRequest, NotFound, utcnow
+from ..contracts import AgentRole, Event, EventType, NoticeOutcome, NoticeRequest, NotFound, utcnow
 from ..storage.runtime_controls import pause_keys
-from ..tools.connectors.feishu import FeishuSendConnector
-from .rules import auto_delivery_allowed
+from ..tools.connectors.feishu import FeishuSendConnector, RECONCILE_WINDOW
+from .rules import ATTEMPT_SOURCE, RESULT_SOURCE, ROUTING_SOURCE, auto_delivery_allowed
 from .service import DeliveryService
 
 ReceiveIdType = Literal["chat_id", "open_id", "user_id", "union_id", "email"]
+RECEIVE_ID_TYPES = get_args(ReceiveIdType)
 
 
 @dataclass(frozen=True)
 class DispatchResult:
-    status: Literal["succeeded", "failed", "unknown", "suppressed", "denied", "deduplicated"]
+    status: Literal["succeeded", "failed", "unknown", "suppressed", "denied", "deduplicated",
+                    "manual_confirmation_required"]
     receipt_ref: str | None = None
+    reason: str | None = None
+
+
+def _recipient_digest(recipient: str) -> str:
+    return "sha256:" + sha256(recipient.encode()).hexdigest()
 
 
 class NoticeDispatcher:
-    """Reserve a notice across channels before doing any HTTP work.
+    """Reserve a notice, journal each HTTP attempt, then record its outcome."""
 
-    Keep the reservation when the send fails or becomes uncertain. Retrying an
-    uncertain send across process restarts requires a separate recovery policy.
-    """
-
-    def __init__(self, delivery: DeliveryService, connector: FeishuSendConnector, *, system_clock=utcnow):
+    def __init__(self, delivery: DeliveryService, connector: FeishuSendConnector, *, system_clock=utcnow,
+                 max_attempts: int = 3, reconcile_grace_sec: int = 60):
         self.delivery = delivery
         self.connector = connector
         self.system_clock = system_clock
+        self.max_attempts = max_attempts
+        self.reconcile_grace = timedelta(seconds=reconcile_grace_sec)
 
-    def _recipient_allowed(self, scope_id: str, recipient: str) -> bool:
+    def _recipient_grant(self, scope_id: str, recipient: str):
         policy = self.delivery.policy
         tool = self.connector.spec.name
         grant = policy.user_grant(scope_id, AgentRole.PROACTIVE)
-        return bool(
-            grant and grant.recipients and recipient in grant.recipients
-            and (grant.tools is None or tool in grant.tools) and tool not in policy.disabled_tools
-            and policy.check_recipient(tool, recipient, scope_id=scope_id, role=AgentRole.PROACTIVE).allowed
-        )
+        if (grant and grant.recipients and recipient in grant.recipients
+                and (grant.tools is None or tool in grant.tools) and tool not in policy.disabled_tools
+                and policy.check_recipient(tool, recipient, scope_id=scope_id, role=AgentRole.PROACTIVE).allowed):
+            return grant
+        return None
+
+    def _recipients(self, scope_id):
+        policy = self.delivery.policy
+        return [
+            recipient for recipient in sorted(policy.allowed_recipients.get(self.connector.spec.name, ()))
+            if recipient.partition(":")[0] in RECEIVE_ID_TYPES and self._recipient_grant(scope_id, recipient)
+        ]
+
+    async def dispatch_pending(self) -> None:
+        repos = self.delivery.repos
+        for scope_id in sorted(self.delivery.policy.users):
+            recipients = self._recipients(scope_id)
+            if not recipients:
+                continue
+            items = [item for item in await repos.delivery.list(scope_id)
+                     if item.mode == "notify" and item.status != "cancelled" and not item.notice_reserved]
+            if not items:
+                continue
+            if len(recipients) > 1:
+                await self._record_ambiguous_route(scope_id, items)
+                continue
+            recipient_type, recipient_id = recipients[0].split(":", 1)
+            for item in items:
+                await self.dispatch(scope_id, item.id, recipient_id, recipient_type)
+
+    async def _record_ambiguous_route(self, scope_id, items):
+        events = self.delivery.repos.events
+        recorded = await events.latest_notice_events(scope_id, {item.id for item in items}, (ROUTING_SOURCE,))
+        for item in items:
+            if item.id in recorded or not await self.delivery.accessible(scope_id, item):
+                continue
+            now = self.system_clock()
+            await events.append(Event(
+                scope_id=scope_id, task_id=item.task_id, subject_ref=item.subject_ref,
+                type=EventType.TOOL_ACTION, source=ROUTING_SOURCE,
+                source_event_id=f"feishu:{item.id}:recipient-not-unique",
+                occurred_at=now, received_at=now, payload={
+                    "kind": "notice_delivery_blocked", "status": "not_sent", "channel": "feishu",
+                    "inbox_item_id": item.id, "subscription_id": item.subscription_id,
+                    "reason": "recipient_not_unique",
+                },
+            ))
 
     async def dispatch(
         self, scope_id: str, inbox_item_id: str, receive_id: str,
         receive_id_type: ReceiveIdType = "open_id",
     ) -> DispatchResult:
-        if not receive_id or receive_id_type not in {"chat_id", "open_id", "user_id", "union_id", "email"}:
+        if not receive_id or receive_id_type not in RECEIVE_ID_TYPES:
             raise ValueError("a Feishu recipient and supported recipient type are required")
         recipient = f"{receive_id_type}:{receive_id}"
         repos = self.delivery.repos
@@ -58,54 +107,158 @@ class NoticeDispatcher:
             return DispatchResult("suppressed")
         if item.mode != "notify" and not item.notice_reserved:
             return DispatchResult("suppressed")
-        if not self._recipient_allowed(scope_id, recipient):
+        grant = self._recipient_grant(scope_id, recipient)
+        if grant is None:
             return DispatchResult("denied")
         if item.notice_reserved:
             return DispatchResult("deduplicated")
+        initial = self._pending_event(item, recipient, grant.ref, number=1)
         reservation = await self.delivery.reserve_notice(NoticeRequest(
             scope_id=scope_id, recipient=receive_id, result_ref=item.result_ref,
             channel="feishu", dedup_key=item.dedup_key,
-        ))
+        ), initial_attempt=initial)
         if reservation.outcome != NoticeOutcome.RESERVED:
             status = "deduplicated" if reservation.outcome == NoticeOutcome.ALREADY_RESERVED else "suppressed"
             return DispatchResult(status)
+        return await self._send_attempt(item, recipient, initial)
 
-        # Reservation also marks the item as digest. Recheck current policy and
-        # result freshness without requiring the old notify mode a second time.
+    async def _authorize_send(self, item, recipient):
+        scope_id = item.scope_id
+        repos = self.delivery.repos
         try:
             current = await repos.delivery.get(scope_id, item.id)
             sub = await repos.subscriptions.get(scope_id, current.subscription_id)
-            pauses = await repos.events.pauses()
-            if (current.status == "cancelled" or pauses.intersection(pause_keys(scope_id, sub.id))
+            if (current.status == "cancelled"
+                    or (await repos.events.pauses()).intersection(pause_keys(scope_id, sub.id))
                     or not auto_delivery_allowed(current, sub, self.delivery.clock())):
                 return DispatchResult("suppressed")
-            result = await self.delivery.read(scope_id, item.id)
+            body = await self.delivery.read(scope_id, item.id)
         except NotFound:
             return DispatchResult("suppressed")
-        if not self._recipient_allowed(scope_id, recipient):
+        grant = self._recipient_grant(scope_id, recipient)
+        if grant is None:
             return DispatchResult("denied")
-        draft = result.get("decision", {}).get("draft")
+        return body, grant.ref
+
+    def _pending_event(self, item, recipient, grant_ref, *, number: int, first_attempt_at: datetime | None = None):
+        uuid = str(uuid5(NAMESPACE_URL, f"daraos:feishu:{item.scope_id}:{item.dedup_key}"))
+        now = self.system_clock()
+        return Event(
+            scope_id=item.scope_id, task_id=item.task_id, subject_ref=item.subject_ref,
+            type=EventType.TOOL_ACTION, source=ATTEMPT_SOURCE,
+            source_event_id=f"feishu:{item.dedup_key}:attempt:{number}:pending",
+            occurred_at=now, received_at=now, payload={
+                "kind": "notice_delivery_attempt", "status": "pending", "channel": "feishu",
+                "inbox_item_id": item.id, "subscription_id": item.subscription_id,
+                "dedup_key": item.dedup_key, "receive_id_type": recipient.partition(":")[0],
+                "receive_id": _recipient_digest(recipient), "uuid": uuid,
+                "first_attempt_at": (first_attempt_at or now).isoformat(), "attempt": number,
+                "grant_ref": grant_ref,
+            },
+        )
+
+    async def _send_attempt(self, item, recipient, stored: Event):
+        first_attempt_at = datetime.fromisoformat(stored.payload["first_attempt_at"])
+        receive_type, receive_id = recipient.split(":", 1)
+        checked = await self._authorize_send(item, recipient)
+        if isinstance(checked, DispatchResult):
+            await self._finish(stored, checked)
+            return checked
+        body, grant_ref = checked
+        if grant_ref != stored.payload["grant_ref"]:
+            result = DispatchResult("unknown")
+            await self._finish(stored, result)
+            return result
+        if self.system_clock() - first_attempt_at >= RECONCILE_WINDOW:
+            result = DispatchResult("manual_confirmation_required", reason="replay_window_expired")
+            await self._finish(stored, result)
+            return result
+        draft = body.get("decision", {}).get("draft")
         text = f"{draft['title']}\n{draft['body']}" if draft else item.topic
-        result = await self.connector.execute(AuthorizedCall(
-            action_id=str(uuid5(NAMESPACE_URL, f"daraos:feishu:{scope_id}:{item.dedup_key}")),
-            scope_id=scope_id, task_id=item.task_id, attempt_id="delivery",
-            tool=self.connector.spec.name, logical_key=item.dedup_key, agent_role=AgentRole.PROACTIVE,
-            args={"receive_id_type": receive_id_type, "receive_id": receive_id, "text": text},
-        ))
-        status = result.status.value
-        payload = {
-            "kind": "notice_delivered" if status == "succeeded" else "notice_delivery_unconfirmed",
-            "channel": "feishu", "inbox_item_id": item.id, "subscription_id": item.subscription_id,
-            "dedup_key": item.dedup_key, "receive_id_type": receive_id_type,
-            "receive_id": "sha256:" + sha256(recipient.encode()).hexdigest(),
-            "status": status,
+        result = DispatchResult("unknown")
+        denial = None
+
+        async def authorized():
+            nonlocal denial
+            current = await self._authorize_send(item, recipient)
+            if isinstance(current, DispatchResult):
+                denial = current
+            elif current[1] != grant_ref:
+                denial = DispatchResult("unknown")
+            return denial is None
+
+        try:
+            reply = await self.connector._send(stored.payload["uuid"], {
+                "receive_id_type": receive_type, "receive_id": receive_id, "text": text,
+            }, first_attempt_at, reconciling=stored.payload["attempt"] > 1, before_send=authorized)
+            if reply.status == "unsupported":
+                result = DispatchResult("manual_confirmation_required", reason="replay_window_expired")
+            else:
+                result = DispatchResult(reply.status, reply.receipt_ref)
+            result = denial or result
+        finally:
+            await self._finish(stored, result)
+        return result
+
+    async def _finish(self, attempt, result, *, terminal=False):
+        stage = "stop" if terminal else "result"
+        payload = attempt.payload | {
+            "kind": "notice_delivered" if result.status == "succeeded" else "notice_delivery_unconfirmed",
+            "status": result.status,
         }
-        if result.receipt_ref:
+        if result.reason is not None:
+            payload["reason"] = result.reason
+        if terminal:
+            payload["previous_status"] = attempt.payload["status"]
+        if result.status == "succeeded" and result.receipt_ref:
             payload.update(receipt_ref=result.receipt_ref, code=0)
         now = self.system_clock()
-        await repos.events.append(Event(
-            scope_id=scope_id, task_id=item.task_id, subject_ref=item.subject_ref,
-            type=EventType.TOOL_ACTION, source="delivery.feishu", source_event_id=f"feishu:{item.dedup_key}",
+        await self.delivery.repos.events.append(Event(
+            scope_id=attempt.scope_id, task_id=attempt.task_id, subject_ref=attempt.subject_ref,
+            type=EventType.TOOL_ACTION, source=RESULT_SOURCE,
+            source_event_id=f"{attempt.source_event_id.removesuffix(':pending').removesuffix(':result')}:{stage}",
             payload=payload, occurred_at=now, received_at=now,
         ))
-        return DispatchResult(status, result.receipt_ref)
+
+    async def recover(self, now: datetime) -> None:
+        repos = self.delivery.repos
+        for event in await repos.events.unsettled_notices((ATTEMPT_SOURCE, RESULT_SOURCE)):
+            scope_id, record = event.scope_id, event.payload
+            if scope_id not in self.delivery.policy.users:
+                await self._finish(event, DispatchResult("denied", reason="scope_revoked"), terminal=True)
+                continue
+            if now < event.occurred_at + self.reconcile_grace:
+                continue
+            first = datetime.fromisoformat(record["first_attempt_at"])
+            window_expired = now - first >= RECONCILE_WINDOW
+            if window_expired or record["attempt"] >= self.max_attempts:
+                reason = "replay_window_expired" if window_expired else "attempt_limit_reached"
+                await self._finish(event, DispatchResult("manual_confirmation_required", reason=reason), terminal=True)
+                continue
+            if (await repos.events.pauses()).intersection(pause_keys(scope_id, record["subscription_id"])):
+                continue
+            recipient = next((candidate for candidate in self._recipients(scope_id)
+                              if _recipient_digest(candidate) == record["receive_id"]), None)
+            if recipient is None:
+                await self._finish(event, DispatchResult("denied", reason="recipient_not_authorized"), terminal=True)
+                continue
+            try:
+                item = await repos.delivery.get(scope_id, record["inbox_item_id"])
+            except NotFound:
+                await self._finish(event, DispatchResult("suppressed"), terminal=True)
+                continue
+            checked = await self._authorize_send(item, recipient)
+            if isinstance(checked, DispatchResult):
+                if (record["status"] == "unknown" and checked.status == "suppressed"
+                        and not await self.delivery.accessible(scope_id, item)
+                        and await self.delivery.accessible(scope_id, item, explicit=True)):
+                    # A stale result cannot be replayed, but its original receipt is still unresolved.
+                    continue
+                await self._finish(event, checked, terminal=True)
+                continue
+            _, grant_ref = checked
+            retry = self._pending_event(item, recipient, grant_ref, number=record["attempt"] + 1,
+                                        first_attempt_at=first)
+            stored = await repos.events.append(retry)
+            if stored.id == retry.id:
+                await self._send_attempt(item, recipient, stored)

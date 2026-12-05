@@ -8,11 +8,22 @@ import sys
 import duckdb
 from pydantic import TypeAdapter
 
+if sys.platform == "linux":
+    import resource
+
 from ..local_process import load_seccomp, read_local_request
 from .data import ReadonlySource, _render, _to_csv, file_digest, open_readonly, register_source, run_readonly
 
 REPLY = TypeAdapter(dict)
 MAX_REPLY_BYTES = 32 * 1024 * 1024
+SQL_ADDRESS_SPACE_BYTES = 1536 * 1024 * 1024
+
+
+def limit_address_space():
+    if sys.platform == "linux":
+        _, hard = resource.getrlimit(resource.RLIMIT_AS)
+        limit = SQL_ADDRESS_SPACE_BYTES if hard == resource.RLIM_INFINITY else min(hard, SQL_ADDRESS_SPACE_BYTES)
+        resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
 
 
 def disable_network():
@@ -80,12 +91,15 @@ def execute(request):
 if __name__ == "__main__":
     request = read_local_request()
     try:
+        limit_address_space()
         if request["isolate_network"]:
             disable_network()
         reply = REPLY.dump_json({"result": execute(request)}, fallback=str)
     except ValueError as exc:
         reply = REPLY.dump_json({"invalid": str(exc)})
-    except (duckdb.Error, OSError, MemoryError) as exc:
+    except (duckdb.OutOfMemoryException, MemoryError):
+        reply = REPLY.dump_json({"memory_limit": "SQL engine exhausted its memory allowance"})
+    except (duckdb.Error, OSError) as exc:
         reply = REPLY.dump_json({"error": f"{type(exc).__name__}: {exc}"})
     if len(reply) > MAX_REPLY_BYTES:
         reply = REPLY.dump_json({"error": "SQL result exceeds the local response limit"})

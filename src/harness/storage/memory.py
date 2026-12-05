@@ -221,6 +221,16 @@ class InMemoryTaskRepository:
     def __init__(self, store: _Store) -> None:
         self._s = store
 
+    async def recoverable_baselines(self, scopes):
+        async with self._s.lock:
+            baselines = {(row.scope_id, row.source_ref) for row in self._s.memories.values() if row.kind == "analysis"}
+            passed = {(row.task_id, row.result_ref): row.id for row in self._s.verifications.values()
+                      if row.status == "passed"}
+            return [(_copy(task), passed[task.id, task.result_ref]) for task in self._s.tasks.values()
+                    if task.scope_id in scopes and task.agent_role == "main" and task.status == "succeeded"
+                    and task.capability_ref.startswith("data_analysis@") and (task.id, task.result_ref) in passed
+                    and (task.scope_id, f"task:{task.id}") not in baselines]
+
     async def recent_conversation(self, scope_id, conversation_id):
         async with self._s.lock:
             tasks = [t for t in self._s.tasks.values() if t.scope_id == scope_id
@@ -662,6 +672,31 @@ class InMemoryTaskRepository:
 class InMemoryEventRepository:
     def __init__(self, store: _Store) -> None:
         self._s = store
+
+    def _latest_notice_events(self, events, sources):
+        latest = {}
+        for event in events:
+            if event.type != EventType.TOOL_ACTION or event.source not in sources:
+                continue
+            key = (event.scope_id, event.payload["inbox_item_id"])
+            stopped = bool(event.source_event_id and event.source_event_id.endswith(":stop"))
+            rank = (event.payload["status"] == "succeeded", stopped, event.payload.get("attempt", 0), event.seq)
+            if key not in latest or rank > latest[key][0]:
+                latest[key] = rank, event
+        return latest.values()
+
+    async def unsettled_notices(self, sources):
+        async with self._s.lock:
+            attempts = (event for event in self._s.events if "attempt" in event.payload)
+            return [_copy(event) for _, event in self._latest_notice_events(attempts, sources)
+                    if event.payload["status"] in ("pending", "unknown")]
+
+    async def latest_notice_events(self, scope_id, item_ids, sources):
+        async with self._s.lock:
+            events = (event for event in self._s.events if event.scope_id == scope_id
+                      and event.payload.get("inbox_item_id") in item_ids)
+            return {event.payload["inbox_item_id"]: _copy(event)
+                    for _, event in self._latest_notice_events(events, sources)}
 
     async def pauses(self):
         async with self._s.lock:

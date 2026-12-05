@@ -363,6 +363,21 @@ class PgTaskRepository:
     def __init__(self, db: _Db) -> None:
         self._db = db
 
+    async def recoverable_baselines(self, scopes):
+        tasks, memories, verdicts = s.tasks.c, s.memories.c, s.verifications.c
+        has_baseline = select(memories.id).where(memories.scope_id == tasks.scope_id,
+            memories.kind == "analysis", memories.source_ref == "task:" + tasks.id).exists()
+        statement = select(s.tasks, verdicts.id.label("verification_ref")).join(
+            s.verifications, and_(verdicts.task_id == tasks.id, verdicts.result_ref == tasks.result_ref,
+                                  verdicts.status == "passed")).where(
+            tasks.scope_id.in_(scopes), tasks.agent_role == "main", tasks.status == "succeeded",
+            tasks.capability_ref.like("data_analysis@%"), ~has_baseline,
+        ).distinct(tasks.id).order_by(tasks.id, verdicts.created_at.desc())
+        async with self._db.engine.connect() as conn:
+            rows = (await conn.execute(statement)).mappings()
+            return [(_task({column.name: row[column] for column in s.tasks.c}), row["verification_ref"])
+                    for row in rows]
+
     async def recent_conversation(self, scope_id, conversation_id):
         async with self._db.engine.connect() as conn:
             rows = (await conn.execute(select(s.tasks).where(s.tasks.c.scope_id == scope_id,
@@ -942,6 +957,37 @@ class PgTaskRepository:
 class PgEventRepository:
     def __init__(self, db: _Db) -> None:
         self._db = db
+
+    def _latest_notice_events(self, sources, *filters):
+        events = s.events.c
+        item_id = events.payload["inbox_item_id"].as_string()
+        status = events.payload["status"].as_string()
+        stopped = events.source_event_id.endswith(":stop").is_(True)
+        # A late unconfirmed result cannot reopen a notice whose replay was stopped.
+        rank = func.row_number().over(
+            partition_by=(events.scope_id, item_id),
+            order_by=((status == "succeeded").desc(), stopped.desc(),
+                      func.coalesce(events.payload["attempt"].as_integer(), 0).desc(), events.seq.desc()),
+        )
+        latest = select(s.events, rank.label("notice_rank")).where(
+            events.type == EventType.TOOL_ACTION.value, events.source.in_(sources), *filters,
+        ).subquery()
+        return select(*(latest.c[column.name] for column in events)).where(latest.c.notice_rank == 1)
+
+    async def unsettled_notices(self, sources):
+        events = s.events.c
+        latest = self._latest_notice_events(sources, events.payload.has_key("attempt")).subquery()
+        query = select(latest).where(latest.c.payload["status"].as_string().in_(("pending", "unknown")))
+        async with self._db.engine.connect() as conn:
+            return [_event(row) for row in (await conn.execute(query)).mappings()]
+
+    async def latest_notice_events(self, scope_id, item_ids, sources):
+        events = s.events.c
+        query = self._latest_notice_events(sources, events.scope_id == scope_id,
+                                           events.payload["inbox_item_id"].as_string().in_(item_ids))
+        async with self._db.engine.connect() as conn:
+            return {row["payload"]["inbox_item_id"]: _event(row)
+                    for row in (await conn.execute(query)).mappings()}
 
     async def pauses(self):
         async with self._db.engine.connect() as conn:

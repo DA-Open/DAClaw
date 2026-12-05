@@ -17,6 +17,10 @@ class LocalTaskCancelled(Exception):
     pass
 
 
+class LocalProcessTerminated(OSError):
+    """An isolated executor disappeared before returning a tool result."""
+
+
 async def run_while_active(operation, repos, task, clock):
     """Interrupt local work when its running attempt loses authority to continue."""
     work = asyncio.create_task(operation)
@@ -47,6 +51,10 @@ def _environment() -> dict[str, str]:
         roots.append(package_root.parent)
     env["PYTHONPATH"] = os.pathsep.join(map(str, roots))
     env["PYTHONUTF8"] = "1"
+    env["OPENBLAS_NUM_THREADS"] = "1"
+    env["OMP_NUM_THREADS"] = "1"
+    env["MKL_NUM_THREADS"] = "1"
+    env["MALLOC_ARENA_MAX"] = "2"
     return env
 
 
@@ -73,6 +81,8 @@ async def run_local_module(module: str, request: dict, *, timeout: float, prefix
             else:
                 await asyncio.shield(completion)
             raise
+    if child.returncode < 0:
+        raise LocalProcessTerminated(f"local data process was terminated by signal {-child.returncode}")
     if child.returncode:
         detail = stderr.decode("utf-8", errors="replace").strip()[-1800:]
         raise ValueError(f"local data process exited ({child.returncode}): {detail}")

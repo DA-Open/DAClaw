@@ -2,7 +2,7 @@
 
 import json
 import os
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from typing import Any, Literal
 
@@ -118,6 +118,7 @@ class FeishuSendConnector:
 
     async def _send(
         self, action_id: str, args: dict[str, Any], created_at: datetime | None, *, reconciling: bool,
+        before_send: Callable[[], Awaitable[bool]] | None = None,
     ) -> ReconcileResult:
         config = self._config
         app_id = os.environ.get(config.feishu_app_id_env)
@@ -144,6 +145,8 @@ class FeishuSendConnector:
                 return ReconcileResult(status=auth_status, detail="Feishu authentication interrupted")
             except ValidationError:
                 return ReconcileResult(status=auth_status, detail="invalid Feishu authentication response")
+            if before_send is not None and not await before_send():
+                return ReconcileResult(status="unsupported", detail="notice authorization changed before send")
             if created_at is not None and not self._within_window(created_at):
                 return ReconcileResult(status="unsupported", detail=OUTSIDE_WINDOW)
             try:

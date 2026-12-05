@@ -6,6 +6,9 @@ from ..proactive_types import InboxAcknowledgement, InboxItem
 from ..tasks.proactive_controller import active
 
 POLICY_VERSION = "proactive-delivery@1"
+ATTEMPT_SOURCE = "delivery.feishu.attempt"
+RESULT_SOURCE = "delivery.feishu"
+ROUTING_SOURCE = "delivery.feishu.routing"
 
 
 def quiet(sub, now):

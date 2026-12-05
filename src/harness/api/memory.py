@@ -5,7 +5,7 @@ from typing import Literal
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..contracts import ErrorCode, InvalidTransition, MemoryKind, MemoryStatus
+from ..contracts import ErrorCode, InvalidTransition, MemoryKind, MemoryStatus, NotFound
 from ..personal.memory import ALL_RECORDS, MemoryRevision, has_pinned_tag
 from ..storage.memory_store import is_current
 from .errors import ApiError
@@ -55,11 +55,17 @@ def routes(system):
             include_ended=include_ended)
         candidates = await service.memories.list(scope, now=service.clock(),
             statuses=[MemoryStatus.CANDIDATE], limit=ALL_RECORDS)
-        return {"items": items, "candidates": {"count": len(candidates), "limit": 10}}
+        allowed_items = [row for row in items if await system.delivery.memory_permitted(row)]
+        allowed_candidates = [row for row in candidates if await system.delivery.memory_permitted(row)]
+        return {"items": allowed_items, "candidates": {"count": len(allowed_candidates), "limit": 10}}
 
     @router.get("/memories/{memory_id}")
     async def read(memory_id: str, request: Request):
-        record, text = await service.read(request.state.actor.scope_id, request.state.actor.actor_id, memory_id)
+        actor = request.state.actor
+        source = await service.memories.get(actor.scope_id, memory_id)
+        if not await system.delivery.memory_permitted(source):
+            raise NotFound("memory not found")
+        record, text = await service.read(actor.scope_id, actor.actor_id, memory_id)
         return {"record": record, "text": text}
 
     @router.post("/memories/{memory_id}/revise")

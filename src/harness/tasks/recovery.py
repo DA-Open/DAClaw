@@ -20,6 +20,7 @@ class Recovery:
     def __init__(
         self, tasks: TaskRepository, config: HarnessConfig, clock: Callable[[], datetime], *,
         gateway: ToolGateway, actions: ActionRepository, events: EventRepository,
+        repair_baselines=None, recover_notices=None,
     ) -> None:
         self._tasks = tasks
         self._config = config
@@ -27,6 +28,8 @@ class Recovery:
         self._gateway = gateway
         self._actions = actions
         self._events = events
+        self.repair_baselines = repair_baselines
+        self.recover_notices = recover_notices
 
     async def tick(self, now: datetime) -> int:
         reclaimed = await self._tasks.reclaim_expired(now, self._config.max_attempts)
@@ -47,4 +50,8 @@ class Recovery:
                 if now < due:
                     continue
                 await self._gateway.reconcile(task, action, count + 1)
+        if self.repair_baselines is not None:
+            await self.repair_baselines()
+        if self.recover_notices is not None:
+            await self.recover_notices(now)
         return reclaimed

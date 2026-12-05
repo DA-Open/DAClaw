@@ -1,8 +1,12 @@
 """Freshness, permission checks and pointer-only handoff to Main."""
 import json
 from pathlib import Path
+import re
 
-from ..contracts import Actor, AgentRole, EventType, InjectedMaterial, MemoryKind, NotFound, TaskStatus, utcnow
+from ..contracts import (
+    ActionStatus, Actor, AgentRole, ErrorCode, Event, EventType, InjectedMaterial, MemoryKind, NoticeReservation,
+    NotFound, TaskStatus, utcnow,
+)
 from ..personal.analysis_types import BaselineBody
 from ..personal.decision import read_decision, read_recompute
 from ..personal.habits import query_fingerprint
@@ -11,7 +15,41 @@ from ..personal.observation import WATCH_CAPABILITIES, watch_keywords
 from ..personal.watch_delivery import watch_item
 from ..tasks.proactive_controller import active, resources_allowed
 from ..storage.runtime_controls import pause_keys
-from .rules import auto_delivery_allowed, delivery_item, versions_are_current
+from .rules import ATTEMPT_SOURCE, RESULT_SOURCE, ROUTING_SOURCE, auto_delivery_allowed, delivery_item, versions_are_current
+from ..tools.connectors.files import ArtifactsReadConnector, _failed
+
+_TASK_ARTIFACT = re.compile(r"^task_[0-9a-f]{32}/")
+
+
+def source_task_id(source_ref: str) -> str:
+    task_ref = source_ref.removeprefix("task:")
+    parent, _, index = task_ref.rpartition(":proposal:")
+    return parent if parent and index.isdecimal() else task_ref
+
+
+def artifact_tasks(artifact):
+    tasks = {source_task_id(source) for source in artifact.source_refs if source.startswith("task:")}
+    if artifact.task_id:
+        tasks.add(artifact.task_id)
+    if artifact.name and _TASK_ARTIFACT.match(artifact.name):
+        tasks.add(artifact.name.split("/", 1)[0])
+    return tasks
+
+
+class AuthorizedArtifactReadConnector(ArtifactsReadConnector):
+    def __init__(self, artifacts, delivery):
+        super().__init__(artifacts)
+        self.delivery = delivery
+
+    async def execute(self, call):
+        artifact_id = str(call.args.get("artifact_id", ""))
+        try:
+            metadata = await self.delivery.repos.artifacts.get(call.scope_id, artifact_id)
+        except NotFound:
+            return _failed(ErrorCode.NOT_FOUND, f"no such artifact: {artifact_id}")
+        if not await self.delivery.artifact_permitted(metadata):
+            return _failed(ErrorCode.NOT_FOUND, f"no such artifact: {artifact_id}")
+        return await super().execute(call)
 
 
 async def verified_result(repos, task, result_ref):
@@ -73,6 +111,58 @@ class DeliveryService:
     def item_permitted(self, sub, item, now):
         return (self._subject_permitted(sub, item.subject_ref, now)
                 and paths_allowed(self.policy, item.scope_id, (v.path for v in item.source_versions.values())))
+
+    async def task_permitted(self, task):
+        """Recheck grants for a task or artifact, including frozen Watch inputs."""
+        if task.subscription_id:
+            try:
+                sub = await self.repos.subscriptions.get(task.scope_id, task.subscription_id)
+            except NotFound:
+                return False
+            return (self._subject_permitted(sub, task.subject_ref, self.clock())
+                    and await result_sources_allowed(self.repos, self.policy, task))
+        paths = {ref.removeprefix("file:").removeprefix("//")
+                 for ref in task.input_refs if ref.startswith("file:")}
+        actor = Actor(scope_id=task.scope_id, actor_id=task.actor_id)
+        for action in await self.repos.actions.list_for_task(task.id):
+            if (action.tool in {"data.connect", "data.profile", "files.read"} and action.args_ref
+                    and action.status is ActionStatus.SUCCEEDED):
+                try:
+                    arguments = await self.artifacts.read(action.args_ref, actor)
+                except NotFound:
+                    return False
+                paths.add(json.loads(arguments.content)["path"])
+        return all(self.policy.check_path(Path(path).expanduser().resolve(), scope_id=task.scope_id,
+                                          role=task.agent_role).allowed for path in paths)
+
+    async def task_id_permitted(self, scope_id, task_id):
+        try:
+            task = await self.repos.tasks.get(scope_id, task_id)
+        except NotFound:
+            return False
+        return await self.task_permitted(task)
+
+    async def artifact_permitted(self, artifact):
+        for task_id in artifact_tasks(artifact):
+            if not await self.task_id_permitted(artifact.scope_id, task_id):
+                return False
+        return True
+
+    async def memory_permitted(self, record):
+        if not record.source_ref.startswith("task:"):
+            return True
+        if record.kind is MemoryKind.EPISODE:
+            _, sources = await self.authorized_history(record.scope_id, episodes=(record,))
+            return record.source_ref in sources
+        return await self.task_id_permitted(record.scope_id, source_task_id(record.source_ref))
+
+    def subscription_permitted(self, sub):
+        return self._subject_permitted(sub, sub.subject_ref, self.clock())
+
+    def admission_permitted(self, sub, admission):
+        return (self.subscription_permitted(sub)
+                and paths_allowed(self.policy, sub.scope_id,
+                                  (entry["path"] for entry in admission.input_snapshot.get("source_versions", {}).values())))
 
     async def authorized_history(self, scope_id, *, subscription_id=None, episodes=()):
         items = await self.repos.delivery.list(scope_id)
@@ -145,19 +235,50 @@ class DeliveryService:
             after = page[-1].seq
         return version == item.data_version
 
-    async def inbox(self, scope_id):
-        return [i for i in await self.repos.delivery.list(scope_id) if i.mode != "silent"
-                and i.status != "cancelled" and await self.accessible(scope_id, i)]
+    async def _inbox_items(self, scope_id):
+        return [item for item in await self.repos.delivery.list(scope_id)
+                if item.mode != "silent" and item.status != "cancelled"]
 
-    async def reserve_notice(self, request):
-        from ..contracts import NoticeReservation
+    async def inbox(self, scope_id):
+        return [item for item in await self._inbox_items(scope_id) if await self.accessible(scope_id, item)]
+
+    async def inbox_view(self, scope_id, *, delivery_history=False):
+        items = await self._inbox_items(scope_id)
+        if not items:
+            return []
+        events = await self.repos.events.latest_notice_events(
+            scope_id, {item.id for item in items}, (ATTEMPT_SOURCE, RESULT_SOURCE, ROUTING_SOURCE),
+        )
+        rows = []
+        for item in items:
+            event = events.get(item.id)
+            if delivery_history and event is None:
+                continue
+            if not await self.accessible(scope_id, item, explicit=delivery_history):
+                continue
+            view = item.model_dump(mode="json")
+            if event:
+                status = event.payload["status"]
+                delivery = {"channel": "feishu", "status": status}
+                reason = event.payload.get("reason")
+                if reason is None:
+                    reason = {"unknown": "receipt_unconfirmed",
+                              "manual_confirmation_required": "automatic_replay_stopped"}.get(status)
+                if reason is not None:
+                    delivery["reason"] = reason
+                view["delivery"] = delivery
+            rows.append(view)
+        return rows
+
+    async def reserve_notice(self, request, *, initial_attempt: Event | None = None):
         items = await self.repos.delivery.list(request.scope_id)
         item = next((i for i in items if i.result_ref == request.result_ref), None)
         if item is None or not await self.accessible(request.scope_id, item):
             return NoticeReservation(outcome="suppressed", dedup_key=request.dedup_key, reason="result unavailable")
         if request.dedup_key != item.dedup_key:
             raise ValueError("notice must use the result's cross-channel dedup key")
-        return await self.repos.delivery.reserve_notice(item, request.channel, self.clock())
+        return await self.repos.delivery.reserve_notice(item, request.channel, self.clock(),
+                                                        initial_attempt=initial_attempt)
 
     async def materials(self, task):
         out = []

@@ -251,6 +251,12 @@ class TaskRepository(Protocol):
 
 
 class EventRepository(Protocol):
+    async def unsettled_notices(self, sources: tuple[str, ...]) -> list[Event]: ...
+
+    async def latest_notice_events(
+        self, scope_id: str, item_ids: set[str], sources: tuple[str, ...],
+    ) -> dict[str, Event]: ...
+
     async def pauses(self) -> set[str]: ...
 
     async def set_pause(self, key: str, paused: bool, now: datetime) -> None: ...
@@ -412,7 +418,10 @@ class ProactiveSubscriptionRepository(Protocol):
 class DeliveryRepository(Protocol):
     async def list(self, scope_id: str, *, subscription_id: str | None = None) -> list[InboxItem]: ...
     async def get(self, scope_id: str, item_id: str) -> InboxItem: ...
-    async def reserve_notice(self, item: InboxItem, channel: str, now: datetime) -> NoticeReservation: ...
+    async def reserve_notice(
+        self, item: InboxItem, channel: str, now: datetime, *, initial_attempt: Event | None = None,
+    ) -> NoticeReservation:
+        """Reserve the notice and persist its initial send attempt in the same write."""
 
     async def reserve_silent_digest(self, scope_id: str, dedup_key: str, item_ids: list[str]) -> list[str]:
         """Reserve a weekly batch once and return the persisted IDs on every read."""

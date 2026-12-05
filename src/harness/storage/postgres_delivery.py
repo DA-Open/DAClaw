@@ -38,7 +38,7 @@ class PgDeliveryRepository:
         async with self._db.engine.connect() as conn:
             return await self._get(conn, scope_id, item_id)
 
-    async def reserve_notice(self, item, channel, now):
+    async def reserve_notice(self, item, channel, now, *, initial_attempt: Event | None = None):
         async with self._db.engine.begin() as conn:
             await lock_scope(conn, item.scope_id)
             item = await self._get(conn, item.scope_id, item.id)
@@ -59,6 +59,10 @@ class PgDeliveryRepository:
                 return NoticeReservation(outcome="already_reserved", dedup_key=item.dedup_key)
             notice = NoticeRecord(scope_id=item.scope_id, dedup_key=item.dedup_key, task_id=item.task_id,
                                   channel=channel, severity=item.score, valid_until=item.valid_until)
+            if initial_attempt is not None:
+                recorded = await self._db.append_event(conn, initial_attempt)
+                if recorded.id != initial_attempt.id:
+                    return NoticeReservation(outcome="already_reserved", dedup_key=item.dedup_key)
             await conn.execute(insert(s.delivery_counters).values(scope_id=item.scope_id, dedup_key=item.dedup_key,
                 body=_dump(notice)).on_conflict_do_update(index_elements=["scope_id", "dedup_key"], set_={"body": _dump(notice)}))
             item.notice_reserved = True

@@ -2,7 +2,7 @@
 import asyncio
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -21,12 +21,14 @@ HEARTBEAT_FILE = ".scheduler-heartbeat.json"
 class Scheduler:
     def __init__(self, repos, controller, recovery: Recovery, calendar: MockCalendarSource, *,
                  habits=None, clock=utcnow, heartbeat_root: Path | None = None,
-                 system_clock: Callable[[], datetime] | None = None):
+                 system_clock: Callable[[], datetime] | None = None,
+                 dispatch_pending: Callable[[], Awaitable[None]] | None = None):
         self.repos, self.controller, self.recovery, self.clock = repos, controller, recovery, clock
         self.system_clock = system_clock or clock
         self.calendar = calendar
         self.habits = habits
         self.heartbeat_root = heartbeat_root
+        self.dispatch_pending = dispatch_pending
 
     async def tick(self):
         now = self.clock()
@@ -54,6 +56,8 @@ class Scheduler:
             await self.controller.on_event(event)
         if self.habits is not None:
             await self.habits.maybe_run(now)
+        if self.dispatch_pending is not None:
+            await self.dispatch_pending()
         return recovered
 
     async def _analysis_digest(self, sub, due, now):

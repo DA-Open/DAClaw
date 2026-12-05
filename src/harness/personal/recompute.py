@@ -71,7 +71,7 @@ class Recomputer:
         except (HarnessError, OSError, ValueError, KeyError, duckdb.Error) as exc:
             result, refs = RecomputeResult(new_sha256="", error=str(exc)), []
         stored = await self._store(task, result, refs)
-        now = self._clock()
+        now = self._system_clock()
         await self._repos.events.append(Event(
             scope_id=task.scope_id,
             task_id=task.id,

@@ -64,7 +64,7 @@ async def build_trace(
             }
 
     reader = Actor(actor_id="trace", scope_id=scope_id)
-    start = events[0].occurred_at if events else task.created_at
+    start = min((event.occurred_at for event in events), default=task.created_at)
     steps: list[dict[str, Any]] = []
     model_calls = [e for e in events if e.type is EventType.MODEL_CALL]
     refused = await _refused_calls(artifacts, reader, model_calls) if artifacts is not None else {}

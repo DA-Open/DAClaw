@@ -42,17 +42,16 @@ class MemorySearchConnector(_Base):
             if call.agent_role != AgentRole.PROACTIVE:
                 requested = MemoryKind if kinds is None else kinds
                 kinds = [kind for kind in requested if kind != MemoryKind.EPISODE]
-            episode_sources = None
-            now = self.memory.clock()
-            if kinds is None or MemoryKind.EPISODE in kinds:
-                episodes = await self.memory.memories.current(call.scope_id, now=now, kinds=[MemoryKind.EPISODE],
-                                                              limit=ALL_RECORDS)
-                _, episode_sources = await self.delivery.authorized_history(call.scope_id, episodes=episodes)
-            records = await self.memory.memories.search(call.scope_id, args.query, now=now,
-                                                        kinds=kinds, limit=args.limit, episode_sources=episode_sources)
+            records = await self.memory.memories.search(call.scope_id, args.query, now=self.memory.clock(),
+                                                        kinds=kinds, limit=ALL_RECORDS)
         except ValueError as exc:
             return _failed(ErrorCode.INVALID_REQUEST, str(exc))
-        items = [{**_view(r), "updated_at": r.updated_at.isoformat()} for r in records]
+        items = []
+        for record in records:
+            if await self.delivery.memory_permitted(record):
+                items.append({**_view(record), "updated_at": record.updated_at.isoformat()})
+                if len(items) == args.limit:
+                    break
         return ToolResult(status=ToolStatus.SUCCEEDED, summary=canonical_json(items))
 
 
@@ -64,21 +63,16 @@ class MemoryReadConnector(_Base):
         self.memory = memory
         self.delivery = delivery
 
-    async def _authorize_episode(self, record):
-        if not record.source_ref.startswith("task:"):
-            return True
-        _, sources = await self.delivery.authorized_history(record.scope_id, episodes=(record,))
-        return record.source_ref in sources
-
     async def execute(self, call):
         args = ReadArgs.model_validate(call.args)
         memory_id, version = args.ref.removeprefix("memory:").split("@")
         try:
-            record, text = await self.memory.read(call.scope_id, "harness", memory_id,
-                                                  include_episode=call.agent_role == AgentRole.PROACTIVE,
-                                                  authorize_episode=self._authorize_episode)
-            if not is_current(record, self.memory.clock()) or record.version != int(version):
-                raise NotFound("memory is not current")
+            record = await self.memory.memories.get(call.scope_id, memory_id)
+            if (not is_current(record, self.memory.clock()) or record.version != int(version)
+                    or not await self.delivery.memory_permitted(record)):
+                raise NotFound("memory is not current or visible")
+            _, text = await self.memory.read(call.scope_id, "harness", memory_id,
+                                             include_episode=call.agent_role == AgentRole.PROACTIVE)
         except NotFound:
             return _failed(ErrorCode.NOT_FOUND, "memory not found")
         data = {**_view(record), "text": text[:4000]}

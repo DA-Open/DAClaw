@@ -212,7 +212,8 @@ class PgSubscriptionRepository:
                 await conn.execute(s.tasks.insert().values(**_task_row(task)))
                 await self._db.append_event(conn, Event(scope_id=task.scope_id, task_id=task.id,
                     type=EventType.TASK_CREATED, payload={"agent_role": str(task.agent_role),
-                    "run_lane": str(task.run_lane), "status": str(task.status)}, occurred_at=now, received_at=now))
+                    "run_lane": str(task.run_lane), "status": str(task.status)},
+                    occurred_at=task.updated_at, received_at=task.updated_at))
             values = dict(subscription_id=sub.id, event_id=event.id, scope_id=sub.scope_id,
                           decision=record.decision, task_id=record.task_id, body=_dump(record))
             await conn.execute(insert(s.subscription_events).values(**values).on_conflict_do_update(

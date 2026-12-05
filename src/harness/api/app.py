@@ -222,6 +222,12 @@ def create_app(
         except NotFound:
             raise ApiError(404, ErrorCode.NOT_FOUND, f"task {task_id} not found") from None
 
+    async def readable_task(who: Actor, task_id: str) -> Task:
+        task = await own_task(who, task_id)
+        if not await system.delivery.task_permitted(task):
+            raise ApiError(404, ErrorCode.NOT_FOUND, f"task {task_id} not found")
+        return task
+
     def check_inputs(who: Actor, refs: list[str]) -> None:
         """Files named in input_refs must sit in the caller's directories
         (the gateway refuses them at run time anyway; this answers 400 now)."""
@@ -335,8 +341,10 @@ def create_app(
     @app.get("/tasks/{task_id}/trace")
     async def get_trace(task_id: str, request: Request) -> dict[str, Any]:
         who = actor(request)
-        await own_task(who, task_id)
-        return await build_trace(system.repos, system.artifacts, who.scope_id, task_id)
+        await readable_task(who, task_id)
+        detail = await build_trace(system.repos, system.artifacts, who.scope_id, task_id)
+        await readable_task(who, task_id)
+        return detail
 
     @app.get("/tasks/{task_id}/events")
     async def task_events(
@@ -345,7 +353,7 @@ def create_app(
         last_event_id: str | None = Header(None, alias="Last-Event-ID"),
     ) -> StreamingResponse:
         who = actor(request)
-        await own_task(who, task_id)
+        observed = await readable_task(who, task_id)
         try:
             after = int(last_event_id) if last_event_id else 0
         except ValueError:
@@ -358,8 +366,12 @@ def create_app(
             while True:
                 if await request.is_disconnected():
                     return  # a dropped client does not cancel the task (spec 5.1)
+                if not await system.delivery.task_permitted(observed):
+                    return
                 events = await system.repos.events.list(who.scope_id, task_id=task_id, after_seq=cursor, limit=200)
                 for e in events:
+                    if not await system.delivery.task_permitted(observed):
+                        return
                     cursor = e.seq
                     yield _sse(e.seq, "progress", {"type": str(e.type), **e.payload, "occurred_at": e.occurred_at.isoformat()})
                 if events:
@@ -372,6 +384,8 @@ def create_app(
                 if task.status in STOPPED:
                     tail = await system.repos.events.list(who.scope_id, task_id=task_id, after_seq=cursor, limit=1)
                     if not tail:
+                        if not await system.delivery.task_permitted(task):
+                            return
                         yield _sse(None, "final", task_view(task))
                         return
                     continue
@@ -380,6 +394,8 @@ def create_app(
                 idle += wait
                 delay = min(delay * 2, max_poll_interval_sec)
                 if idle >= keepalive_sec:
+                    if not await system.delivery.task_permitted(observed):
+                        return
                     idle = 0.0
                     yield ": keep-alive\n\n"
 
@@ -403,6 +419,8 @@ def create_app(
             metadata = await system.repos.artifacts.get(who.scope_id, artifact_id)
         except NotFound:
             raise ApiError(404, ErrorCode.NOT_FOUND, f"artifact {artifact_id} not found") from None
+        if not await system.delivery.artifact_permitted(metadata):
+            raise ApiError(404, ErrorCode.NOT_FOUND, f"artifact {artifact_id} not found")
         size = metadata.size_bytes
         etag = f'"{metadata.content_hash}"'
         partial = "offset" in request.query_params or "length" in request.query_params
@@ -432,6 +450,8 @@ def create_app(
             )
         except NotFound:
             raise ApiError(404, ErrorCode.NOT_FOUND, f"artifact {artifact_id} not found") from None
+        if not await system.delivery.artifact_permitted(metadata):
+            raise ApiError(404, ErrorCode.NOT_FOUND, f"artifact {artifact_id} not found")
         ref = content.ref
         headers = {
             "X-Artifact-Id": ref.id,
