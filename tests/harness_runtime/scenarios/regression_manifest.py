@@ -40,6 +40,7 @@ WATCH = f"{SCENARIOS}/test_watch_delivery.py"
 CHECKS = f"{SCENARIOS}/test_watch_checks.py"
 FEEDBACK = f"{SCENARIOS}/test_delivery_feedback.py"
 FB1 = f"{SCENARIOS}/test_fb1_feedback.py"
+S4A = f"{SCENARIOS}/test_s4a_display_preferences.py"
 SETTLEMENT = f"{SCENARIOS}/test_sim1_settlement.py::test_settlement_metric_with_declared_rules_and_restart"
 PERSONAS = f"{SCENARIOS}/test_sim1_personas.py"
 W4 = f"{SCENARIOS}/test_w4_ops_recovery.py"
@@ -110,6 +111,12 @@ REGRESSION_MANIFEST = (
         f"{W4}::test_w4_feishu_rechecks_recipient_after_token_response",
     )),
     RegressionCase("main-fact-and-analysis-no-stale-numbers", "memory", "pending_by_card", "S4b", "feature_enable"),
+    RegressionCase("main-display-preferences-whitelist", "memory", "active_now", "S4a", "feature_enable", (
+        f"{S4A}::test_display_whitelist_resolves_slots_and_temporary_overrides",
+        f"{S4A}::test_display_invalid_preference_keeps_actual_sql_and_result",
+        f"{S4A}::test_display_preferences_refresh_actual_model_input_on_resume",
+        f"{S4A}::test_display_feature_leaves_watch_observation_and_proactive_memory_read_intact",
+    )),
 )
 
 active_now = tuple(case for case in REGRESSION_MANIFEST if case.status == "active_now")

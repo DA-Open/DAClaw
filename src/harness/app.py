@@ -327,6 +327,7 @@ def build_system(
         delivery=delivery,
         recomputer=recomputer,
         memory=memory,
+        features=features,
     )
     builder = WatchResumingContextBuilder(builder, artifacts, delivery)
     runner = AgentRunner(repos, model, gateway, verifier, artifacts, reminders=config.budget_reminder,
