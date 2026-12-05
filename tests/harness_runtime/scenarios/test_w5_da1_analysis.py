@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import AsyncExitStack
 from decimal import Decimal
 
 import pytest
@@ -14,6 +15,7 @@ from harness.contracts import (
 )
 from harness.personal.analysis_types import BaselineBody, watch_candidates
 from harness.runtime.models import ScriptedModelAdapter, result_step, tool_step
+from harness.storage.postgres import PgRepositories
 
 from ..fakes import ACTOR
 from ..int1_kit import PilotScript
@@ -391,8 +393,15 @@ async def test_da1_archive_cold_restart_and_explicit_metric_recompute(repos, tmp
         assert ("chart_refs" in serialized) == ("report_ref" in serialized) == (version == 4)
         assert restored.sources[0].sha256 == v1["sha256"]
 
-    restarted = make_system(tmp_path, repos, pilot.model)
-    async with restarted.lifespan(), api_client(restarted) as api:
+    async with AsyncExitStack() as restart:
+        durable_repos = repos
+        if isinstance(repos, PgRepositories):
+            dsn = repos.engine.url.render_as_string(hide_password=False)
+            durable_repos = PgRepositories.from_dsn(dsn)
+            restart.push_async_callback(durable_repos.close)
+        restarted = make_system(tmp_path, durable_repos, pilot.model)
+        await restart.enter_async_context(restarted.lifespan())
+        api = await restart.enter_async_context(api_client(restarted))
         assert await published_archive(api, task.id) == (baseline_ref, original)
         choices = await response_json(api.get("/subscriptions/watch-candidates", params={"baseline_ref": baseline_ref}))
         picked, = [option for option in choices if "march_net" in option["numeric_columns"]]
