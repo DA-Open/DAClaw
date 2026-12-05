@@ -1,0 +1,97 @@
+{
+  "baseline": {
+    "actor_id": "w4-owner",
+    "answer": "50",
+    "conversation_id": null,
+    "queries": [
+      {
+        "columns": [
+          "settled_net"
+        ],
+        "numeric_columns": [
+          "settled_net"
+        ],
+        "query_ref": "<query-id>",
+        "row_count": 1,
+        "row_count_capped": false,
+        "sql": "SELECT sum(net) AS settled_net FROM settlements",
+        "values": [
+          [
+            "50"
+          ]
+        ]
+      }
+    ],
+    "question": "统计当前结算台账所有行的 net 合计。",
+    "ref": "memory:<baseline-id>@1",
+    "sources": [
+      {
+        "kind": "csv",
+        "path": "settlements.csv",
+        "row_count": 2,
+        "sha256": "ed32f23c19ad1e24c03944ca1d3f08e39031fbc2f0fbfad4c90459d79f9030c8",
+        "size_bytes": 10,
+        "table": "settlements",
+        "tables": {
+          "settlements": "settlements"
+        }
+      }
+    ],
+    "task_id": "<main-task-id>"
+  },
+  "subscription": {
+    "baseline_ref": "memory:<baseline-id>@1",
+    "capability_ref": "analysis_watch@1",
+    "created_at": "2031-02-12T12:00:00Z",
+    "daily_budget": {
+      "input_tokens": 250000,
+      "model_calls": 50,
+      "output_tokens": 0,
+      "tool_calls": 150
+    },
+    "delivery_mode": "notify",
+    "event_filter": {
+      "kind": "source_changed"
+    },
+    "expires_at": null,
+    "focus": [],
+    "goal": "留意已确认结算净额",
+    "grant_ref": null,
+    "id": "<subscription-id>",
+    "limits": {
+      "max_model_calls": 20,
+      "max_tool_calls": 50,
+      "max_total_tokens": 100000,
+      "timeout_sec": 1800
+    },
+    "owner_id": "w4-owner",
+    "proactivity": "normal",
+    "quiet_hours": [
+      0,
+      0
+    ],
+    "resources": [
+      "settlements.csv"
+    ],
+    "result_ttl_seconds": 604800,
+    "schedule": null,
+    "schedule_effective_at": null,
+    "scope_id": "w4-ledger",
+    "status": "active",
+    "subject_ref": "settlements.csv",
+    "updated_at": "2031-02-12T12:00:00Z",
+    "version": 1,
+    "watch": {
+      "column": "settled_net",
+      "min_relative_change": 0.05,
+      "query_index": 0
+    }
+  },
+  "subscription_clock": "2031-02-12T12:00:00+00:00",
+  "watch_clock": "2031-02-12T12:03:00+00:00",
+  "watch_threshold": {
+    "column": "settled_net",
+    "min_relative_change": 0.05,
+    "query_index": 0
+  }
+}
