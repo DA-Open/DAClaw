@@ -2,13 +2,15 @@
 
 import asyncio
 import json
+from datetime import timedelta
 
 import pytest
 
-from harness.contracts import Limits
+from harness.contracts import Event, EventType, Limits
 from harness.runtime.models import result_step, tool_step
 from harness.trace import build_trace, render_trace
 
+from ..unit.test_repositories import T0, created, repos
 from .test_worker import ACCEPTANCE, DRAFT, happy, setup, submit, written_id
 
 pytestmark = pytest.mark.asyncio
@@ -20,6 +22,21 @@ async def run(tmp_path, script, **kw):
     report = await system.worker().run_once()
     trace = await build_trace(system.repos, system.artifacts, "s1", task.id)
     return system, model, trace, report
+
+
+async def test_trace_uses_earliest_occurrence_without_reordering_events(repos):
+    task = await created(repos, at=T0 + timedelta(milliseconds=2))
+    first, = await repos.events.list(task.scope_id, task_id=task.id)
+    second = await repos.events.append(Event(
+        scope_id=task.scope_id, task_id=task.id, type=EventType.CONTEXT_BUILT, occurred_at=T0,
+    ))
+
+    trace = await build_trace(repos, None, task.scope_id, task.id)
+
+    assert [(step["seq"], step["type"]) for step in trace["steps"]] == [
+        (first.seq, "task_created"), (second.seq, "context_built"),
+    ]
+    assert [step["t"] for step in trace["steps"]] == [0.002, 0.000]
 
 
 async def test_timeline_of_a_successful_task(tmp_path):
