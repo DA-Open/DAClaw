@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 from typing import Any, Literal
 
-from pydantic import Field
+from pydantic import Field, model_serializer
 
 from ..contracts import _Model
 
@@ -90,6 +90,16 @@ class BaselineBody(_Model):
     sources: list[BaselineSource]
     queries: list[BaselineQuery]
     answer: str = ""
+    chart_refs: list[str] = Field(default_factory=list)
+    report_ref: str | None = None
+
+    @model_serializer(mode="wrap")
+    def preserve_legacy_shape(self, serialize):
+        body = serialize(self)
+        for field in ("chart_refs", "report_ref"):
+            if field not in self.model_fields_set:
+                body.pop(field, None)
+        return body
 
 
 class RecomputeQuery(_Model):

@@ -12,8 +12,10 @@ from ..scenarios.regression_manifest import (
 
 def test_manifest_freezes_fifteen_distinct_targets_at_the_merge_base():
     assert BASE_REVISION == "accdc848"
-    assert len(REGRESSION_MANIFEST) == len({case.case_id for case in REGRESSION_MANIFEST}) == 15
-    assert len(active_now) == 14 and len(pending_by_card) == 1
+    assert len(REGRESSION_MANIFEST) == len({case.case_id for case in REGRESSION_MANIFEST}) == 16
+    assert len(active_now) == 15 and len(pending_by_card) == 1
+    da1, = [case for case in active_now if case.owner_card == "DA-1"]
+    assert da1.case_id == "da-chart-report-numeric-outlet" and da1.gate_stage == "pre_gray"
     assert all(case.evidence_tests for case in active_now)
     assert Counter(case.owner_card for case in pending_by_card) == {"S4b": 1}
     hardened = [case for case in active_now if case.owner_card == "OPS-HARDEN"]
@@ -39,7 +41,7 @@ def test_pass_count_excludes_pending_targets_even_if_reported_as_passing():
     pending_ids = {case.case_id for case in pending_by_card}
     assert count_active_passes(pending_ids) == 0
     assert count_active_passes(pending_ids | {active_now[0].case_id}) == 1
-    assert count_active_passes({case.case_id for case in REGRESSION_MANIFEST}) == 14
+    assert count_active_passes({case.case_id for case in REGRESSION_MANIFEST}) == 15
 
 
 def test_scripted_d2_pass_does_not_change_the_real_model_baseline_failure():

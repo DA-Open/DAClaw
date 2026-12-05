@@ -44,6 +44,7 @@ SETTLEMENT = f"{SCENARIOS}/test_sim1_settlement.py::test_settlement_metric_with_
 PERSONAS = f"{SCENARIOS}/test_sim1_personas.py"
 W4 = f"{SCENARIOS}/test_w4_ops_recovery.py"
 W4_PG = "tests/harness_runtime/integration/test_w4_pg_ops_harden.py"
+DA1 = f"{SCENARIOS}/test_w5_da1_analysis.py"
 
 REGRESSION_MANIFEST = (
     RegressionCase("analysis-baseline-recompute", "analysis", "active_now", "INT-1", "pilot_seams", (
@@ -108,6 +109,14 @@ REGRESSION_MANIFEST = (
         f"{W4}::test_w4_frozen_grant_revocation_blocks_memory_tools_and_trace_export",
         f"{W4}::test_w4_never_sends_after_reservation_when_a_recipient_grant_is_removed",
         f"{W4}::test_w4_feishu_rechecks_recipient_after_token_response",
+    )),
+    RegressionCase("da-chart-report-numeric-outlet", "analysis", "active_now", "DA-1", "pre_gray", (
+        f"{DA1}::test_da1_main_background_html_and_numeric_outlet",
+        f"{DA1}::test_da1_wrong_numbers_are_rejected",
+        f"{DA1}::test_da1_rejects_query_from_prior_dataset_version_in_same_task",
+        f"{DA1}::test_da1_report_fallback_matches_period_and_render_refuses_capped_queries",
+        f"{DA1}::test_da1_concurrent_scopes_and_other_task_refs_are_isolated",
+        f"{DA1}::test_da1_archive_cold_restart_and_explicit_metric_recompute",
     )),
     RegressionCase("main-fact-and-analysis-no-stale-numbers", "memory", "pending_by_card", "S4b", "feature_enable"),
 )

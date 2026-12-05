@@ -28,6 +28,19 @@ def _strip_comments(sql: str) -> str:
         text = text[match.end():]
 
 
+async def successful_tool_results(actions, artifacts, actor, task_id, tool):
+    results = []
+    for action in actions:
+        if (action.task_id != task_id or action.tool != tool or not action.read_only
+                or action.status != ActionStatus.SUCCEEDED or not action.result_ref):
+            continue
+        stored = await artifacts.read(action.result_ref, actor)
+        result = ToolResult.model_validate_json(stored.content)
+        if result.status == ToolStatus.SUCCEEDED:
+            results.append((action, result))
+    return results
+
+
 async def query_evidence(spec, ctx) -> CheckResult:
     """Require each citation to be the record returned by a successful query on this task."""
     refs = list(ctx.candidate.evidence_refs)
@@ -36,14 +49,9 @@ async def query_evidence(spec, ctx) -> CheckResult:
     problems: list[str] = []
     evidence: list[str] = []
     returned_refs: set[str] = set()
-    for action in ctx.actions:
-        if (action.task_id != ctx.task.id or action.tool != "data.query" or not action.read_only
-                or action.status != ActionStatus.SUCCEEDED or not action.result_ref):
-            continue
-        stored = await ctx.artifacts.read(action.result_ref, ctx.actor)
-        result = ToolResult.model_validate_json(stored.content)
+    for _, result in await successful_tool_results(ctx.actions, ctx.artifacts, ctx.actor, ctx.task.id, "data.query"):
         query_ref = (result.data or {}).get("query_ref")
-        if result.status == ToolStatus.SUCCEEDED and isinstance(query_ref, str) and query_ref in result.artifact_refs:
+        if isinstance(query_ref, str) and query_ref in result.artifact_refs:
             returned_refs.add(query_ref)
     for ref in refs:
         if ref not in returned_refs:

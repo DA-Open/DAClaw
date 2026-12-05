@@ -77,6 +77,13 @@ def execute(request):
                 values = result.rows[0] if len(result.rows) == 1 else ()
                 output["numeric_columns"] = [name for name, value in zip(result.columns, values)
                                              if type(value) in (int, float, Decimal)]
+                if request.get("series_columns"):
+                    # Chart measures may have many rows. Preserve SQL types before CSV removes them.
+                    output["series_numeric_columns"] = [
+                        name for name, values in zip(result.columns, zip(*result.rows))
+                        if any(value is not None for value in values)
+                        and all(value is None or type(value) in (int, float, Decimal) for value in values)
+                    ]
             if request["rows"] is not None:
                 output["rows"] = result.rows[:request["rows"]]
             if request["preview"] is not None or request["rows"] is not None:

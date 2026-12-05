@@ -60,6 +60,7 @@ from ...contracts import (
     utcnow,
 )
 from ...interfaces import ArtifactStore
+from ...storage.repositories import TaskRepository
 from ..local_process import LocalProcessTerminated, run_local_module
 from ..sql_container import run_sql_container
 
@@ -295,11 +296,14 @@ def run_readonly(con: duckdb.DuckDBPyConnection, sql: str) -> ReadonlyResult:
     return ReadonlyResult(columns=columns, rows=rows, row_count=total, capped=capped)
 
 
-async def query_readonly(sources, statements, *, preview=None, rows=None, digests=None):
-    return await _sql_process({
+async def query_readonly(sources, statements, *, preview=None, rows=None, digests=None, series_columns=False):
+    request = {
         "sources": [asdict(source) | {"path": str(source.path)} for source in sources],
         "statements": statements, "preview": preview, "rows": rows, "digests": digests or {},
-    })
+    }
+    if series_columns:
+        request["series_columns"] = True
+    return await _sql_process(request)
 
 
 async def _sql_process(request):
@@ -408,8 +412,9 @@ class DataConnector(_Base):
 
     spec = DATA_CONNECT
 
-    def __init__(self, artifacts: ArtifactStore) -> None:
+    def __init__(self, artifacts: ArtifactStore, *, tasks: TaskRepository | None = None) -> None:
         self._artifacts = artifacts
+        self._tasks = tasks
         self._sessions: dict[tuple[str, str, str], _Session] = {}
 
     # -- session -----------------------------------------------------------
@@ -494,8 +499,16 @@ class DataConnector(_Base):
         session = self._sessions.get((call.scope_id, call.task_id, call.attempt_id))
         if session is None or not session.views:
             return _failed(ErrorCode.INVALID_REQUEST, "connect a table with data.connect before querying")
+        versions = {}
+        if self._tasks:
+            task = await self._tasks.get(call.scope_id, call.task_id)
+            if task.capability_ref == "data_analysis@4":
+                versions = {source["path"]: source["sha256"] for source in session.views.values()}
         try:
-            result, = await query_readonly([_source(meta) for meta in session.views.values()], [sql], preview=limit)
+            result, = await query_readonly([_source(meta) for meta in session.views.values()], [sql], preview=limit,
+                                           digests=versions, series_columns=bool(versions))
+            if versions and "series_numeric_columns" not in result:
+                return _failed(ErrorCode.TOOL_ERROR, "SQL executor did not return versioned query column metadata")
         except ValueError as exc:
             return _failed(ErrorCode.INVALID_REQUEST, str(exc))
         except TimeoutError:
@@ -526,6 +539,8 @@ class DataConnector(_Base):
             "csv_ref": csv_ref.id,
             "created_at": utcnow().isoformat(),
         }
+        if versions:
+            evidence.update(source_versions=versions, series_numeric_columns=result["series_numeric_columns"])
         json_ref = await self._artifacts.put(
             ArtifactInput(
                 scope_id=call.scope_id,
@@ -562,6 +577,7 @@ class DataQueryConnector(DataConnector):
     def __init__(self, connect: DataConnector) -> None:
         self._sessions = connect._sessions
         self._artifacts = connect._artifacts
+        self._tasks = connect._tasks
 
 
 class DataListConnector(DataConnector):
@@ -616,9 +632,9 @@ class DataListConnector(DataConnector):
         )
 
 
-def data_connectors(artifacts: ArtifactStore) -> list:
+def data_connectors(artifacts: ArtifactStore, *, tasks: TaskRepository | None = None) -> list:
     """The data tools, sharing one session registry."""
-    connect = DataConnector(artifacts)
+    connect = DataConnector(artifacts, tasks=tasks)
     return [connect, DataQueryConnector(connect), DataListConnector(connect)]
 
 
