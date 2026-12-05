@@ -958,18 +958,36 @@ class PgEventRepository:
     def __init__(self, db: _Db) -> None:
         self._db = db
 
-    async def unsettled_notices(self, scope_id, sources):
+    def _latest_notice_events(self, sources, *filters):
         events = s.events.c
         item_id = events.payload["inbox_item_id"].as_string()
         status = events.payload["status"].as_string()
-        latest = select(s.events).where(events.scope_id == scope_id, events.source.in_(sources),
-            events.payload.has_key("attempt")).distinct(item_id).order_by(
-            item_id, (status == "succeeded").desc(), events.payload["attempt"].as_integer().desc(), events.seq.desc(),
+        stopped = events.source_event_id.endswith(":stop").is_(True)
+        # A late unconfirmed result cannot reopen a notice whose replay was stopped.
+        rank = func.row_number().over(
+            partition_by=(events.scope_id, item_id),
+            order_by=((status == "succeeded").desc(), stopped.desc(),
+                      func.coalesce(events.payload["attempt"].as_integer(), 0).desc(), events.seq.desc()),
+        )
+        latest = select(s.events, rank.label("notice_rank")).where(
+            events.type == EventType.TOOL_ACTION.value, events.source.in_(sources), *filters,
         ).subquery()
+        return select(*(latest.c[column.name] for column in events)).where(latest.c.notice_rank == 1)
+
+    async def unsettled_notices(self, sources):
+        events = s.events.c
+        latest = self._latest_notice_events(sources, events.payload.has_key("attempt")).subquery()
+        query = select(latest).where(latest.c.payload["status"].as_string().in_(("pending", "unknown")))
         async with self._db.engine.connect() as conn:
-            rows = (await conn.execute(select(latest).where(
-                latest.c.payload["status"].as_string().in_(("pending", "unknown"))))).mappings()
-            return [_event(row) for row in rows]
+            return [_event(row) for row in (await conn.execute(query)).mappings()]
+
+    async def latest_notice_events(self, scope_id, item_ids, sources):
+        events = s.events.c
+        query = self._latest_notice_events(sources, events.scope_id == scope_id,
+                                           events.payload["inbox_item_id"].as_string().in_(item_ids))
+        async with self._db.engine.connect() as conn:
+            return {row["payload"]["inbox_item_id"]: _event(row)
+                    for row in (await conn.execute(query)).mappings()}
 
     async def pauses(self):
         async with self._db.engine.connect() as conn:

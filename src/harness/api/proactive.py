@@ -264,8 +264,8 @@ def routes(system):
         return {"revision": event.seq, "event_id": event.id, "tasks": tasks, **event.payload}
 
     @router.get("/inbox")
-    async def inbox(request: Request):
-        return await system.delivery.inbox(request.state.actor.scope_id)
+    async def inbox(request: Request, delivery_history: bool = False):
+        return await system.delivery.inbox_view(request.state.actor.scope_id, delivery_history=delivery_history)
 
     @router.get("/inbox/{item_id}/result")
     async def inbox_result(item_id: str, request: Request):

@@ -9,13 +9,11 @@ from uuid import NAMESPACE_URL, uuid5
 from ..contracts import AgentRole, Event, EventType, NoticeOutcome, NoticeRequest, NotFound, utcnow
 from ..storage.runtime_controls import pause_keys
 from ..tools.connectors.feishu import FeishuSendConnector, RECONCILE_WINDOW
-from .rules import auto_delivery_allowed
+from .rules import ATTEMPT_SOURCE, RESULT_SOURCE, ROUTING_SOURCE, auto_delivery_allowed
 from .service import DeliveryService
 
 ReceiveIdType = Literal["chat_id", "open_id", "user_id", "union_id", "email"]
 RECEIVE_ID_TYPES = get_args(ReceiveIdType)
-ATTEMPT_SOURCE = "delivery.feishu.attempt"
-RESULT_SOURCE = "delivery.feishu"
 
 
 @dataclass(frozen=True)
@@ -23,6 +21,7 @@ class DispatchResult:
     status: Literal["succeeded", "failed", "unknown", "suppressed", "denied", "deduplicated",
                     "manual_confirmation_required"]
     receipt_ref: str | None = None
+    reason: str | None = None
 
 
 def _recipient_digest(recipient: str) -> str:
@@ -58,14 +57,39 @@ class NoticeDispatcher:
         ]
 
     async def dispatch_pending(self) -> None:
+        repos = self.delivery.repos
         for scope_id in sorted(self.delivery.policy.users):
             recipients = self._recipients(scope_id)
-            if len(recipients) != 1:
+            if not recipients:
+                continue
+            items = [item for item in await repos.delivery.list(scope_id)
+                     if item.mode == "notify" and item.status != "cancelled" and not item.notice_reserved]
+            if not items:
+                continue
+            if len(recipients) > 1:
+                await self._record_ambiguous_route(scope_id, items)
                 continue
             recipient_type, recipient_id = recipients[0].split(":", 1)
-            for item in await self.delivery.repos.delivery.list(scope_id):
-                if item.mode == "notify" and not item.notice_reserved:
-                    await self.dispatch(scope_id, item.id, recipient_id, recipient_type)
+            for item in items:
+                await self.dispatch(scope_id, item.id, recipient_id, recipient_type)
+
+    async def _record_ambiguous_route(self, scope_id, items):
+        events = self.delivery.repos.events
+        recorded = await events.latest_notice_events(scope_id, {item.id for item in items}, (ROUTING_SOURCE,))
+        for item in items:
+            if item.id in recorded or not await self.delivery.accessible(scope_id, item):
+                continue
+            now = self.system_clock()
+            await events.append(Event(
+                scope_id=scope_id, task_id=item.task_id, subject_ref=item.subject_ref,
+                type=EventType.TOOL_ACTION, source=ROUTING_SOURCE,
+                source_event_id=f"feishu:{item.id}:recipient-not-unique",
+                occurred_at=now, received_at=now, payload={
+                    "kind": "notice_delivery_blocked", "status": "not_sent", "channel": "feishu",
+                    "inbox_item_id": item.id, "subscription_id": item.subscription_id,
+                    "reason": "recipient_not_unique",
+                },
+            ))
 
     async def dispatch(
         self, scope_id: str, inbox_item_id: str, receive_id: str,
@@ -146,7 +170,7 @@ class NoticeDispatcher:
             await self._finish(stored, result)
             return result
         if self.system_clock() - first_attempt_at >= RECONCILE_WINDOW:
-            result = DispatchResult("manual_confirmation_required")
+            result = DispatchResult("manual_confirmation_required", reason="replay_window_expired")
             await self._finish(stored, result)
             return result
         draft = body.get("decision", {}).get("draft")
@@ -167,8 +191,11 @@ class NoticeDispatcher:
             reply = await self.connector._send(stored.payload["uuid"], {
                 "receive_id_type": receive_type, "receive_id": receive_id, "text": text,
             }, first_attempt_at, reconciling=stored.payload["attempt"] > 1, before_send=authorized)
-            status = "manual_confirmation_required" if reply.status == "unsupported" else reply.status
-            result = denial or DispatchResult(status, reply.receipt_ref)
+            if reply.status == "unsupported":
+                result = DispatchResult("manual_confirmation_required", reason="replay_window_expired")
+            else:
+                result = DispatchResult(reply.status, reply.receipt_ref)
+            result = denial or result
         finally:
             await self._finish(stored, result)
         return result
@@ -179,6 +206,10 @@ class NoticeDispatcher:
             "kind": "notice_delivered" if result.status == "succeeded" else "notice_delivery_unconfirmed",
             "status": result.status,
         }
+        if result.reason is not None:
+            payload["reason"] = result.reason
+        if terminal:
+            payload["previous_status"] = attempt.payload["status"]
         if result.status == "succeeded" and result.receipt_ref:
             payload.update(receipt_ref=result.receipt_ref, code=0)
         now = self.system_clock()
@@ -191,34 +222,43 @@ class NoticeDispatcher:
 
     async def recover(self, now: datetime) -> None:
         repos = self.delivery.repos
-        for scope_id in sorted(self.delivery.policy.users):
-            for event in await repos.events.unsettled_notices(scope_id, (ATTEMPT_SOURCE, RESULT_SOURCE)):
-                record = event.payload
-                if now < event.occurred_at + self.reconcile_grace:
+        for event in await repos.events.unsettled_notices((ATTEMPT_SOURCE, RESULT_SOURCE)):
+            scope_id, record = event.scope_id, event.payload
+            if scope_id not in self.delivery.policy.users:
+                await self._finish(event, DispatchResult("denied", reason="scope_revoked"), terminal=True)
+                continue
+            if now < event.occurred_at + self.reconcile_grace:
+                continue
+            first = datetime.fromisoformat(record["first_attempt_at"])
+            window_expired = now - first >= RECONCILE_WINDOW
+            if window_expired or record["attempt"] >= self.max_attempts:
+                reason = "replay_window_expired" if window_expired else "attempt_limit_reached"
+                await self._finish(event, DispatchResult("manual_confirmation_required", reason=reason), terminal=True)
+                continue
+            if (await repos.events.pauses()).intersection(pause_keys(scope_id, record["subscription_id"])):
+                continue
+            recipient = next((candidate for candidate in self._recipients(scope_id)
+                              if _recipient_digest(candidate) == record["receive_id"]), None)
+            if recipient is None:
+                await self._finish(event, DispatchResult("denied", reason="recipient_not_authorized"), terminal=True)
+                continue
+            try:
+                item = await repos.delivery.get(scope_id, record["inbox_item_id"])
+            except NotFound:
+                await self._finish(event, DispatchResult("suppressed"), terminal=True)
+                continue
+            checked = await self._authorize_send(item, recipient)
+            if isinstance(checked, DispatchResult):
+                if (record["status"] == "unknown" and checked.status == "suppressed"
+                        and not await self.delivery.accessible(scope_id, item)
+                        and await self.delivery.accessible(scope_id, item, explicit=True)):
+                    # A stale result cannot be replayed, but its original receipt is still unresolved.
                     continue
-                first = datetime.fromisoformat(record["first_attempt_at"])
-                if now - first >= RECONCILE_WINDOW or record["attempt"] >= self.max_attempts:
-                    await self._finish(event, DispatchResult("manual_confirmation_required"), terminal=True)
-                    continue
-                if (await repos.events.pauses()).intersection(pause_keys(scope_id, record["subscription_id"])):
-                    continue
-                recipient = next((candidate for candidate in self._recipients(scope_id)
-                                  if _recipient_digest(candidate) == record["receive_id"]), None)
-                if recipient is None:
-                    await self._finish(event, DispatchResult("denied"), terminal=True)
-                    continue
-                try:
-                    item = await repos.delivery.get(scope_id, record["inbox_item_id"])
-                except NotFound:
-                    await self._finish(event, DispatchResult("suppressed"), terminal=True)
-                    continue
-                checked = await self._authorize_send(item, recipient)
-                if isinstance(checked, DispatchResult):
-                    await self._finish(event, checked, terminal=True)
-                    continue
-                _, grant_ref = checked
-                retry = self._pending_event(item, recipient, grant_ref, number=record["attempt"] + 1,
-                                            first_attempt_at=first)
-                stored = await repos.events.append(retry)
-                if stored.id == retry.id:
-                    await self._send_attempt(item, recipient, stored)
+                await self._finish(event, checked, terminal=True)
+                continue
+            _, grant_ref = checked
+            retry = self._pending_event(item, recipient, grant_ref, number=record["attempt"] + 1,
+                                        first_attempt_at=first)
+            stored = await repos.events.append(retry)
+            if stored.id == retry.id:
+                await self._send_attempt(item, recipient, stored)

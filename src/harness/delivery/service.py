@@ -15,7 +15,7 @@ from ..personal.observation import WATCH_CAPABILITIES, watch_keywords
 from ..personal.watch_delivery import watch_item
 from ..tasks.proactive_controller import active, resources_allowed
 from ..storage.runtime_controls import pause_keys
-from .rules import auto_delivery_allowed, delivery_item, versions_are_current
+from .rules import ATTEMPT_SOURCE, RESULT_SOURCE, ROUTING_SOURCE, auto_delivery_allowed, delivery_item, versions_are_current
 from ..tools.connectors.files import ArtifactsReadConnector, _failed
 
 _TASK_ARTIFACT = re.compile(r"^task_[0-9a-f]{32}/")
@@ -235,9 +235,40 @@ class DeliveryService:
             after = page[-1].seq
         return version == item.data_version
 
+    async def _inbox_items(self, scope_id):
+        return [item for item in await self.repos.delivery.list(scope_id)
+                if item.mode != "silent" and item.status != "cancelled"]
+
     async def inbox(self, scope_id):
-        return [i for i in await self.repos.delivery.list(scope_id) if i.mode != "silent"
-                and i.status != "cancelled" and await self.accessible(scope_id, i)]
+        return [item for item in await self._inbox_items(scope_id) if await self.accessible(scope_id, item)]
+
+    async def inbox_view(self, scope_id, *, delivery_history=False):
+        items = await self._inbox_items(scope_id)
+        if not items:
+            return []
+        events = await self.repos.events.latest_notice_events(
+            scope_id, {item.id for item in items}, (ATTEMPT_SOURCE, RESULT_SOURCE, ROUTING_SOURCE),
+        )
+        rows = []
+        for item in items:
+            event = events.get(item.id)
+            if delivery_history and event is None:
+                continue
+            if not await self.accessible(scope_id, item, explicit=delivery_history):
+                continue
+            view = item.model_dump(mode="json")
+            if event:
+                status = event.payload["status"]
+                delivery = {"channel": "feishu", "status": status}
+                reason = event.payload.get("reason")
+                if reason is None:
+                    reason = {"unknown": "receipt_unconfirmed",
+                              "manual_confirmation_required": "automatic_replay_stopped"}.get(status)
+                if reason is not None:
+                    delivery["reason"] = reason
+                view["delivery"] = delivery
+            rows.append(view)
+        return rows
 
     async def reserve_notice(self, request, *, initial_attempt: Event | None = None):
         items = await self.repos.delivery.list(request.scope_id)

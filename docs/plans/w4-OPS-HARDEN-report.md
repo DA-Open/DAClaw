@@ -37,6 +37,17 @@
 
 飞书 CLI 在占位前检查实发凭据。历史记录若已占位但结果未知，先按持久状态和脱敏回执核对。达到 55 分钟或重试上限的条目保留在待看区供人工核对，自动停发。真实灰度前仍需用指定测试收件人实测关掉网页后收到一条 Watch 通知，并验证重启不重发。公网飞书验收留待授权的真实灰度。
 
+普通 `GET /inbox` 只显示当前有效的提醒。条目的 `status` 继续记录待看或已读状态，可选的 `delivery` 单独记录飞书投递状态和原因。用当前 scope 的凭据显式查询 `GET /inbox?delivery_history=true`，可以查看有投递记录的历史条目，包括已过期或被新数据版本替代的提醒。查询仍需订阅及冻结来源的读权限。
+
+```bash
+curl -fsS -H "Authorization: Bearer $HARNESS_TOKEN" "$HARNESS_API/inbox?delivery_history=true" \
+  | jq '.[] | select(.delivery != null) | {id, status, delivery}'
+```
+
+- `not_sent` / `recipient_not_unique` 表示收件人不唯一，尚未发送。同一条提醒只登记一次。配置恢复唯一后，自动投递会重新核验授权、有效期和数据版本。
+- `unknown` / `receipt_unconfirmed` 表示发送结果未获确认。`manual_confirmation_required` 表示自动重放已停止，`replay_window_expired` 和 `attempt_limit_reached` 分别表示超过窗口和达到重试上限。数据更新后，旧提醒停止自动重放。历史查询在窗口内保留未知结果，超窗后显示需人工确认。先核对接收端与脱敏回执，再决定是否处理。
+- 整个 scope 撤权时，恢复器对未结记录追加一次 `denied` / `scope_revoked`，禁止后续重放。运维通过持久投递日志核对 `previous_status`。历史 `unknown` 继续表示送达未知，迟到的未知结果也不会恢复自动发送。
+
 ## 连接池和恢复
 
 按每进程 `pool_size=2`、`max_overflow=1`，API、Scheduler、前台 Worker 和后台 Worker 各一进程，连接预算为 `(2+1)×4=12`。Docker PG16.16 实测扣除保留位后可用 97，并验证可用位缩至 11 时预算不满足。不同副本数可用 `scripts/harness/w4_pg_ops.py pool --processes API SCHEDULER FG BG` 复核，其中四个实参均为整数。

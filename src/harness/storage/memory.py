@@ -673,17 +673,30 @@ class InMemoryEventRepository:
     def __init__(self, store: _Store) -> None:
         self._s = store
 
-    async def unsettled_notices(self, scope_id, sources):
+    def _latest_notice_events(self, events, sources):
+        latest = {}
+        for event in events:
+            if event.type != EventType.TOOL_ACTION or event.source not in sources:
+                continue
+            key = (event.scope_id, event.payload["inbox_item_id"])
+            stopped = bool(event.source_event_id and event.source_event_id.endswith(":stop"))
+            rank = (event.payload["status"] == "succeeded", stopped, event.payload.get("attempt", 0), event.seq)
+            if key not in latest or rank > latest[key][0]:
+                latest[key] = rank, event
+        return latest.values()
+
+    async def unsettled_notices(self, sources):
         async with self._s.lock:
-            latest = {}
-            for event in self._s.events:
-                if event.scope_id != scope_id or event.source not in sources or "attempt" not in event.payload:
-                    continue
-                key = event.payload["inbox_item_id"]
-                rank = (event.payload["status"] == "succeeded", event.payload["attempt"], event.seq)
-                if key not in latest or rank > latest[key][0]:
-                    latest[key] = rank, event
-            return [_copy(event) for _, event in latest.values() if event.payload["status"] in ("pending", "unknown")]
+            attempts = (event for event in self._s.events if "attempt" in event.payload)
+            return [_copy(event) for _, event in self._latest_notice_events(attempts, sources)
+                    if event.payload["status"] in ("pending", "unknown")]
+
+    async def latest_notice_events(self, scope_id, item_ids, sources):
+        async with self._s.lock:
+            events = (event for event in self._s.events if event.scope_id == scope_id
+                      and event.payload.get("inbox_item_id") in item_ids)
+            return {event.payload["inbox_item_id"]: _copy(event)
+                    for _, event in self._latest_notice_events(events, sources)}
 
     async def pauses(self):
         async with self._s.lock:
