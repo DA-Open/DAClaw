@@ -13,6 +13,10 @@ from .local_process import LocalProcessTerminated, _exchange
 OWNER_LABEL = "org.da-open.daraos.sql-run"
 
 
+def _container_name(owner):
+    return f"daraos-sql-{owner}"
+
+
 def _mount(source, destination):
     text = io.StringIO()
     csv.writer(text, lineterminator="").writerow(
@@ -82,12 +86,28 @@ async def _remove(name, owner):
             raise LocalProcessTerminated("SQL container did not stop")
 
 
-async def run_prepared_container(image, request, mounts, *, timeout, user="10000:10000", operation=""):
+async def remove_inactive_parser(owner, stage):
+    """Remove an owned old job only if Docker can do so without stopping it."""
+    container = await _inspect(_container_name(owner), owner)
+    if not container:
+        return True
+    rc, output, _ = await _control("container", "inspect", "--format", "{{json .Mounts}}", container)
+    if rc:
+        return not await _inspect(container, owner)
+    binds = [Path(mount["Source"]) for mount in json.loads(output) if mount["Type"] == "bind"]
+    if not binds or any(stage not in source.parents for source in binds):
+        return False
+    rc, _, _ = await _control("container", "rm", container)
+    return rc == 0 or not await _inspect(container, owner)
+
+
+async def run_prepared_container(image, request, mounts, *, timeout, user="10000:10000", operation="",
+                                 owner=None, on_removed=None):
     """Run a parser prepared by the trusted daemon-side service."""
     if sys.platform != "linux":
         raise ValueError("the Docker parser backend requires a Linux host")
-    owner = uuid4().hex
-    name = f"daraos-sql-{owner}"
+    owner = owner or uuid4().hex
+    name = _container_name(owner)
     child = None
     command = ["harness.tools.parse_worker", operation] if operation else ["harness.tools.connectors.data_sql"]
     try:
@@ -128,6 +148,8 @@ async def run_prepared_container(image, request, mounts, *, timeout, user="10000
     finally:
         try:
             await _remove(name, owner)
+            if on_removed is not None:
+                on_removed()
         finally:
             if child is not None and child.returncode is None:
                 child.kill()

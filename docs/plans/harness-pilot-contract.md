@@ -16,3 +16,20 @@
 运行验收使用独立测试数据库、共享绝对路径、一个 API、一个前台 Worker、一个后台 Worker 和一个 Scheduler。部署、权限目录和备份命令见 `docker/harness/README.md`。
 
 版本上传后，无定时订阅可立即进入复算准入。定时订阅在 cron 到期时只检查已登记并发生内容变化的版本，整个源组合都已登记时才能冻结复算输入。同一订阅的同一版本在重复巡检或重启后沿用原准入记录。已登记的源通过 `PUT /datasets/versions` 发布变更。直接修改逻辑路径的文件不会影响复算。源集合尚无版本登记时，继续使用 C7 的原路径摘要检查。
+
+## 给 FACT 绑定项目数据源
+
+`data_analysis@5` 按已授权的逻辑数据源集合查找项目 FACT。将文件放到 `/data` 并授予路径权限后，调用方还需在同一 scope 登记数据版本。用带 `Idempotency-Key` 的 `PUT /datasets/versions` 提交文件原始字节，查询参数 `source_path` 使用容器内的逻辑路径。收到 HTTP 202 后，用 `POST /memories` 创建 `kind: "fact"`，把整个项目数据源集合放入 `source_refs`。路径引用使用 `file:` 前缀。集合中存在未登记或无权读取的路径时，绑定返回 HTTP 400，错误消息为 `fact source_refs are unavailable`。
+
+以下示例为只有一个数据源的项目登记版本并绑定 FACT。工作台入口下的 `HARNESS_URL` 包含 `/api/harness`，两次请求使用同一身份令牌。
+
+```sh
+curl -X PUT "$HARNESS_URL/datasets/versions?source_path=/data/retail/sales.csv" \
+  -H "Authorization: Bearer $HARNESS_TOKEN" -H 'Idempotency-Key: sales-v1' \
+  -H 'Content-Type: application/octet-stream' --data-binary @sales.csv
+curl -X POST "$HARNESS_URL/memories" \
+  -H "Authorization: Bearer $HARNESS_TOKEN" -H 'Content-Type: application/json' \
+  --data '{"kind":"fact","text":"净销售额为毛销售额扣除退款","summary":"净销口径","source_refs":["file:/data/retail/sales.csv"]}'
+```
+
+第二步成功返回 HTTP 201。服务将记录关联到逻辑数据源集合，同一集合发布后续版本时仍可使用这条 FACT。

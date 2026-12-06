@@ -44,6 +44,8 @@ docker compose -p daraos-pilot -f docker-compose.harness.yml exec api /opt/harne
 
 在维护窗口内先暂停全局新工作，等待在途任务停止，再停止入口、API、两个 Worker 和 Scheduler，保持 PG 运行。用 `pg_dump -Fc` 导出数据库，同时归档状态目录下的 `artifacts` 和 `versions`，保存配置和预置数据的版本记录与各备份的 SHA-256。
 
+默认的文件密钥 `artifacts/.inbox-cursor-key` 随下方命令打入 `harness-files.tar.gz`。按凭据保护该归档，限制读取权限，并加密存储和传输。
+
 ```sh
 docker compose -p daraos-pilot -f docker-compose.harness.yml stop ingress api foreground background scheduler parser
 docker compose -p daraos-pilot -f docker-compose.harness.yml exec -T postgres pg_dump -U harness -Fc harness > harness.dump
@@ -59,6 +61,8 @@ Compose 默认启用 `parser`。前后台 Worker 通过专用 Unix socket 请求
 只有专用执行器服务挂载 Docker socket。执行器以配置的同一运行镜像创建临时解析容器，并固定为 Docker 网络禁用、只读根、UID/GID 10000、无新增权限、无 capabilities、1 CPU、1792 MiB 内存及等额 memory+swap 上限、最多 64 PID 和 640 MiB 私有 `/tmp`。镜像默认由运行阶段构建，启动后始终使用解析得到的不可变镜像 ID。执行器串行运行临时容器。连接、查询、复算与 profile 核验使用已授权的任务和工具记录。短期解析容器挂载本次请求对应的单文件副本，副本验证授权版本的 SHA-256。
 
 `HARNESS_PILOT_DATA` 映射为 `/data`，`HARNESS_PILOT_STATE/versions` 映射为 `/state/versions`。这两处均向执行器只读挂载。使用 Docker daemon 能直接访问的 Linux 绝对目录。执行器把已登记文件复制到独立的 `HARNESS_PILOT_STATE/parse-staging`，从同一物理目录向临时容器挂载单个只读文件。将 DuckDB 文件登记前先保存已 checkpoint 的快照。可执行进程只读取对应请求的文件，临时副本随请求清理。修改部署路径要同时维持这组 Compose 映射。
+
+每个部署使用自己的 staging 目录和 socket。启动时执行器先独占锁定 staging，再核对有所有权标记的目录及对应的 Docker 作业。已确认无作业使用的副本在监听前清理。仍有作业使用或无法确认状态的目录保留到下次启动检查。升级前遗留的无标记目录由运维在维护窗口核对后处理。
 
 排查时从任务轨迹取工具结果引用，打开对应结果查询 `parser_oom`（Docker 报 OOM kill）、`deadline_exceeded`（解析超时）、`limits_exceeded`（引擎内存限制）和 `tool_error`（执行器停止及退出码）。`parser` 日志里的 `parser-metrics` 记录操作类型和临时容器 cgroup v2 内存峰值。
 

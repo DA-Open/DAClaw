@@ -20,29 +20,42 @@ from .analysis_numbers import (
 )
 from .analysis_periods import ReportPeriods
 
-_CURRENT_TIME = r"现在|当前|最新|现时|目前|如今|本次数据|本轮数据|新版本|\b(?:now|current|latest|today)\b"
+_CURRENT_TIME = r"现在|当前|最新|现时|目前|如今|本次|本轮|这次|新版本|\b(?:now|current|latest|today)\b"
 _RECALCULATE = r"重新(?:算|计算)|重算|\b(?:recomput(?:e|ing)|recalculat(?:e|ing))\b"
 _CURRENT = re.compile(rf"{_CURRENT_TIME}|{_RECALCULATE}", re.I)
-_CURRENT_LINE = re.compile(rf"{_CURRENT.pattern}|本次|本轮|这次", re.I)
 _PAST = re.compile(
     r"(?:上次|上回|之前|此前|旧版|先前)[^，。,.;！？!?\n]{0,12}?(?:报告|档案|分析|结果|数据|数值|多少)"
-    r"|历史(?:报告|档案|分析|结果|数据|值)|当时|那份(?:报告|分析)"
+    r"|历史(?:报告|档案|分析|结果|数据|值)|原(?:先|来)?(?:报告|档案|分析|结果|数据|数值)"
+    r"|上(?:一)?(?:次|回|轮)|前一次|旧(?:值|数据|版本)|当时|那份(?:报告|分析)"
     r"|\b(?:historical|archived|previous|last report|as of)(?: (?:report|analysis|result|value|data))?\b",
     re.I,
 )
-_PAST_RULE = re.compile(
-    rf"(?:{_PAST.pattern})(?:[里内中]|(?:所)?记录的|采用的|的|计算|['’]s|\s+){{0,5}}"
+_TIME_RULE = re.compile(
+    rf"(?:{_PAST.pattern}|{_CURRENT_TIME})(?:[里内中]|(?:所)?记录的|采用的|的|计算|['’]s|\s+){{0,5}}"
     r"(?:口径|规则|定义|公式|算法|方法|标准|method|definition|formula|rule)",
     re.I,
 )
-_NEGATION = (
-    r"(?:不要|不需要|无须|无需|不必|不用|别|不再|而非|而不是|不是|不看|不问|不查)"
-    r"(?:再|进行|求|算|看|问|查|统计|给出|回算|和|跟|用|[ \t]){0,5}"
-    r"|\b(?:without|do not|don't|not)\s+(?:using\s+|showing\s+|the\s+)?"
+_OUTPUT_PREFIX = (
+    r"(?:想|需要|再|进行|给(?:我|出)?|列(?:出)?|提供|展示|复述|复盘|回顾|回看|看|问|查|统计|[ \t]"
+    r"|\b(?:showing|show|include|give|me|the)\b){0,8}"
 )
-_NEGATED_SIDE = re.compile(
-    rf"(?:{_NEGATION})(?:(?:{_RECALCULATE})(?:[ \t]*(?:{_CURRENT_TIME}))?"
-    rf"|(?:{_CURRENT_TIME})|(?:{_PAST.pattern}))",
+_SIDE_LIMIT = re.compile(
+    r"(?:(?P<exclude>不要|不需要|无须|无需|不必|不用|别|不再|而非|而不是|不是|不看|不问|不查"
+    r"|\b(?:without|do not|don't|not)\b)(?:[ \t]*(?:使用|用|\busing\b))?"
+    r"|只(?:想|需|要)?|仅(?:想|需|要)?|\b(?:only|just)\b)"
+    rf"{_OUTPUT_PREFIX}(?:(?P<past>{_PAST.pattern})|(?:{_CURRENT.pattern}))",
+    re.I,
+)
+_PAST_CONTEXT = re.compile(
+    rf"(?:接着|继续(?:按|用)?|基于|参考|根据|沿用|延续|结合|承接|\b(?:based on|using)\b)\s*(?:{_PAST.pattern})",
+    re.I,
+)
+_NEW_ANALYSIS = re.compile(
+    r"(?:再|重新|进一步|另行)\s*(?:按|算|计算|核算|拆|细分|分组|统计|汇总|查询|分析)"
+    r"|(?:按|换(?:成|用)?|(?:改)?用)(?:新的?|不同的?|另一套)(?:口径|规则|维度|方法|公式)",
+)
+_COMPARE_OUTPUT = re.compile(
+    r"对比|对照|比较|相较|相比|并排|并列|分别|各自|都(?:列|给|展示)|\b(?:compare|comparison|side by side|versus|both)\b",
     re.I,
 )
 _PAST_COMPARISON = re.compile(
@@ -68,16 +81,28 @@ _HISTORY = re.compile(
 _REFERENCE_MARKER = re.compile(r"<!--\s*da-(?:ref|history)(?![\w-])", re.I)
 
 
-def required_time_intent(goal: str) -> str:
-    """An ambiguous question requires current evidence. The model cannot opt out."""
-    # An old calculation rule can be an input to a fresh calculation. It does
-    # not request an old value. A negated operation likewise supplies no side.
-    requested = _PAST_RULE.sub(" ", _NEGATED_SIDE.sub(" ", goal))
+def allowed_time_intents(goal: str) -> set[str]:
+    """Infer requested output sides. Each allowed submission still needs their evidence."""
+    # A prior method or report can provide context for a new result.
+    requested = _TIME_RULE.sub(" ", goal)
+    limits = set()
+    for match in _SIDE_LIMIT.finditer(requested):
+        side = "historical" if match["past"] else "recompute"
+        if match["exclude"]:
+            side = "recompute" if side == "historical" else "historical"
+        limits.add(side)
+    if limits:
+        return limits if len(limits) == 1 else set()
+
+    requested = _PAST_CONTEXT.sub(" ", requested)
     if not _PAST.search(requested):
-        return "recompute"
-    if _CURRENT.search(requested) or _PAST_COMPARISON.search(requested):
-        return "compare"
-    return "historical"
+        return {"recompute"}
+    current = _CURRENT.search(requested)
+    if _PAST_COMPARISON.search(requested) or (current and _COMPARE_OUTPUT.search(requested)):
+        return {"compare"}
+    if current or _NEW_ANALYSIS.search(requested):
+        return {"recompute", "compare"}
+    return {"historical"}
 
 
 def _version_field_span(visible: str, expected: set[str]) -> tuple[int, int] | None:
@@ -295,7 +320,7 @@ class AnalysisTimeChecks:
     async def evidence(self, spec: CheckSpec, ctx) -> CheckResult:
         intent = ctx.candidate.time_intent
         try:
-            if intent != required_time_intent(ctx.task.goal):
+            if intent not in allowed_time_intents(ctx.task.goal):
                 raise AnalysisEvidenceError("the result's time frame does not match the user's request")
             evidence = _reader(ctx)
             history = await HistoricalNumbers.for_task(self.lookup, evidence, ctx.candidate.memory_refs)
@@ -352,7 +377,7 @@ class AnalysisTimeChecks:
             if intent == "compare" and current:
                 if any(_mentions_number(line) and _HISTORY_LINE.search(line) for line in stripped.current.splitlines()):
                     raise AnalysisEvidenceError("identify historical and current values on separate lines")
-                if answer and not any(_mentions_number(line) and _CURRENT_LINE.search(line)
+                if answer and not any(_mentions_number(line) and _CURRENT.search(line)
                                       for line in stripped.current.splitlines()):
                     raise AnalysisEvidenceError("identify the checked current value on the comparison's current line")
             if answer and intent == "compare" and not current:

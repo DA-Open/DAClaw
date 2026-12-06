@@ -4,15 +4,18 @@ from __future__ import annotations
 import argparse
 import asyncio
 from contextlib import contextmanager, ExitStack
+from dataclasses import dataclass
 import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
+import shutil
 import socket
 import stat
 import struct
-from tempfile import TemporaryDirectory
 from typing import Literal
+from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -27,12 +30,15 @@ from ..storage.postgres import PgRepositories
 from .local_process import LocalProcessTerminated
 from .parse_client import MAX_REPLY_BYTES, MAX_REQUEST_BYTES, parser_image, parser_ready, parser_socket
 from .policy import WhitelistPolicy
-from .sql_container import _control, _mount, run_prepared_container
+from .sql_container import _control, _mount, remove_inactive_parser, run_prepared_container
 
 ROOTS = {"/data": Path("/data"), "/state/versions": Path("/state/versions")}
 INPUT_BYTES = 500 * 1024 * 1024
 REQUEST_BYTES = 1024 * 1024 * 1024
 UID = 10000
+STAGING_ROOT = Path("/state/parse-staging")
+_STAGE_DIRECTORY = re.compile(r"parse-([a-f0-9]{32})")
+_STAGE_OWNER = ".daraos-parser-owner"
 
 
 class _Input(BaseModel):
@@ -99,14 +105,62 @@ def _relative(raw, roots):
     raise ValueError("parser only accepts files under deployment data roots")
 
 
+def _open_directory(path, *, dir_fd=None):
+    return os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY, dir_fd=dir_fd)
+
+
+@contextmanager
+def staging_lock(path):
+    from fcntl import LOCK_EX, LOCK_NB, flock
+
+    directory = _open_directory(path)
+    try:
+        try:
+            flock(directory, LOCK_EX | LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError("another parser executor already owns this staging root") from exc
+        yield directory
+    finally:
+        os.close(directory)
+
+
+def _owns_stage(directory, name, owner):
+    expected = owner.encode("ascii")
+    try:
+        with ExitStack() as stack:
+            folder = _open_directory(name, dir_fd=directory)
+            stack.callback(os.close, folder)
+            marker = os.open(_STAGE_OWNER, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+            stack.callback(os.close, marker)
+            return stat.S_ISREG(os.fstat(marker).st_mode) and os.read(marker, len(expected) + 1) == expected
+    except OSError:
+        return False
+
+
+async def recover_staging(directory, host_stage):
+    """Recover marked staging while the deployment's executor lock is held."""
+    for name in os.listdir(directory):
+        match = _STAGE_DIRECTORY.fullmatch(name)
+        if not match or not _owns_stage(directory, name, match[1]):
+            continue
+        try:
+            unused = await remove_inactive_parser(match[1], host_stage / name)
+        except (OSError, ValueError):
+            unused = False
+        if unused:
+            shutil.rmtree(name, dir_fd=directory)
+            print(f"parser-recovery removed {name}", flush=True)
+        else:
+            print(f"parser-recovery retained {name}; Docker job may still use it", flush=True)
+
+
 def _copy_input(root, parts, target, remaining):
     # Each directory fd pins the validated component. No symlink is followed.
-    flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
     with ExitStack() as stack:
-        directory = os.open(root, flags)
+        directory = _open_directory(root)
         stack.callback(os.close, directory)
         for part in parts[:-1]:
-            directory = os.open(part, flags, dir_fd=directory)
+            directory = _open_directory(part, dir_fd=directory)
             stack.callback(os.close, directory)
         if parts[-1].lower().endswith((".ddb", ".duckdb")):
             try:
@@ -133,18 +187,37 @@ def _copy_input(root, parts, target, remaining):
         return digest.hexdigest(), size
 
 
+@dataclass
+class _StagedRequest:
+    owner: str
+    prepared: dict
+    bindings: list[tuple[str, str]]
+    digests: dict[str, str]
+    retained: bool = False
+
+    def release(self):
+        self.retained = False
+
+
 @contextmanager
 def staged(operation, request, authorized, roots, scratch, daemon_scratch):
     paths = list(dict.fromkeys(_paths(operation, request)))
     if any(path not in authorized for path in paths):
         raise ValueError("parser input is not registered for this request")
-    with TemporaryDirectory(prefix="parse-", dir=scratch) as folder:
+    owner = uuid4().hex
+    folder = scratch / f"parse-{owner}"
+    folder.mkdir(mode=0o700)
+    work = None
+    try:
+        # Record ownership before copying bytes or asking Docker to create a
+        # container. The same id determines the job name and Docker label.
+        (folder / _STAGE_OWNER).write_text(owner, encoding="ascii")
         remap, bindings, digests = {}, [], {}
         remaining = REQUEST_BYTES
         for index, raw in enumerate(paths):
             root, relative = _relative(raw, roots)
             # Use a numbered directory to keep basename-based profile table names unchanged.
-            local = Path(folder) / str(index) / relative.name
+            local = folder / str(index) / relative.name
             local.parent.mkdir()
             digest, size = _copy_input(root, relative.parts, local, remaining)
             remaining -= size
@@ -162,7 +235,11 @@ def staged(operation, request, authorized, roots, scratch, daemon_scratch):
             prepared = request | {"isolate_network": True,
                                   "sources": [entry | {"path": remap[entry["path"]]} for entry in request["sources"]],
                                   "digests": {remap[raw]: digests[raw] for raw in paths}}
-        yield prepared, bindings, digests
+        work = _StagedRequest(owner, prepared, bindings, digests)
+        yield work
+    finally:
+        if work is None or not work.retained:
+            shutil.rmtree(folder)
 
 
 class Parser:
@@ -298,13 +375,17 @@ class Parser:
                                                   self.daemon_scratch),
                 ))
                 try:
-                    ready, bindings, digests = await asyncio.shield(preparing)
+                    work = await asyncio.shield(preparing)
                 except asyncio.CancelledError:
                     await asyncio.shield(asyncio.gather(preparing, return_exceptions=True))
                     raise
-                mounts = [arg for source, target in bindings for arg in ("--mount", _mount(source, target))]
+                mounts = [arg for source, target in work.bindings for arg in ("--mount", _mount(source, target))]
+                # Docker runs independently of this process. Keep its files
+                # until removal is confirmed, including on failed cleanup.
+                work.retained = True
                 result = await run_prepared_container(
-                    self.image_id, ready, mounts, operation=request.operation,
+                    self.image_id, work.prepared, mounts, operation=request.operation,
+                    owner=work.owner, on_removed=work.release,
                     timeout=30 if request.operation == "profile" else 120,
                 )
             print("parser-metrics " + json.dumps({"operation": request.operation,
@@ -312,7 +393,7 @@ class Parser:
             if request.operation == "connect" and "result" in result:
                 result["result"]["path"] = payload["path"]
             if request.operation == "profile" and "result" in result:
-                result["source_sha256"] = digests[payload["path"]]
+                result["source_sha256"] = work.digests[payload["path"]]
             return result
 
     async def handle(self, reader, writer):
@@ -354,7 +435,7 @@ class Parser:
             writer.close()
 
 
-async def serve():
+async def serve(local_stage, stage_directory):
     config = HarnessConfig.from_env()
     image = parser_image()
     if not image or not config.database_dsn:
@@ -365,12 +446,12 @@ async def serve():
     host_stage = Path(os.environ["DARAOS_HARNESS_PARSER_HOST_STAGE"])
     if not host_stage.is_absolute() or ".." in host_stage.parts:
         raise ValueError("parser requires an absolute daemon-side staging root")
-    local_stage = Path("/state/parse-staging")
     endpoint = parser_socket()
-    endpoint.unlink(missing_ok=True)
     repos = PgRepositories.from_dsn(config.database_dsn, pool_size=2, max_overflow=0)
     try:
         await repos.check_ready()
+        await recover_staging(stage_directory, host_stage)
+        endpoint.unlink(missing_ok=True)
         parser = Parser(config, repos, image, image_id, local_stage, host_stage)
         server = await asyncio.start_unix_server(parser.handle, path=endpoint, limit=MAX_REQUEST_BYTES)
         os.chown(endpoint, 0, UID)
@@ -384,4 +465,9 @@ async def serve():
 if __name__ == "__main__":
     options = argparse.ArgumentParser(description=__doc__)
     options.add_argument("--healthcheck", action="store_true")
-    asyncio.run(parser_ready() if options.parse_args().healthcheck else serve())
+    if options.parse_args().healthcheck:
+        asyncio.run(parser_ready())
+    else:
+        # Keep the lock until the event loop has finished cancelling handlers.
+        with staging_lock(STAGING_ROOT) as directory:
+            asyncio.run(serve(STAGING_ROOT, directory))

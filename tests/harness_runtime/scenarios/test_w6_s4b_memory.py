@@ -147,6 +147,110 @@ async def test_s4b_compare_verifies_versions_and_preserves_model_submit(repos, t
 HISTORY_GOAL = "上次那份报告里 2027-03 净销售额是多少？"
 
 
+@pytest.mark.parametrize("goal,intent,shown,failed_check", [
+    pytest.param("接着上次那份 3 月分析看渠道", "recompute", "current", None, id="continue"),
+    pytest.param("基于之前的销售分析，按渠道重新拆分同一期间", "recompute", "channels", None,
+                 id="group-by-channel"),
+    pytest.param("参考之前的销售分析，只对照本轮各渠道的净销", "recompute", "current", None,
+                 id="compare-within-current-version"),
+    pytest.param("把上次那份报告用新口径算一下", "recompute", "current", None, id="new-definition"),
+    pytest.param("上次 3 月销售额现在怎么样了", "compare", "both", None, id="follow-up-with-comparison"),
+    pytest.param("接着前一次报告，现在这段时间表现如何？", "historical", "history",
+                 "analysis_time_evidence", id="ambiguous-cannot-use-history-alone"),
+    pytest.param("只看上次报告，不要给我现在的数", "historical", "history", None, id="exclude-current"),
+    pytest.param("只看上次报告，不要给我现在的数", "compare", "both", "analysis_time_evidence",
+                 id="extra-current-is-excluded"),
+    pytest.param("看上次报告当时是怎样拆分渠道的，只复述原报告", "historical", "history", None,
+                 id="restate-the-archived-breakdown"),
+    pytest.param("沿用上次报告的口径，只给我当前的净额，别列出当时的数值", "recompute", "current", None,
+                 id="exclude-history"),
+    pytest.param("沿用上次报告的口径，只给我当前的净额，别列出当时的数值", "compare", "both",
+                 "analysis_time_evidence", id="extra-history-is-excluded"),
+    pytest.param("对照上回归档的净额和本轮数据的净额，分别列出来", "compare", "both", None,
+                 id="explicit-comparison"),
+    pytest.param("只用当前口径，分别列出上次报告和本轮的数据", "compare", "both", None,
+                 id="limit-method-not-the-output"),
+    pytest.param("对照上回归档的净额和本轮数据的净额，分别列出来", "recompute", "current",
+                 "analysis_time_evidence", id="required-history-cannot-be-omitted"),
+    pytest.param("对照上回归档的净额和本轮数据的净额，分别列出来", "historical", "history",
+                 "analysis_time_evidence", id="required-current-cannot-be-omitted"),
+    pytest.param("对照上回归档的净额和本轮数据的净额，分别列出来", "compare", "query-without-history-value",
+                 "report_numbers", id="comparison-label-needs-a-historical-value"),
+    pytest.param("对照上回归档的净额和本轮数据的净额，分别列出来", "compare", "query-without-current-value",
+                 "report_numbers", id="comparison-label-needs-a-current-value"),
+])
+async def test_s4b_time_intent_follows_the_requested_output(repos, tmp_path, goal, intent, shown, failed_check):
+    path = tmp_path / "ledger.csv"
+    path.write_text("month,gross,refund\n", encoding="utf-8")
+    script = ScriptedModelAdapter()
+    system = setup(tmp_path, repos, script)
+    async with system.lifespan(), api_client(system) as api:
+        first, upload = await snapshots(api, path)
+        script._script.extend(archive_steps(first["version_path"]))
+        archived = await post(api, first["version_path"], "archive", "统计 2027-03 净销售额", version=4)
+        assert (await system.worker().run_once()).status is TaskStatus.SUCCEEDED
+        ref, body = await archive_record(api, archived["task_id"])
+        second = await upload(2)
+        refs = [ref] if intent in {"historical", "compare"} or shown == "channels" else []
+        if refs:
+            script._script.append(tool_step(("memory.read", {"ref": ref})))
+        if shown == "channels":
+            assert body["queries"][0]["columns"] == ["period", "net"]
+            totals: dict[str, Decimal] = {}
+            for row in csv.DictReader(io.StringIO(ledger(2).decode("utf-8"))):
+                if row["month"] == "2027-03":
+                    channel = row["channel"]
+                    totals[channel] = totals.get(channel, Decimal(0)) + Decimal(row["gross"]) - Decimal(row["refund"])
+            sql = (
+                "SELECT month AS period, channel, sum(gross::DECIMAL(16,2)-refund::DECIMAL(16,2)) AS net "
+                "FROM ledger WHERE month = '2027-03' GROUP BY month, channel ORDER BY month, channel"
+            )
+            script._script.extend([connect(second["version_path"]), tool_step(("data.query", {"sql": sql}))])
+        elif shown != "history":
+            script._script.extend(current_steps(second["version_path"])[:2])
+
+        def channel_lines(query_ref):
+            return [
+                f"2027-03 当前 {channel} 渠道净销售额 "
+                f"{annotated(str(net), outlet(channel, query_ref, 'net', index, '2027-03'))}。"
+                for index, (channel, net) in enumerate(sorted(totals.items()))
+            ]
+
+        def answer(ctx):
+            if shown == "channels":
+                return write("\n".join(channel_lines(query_refs(ctx)[-1])))
+            lines = []
+            if shown in {"history", "both", "query-without-current-value"}:
+                lines.append(history_line(ref, body))
+            if shown in {"current", "both", "query-without-history-value"}:
+                cited = annotated("2482.61", outlet("mar", query_refs(ctx)[-1], "net", 1, "2027-03"))
+                lines.append(f"2027-03 当前净销售额 {cited}。")
+            return write("\n".join(lines))
+
+        script._script.extend([answer, lambda ctx: result(ctx, intent, refs)])
+        queued = await post(api, second["version_path"], "follow-up", goal)
+        await system.worker().run_once()
+        task = await system.tasks.get(ACTOR.scope_id, queued["task_id"])
+        verdict = (await repos.verifications.list_for_task(task.id))[-1]
+        checks = {check.id: check for check in verdict.checks}
+        if failed_check:
+            assert task.status is TaskStatus.FAILED and task.result_ref is None
+            assert checks[failed_check].status is VerificationStatus.FAILED, verdict
+        else:
+            assert task.status is TaskStatus.SUCCEEDED and task.result_ref, task.error
+            assert checks["analysis_time_evidence"].time_intent == intent
+            assert checks["report_numbers"].status is VerificationStatus.PASSED
+            if shown == "channels":
+                query_ref, = checks["analysis_time_evidence"].evidence_refs
+                _, published = await published_archive(api, task.id)
+                query, = published["queries"]
+                assert query["query_ref"] == query_ref and query["columns"] == ["period", "channel", "net"]
+                assert [(period, channel, Decimal(str(net))) for period, channel, net in query["values"]] == [
+                    ("2027-03", channel, net) for channel, net in sorted(totals.items())
+                ]
+                assert published["answer"].splitlines() == channel_lines(query_ref)
+
+
 @pytest.mark.parametrize("goal,case", [
     ("只回看上次报告的数字，不要重算当前数据。2027-03 净销售额是多少？", "pure-history"),
     ("现在 2027-03 净销售额是多少？", "current-goal"),
@@ -199,15 +303,24 @@ async def test_s4b_fact_scope_and_feature_gate(repos, tmp_path, enabled):
         assert not system.policy.check_tool("memory.read", scope_id=ACTOR.scope_id, role="main",
                                             tool_policy_ref="main_tools@1", capability_ref=other).allowed
     async with system.lifespan(), api_client(system) as api:
+        unregistered = await api.post("/memories", json={
+            "kind": "fact", "text": "Unregistered policy", "summary": "Unregistered policy",
+            "source_refs": [f"file:{source_a}"],
+        })
+        assert unregistered.status_code == 400
+        assert "fact source_refs are unavailable" in unregistered.text
         for key, source in [("scope-a", source_a), ("scope-b", source_b)]:
-            await response_json(api.put("/datasets/versions", params={"source_path": str(source)},
-                                        headers={"Idempotency-Key": key}, content=source.read_bytes()))
+            registered = await api.put("/datasets/versions", params={"source_path": str(source)},
+                                       headers={"Idempotency-Key": key}, content=source.read_bytes())
+            assert registered.status_code == 202, registered.text
 
         async def fact(summary, source=None, status="confirmed"):
             content = {"kind": "fact", "text": summary, "summary": summary, "status": status}
             if source:
                 content["source_refs"] = [f"file:{source}"]
-            return await response_json(api.post("/memories", json=content))
+            accepted = await api.post("/memories", json=content)
+            assert accepted.status_code == 201, accepted.text
+            return accepted.json()
 
         a = await fact("SCOPE-A shared policy", source_a)
         await fact("SCOPE-B shared policy", source_b)
