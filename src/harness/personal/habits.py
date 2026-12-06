@@ -119,7 +119,6 @@ def detect_habits(baselines, subscriptions, rejected, now: datetime, scope: str)
         latest, first = items[-1], items[0]
         if (len(items) < 3 or len({b.created_at.date() for b in items}) < 3
                 or latest.created_at - first.created_at < timedelta(days=5)
-                or len({b.conversation_id for b in items if b.conversation_id}) < 2
                 or any(b.memory_id in covered for b in items)
                 or ((actor_id, fingerprint) in rejected_at
                     and now - rejected_at[(actor_id, fingerprint)] < COOLDOWN)):
