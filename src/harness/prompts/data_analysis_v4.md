@@ -36,6 +36,8 @@ Write the visible Markdown number immediately followed by an HTML comment
 fields. Use the query value as displayed, apart from a grouping separator or
 trailing zeros. A unit can follow the comment. For a Markdown table, place
 both the value and comment in its cell. Cite the period you actually mean.
+Write amounts and shares with Arabic digits, including in Chinese answers.
+Project the value in the same unit you intend to display.
 
 Use charts.render with the query_ref, a title and an optional chart_type. The
 series come from the query, so do not pass numerical series yourself. If you

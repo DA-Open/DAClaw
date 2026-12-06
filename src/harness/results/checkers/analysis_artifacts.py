@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import re
 from dataclasses import dataclass
@@ -11,11 +12,15 @@ from agent.data_agent import document, viz
 from agent.data_agent.artifacts import ResultTable
 from pydantic import BaseModel, Field, ValidationError
 
-from ...contracts import CheckResult, HarnessError, VerificationStatus
+from ...contracts import CheckResult, HarnessError, ToolResult, VerificationStatus
 from .analysis_evidence import AnalysisEvidence, AnalysisEvidenceError, NumberReference, QueryTable, decimal
 from .analysis_numbers import fill_numbers, verify_numbers
 
 ChartType = Literal["bar", "bar_horizontal", "line", "area", "pie", "scatter", "heatmap"]
+
+# Bump when the deterministic chart template or formatting changes.
+# The ECharts asset is versioned by its contents.
+_CHART_TEMPLATE_REVISION = "1"
 
 
 class ChartRequest(BaseModel, extra="forbid"):
@@ -52,6 +57,7 @@ class ReportRequest(BaseModel, extra="forbid"):
 class RenderedOutput:
     content: bytes
     source_refs: list[str]
+    renderer_version: str | None = None
 
 
 def _number(value: str):
@@ -128,10 +134,22 @@ def _script_safe_html(rendered: str) -> bytes:
     return (head + marker + prelude + script + "".join(pieces) + body).encode()
 
 
+def _chart_renderer_version() -> str:
+    script = viz._echarts_script_tag(inline=True)
+    return f"{_CHART_TEMPLATE_REVISION}:{hashlib.sha256(script.encode()).hexdigest()}"
+
+
+def _check_chart_renderer_version(receipt: ToolResult) -> str | None:
+    recorded = (receipt.data or {}).get("renderer_version")
+    if recorded is not None and recorded != _chart_renderer_version():
+        raise AnalysisEvidenceError("chart renderer version differs from the receipt; restart the analysis")
+    return recorded
+
+
 async def render_chart(evidence: AnalysisEvidence, request: ChartRequest) -> RenderedOutput:
     args, refs, subtitle = await _chart_inputs(evidence, request)
     chart = viz.render_chart_html(**args, subtitle=subtitle, inline_echarts=True)
-    return RenderedOutput(_script_safe_html(chart), refs)
+    return RenderedOutput(_script_safe_html(chart), refs, renderer_version=_chart_renderer_version())
 
 
 async def render_report(evidence: AnalysisEvidence, request: ReportRequest) -> RenderedOutput:
@@ -152,7 +170,8 @@ async def render_report(evidence: AnalysisEvidence, request: ReportRequest) -> R
             returned = (await evidence.receipts("charts.render")).get(section.chart_ref)
             if returned is None:
                 raise AnalysisEvidenceError("chart_ref was not returned by charts.render on this task")
-            action, _ = returned
+            action, receipt = returned
+            _check_chart_renderer_version(receipt)
             args, sources, subtitle = await _chart_inputs(evidence, ChartRequest.model_validate(
                 await evidence.tool_args(action)))
             await evidence.output("chart", section.chart_ref, "text/html", sources)
@@ -192,11 +211,16 @@ async def chart_provenance(spec, ctx) -> CheckResult:
         submitted = ctx.candidate.artifact_refs.get("chart")
         if submitted and submitted not in returned:
             raise AnalysisEvidenceError("chart must be returned by charts.render on this task")
-        for ref, (action, _) in returned.items():
+        for ref, (action, receipt) in returned.items():
+            recorded = _check_chart_renderer_version(receipt)
             request = ChartRequest.model_validate(await evidence.tool_args(action))
             expected = await render_chart(evidence, request)
             actual = await evidence.output("chart", ref, "text/html", expected.source_refs)
             if actual.content != expected.content:
+                if recorded is None:
+                    raise AnalysisEvidenceError(
+                        "chart HTML differs from the current rendering and its original renderer version was not recorded"
+                    )
                 raise AnalysisEvidenceError("chart HTML does not match the series rendered from its query CSV")
             refs.append(ref)
     except RENDER_ERRORS as error:

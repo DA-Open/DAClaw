@@ -23,6 +23,9 @@ _PERIOD = re.compile(
 _HAN_MONTHS = dict(zip(("一", "二", "三", "四", "五", "六", "七", "八", "九", "十", "十一", "十二"), range(1, 13)))
 _EN_MONTHS = dict(zip(("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"), range(1, 13)))
 _NON_AMOUNT = re.compile(r"(?m)^[ \t]*\d+[.)](?=\s)|(?<!\d)\d{4}\s*年|(?<!\w)art_[a-f0-9]{32}(?!\w)")
+_HAN_NUMBER = re.compile(r"[零〇一二两三四五六七八九十百千万亿]+(?:点[零〇一二两三四五六七八九]+)?")
+_HAN_QUANTITY_UNIT = re.compile(r"[ \t]*(?:元(?!化|回归|分类|组)|块钱|成(?!本|功))")
+_HAN_FRACTION = re.compile(r"[百千万]分之[ \t]*" + _HAN_NUMBER.pattern)
 
 
 def _period(match: re.Match) -> tuple[str, int]:
@@ -74,12 +77,31 @@ def _fallback_evidence(value: str, period: tuple[str, int] | None, tables: list[
     return next(iter(matches.values())) if len(matches) == 1 else []
 
 
+def _has_spelled_out_quantity(text: str) -> bool:
+    if _HAN_FRACTION.search(text):
+        return True
+    for number in _HAN_NUMBER.finditer(text):
+        if number[0] == "一" and text.startswith("成不变", number.end()):
+            continue
+        if _HAN_QUANTITY_UNIT.match(text, number.end()):
+            return True
+        # A major unit between numerals also identifies forms such as 一万二千 without 元.
+        if "万" in number[0][1:-1] or "亿" in number[0][1:-1]:
+            return True
+    return False
+
+
 async def verify_numbers(evidence: AnalysisEvidence, text: str, fallback_refs: Iterable[str]) -> list[str]:
     """Verify explicit cell citations, then check remaining literals against a unique period."""
     used: list[str] = []
     tables: list[QueryTable] | None = None
     for line in text.splitlines():
         visible = _COMMENT.sub(lambda m: " " * len(m[0]), line)
+        if _has_spelled_out_quantity(visible):
+            raise AnalysisEvidenceError(
+                "write amounts and shares with Arabic digits and cite the query cell; "
+                "use a number_refs placeholder in render text"
+            )
         for citation in _CITATION.finditer(line):
             ref = NumberReference.model_validate_json(citation["ref"])
             table = await evidence.table(ref.query_ref)

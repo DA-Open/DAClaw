@@ -37,8 +37,11 @@ class _RenderConnector(_Base):
         except RENDER_ERRORS as error:
             return _failed(ErrorCode.INVALID_REQUEST, render_error(error))
         key = f"{kind}_ref"
+        data = {key: ref.id}
+        if result.renderer_version is not None:
+            data["renderer_version"] = result.renderer_version
         return ToolResult(status=ToolStatus.SUCCEEDED, summary=f"{key}: {ref.id}",
-                          data={key: ref.id}, artifact_refs=[ref.id], receipt_ref=ref.id)
+                          data=data, artifact_refs=[ref.id], receipt_ref=ref.id)
 
 
 class ChartsRenderConnector(_RenderConnector):

@@ -12,12 +12,15 @@ from harness.app import build_system
 from harness.config import HarnessConfig
 from harness.contracts import (
     ActionStatus, ArtifactInput, CandidateResult, ExecutionContext, Limits, RunLane, TaskStatus, ToolCall,
+    utcnow,
 )
 from harness.personal.analysis_types import BaselineBody, watch_candidates
+from harness.results.checkers import analysis_artifacts
+from harness.results.checkers.analysis_evidence import AnalysisEvidence
 from harness.runtime.models import ScriptedModelAdapter, result_step, tool_step
 from harness.storage.postgres import PgRepositories
 
-from ..fakes import ACTOR
+from ..fakes import ACTOR, Clock
 from ..int1_kit import PilotScript
 from ..unit.test_repositories import OTHER, repos
 from .test_data_analysis_end_to_end import query_refs, tool_texts, written_artifact
@@ -44,6 +47,13 @@ TWO_MONTHS = (
 MARCH = (
     "SELECT '2027-03' AS period, sum(gross::DECIMAL(16,2) - refund::DECIMAL(16,2)) AS march_net "
     "FROM receipts WHERE month = '2027-03'"
+)
+MARCH_AMOUNTS_AND_SHARE = (
+    "WITH sales AS (SELECT month, channel, gross::DECIMAL(16,2) - refund::DECIMAL(16,2) AS net "
+    "FROM receipts WHERE month = '2027-03') "
+    "SELECT month AS period, sum(net) AS march_net, "
+    "round(100 * sum(net) FILTER (WHERE channel = 'Web') / sum(net), 2) AS web_net_pct "
+    "FROM sales GROUP BY month"
 )
 CHANGE = (
     "SELECT '2027-02 to 2027-03' AS period, "
@@ -143,10 +153,10 @@ def analysis_script(path, *, retry=False, wrong_period=False):
     return ScriptedModelAdapter([*steps, chart, report, write, submit])
 
 
-def make_system(tmp_path, repos, model, *, allowed=None):
+def make_system(tmp_path, repos, model, *, allowed=None, clock=utcnow):
     paths = [str(tmp_path)] if allowed is None else allowed
     return build_system(HarnessConfig(artifact_root=tmp_path / "artifacts", data_version_root=tmp_path / "versions"),
-                        model, repos=repos, policy_spec={"users": {
+                        model, repos=repos, clock=clock, policy_spec={"users": {
                             ACTOR.scope_id: {role: {"paths": paths} for role in ("main", "proactive")},
                             OTHER.scope_id: {role: {"paths": paths} for role in ("main", "proactive")},
                         }})
@@ -261,7 +271,81 @@ async def test_da1_wrong_numbers_are_rejected(repos, tmp_path, monkeypatch, outl
         await system.worker(lanes=[RunLane.BACKGROUND]).run_once()
         row = await system.tasks.get(ACTOR.scope_id, task["task_id"])
         assert row.status == "failed", row.error
-        assert (await ratings(repos, row.id))[expected].status == "failed"
+        failed_check = (await ratings(repos, row.id))[expected]
+        assert failed_check.status == "failed"
+        if outlet_kind == "chart-stale-series":
+            assert "does not match the series rendered from its query CSV" in failed_check.detail
+
+
+async def test_da1_reclaimed_task_detects_changed_renderer_with_same_query(repos, tmp_path, monkeypatch):
+    path = tmp_path / "retail_ledger.csv"
+    path.write_bytes(ledger())
+    clock = Clock()
+
+    def chart(ctx):
+        query_ref, = query_refs(ctx)
+        return tool_step(("charts.render", {"query_ref": query_ref, "title": "Monthly net"}))
+
+    def write(ctx):
+        query_ref, = query_refs(ctx)
+        march = query_rows(ctx, query_ref)[1][1]
+        answer = annotated(march, outlet("march", query_ref, "net", 1, "2027-03"))
+        return tool_step(("artifacts.write", {
+            "name": "analysis", "media_type": "text/markdown",
+            "content": f"## Question\nMonthly net\n## Answer\nMarch net {answer}.\n## Evidence\n{query_ref}",
+        }))
+
+    old_model = ScriptedModelAdapter([
+        tool_step(("data.connect", {"path": str(path), "name": "receipts"})),
+        tool_step(("data.query", {"sql": TWO_MONTHS})),
+        chart, write, asyncio.CancelledError(),
+    ])
+    old_system = make_system(tmp_path, repos, old_model, clock=clock)
+    async with old_system.lifespan(), api_client(old_system) as api:
+        started = await post_analysis(api, path, require_html=False)
+        with pytest.raises(asyncio.CancelledError):
+            await old_system.worker(lanes=[RunLane.BACKGROUND], worker_id="old").run_once()
+        stopped = await old_system.tasks.get(ACTOR.scope_id, started["task_id"])
+        assert stopped.status is TaskStatus.RUNNING and stopped.checkpoint_ref
+        actions = await repos.actions.list_for_task(stopped.id)
+        evidence = AnalysisEvidence(stopped, old_system.artifacts, repos.artifacts, actions)
+        query_ref, = await evidence.receipts("data.query")
+        chart_ref, = await evidence.receipts("charts.render")
+        _, chart_receipt = (await evidence.receipts("charts.render"))[chart_ref]
+        old_version = chart_receipt.data["renderer_version"]
+        assert old_version == analysis_artifacts._chart_renderer_version()
+
+    # Simulate an ECharts upgrade while a task is between chart creation and verification.
+    new_js = tmp_path / "echarts-next.js"
+    new_js.write_text("/* Different bundled ECharts version for the test. */", encoding="utf-8")
+    monkeypatch.setattr(analysis_artifacts.viz, "_ECHARTS_PATH", new_js)
+    assert analysis_artifacts._chart_renderer_version() != old_version
+
+    def submit(ctx):
+        assert ctx.checkpoint and ctx.checkpoint.stage == "tools_completed"
+        assert query_refs(ctx) == [query_ref]
+        assert rendered_ref(ctx, "chart") == chart_ref
+        return result_step("Analysis ready.", {"analysis": written_artifact(ctx), "chart": chart_ref}, [query_ref])
+
+    def unexpected_render(*args, **kwargs):
+        pytest.fail("a version mismatch should be diagnosed before re-rendering the old chart")
+
+    monkeypatch.setattr(analysis_artifacts.viz, "render_chart_html", unexpected_render)
+    current = make_system(tmp_path, repos, ScriptedModelAdapter([submit]), clock=clock)
+    clock.advance(old_system.config.lease_ttl_sec + 1)
+    async with current.lifespan():
+        assert await current.scheduler.tick() == 1
+        outcome = await current.worker(lanes=[RunLane.BACKGROUND], worker_id="new").run_once()
+        assert outcome.committed and outcome.status is TaskStatus.FAILED
+        assert outcome.task_id == stopped.id and outcome.attempt_id != stopped.current_attempt_id
+        assert {action.id for action in await repos.actions.list_for_task(stopped.id)} == {
+            action.id for action in actions
+        }
+        checks = await ratings(repos, outcome.task_id)
+        assert checks["query_evidence"].status == "passed"
+        assert checks["report_numbers"].status == "passed"
+        assert checks["chart_provenance"].status == "failed"
+        assert "chart renderer version differs" in checks["chart_provenance"].detail
 
 
 async def invoke(system, lease, actor, tool, logical_key, **args):
@@ -276,12 +360,78 @@ async def claim(system, api, path, key):
     return lease
 
 
-async def query(system, lease, actor, path):
+async def query(system, lease, actor, path, *, sql=TWO_MONTHS):
     connected = await invoke(system, lease, actor, "data.connect", "connect", path=str(path), name="receipts")
     assert connected.status == "succeeded", connected
-    queried = await invoke(system, lease, actor, "data.query", "query", sql=TWO_MONTHS)
+    queried = await invoke(system, lease, actor, "data.query", "query", sql=sql)
     assert queried.status == "succeeded", queried
     return queried.artifact_refs[0]
+
+
+@pytest.mark.parametrize("statement", [
+    pytest.param("三月净销一万二千元。", id="amount"),
+    pytest.param("三月净销一万二千。", id="amount-without-unit"),
+    pytest.param("三月 Web 渠道占净销三成。", id="share"),
+    pytest.param("三月 Web 渠道占净销三成不变。", id="share-described-as-unchanged"),
+    pytest.param("三月 Web 渠道占净销百分之三十。", id="percent"),
+])
+async def test_da1_chinese_quantitative_claim_requires_digits_and_reference(repos, tmp_path, statement):
+    path = tmp_path / "retail_ledger.csv"
+    path.write_bytes(ledger())
+    system = make_system(tmp_path, repos, ScriptedModelAdapter())
+    async with system.lifespan(), api_client(system) as api:
+        lease = await claim(system, api, path, "chinese-quantity")
+        query_ref = await query(system, lease, ACTOR, path, sql=MARCH_AMOUNTS_AND_SHARE)
+        csv_ref = json.loads((await system.artifacts.read(query_ref, ACTOR)).content)["csv_ref"]
+        csv = (await system.artifacts.read(csv_ref, ACTOR)).content
+        assert csv.splitlines() == [b"period,march_net,web_net_pct", b"2027-03,2307.39,62.09"]
+
+        analysis = await invoke(system, lease, ACTOR, "artifacts.write", "write",
+                                name="analysis", media_type="text/markdown",
+                                content=f"## Question\n三月净销如何？\n## Answer\n{statement}\n## Evidence\n{query_ref}")
+        assert analysis.status == "succeeded", analysis
+        task = await system.tasks.get(ACTOR.scope_id, lease.task_id)
+        verification = await system.verifier.verify(CandidateResult(
+            summary="Analysis", artifact_refs={"analysis": analysis.artifact_refs[0]}, evidence_refs=[query_ref]), task)
+        check, = [check for check in verification.checks if check.id == "report_numbers"]
+        assert check.status == "failed", check.detail
+        assert "Arabic digits" in check.detail and "query cell" in check.detail
+
+        brief = await invoke(system, lease, ACTOR, "reports.render", "brief", title="净销简报",
+                             sections=[{"type": "narrative", "text": statement}])
+        assert brief.status == "failed" and not brief.artifact_refs
+        assert "Arabic digits" in brief.error.message and "query cell" in brief.error.message
+
+
+async def test_da1_cited_amount_with_ordinary_chinese_passes_in_markdown_and_brief(repos, tmp_path):
+    path = tmp_path / "retail_ledger.csv"
+    path.write_bytes(ledger())
+    system = make_system(tmp_path, repos, ScriptedModelAdapter())
+    async with system.lifespan(), api_client(system) as api:
+        lease = await claim(system, api, path, "cited-chinese-amount")
+        query_ref = await query(system, lease, ACTOR, path)
+        reference = outlet("march", query_ref, "net", 1, "2027-03")
+        amount = independent_totals(ledger())[1]
+        answer = f"第一季度中，统计口径一成不变，三月一共实现净销 {annotated(amount, reference)} 元。"
+        analysis = await invoke(system, lease, ACTOR, "artifacts.write", "write",
+                                name="analysis", media_type="text/markdown",
+                                content=f"## Question\n三月净销如何？\n## Answer\n{answer}\n## Evidence\n{query_ref}")
+        assert analysis.status == "succeeded", analysis
+        brief = await invoke(system, lease, ACTOR, "reports.render", "brief", title="净销简报", sections=[
+            {"type": "narrative", "text": "第一季度中，三月一共实现净销 {{march}} 元。",
+             "number_refs": [reference]},
+        ])
+        assert brief.status == "succeeded", brief
+        brief_ref, = brief.artifact_refs
+        task = await system.tasks.get(ACTOR.scope_id, lease.task_id)
+        verification = await system.verifier.verify(CandidateResult(
+            summary="第一季度的净销分析",
+            artifact_refs={"analysis": analysis.artifact_refs[0], "report": brief_ref},
+            evidence_refs=[query_ref],
+        ), task)
+        check, = [check for check in verification.checks if check.id == "report_numbers"]
+        assert check.status == "passed", check.detail
+        assert set(check.evidence_refs) == {query_ref, brief_ref}
 
 
 async def test_da1_rejects_query_from_prior_dataset_version_in_same_task(repos, tmp_path):
