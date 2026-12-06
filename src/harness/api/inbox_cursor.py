@@ -4,6 +4,7 @@ import binascii
 import hmac
 import os
 import secrets
+from functools import cached_property
 from tempfile import NamedTemporaryFile
 
 from ..contracts import InvalidRequest
@@ -42,7 +43,11 @@ def _cursor_key(artifact_root):
 
 class InboxCursor:
     def __init__(self, artifact_root):
-        self._key = _cursor_key(artifact_root)
+        self._artifact_root = artifact_root
+
+    @cached_property
+    def _key(self):
+        return _cursor_key(self._artifact_root)
 
     def _signature(self, scope_id, sequence):
         return hmac.digest(self._key, f"inbox-v1\0{scope_id}\0{sequence}".encode("utf-8"), "sha256")
