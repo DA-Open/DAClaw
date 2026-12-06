@@ -109,9 +109,14 @@ class InMemorySubscriptionRepository:
             return self._current_versions(scope_id, set(paths))
 
     async def version_subject(self, scope_id, version_path):
-        async with self._s.lock:
-            return next((e.subject_ref for e in reversed(self._s.events) if e.scope_id == scope_id
-                         and e.source == VERSION_SOURCE and e.payload["version_path"] == version_path), None)
+        event = await self.version_registration(scope_id, version_path)
+        return event.subject_ref if event else None
+
+    async def version_registration(self, scope_id, version_path):
+        async with self._s.read():
+            event = next((row for row in reversed(self._s.events) if row.scope_id == scope_id
+                          and row.source == VERSION_SOURCE and row.payload["version_path"] == version_path), None)
+            return _copy(event) if event else None
 
     async def register_version(self, event):
         async with self._s.lock:

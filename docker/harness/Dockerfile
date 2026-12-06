@@ -14,6 +14,12 @@ ENV PYTHONPATH=/opt/harness/src:/opt/harness PYTHONUNBUFFERED=1
 USER harness
 ENTRYPOINT ["/opt/harness/.venv/bin/python", "-m"]
 
+FROM docker:29.1.3-cli@sha256:4fa0ee1f3a7e4354c4ea34558b6d4ee32859baf4973d4c8ccc8e7fe3dd730c04 AS docker_cli
+
+FROM runtime AS parser-control
+USER root
+COPY --from=docker_cli /usr/local/bin/docker /usr/local/bin/docker
+
 FROM node:22-bookworm-slim AS frontend
 WORKDIR /work
 COPY web/package.json web/package-lock.json ./

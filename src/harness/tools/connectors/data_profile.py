@@ -5,9 +5,12 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
+import duckdb
+
 from ...contracts import ArtifactInput, AuthorizedCall, ErrorCode, ToolResult, ToolSpec, ToolStatus, canonical_json
 from ...interfaces import ArtifactStore
-from ..local_process import read_local_request, run_local_module
+from ..local_process import LocalProcessTerminated, read_local_request, run_local_module
+from ..parse_client import ParserContainerOOM, parser_image, run_parser
 from .data import MAX_SOURCE_BYTES, ReadonlySource, _SUFFIXES, open_readonly, register_source
 from .files import _Base, _failed
 
@@ -38,12 +41,21 @@ class DataProfileConnector(_Base):
 
     async def execute(self, call: AuthorizedCall) -> ToolResult:
         try:
-            profile = await _profile_dataset(Path(call.args["path"]))
+            profile, source_sha256 = await _run_profile(call)
+        except ParserContainerOOM as exc:
+            return _failed(ErrorCode.PARSER_OOM, str(exc))
+        except duckdb.OutOfMemoryException as exc:
+            return _failed(ErrorCode.LIMITS_EXCEEDED, str(exc))
+        except LocalProcessTerminated as exc:
+            return _failed(ErrorCode.TOOL_ERROR, str(exc))
         except TimeoutError:
-            return _failed(ErrorCode.TOOL_ERROR, f"data profile exceeded {PROFILE_TIMEOUT_SECONDS:g} seconds")
+            code = ErrorCode.DEADLINE_EXCEEDED if parser_image() else ErrorCode.TOOL_ERROR
+            return _failed(code, f"data profile exceeded {PROFILE_TIMEOUT_SECONDS:g} seconds")
         except ValueError as exc:
             return _failed(ErrorCode.INVALID_REQUEST, str(exc))
         data = {"action_id": call.action_id, "profile": profile}
+        if source_sha256:
+            data["source_sha256"] = source_sha256
         text = canonical_json(data)
         if len(text) <= 4000:
             return ToolResult(status=ToolStatus.SUCCEEDED, data=data, summary=text)
@@ -63,7 +75,20 @@ class DataProfileConnector(_Base):
         )
 
     async def replay(self, call: AuthorizedCall) -> dict:
-        return await _profile_dataset(Path(call.args["path"]))
+        current, _ = await _run_profile(call)
+        return current
+
+
+async def _run_profile(call):
+    path = Path(call.args["path"])
+    if not parser_image():
+        return await _profile_dataset(path), None
+    result = await run_parser("profile", {"path": str(path.resolve())}, call, timeout=PROFILE_TIMEOUT_SECONDS)
+    if "memory_limit" in result:
+        raise duckdb.OutOfMemoryException(result["memory_limit"])
+    if "invalid" in result:
+        raise ValueError(result["invalid"])
+    return result["result"], result["source_sha256"]
 
 
 async def _profile_dataset(path: Path) -> dict:
@@ -144,6 +169,17 @@ def _statistics(engine, views: dict[str, str]) -> dict:
             findings.append({"kind": "empty_table", "table": table, "column": "", "impact": 2, "urgency": 1})
         tables.append(profile)
     return {"tables": tables, "findings": findings}
+
+
+def isolated_profile():
+    request = read_local_request()
+    try:
+        reply = {"result": asyncio.run(_profile_file(Path(request["path"])))}
+    except (MemoryError, duckdb.OutOfMemoryException):
+        reply = {"memory_limit": "profile engine exhausted its memory allowance"}
+    except (ValueError, OSError, duckdb.Error) as exc:
+        reply = {"invalid": str(exc)}
+    print(canonical_json(reply))
 
 
 if __name__ == "__main__":

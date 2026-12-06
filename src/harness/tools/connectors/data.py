@@ -62,7 +62,7 @@ from ...contracts import (
 from ...interfaces import ArtifactStore
 from ...storage.repositories import TaskRepository
 from ..local_process import LocalProcessTerminated, run_local_module
-from ..sql_container import run_sql_container
+from ..parse_client import ParserContainerOOM, parser_image, run_parser
 
 INLINE_ROWS = 20
 MAX_ROWS = 10_000
@@ -296,21 +296,21 @@ def run_readonly(con: duckdb.DuckDBPyConnection, sql: str) -> ReadonlyResult:
     return ReadonlyResult(columns=columns, rows=rows, row_count=total, capped=capped)
 
 
-async def query_readonly(sources, statements, *, preview=None, rows=None, digests=None, series_columns=False):
+async def query_readonly(sources, statements, *, preview=None, rows=None, digests=None, series_columns=False, authority=None):
     request = {
         "sources": [asdict(source) | {"path": str(source.path)} for source in sources],
         "statements": statements, "preview": preview, "rows": rows, "digests": digests or {},
     }
     if series_columns:
         request["series_columns"] = True
-    return await _sql_process(request)
+    return await _sql_process(request, authority)
 
 
-async def _sql_process(request):
+async def _sql_process(request, authority=None):
     request["isolate_network"] = os.environ.get("DARAOS_HARNESS_SQL_NETWORK_ISOLATION") == "1"
-    image = os.environ.get("DARAOS_HARNESS_SQL_CONTAINER_IMAGE")
-    if image:
-        result = await run_sql_container(image, request, timeout=SQL_TIMEOUT_SECONDS)
+    if parser_image():
+        operation = "query" if "statements" in request else "connect"
+        result = await run_parser(operation, request, authority, timeout=SQL_TIMEOUT_SECONDS)
     else:
         result = await run_local_module("harness.tools.connectors.data_sql", request,
                                         timeout=SQL_TIMEOUT_SECONDS, prefix="daraos-sql-")
@@ -475,9 +475,11 @@ class DataConnector(_Base):
                 "path": str(path), "kind": kind, "name": str(call.args.get("name") or path.stem),
                 "catalog": list(sources.values()),
                 "registration": {"table": source.table, "tables": source.tables} if source else None,
-            })
+            }, call)
         except TimeoutError:
             return _failed(ErrorCode.DEADLINE_EXCEEDED, "SQL executor exceeded its time limit")
+        except ParserContainerOOM as exc:
+            return _failed(ErrorCode.PARSER_OOM, str(exc))
         except duckdb.OutOfMemoryException as exc:
             return _failed(ErrorCode.LIMITS_EXCEEDED, str(exc))
         except LocalProcessTerminated as exc:
@@ -506,13 +508,15 @@ class DataConnector(_Base):
                 versions = {source["path"]: source["sha256"] for source in session.views.values()}
         try:
             result, = await query_readonly([_source(meta) for meta in session.views.values()], [sql], preview=limit,
-                                           digests=versions, series_columns=bool(versions))
+                                           digests=versions, series_columns=bool(versions), authority=call)
             if versions and "series_numeric_columns" not in result:
                 return _failed(ErrorCode.TOOL_ERROR, "SQL executor did not return versioned query column metadata")
         except ValueError as exc:
             return _failed(ErrorCode.INVALID_REQUEST, str(exc))
         except TimeoutError:
             return _failed(ErrorCode.DEADLINE_EXCEEDED, "SQL executor exceeded its time limit")
+        except ParserContainerOOM as exc:
+            return _failed(ErrorCode.PARSER_OOM, str(exc))
         except duckdb.OutOfMemoryException as exc:
             return _failed(ErrorCode.LIMITS_EXCEEDED, str(exc))
         except (duckdb.Error, OSError) as exc:

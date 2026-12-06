@@ -114,7 +114,7 @@ class Recomputer:
             if not path.is_file():
                 raise ValueError(f"source is not readable: {path}")
         results = await run_while_active(query_readonly(
-            sources, [q.sql for q in body.queries], rows=INLINE_ROWS, digests=digests,
+            sources, [q.sql for q in body.queries], rows=INLINE_ROWS, digests=digests, authority=task,
         ), self._repos, task, self._system_clock)
         watch = (record.input_snapshot or {}).get("watch")
         if watch:

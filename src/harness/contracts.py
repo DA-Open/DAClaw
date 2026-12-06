@@ -178,6 +178,7 @@ class ErrorCode(StrEnum):
     IDEMPOTENCY_CONFLICT = "idempotency_conflict"
     VERSION_CONFLICT = "version_conflict"
     LIMITS_EXCEEDED = "limits_exceeded"
+    PARSER_OOM = "parser_oom"
     BUDGET_EXHAUSTED = "budget_exhausted"
     DEADLINE_EXCEEDED = "deadline_exceeded"
     VERIFICATION_FAILED = "verification_failed"

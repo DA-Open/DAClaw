@@ -1,6 +1,6 @@
 # DaraOS Harness 试用部署
 
-从仓库根目录使用 `docker-compose.harness.yml`。默认启动一个 PostgreSQL、一个 API、前台和后台 Worker 各一个、一个 Scheduler，以及工作台入口。API 和 PostgreSQL 只在容器网络内可达。宿主机使用 `http://127.0.0.1:8088/harness.html`，入口转发 `/api/harness/*`，其余 API 路径返回 404。
+从仓库根目录使用 `docker-compose.harness.yml`。默认启动一个 PostgreSQL、一个 API、前台和后台 Worker 各一个、一个 Scheduler、一个受限解析执行器，以及工作台入口。API 和 PostgreSQL 只在容器网络内可达。宿主机使用 `http://127.0.0.1:8088/harness.html`，入口转发 `/api/harness/*`，其余 API 路径返回 404。
 
 ## 配置和启动
 
@@ -26,8 +26,8 @@ docker compose -p daraos-pilot -f docker-compose.harness.yml ps
 
 ## 运行和止损
 
-- 默认每个运行进程最多 3 个 PG 连接。四个长期 Harness 进程共可占用 12 个连接。通过 `HARNESS_DB_POOL_SIZE` 和 `HARNESS_DB_MAX_OVERFLOW` 调整。
-- Worker 各自有 2 GiB cgroup 内存上限及自动重启。试用配置的两个 Worker 最多并行执行两个本地 SQL 子进程。SQL 子进程启用 Linux seccomp 网络限制、DuckDB 512 MB 内存配置和 1 GiB 临时文件上限。数据文件上限为 500 MiB。查询和复算的进程截止时间上限为 120 秒，任务截止时间更短时按任务截止时间结束。
+- 默认每个运行进程最多 3 个 PG 连接。四个常规进程共可占用 12 个连接，解析执行器再单独使用至多 2 个。通过 `HARNESS_DB_POOL_SIZE` 和 `HARNESS_DB_MAX_OVERFLOW` 调整。
+- Worker 各自有 2 GiB cgroup 内存上限及自动重启。试用配置的两个 Worker 通过受限解析执行器串行启动解析容器。SQL 带 Linux seccomp 网络限制和 DuckDB 512 MB 内存配置。数据文件上限为 500 MiB。查询和复算的进程截止时间上限为 120 秒，任务截止时间更短时按任务截止时间结束。
 - Linux SQL 子进程依赖 `libseccomp2` 提供的 `libseccomp.so.2`。`docker/harness/Dockerfile` 已在运行镜像安装该包。自建运行环境也需安装，库缺失时 SQL 执行报出依赖错误。
 - 引擎内存错误从任务错误或工具轨迹读取。进程被内核杀死时用 `docker inspect` 的 `State.OOMKilled`、容器退出日志和宿主机 OOM 记录核对。
 - 模型并发及每日 token 上限分别由 `HARNESS_MODEL_MAX_CONCURRENT_CALLS`、`HARNESS_SCOPE_DAILY_MODEL_TOKENS` 和 `HARNESS_GLOBAL_DAILY_MODEL_TOKENS` 配置。每日窗口按 UTC 计算。调用前预留，完成后在同一 usage 账本结算。调用已发出时按实际计量或保守预留额结算。
@@ -45,9 +45,36 @@ docker compose -p daraos-pilot -f docker-compose.harness.yml exec api /opt/harne
 在维护窗口内先暂停全局新工作，等待在途任务停止，再停止入口、API、两个 Worker 和 Scheduler，保持 PG 运行。用 `pg_dump -Fc` 导出数据库，同时归档状态目录下的 `artifacts` 和 `versions`，保存配置和预置数据的版本记录与各备份的 SHA-256。
 
 ```sh
-docker compose -p daraos-pilot -f docker-compose.harness.yml stop ingress api foreground background scheduler
+docker compose -p daraos-pilot -f docker-compose.harness.yml stop ingress api foreground background scheduler parser
 docker compose -p daraos-pilot -f docker-compose.harness.yml exec -T postgres pg_dump -U harness -Fc harness > harness.dump
 docker compose -p daraos-pilot -f docker-compose.harness.yml run --rm -T --no-deps --entrypoint tar api -C /state -czf - artifacts versions > harness-files.tar.gz
 ```
 
 在独立的空恢复库和独立状态目录使用 `pg_restore` 与归档，并按上述容器路径挂载。恢复检查至少包括打开一个已完成 Main 产物、读取一条历史订阅结果和复算一次新版文件。检查通过后再恢复试用流量。正常试用期间保留全部已登记版本和可追溯产物。清理孤儿文件前先停写并比对版本事件与产物表中的引用，保留一份已验收的恢复副本。
+
+## W6 解析执行器
+
+Compose 默认启用 `parser`。前后台 Worker 通过专用 Unix socket 请求 `connect`、`query` 或 `profile`，包括核验时的 profile 重放。Worker 启动时验证 socket 可用、执行器已解析镜像 ID，镜像或通道缺失会报错退出。没有配置 `DARAOS_HARNESS_SQL_CONTAINER_IMAGE` 的本机运行保留原子进程路径。
+
+只有专用执行器服务挂载 Docker socket。执行器以配置的同一运行镜像创建临时解析容器，并固定为 Docker 网络禁用、只读根、UID/GID 10000、无新增权限、无 capabilities、1 CPU、1792 MiB 内存及等额 memory+swap 上限、最多 64 PID 和 640 MiB 私有 `/tmp`。镜像默认由运行阶段构建，启动后始终使用解析得到的不可变镜像 ID。执行器串行运行临时容器。连接、查询、复算与 profile 核验使用已授权的任务和工具记录。短期解析容器挂载本次请求对应的单文件副本，副本验证授权版本的 SHA-256。
+
+`HARNESS_PILOT_DATA` 映射为 `/data`，`HARNESS_PILOT_STATE/versions` 映射为 `/state/versions`。这两处均向执行器只读挂载。使用 Docker daemon 能直接访问的 Linux 绝对目录。执行器把已登记文件复制到独立的 `HARNESS_PILOT_STATE/parse-staging`，从同一物理目录向临时容器挂载单个只读文件。将 DuckDB 文件登记前先保存已 checkpoint 的快照。可执行进程只读取对应请求的文件，临时副本随请求清理。修改部署路径要同时维持这组 Compose 映射。
+
+排查时从任务轨迹取工具结果引用，打开对应结果查询 `parser_oom`（Docker 报 OOM kill）、`deadline_exceeded`（解析超时）、`limits_exceeded`（引擎内存限制）和 `tool_error`（执行器停止及退出码）。`parser` 日志里的 `parser-metrics` 记录操作类型和临时容器 cgroup v2 内存峰值。
+
+## W6 复现容量
+
+在专用、同一 4 vCPU / 8 GiB Linux 客体内运行 Docker daemon、Compose 服务及测量脚本。按项目名隔离数据库、模型桩、配置、状态和数据。脚本使用生成的数据和固定的本地 HTTP 模型应答，通过正式 API 和 Worker 提交任务，持续复算并提取 PostgreSQL 的运行时间。
+
+```sh
+python scripts/harness/w6_capacity.py prepare /srv/w6-trial
+docker compose --env-file /srv/w6-trial/compose.env -p w6-capacity \
+  -f docker-compose.harness.yml -f /srv/w6-trial/compose.json \
+  up -d --build --wait api scheduler foreground background capacity-model
+python scripts/harness/w6_capacity.py run /srv/w6-trial --project w6-capacity \
+  --output /srv/w6-trial-report.json
+```
+
+预设是五个 scope、每人一条前台分析及两个 Watch 订阅，每 60 秒上传修订版，连续 12 分钟，初始 CSV 每份 50,000 行。脚本另外等待预热和最多 180 秒排空。前台和后台排队时间以 `task_created` 事件的运行时时间为起点，以首个 `attempts.started_at` 为终点。上传入口同步准入，Scheduler 重试延期任务的触发到排队时间另报。本负载不安排 cron。样本、未完成任务、零失败要求和固定容量通过线由 JSON 报告给出。整机内存用 `/proc/meminfo`，固定容器峰值取 Docker 周期采样，临时解析容器峰值取 cgroup 计数。PG 普通连接余量以连接配置扣除保留连接，再减去采样到的客户端连接数。OOM 用客体内核计数和 Docker 事件核对。
+
+定向 Compose 冒烟走同样的启动命令。准备空目录时指定 `--users 1 --rows 100`，运行时加 `--smoke --seconds 3 --interval 12 --subscriptions 1`。证据包括 V2 上传、针对上传字节的连接与查询、profile 和重放、Watch 复算。容量使用测试机上新建的目录与 Compose project。
