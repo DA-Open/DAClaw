@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from tools.registry import registry, tool_error, tool_result
+from utils import is_truthy_value
 
 logger = logging.getLogger(__name__)
 
@@ -1184,7 +1185,7 @@ def _handle_data_story(args, **_kwargs):
 
         # Optional voice-over → a real narrated "data video". audio_srcs[0] is the
         # intro scene; audio_srcs[i+1] aligns with resolved slide i.
-        narrate = bool(args.get("narrate"))
+        narrate = is_truthy_value(args.get("narrate"), default=False)
         audio_srcs: list[str] = []
         narrated = 0
         if narrate:
