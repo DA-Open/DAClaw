@@ -261,15 +261,14 @@ async def report_numbers(spec, ctx) -> CheckResult:
         metadata = await evidence.records.get(ctx.task.scope_id, analysis_ref)
         if metadata.task_id != ctx.task.id:
             raise AnalysisEvidenceError("analysis must be a Markdown artifact of this task")
-        candidates = list(ctx.candidate.evidence_refs)
-        for ref in candidates:
+        for ref in ctx.candidate.evidence_refs:
             await evidence.table(ref)
         text, problem = await ctx.read_text("analysis")
         if text is None:
             raise AnalysisEvidenceError("the analysis Markdown is unavailable: " + problem)
         # A Markdown answer is the deliverable, even if a chart or brief was also requested.
-        refs.extend(await verify_numbers(evidence, _answer(text), candidates))
-        refs.extend(await verify_numbers(evidence, ctx.candidate.summary, candidates))
+        refs.extend(await verify_numbers(evidence, _answer(text)))
+        refs.extend(await verify_numbers(evidence, ctx.candidate.summary))
         returned = await evidence.receipts("reports.render")
         submitted = ctx.candidate.artifact_refs.get("report")
         if submitted and submitted not in returned:

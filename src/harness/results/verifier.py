@@ -315,9 +315,10 @@ class CapabilityVerifier:
             pack = None
             unverified.append(f"capability {task.capability_ref}: {exc}")
 
+        needs_number_receipts = pack is not None and "report_numbers" in pack.verifiers
         task_actions = (
             await self._repos.actions.list_for_task(task.id)
-            if result.evidence_refs or result.required_action_receipts else []
+            if result.evidence_refs or result.required_action_receipts or needs_number_receipts else []
         )
         for built_in in (
             await _required_artifacts(task, result, self._artifacts),

@@ -9,9 +9,9 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-from pydantic import BaseModel, Field, TypeAdapter
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
-from ...contracts import Action, Actor, Task, ToolResult
+from ...contracts import Action, Actor, NotFound, Task, ToolResult
 from ...interfaces import ArtifactStore
 from ...storage.repositories import ArtifactRepository
 from . import successful_tool_results
@@ -126,6 +126,16 @@ class AnalysisEvidence:
         if metadata.source_refs != source_refs:
             raise AnalysisEvidenceError(f"{key} source references do not match its tool receipt")
         return await self.artifacts.read(ref, self.actor)
+
+    async def valid_query_tables(self) -> list[QueryTable]:
+        """Collect the task's usable, version-locked tables for uncited numbers."""
+        tables = []
+        for ref in await self.receipts("data.query"):
+            try:
+                tables.append(await self.table(ref))
+            except (AnalysisEvidenceError, NotFound, ValidationError, UnicodeError, csv.Error):
+                continue
+        return tables
 
     async def table(self, ref: str) -> QueryTable:
         if ref in self._tables:

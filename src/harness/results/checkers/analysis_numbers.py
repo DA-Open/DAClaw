@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from decimal import Decimal
 
 from .analysis_evidence import AnalysisEvidence, AnalysisEvidenceError, NumberReference, QueryTable, decimal
 
@@ -30,9 +30,10 @@ _HAN_NUMBER = re.compile(
     rf"(?<![{_HAN_NUMERAL_CHARS}])[{_HAN_DIGITS}十][{_HAN_NUMERAL_CHARS}]*(?:点[{_HAN_DIGITS}]+)?"
 )
 _HAN_MONEY_UNIT = re.compile(r"[ \t]*(?:元(?!化|回归|分类|组)|块钱)")
-# A noun in Chinese can follow 成 directly. Read 成交 as one word after a weekday.
+# A noun in Chinese can follow 成 directly.
 _HAN_SHARE_UNIT = re.compile(r"[ \t]*成(?=$|\W|[\u3400-\u4dbf\u4e00-\u9fff])")
-_TRADE_AFTER_WEEKDAY = re.compile(r"(?:(?<=周)|(?<=星期)|(?<=礼拜))[一二三四五六][ \t]*成交")
+_HAN_WEEKDAY_NUMBER = re.compile(r"(?:(?<=周)|(?<=星期)|(?<=礼拜))[一二三四五六]")
+_TIME_WORDS_ENDING_IN_QIAN = ("目前", "当前", "此前", "先前", "从前", "以前", "之前")
 _HAN_FRACTION = re.compile(r"[百千万]分之[ \t]*" + _HAN_NUMBER.pattern)
 
 
@@ -62,27 +63,44 @@ def _matches_period(period: tuple[str, int] | None, candidate: str) -> bool:
                for cy, cm in (_period(match) for match in _PERIOD.finditer(candidate)))
 
 
-def _fallback_evidence(value: str, period: tuple[str, int] | None, tables: list[QueryTable]) -> list[str]:
-    wanted = decimal(value)
-    matches: dict[str, list[str]] = {}
+def _fallback_evidence(value: str, period: tuple[str, int] | None, tables: list[QueryTable]) -> str | None:
+    cells: dict[tuple[str, int, int], Decimal] = {}
     for table in tables:
         if table.columns.count("period") != 1:
             continue
         period_col = table.columns.index("period")
-        numeric = [index for index, name in enumerate(table.columns)
-                   if name in table.record.series_numeric_columns and table.columns.count(name) == 1]
-        for row in table.rows:
-            candidate = row[period_col]
-            if candidate and _matches_period(period, candidate):
-                for index in numeric:
-                    try:
-                        measured = decimal(row[index])
-                    except AnalysisEvidenceError:
-                        continue
-                    if measured == wanted:
-                        matches.setdefault(candidate, []).append(table.ref)
-                        break
-    return next(iter(matches.values())) if len(matches) == 1 else []
+        numeric = [index for index, name in enumerate(table.columns) if name in table.record.series_numeric_columns]
+        for row_index, row in enumerate(table.rows):
+            if not row[period_col] or not _matches_period(period, row[period_col]):
+                continue
+            for col_index in numeric:
+                try:
+                    measured = decimal(row[col_index])
+                except AnalysisEvidenceError:
+                    continue
+                cells[table.ref, row_index, col_index] = measured
+                if len(cells) > 1:
+                    return None
+    if not cells:
+        return None
+    (ref, _, _), measured = next(iter(cells.items()))
+    return ref if measured == decimal(value) else None
+
+
+def _has_share_unit(text: str, number: re.Match[str]) -> bool:
+    unit = _HAN_SHARE_UNIT.match(text, number.end())
+    if unit is None:
+        return False
+    if number[0] in {"零", "〇"} and text.startswith(("本", "交"), unit.end()):
+        return False
+    if not text.startswith("交", unit.end()):
+        return True
+
+    # A weekday or a ranking prefix can qualify the complete word 成交.
+    start = number.start()
+    weekday = _HAN_WEEKDAY_NUMBER.fullmatch(text, start, number.end())
+    ranking = text.endswith("前", 0, start) and not text.endswith(_TIME_WORDS_ENDING_IN_QIAN, 0, start)
+    return weekday is None and not ranking
 
 
 def _has_spelled_out_quantity(text: str) -> bool:
@@ -91,9 +109,7 @@ def _has_spelled_out_quantity(text: str) -> bool:
     for number in _HAN_NUMBER.finditer(text):
         if number[0] == "一" and text.startswith("成不变", number.end()):
             continue
-        if _HAN_MONEY_UNIT.match(text, number.end()):
-            return True
-        if _HAN_SHARE_UNIT.match(text, number.end()) and not _TRADE_AFTER_WEEKDAY.match(text, number.start()):
+        if _HAN_MONEY_UNIT.match(text, number.end()) or _has_share_unit(text, number):
             return True
         # A major unit between numerals also identifies forms such as 一万二千 without 元.
         if "万" in number[0][1:-1] or "亿" in number[0][1:-1]:
@@ -101,8 +117,8 @@ def _has_spelled_out_quantity(text: str) -> bool:
     return False
 
 
-async def verify_numbers(evidence: AnalysisEvidence, text: str, fallback_refs: Iterable[str]) -> list[str]:
-    """Verify explicit cell citations, then check remaining literals against a unique period."""
+async def verify_numbers(evidence: AnalysisEvidence, text: str) -> list[str]:
+    """Verify cell citations and require one candidate cell for each uncited value."""
     used: list[str] = []
     tables: list[QueryTable] | None = None
     for line in text.splitlines():
@@ -127,11 +143,14 @@ async def verify_numbers(evidence: AnalysisEvidence, text: str, fallback_refs: I
         remaining = _PERIOD.sub(lambda m: " " * len(m[0]), remaining)
         for literal in _NUMBER.finditer(remaining):
             if tables is None:
-                tables = [await evidence.table(ref) for ref in dict.fromkeys(fallback_refs)]
+                tables = await evidence.valid_query_tables()
             matching = _fallback_evidence(literal[0], _period_near(visible, literal.start()), tables)
-            if not matching:
-                raise AnalysisEvidenceError("a number has no unambiguous same-period evidence; cite its query cell")
-            used.extend(matching)
+            if matching is None:
+                raise AnalysisEvidenceError(
+                    "a number needs exactly one matching same-period evidence cell. "
+                    "Use da-ref in Markdown or number_refs in render text."
+                )
+            used.append(matching)
     return list(dict.fromkeys(used))
 
 
@@ -144,5 +163,5 @@ async def fill_numbers(evidence: AnalysisEvidence, text: str, references: list[N
     annotated = _PLACEHOLDER.sub(
         lambda match: values[match[1]] + "<!-- da-ref: " + by_label[match[1]].model_dump_json() + " -->", text,
     )
-    used = await verify_numbers(evidence, annotated, await evidence.receipts("data.query"))
+    used = await verify_numbers(evidence, annotated)
     return _PLACEHOLDER.sub(lambda match: values[match[1]], text), used

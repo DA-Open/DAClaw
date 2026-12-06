@@ -375,6 +375,9 @@ async def query(system, lease, actor, path, *, sql=TWO_MONTHS):
     pytest.param("三成订单来自线上", id="share-order-noun"),
     pytest.param("线上渠道占三成份额", id="share-fraction-noun"),
     pytest.param("三成交易量来自线上", id="share-trade-noun"),
+    pytest.param("目前三成订单来自线上", id="share-after-current-time"),
+    pytest.param("其中三成为新客", id="share-before-predicate"),
+    pytest.param("目前三成交易量来自线上", id="share-after-current-time-with-trade"),
     pytest.param("三月 Web 渠道占净销三成不变。", id="share-described-as-unchanged"),
     pytest.param("三月 Web 渠道占净销百分之三十。", id="percent"),
 ])
@@ -441,6 +444,9 @@ async def test_da1_cited_amount_with_ordinary_chinese_passes_in_markdown_and_bri
 @pytest.mark.parametrize("statement", [
     pytest.param("三月净销 {{net}} 万元。", id="cited-amount-in-wan-yuan"),
     pytest.param("金额单位：万元", id="currency-unit-label"),
+    pytest.param("按零成本标签分组", id="zero-cost-label"),
+    pytest.param("零成交渠道清单", id="zero-trade-list"),
+    pytest.param("前三成交渠道", id="top-trade-ranking"),
     pytest.param("周一成交量最高", id="weekday-and-turnover"),
 ])
 async def test_da1_quantity_boundaries_pass_in_markdown_and_brief(repos, tmp_path, statement):
@@ -476,6 +482,70 @@ async def test_da1_quantity_boundaries_pass_in_markdown_and_brief(repos, tmp_pat
         assert statement.replace("{{net}}", "12") in html
 
 
+@pytest.mark.parametrize(("first_sql", "another_sql", "statement", "expected"), [
+    pytest.param(
+        "SELECT period, net, orders FROM receipts WHERE period = '2027-03'", None,
+        "三月净销为 12 元", ("failed", "failed"),
+        id="same-period-different-columns",
+    ),
+    pytest.param(
+        "SELECT period, net FROM receipts WHERE period = '2027-03'",
+        "SELECT period, orders FROM receipts WHERE period = '2027-03'",
+        "三月净销为 12 元", ("failed", "failed"),
+        id="same-period-only-orders-listed",
+    ),
+    pytest.param(
+        "SELECT period, net, net AS reported_net FROM receipts WHERE period = '2027-03'", None,
+        "三月净销为 2307.39 元", ("failed", "failed"),
+        id="same-period-identical-values",
+    ),
+    pytest.param(
+        "SELECT period, net FROM receipts ORDER BY period", None,
+        "三月净销为 2307.39 元", ("passed", "succeeded"),
+        id="one-cell-in-stated-period",
+    ),
+])
+async def test_da1_uncited_numbers_require_one_candidate_cell_in_stated_period(
+    repos, tmp_path, first_sql, another_sql, statement, expected,
+):
+    path = tmp_path / "monthly_metrics.csv"
+    path.write_text("period,net,orders\n2027-02,1718.29,7\n2027-03,2307.39,12\n", encoding="utf-8")
+    system = make_system(tmp_path, repos, ScriptedModelAdapter())
+    async with system.lifespan(), api_client(system) as api:
+        lease = await claim(system, api, path, "uncited-numbers")
+        listed_ref = await query(system, lease, ACTOR, path, sql=first_sql)
+        if another_sql:
+            second = await invoke(system, lease, ACTOR, "data.query", "other-query", sql=another_sql)
+            assert second.status == "succeeded", second
+            listed_ref = second.artifact_refs[0]
+
+        analysis = await invoke(system, lease, ACTOR, "artifacts.write", "write",
+                                name="analysis", media_type="text/markdown",
+                                content=f"## Question\n三月净销如何？\n## Answer\n{statement}\n## Evidence\n{listed_ref}")
+        assert analysis.status == "succeeded", analysis
+        task = await system.tasks.get(ACTOR.scope_id, lease.task_id)
+        verification = await system.verifier.verify(CandidateResult(
+            summary="Analysis", artifact_refs={"analysis": analysis.artifact_refs[0]}, evidence_refs=[listed_ref]), task)
+        check, = [check for check in verification.checks if check.id == "report_numbers"]
+        brief = await invoke(system, lease, ACTOR, "reports.render", "brief", title="净销简报",
+                             sections=[{"type": "narrative", "text": statement}])
+        assert (check.status, brief.status) == expected, (check.status, brief.status, check.detail, brief.error)
+
+        if check.status == "passed":
+            assert check.evidence_refs == [listed_ref]
+            brief_ref, = brief.artifact_refs
+            metadata = await repos.artifacts.get(ACTOR.scope_id, brief_ref)
+            assert metadata.source_refs == [listed_ref]
+            without_shortlist = await system.verifier.verify(CandidateResult(
+                summary="Analysis", artifact_refs={"analysis": analysis.artifact_refs[0]}), task)
+            number_check, = [check for check in without_shortlist.checks if check.id == "report_numbers"]
+            assert number_check.status == "passed" and number_check.evidence_refs == [listed_ref]
+        else:
+            assert not brief.artifact_refs
+            for message in (check.detail, brief.error.message):
+                assert "da-ref" in message and "number_refs" in message
+
+
 async def test_da1_rejects_query_from_prior_dataset_version_in_same_task(repos, tmp_path):
     path = tmp_path / "retail_ledger.csv"
     path.write_bytes(ledger())
@@ -485,7 +555,16 @@ async def test_da1_rejects_query_from_prior_dataset_version_in_same_task(repos, 
         v2 = await upload(2)
         assert v1["sha256"] != v2["sha256"]
         lease = await claim(system, api, v2["version_path"], "frozen-v2")
-        old_query = await query(system, lease, ACTOR, v1["version_path"])
+        query_ref = await query(system, lease, ACTOR, v2["version_path"])
+        current_record = json.loads((await system.artifacts.read(query_ref, ACTOR)).content)
+        assert current_record["source_versions"] == {v2["version_path"]: v2["sha256"]}
+        old_source = await invoke(system, lease, ACTOR, "data.connect", "connect-old",
+                                  path=v1["version_path"], name="old_receipts")
+        assert old_source.status == "succeeded", old_source
+        old_result = await invoke(system, lease, ACTOR, "data.query", "query-old",
+                                  sql=TWO_MONTHS.replace("FROM receipts", "FROM old_receipts"))
+        assert old_result.status == "succeeded", old_result
+        old_query = old_result.artifact_refs[0]
         outcome = await invoke(system, lease, ACTOR, "charts.render", "old", query_ref=old_query, title="Net sales")
         assert outcome.status == "failed", outcome
         assert not outcome.artifact_refs
@@ -499,6 +578,23 @@ async def test_da1_rejects_query_from_prior_dataset_version_in_same_task(repos, 
         report_check, = [check for check in verification.checks if check.id == "report_numbers"]
         assert report_check.status == "failed"
         assert "version" in report_check.detail.lower()
+
+        answer = f"March net {independent_totals(ledger(2))[1]}."
+        current_analysis = await invoke(system, lease, ACTOR, "artifacts.write", "write-current",
+                                       name="analysis", media_type="text/markdown",
+                                       content=f"## Question\nMarch net sales\n## Answer\n{answer}\n## Evidence\n{query_ref}")
+        assert current_analysis.status == "succeeded", current_analysis
+        task = await system.tasks.get(ACTOR.scope_id, lease.task_id)
+        verification = await system.verifier.verify(CandidateResult(
+            summary="Analysis", artifact_refs={"analysis": current_analysis.artifact_refs[0]}, evidence_refs=[query_ref]),
+            task)
+        report_check, = [check for check in verification.checks if check.id == "report_numbers"]
+        brief = await invoke(system, lease, ACTOR, "reports.render", "current-brief", title="Net sales brief",
+                             sections=[{"type": "narrative", "text": answer}])
+        assert (report_check.status, brief.status) == ("passed", "succeeded"), (report_check.detail, brief.error)
+        assert report_check.evidence_refs == [query_ref]
+        brief_ref, = brief.artifact_refs
+        assert (await repos.artifacts.get(ACTOR.scope_id, brief_ref)).source_refs == [query_ref]
 
 
 async def test_da1_report_fallback_matches_period_and_render_refuses_capped_queries(repos, tmp_path):
