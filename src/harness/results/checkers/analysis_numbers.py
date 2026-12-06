@@ -23,8 +23,14 @@ _PERIOD = re.compile(
 _HAN_MONTHS = dict(zip(("一", "二", "三", "四", "五", "六", "七", "八", "九", "十", "十一", "十二"), range(1, 13)))
 _EN_MONTHS = dict(zip(("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"), range(1, 13)))
 _NON_AMOUNT = re.compile(r"(?m)^[ \t]*\d+[.)](?=\s)|(?<!\d)\d{4}\s*年|(?<!\w)art_[a-f0-9]{32}(?!\w)")
-_HAN_NUMBER = re.compile(r"[零〇一二两三四五六七八九十百千万亿]+(?:点[零〇一二两三四五六七八九]+)?")
-_HAN_QUANTITY_UNIT = re.compile(r"[ \t]*(?:元(?!化|回归|分类|组)|块钱|成(?!本|功))")
+_HAN_DIGITS = "零〇一二两三四五六七八九"
+_HAN_NUMERAL_CHARS = _HAN_DIGITS + "十百千万亿"
+# A number starts with a digit or 十. Standalone place values can form unit labels.
+_HAN_NUMBER = re.compile(
+    rf"(?<![{_HAN_NUMERAL_CHARS}])[{_HAN_DIGITS}十][{_HAN_NUMERAL_CHARS}]*(?:点[{_HAN_DIGITS}]+)?"
+)
+# 成 is a ratio unit at a text boundary or before a ratio modifier.
+_HAN_QUANTITY_UNIT = re.compile(r"[ \t]*(?:元(?!化|回归|分类|组)|块钱|成(?=$|\W|半|多|左右|上下|以上|以下|不变|的))")
 _HAN_FRACTION = re.compile(r"[百千万]分之[ \t]*" + _HAN_NUMBER.pattern)
 
 

@@ -434,6 +434,44 @@ async def test_da1_cited_amount_with_ordinary_chinese_passes_in_markdown_and_bri
         assert set(check.evidence_refs) == {query_ref, brief_ref}
 
 
+@pytest.mark.parametrize("statement", [
+    pytest.param("三月净销 {{net}} 万元。", id="cited-amount-in-wan-yuan"),
+    pytest.param("金额单位：万元", id="currency-unit-label"),
+    pytest.param("周一成交量最高", id="weekday-and-turnover"),
+])
+async def test_da1_quantity_boundaries_pass_in_markdown_and_brief(repos, tmp_path, statement):
+    path = tmp_path / "revenue.csv"
+    path.write_text("period,net_yuan\n2027-03,120000\n", encoding="utf-8")
+    system = make_system(tmp_path, repos, ScriptedModelAdapter())
+    async with system.lifespan(), api_client(system) as api:
+        lease = await claim(system, api, path, "quantity-boundaries")
+        query_ref = await query(system, lease, ACTOR, path, sql=(
+            "SELECT period, CAST(net_yuan / 10000 AS DECIMAL(16,0)) AS net_wan FROM receipts"
+        ))
+        has_amount = "{{net}}" in statement
+        reference = outlet("net", query_ref, "net_wan", 0, "2027-03")
+        answer = statement.replace("{{net}}", annotated(12, reference))
+        analysis = await invoke(system, lease, ACTOR, "artifacts.write", "write",
+                                name="analysis", media_type="text/markdown",
+                                content=f"## Question\n三月净销如何？\n## Answer\n{answer}\n## Evidence\n{query_ref}")
+        assert analysis.status == "succeeded", analysis
+        task = await system.tasks.get(ACTOR.scope_id, lease.task_id)
+        verification = await system.verifier.verify(CandidateResult(
+            summary="Analysis", artifact_refs={"analysis": analysis.artifact_refs[0]}, evidence_refs=[query_ref]), task)
+        check, = [check for check in verification.checks if check.id == "report_numbers"]
+
+        brief = await invoke(system, lease, ACTOR, "reports.render", "brief", title="净销简报", sections=[
+            {"type": "narrative", "text": statement, "number_refs": [reference] if has_amount else []},
+        ])
+        assert (check.status, brief.status) == ("passed", "succeeded"), (check.detail, brief.error)
+        assert check.evidence_refs == ([query_ref] if has_amount else [])
+        brief_ref, = brief.artifact_refs
+        metadata = await repos.artifacts.get(ACTOR.scope_id, brief_ref)
+        assert metadata.source_refs == ([query_ref] if has_amount else [])
+        html = (await system.artifacts.read(brief_ref, ACTOR)).content.decode()
+        assert statement.replace("{{net}}", "12") in html
+
+
 async def test_da1_rejects_query_from_prior_dataset_version_in_same_task(repos, tmp_path):
     path = tmp_path / "retail_ledger.csv"
     path.write_bytes(ledger())
