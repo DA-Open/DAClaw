@@ -1,0 +1,30 @@
+id: data_analysis
+version: "5"
+description: Analyze current datasets and read authorized analysis history.
+instructions_ref: ../prompts/data_analysis_v5.md
+tools:
+  - files.read
+  - data.list
+  - data.connect
+  - data.query
+  - artifacts.read
+  - artifacts.write
+  - background_results.read
+  - background_results.mention
+  - charts.render
+  - reports.render
+  - memory.search
+  - memory.read
+result_schema: schemas/data_analysis_v5_result.json
+result_artifact: analysis
+verifiers:
+  - artifact_readable
+  - required_sections
+  - analysis_time_evidence
+  - chart_provenance
+  - report_numbers
+required_checks:
+  - analysis_time_evidence
+  - chart_provenance
+  - report_numbers
+default_mode: analysis

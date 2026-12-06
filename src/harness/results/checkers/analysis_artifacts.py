@@ -152,14 +152,17 @@ async def render_chart(evidence: AnalysisEvidence, request: ChartRequest) -> Ren
     return RenderedOutput(_script_safe_html(chart), refs, renderer_version=_chart_renderer_version())
 
 
-async def render_report(evidence: AnalysisEvidence, request: ReportRequest) -> RenderedOutput:
-    title, refs = await fill_numbers(evidence, request.title, request.number_refs)
+async def render_report(evidence: AnalysisEvidence, request: ReportRequest, *,
+                        fill_text=fill_numbers, history_only: bool = False) -> RenderedOutput:
+    title, refs = await fill_text(evidence, request.title, request.number_refs)
     sections = []
     for section in request.sections:
         if isinstance(section, NarrativeSection):
-            text, sources = await fill_numbers(evidence, section.text, section.number_refs)
+            text, sources = await fill_text(evidence, section.text, section.number_refs)
             refs.extend(sources)
             sections.append({"type": section.type, "text": text})
+        elif history_only:
+            raise AnalysisEvidenceError("a historical brief cannot contain current tables or charts")
         elif isinstance(section, TableSection):
             query = await evidence.table(section.query_ref)
             _complete_table(query)
@@ -251,7 +254,12 @@ def _answer(text: str) -> str:
     return "\n".join(answer)
 
 
-async def report_numbers(spec, ctx) -> CheckResult:
+async def _current_text(evidence: AnalysisEvidence, text: str, *, answer: bool = False) -> list[str]:
+    return await verify_numbers(evidence, text)
+
+
+async def report_numbers(spec, ctx, *, check_text=_current_text,
+                         fill_text=fill_numbers, history_only: bool = False) -> CheckResult:
     refs = []
     try:
         evidence = _reader(ctx)
@@ -267,15 +275,15 @@ async def report_numbers(spec, ctx) -> CheckResult:
         if text is None:
             raise AnalysisEvidenceError("the analysis Markdown is unavailable: " + problem)
         # A Markdown answer is the deliverable, even if a chart or brief was also requested.
-        refs.extend(await verify_numbers(evidence, _answer(text)))
-        refs.extend(await verify_numbers(evidence, ctx.candidate.summary))
+        refs.extend(await check_text(evidence, _answer(text), answer=True))
+        refs.extend(await check_text(evidence, ctx.candidate.summary))
         returned = await evidence.receipts("reports.render")
         submitted = ctx.candidate.artifact_refs.get("report")
         if submitted and submitted not in returned:
             raise AnalysisEvidenceError("report must be returned by reports.render on this task")
         for ref, (action, _) in returned.items():
             request = ReportRequest.model_validate(await evidence.tool_args(action))
-            expected = await render_report(evidence, request)
+            expected = await render_report(evidence, request, fill_text=fill_text, history_only=history_only)
             actual = await evidence.output("report", ref, "text/html", expected.source_refs)
             if actual.content != expected.content:
                 raise AnalysisEvidenceError("report HTML does not match its verified narrative and query tables")

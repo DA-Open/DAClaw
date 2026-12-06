@@ -62,6 +62,7 @@ from ...contracts import (
 from ...interfaces import ArtifactStore
 from ...storage.repositories import TaskRepository
 from ..local_process import LocalProcessTerminated, run_local_module
+from ...personal.memory_lookup import VERSIONED_ANALYSIS
 from ..sql_container import run_sql_container
 
 INLINE_ROWS = 20
@@ -502,7 +503,7 @@ class DataConnector(_Base):
         versions = {}
         if self._tasks:
             task = await self._tasks.get(call.scope_id, call.task_id)
-            if task.capability_ref == "data_analysis@4":
+            if task.capability_ref in VERSIONED_ANALYSIS:
                 versions = {source["path"]: source["sha256"] for source in session.views.values()}
         try:
             result, = await query_readonly([_source(meta) for meta in session.views.values()], [sql], preview=limit,

@@ -20,7 +20,7 @@ Checks on ``create`` (spec 5.1 POST /tasks, 3.1):
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from typing import Protocol
 from datetime import datetime
 
@@ -33,18 +33,23 @@ from ..contracts import (
     ArtifactInput,
     AttemptLease,
     Checkpoint,
+    ErrorCode,
+    FeatureFlags,
     InvalidRequest,
     NotFound,
     RunLane,
     Task,
+    TaskError,
     TaskOrigin,
     TaskOutcome,
     TaskRequest,
+    TaskStatus,
     TriggerType,
     canonical_json,
     utcnow,
 )
 from ..interfaces import ArtifactStore
+from ..personal.memory_lookup import ANALYSIS_V5, MainMemoryLookup, analysis_pack, effective_acceptance, verified_memory_refs
 from ..storage.repositories import TaskRepository
 
 log = logging.getLogger(__name__)
@@ -75,6 +80,8 @@ class TaskService:
         system_clock: Callable[[], datetime] | None = None,
         delivery=None,
         after_commit: list[AfterCommit],
+        features: Mapping[str, FeatureFlags] | None = None,
+        main_memories: MainMemoryLookup | None = None,
     ) -> None:
         self._tasks = tasks
         self._config = config
@@ -84,6 +91,8 @@ class TaskService:
         self._business_clock = clock
         self._clock = system_clock or clock
         self._delivery = delivery
+        self._features = features or {}
+        self._main_memories = main_memories
         self._after_commit = list(after_commit)
 
     # -- create --------------------------------------------------------------
@@ -95,7 +104,7 @@ class TaskService:
     def prepare(self, request: TaskRequest, actor: Actor, origin: TaskOrigin) -> Task:
         """Validate a task without IO; admission inserts it with its decision."""
         self._config.caps.check(request.limits)
-        self._check_capability(request)
+        self._check_capability(request, actor, origin)
         self._check_profile(origin)
         pilot = self._config.pilot_clock
         created_at = self._business_clock()
@@ -104,18 +113,20 @@ class TaskService:
         # Business time dates the request. Runtime events and leases start in system time.
         return Task.new(request, actor, origin, now=self._clock()).model_copy(update={"created_at": created_at})
 
-    def _check_capability(self, request: TaskRequest) -> None:
+    def _check_capability(self, request: TaskRequest, actor: Actor, origin: TaskOrigin) -> None:
         if self._capabilities is None:
             return
-        pack = self._capabilities.resolve(request.capability_ref)  # NotFound if unknown
+        ref = analysis_pack(request.capability_ref, origin.agent_role, self._features.get(actor.scope_id, FeatureFlags()))
+        pack = self._capabilities.resolve(ref)  # NotFound if unknown
         offered = set(pack.verifiers)
-        unknown = [c.id for c in request.acceptance.checks if c.id not in offered]
+        acceptance = effective_acceptance(request.acceptance, request.capability_ref, ref)
+        unknown = [c.id for c in acceptance.checks if c.id not in offered]
         if unknown:
             raise UnknownCheck(
                 f"{pack.ref} does not offer the check(s) {', '.join(unknown)}; "
                 f"it offers {', '.join(pack.verifiers) or 'none'}"
             )
-        provided = {c.id for c in request.acceptance.checks}
+        provided = {c.id for c in acceptance.checks}
         missing = [name for name in pack.required_checks if name not in provided]
         if missing:
             raise InvalidRequest(f"{pack.ref} requires acceptance check(s) {', '.join(missing)}")
@@ -158,14 +169,31 @@ class TaskService:
     async def commit(self, lease: AttemptLease, outcome: TaskOutcome) -> Task:
         if self._delivery is not None:
             task = await self._tasks.get(lease.scope_id, lease.task_id)
+            outcome = await self._recheck_memory(task, outcome)
             inbox = await self._delivery.prepare(task, outcome)
             if inbox is not None:
                 committed = await self._tasks.commit(lease, outcome, self._clock(), inbox=inbox)
                 await self._after_commit_hooks(committed, outcome)
                 return committed
         committed = await self._tasks.commit(lease, outcome, self._clock())
-        await self._after_commit_hooks(committed, outcome)
+        if committed.capability_ref != ANALYSIS_V5 or committed.status == outcome.status:
+            await self._after_commit_hooks(committed, outcome)
         return committed
+
+    async def _recheck_memory(self, task: Task, outcome: TaskOutcome) -> TaskOutcome:
+        if (task.capability_ref != ANALYSIS_V5 or not self._main_memories
+                or outcome.status is not TaskStatus.SUCCEEDED or not outcome.verification_ref):
+            return outcome
+        verdict = await self._main_memories.delivery.repos.verifications.get(outcome.verification_ref)
+        try:
+            for ref in verified_memory_refs(verdict.checks):
+                await self._main_memories.resolve(task, ref)
+        except NotFound:
+            return outcome.model_copy(update={
+                "status": TaskStatus.FAILED, "result_ref": None,
+                "error": TaskError(code=ErrorCode.VERIFICATION_FAILED, message="referenced memory is no longer available"),
+            })
+        return outcome
 
     async def _after_commit_hooks(self, task: Task, outcome: TaskOutcome) -> None:
         """Hooks run outside the transaction; a failing hook never fails the commit."""

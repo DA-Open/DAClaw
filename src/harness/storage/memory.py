@@ -51,7 +51,8 @@ from ..contracts import (
     new_id,
 )
 from .repositories import ActionRegistration, CreateResult, Repositories, new_resume_inputs, recovery_status, round_attempts
-from .memory_store import InMemoryMemoryStore
+from ..personal.memory_lookup import memory_coordinates, verified_memory_refs
+from .memory_store import InMemoryMemoryStore, is_current
 
 M = TypeVar("M", bound=BaseModel)
 
@@ -464,6 +465,16 @@ class InMemoryTaskRepository:
                         "succeeded needs a passed verification of the result",
                         task_id=task.id,
                     )
+                for ref in verified_memory_refs(verification.checks):
+                    memory_id, version = memory_coordinates(ref)
+                    row = self._s.memories.get(memory_id)
+                    if row is None or row.scope_id != task.scope_id or row.version != version or not is_current(row, now):
+                        outcome = outcome.model_copy(update={
+                            "status": TaskStatus.FAILED, "result_ref": None,
+                            "error": TaskError(code=ErrorCode.VERIFICATION_FAILED,
+                                               message="referenced memory was changed before publication"),
+                        })
+                        break
             old = task.status
             updated = _replace(
                 task,

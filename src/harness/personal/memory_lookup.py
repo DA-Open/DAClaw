@@ -1,0 +1,153 @@
+"""Main's scope-bound access to confirmed facts and archived analyses."""
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+
+from pydantic import ValidationError
+
+from ..contracts import (
+    Acceptance, Actor, AgentRole, CheckResult, FeatureFlags, MemoryKind, MemoryRecord, MemoryStatus, NotFound, Task,
+    canonical_hash,
+)
+from ..storage.memory_store import is_current
+from .analysis_types import BaselineBody
+
+ANALYSIS_V4 = "data_analysis@4"
+ANALYSIS_V5 = "data_analysis@5"
+VERSIONED_ANALYSIS = frozenset({ANALYSIS_V4, ANALYSIS_V5})
+MAIN_MEMORY_TOOLS = frozenset({"memory.search", "memory.read"})
+MAIN_MEMORY_KINDS = frozenset({MemoryKind.FACT, MemoryKind.ANALYSIS})
+MEMORY_REF_PATTERN = r"^memory:(mem_[0-9a-f]{32})@([1-9][0-9]{0,18})$"
+_MEMORY_REF = re.compile(MEMORY_REF_PATTERN)
+
+
+def memory_coordinates(ref: str) -> tuple[str, int]:
+    match = _MEMORY_REF.fullmatch(ref)
+    if match is None:
+        raise NotFound("memory not found")
+    return match[1], int(match[2])
+
+
+def analysis_pack(ref: str, role: str, flags: FeatureFlags) -> str:
+    if ref == ANALYSIS_V5 and (role != AgentRole.MAIN or not flags.main_memory_lookup):
+        return ANALYSIS_V4
+    return ref
+
+
+def effective_acceptance(acceptance: Acceptance, requested: str, effective: str) -> Acceptance:
+    if requested != ANALYSIS_V5:
+        return acceptance
+    evidence_check = "analysis_time_evidence" if effective == ANALYSIS_V5 else "query_evidence"
+    checks = {}
+    for check in acceptance.checks:
+        if check.id in {"query_evidence", "analysis_time_evidence"}:
+            check = check.model_copy(update={"id": evidence_check})
+        checks.setdefault(check.id, check)
+    return acceptance.model_copy(update={"checks": list(checks.values())})
+
+
+def verified_memory_refs(checks: Sequence[CheckResult]) -> list[str]:
+    return list(dict.fromkeys(
+        ref for check in checks if check.id == "analysis_time_evidence"
+        for ref in check.memory_refs
+    ))
+
+
+class MainMemoryLookup:
+    """Derive data-source identity once from server-validated files, never model tags."""
+
+    def __init__(self, memory, delivery, features: Mapping[str, FeatureFlags]):
+        self.memory = memory
+        self.delivery = delivery
+        self.features = features
+
+    def enabled(self, task: Task) -> bool:
+        return analysis_pack(task.capability_ref, task.agent_role,
+                             self.features.get(task.scope_id, FeatureFlags())) == ANALYSIS_V5
+
+    async def source_scope(self, scope_id: str, refs: Sequence[str]) -> str | None:
+        paths = set()
+        for ref in refs:
+            if not ref.startswith("file:"):
+                continue
+            raw = ref.removeprefix("file:").removeprefix("//")
+            if not raw:
+                return None
+            path = Path(raw).expanduser().resolve()
+            subject = await self.delivery.repos.subscriptions.version_subject(scope_id, str(path))
+            logical = Path(subject).resolve() if subject else path
+            if not all(self.delivery.policy.check_path(p, scope_id=scope_id, role=AgentRole.MAIN).allowed
+                       for p in (path, logical)):
+                return None
+            if not subject and not await self.delivery.repos.subscriptions.current_versions(scope_id, [str(logical)]):
+                return None
+            paths.add(str(logical))
+        if not paths:
+            return None
+        return "dataset-scope:" + canonical_hash(sorted(paths))
+
+    async def visible(self, task: Task, record: MemoryRecord, project: str | None) -> bool:
+        if (record.scope_id != task.scope_id or record.kind not in MAIN_MEMORY_KINDS
+                or not is_current(record, self.memory.clock())):
+            return False
+        if record.kind == MemoryKind.FACT:
+            if record.status != MemoryStatus.CONFIRMED or not project or record.subject_ref != project:
+                return False
+        elif not record.source_ref.startswith("task:"):
+            return False
+        if not await self.delivery.memory_permitted(record):
+            return False
+        if record.kind != MemoryKind.ANALYSIS:
+            return True
+        try:
+            archive = BaselineBody.model_validate_json(await self.contents(task, record))
+        except (NotFound, UnicodeError, ValidationError):
+            return False
+        # A version-store mount may stay authorized after access to the
+        # underlying registered dataset was revoked. Recheck both identities.
+        return (bool(archive.sources) and record.source_ref == f"task:{archive.task_id}"
+                and all(self.delivery.policy.check_path(Path(source.path).resolve(),
+                                                        scope_id=task.scope_id, role=AgentRole.MAIN).allowed
+                        for source in archive.sources))
+
+    def tool_allowed(self, task: Task, name: str) -> bool:
+        return self.enabled(task) and self.delivery.policy.check_tool(
+            name, scope_id=task.scope_id, role=task.agent_role, tool_policy_ref="main_tools@1",
+            capability_ref=task.capability_ref,
+        ).allowed
+
+    async def resolve(self, task: Task, ref: str, *, need_read=True) -> MemoryRecord:
+        if not self.enabled(task) or (need_read and not self.tool_allowed(task, "memory.read")):
+            raise NotFound("memory not found")
+        identity, version = memory_coordinates(ref)
+        record = await self.memory.memories.get(task.scope_id, identity)
+        project = await self.source_scope(task.scope_id, task.input_refs) if record.kind == MemoryKind.FACT else None
+        if record.version != version or not await self.visible(task, record, project):
+            raise NotFound("memory not found")
+        return record
+
+    async def filter_search(self, task: Task, summary: str) -> list[dict]:
+        rows = json.loads(summary)
+        if not isinstance(rows, list):
+            raise ValueError("memory search result is malformed")
+        if not self.tool_allowed(task, "memory.search"):
+            return []
+        visible = []
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("ref"), str):
+                raise ValueError("memory search result is malformed")
+            try:
+                await self.resolve(task, row["ref"], need_read=False)
+            except NotFound:
+                continue
+            visible.append(row)
+        return visible
+
+    async def contents(self, task: Task, record: MemoryRecord) -> str:
+        content = await self.memory.artifacts.read(
+            record.content_ref, Actor(scope_id=task.scope_id, actor_id=task.actor_id)
+        )
+        return content.content.decode("utf-8")

@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_serializer, model_validator
 
 # ---------------------------------------------------------------------------
 # helpers
@@ -1034,11 +1034,24 @@ class ArtifactContent(_Model):
         return self.offset == 0 and len(self.content) == self.ref.size_bytes
 
 
+AnalysisTimeIntent = Literal["historical", "recompute", "compare"]
+
+
 class CheckResult(_Model):
     id: str
     status: VerificationStatus
     detail: str = ""
     evidence_refs: list[str] = Field(default_factory=list)
+    time_intent: AnalysisTimeIntent | None = None
+    memory_refs: list[str] = Field(default_factory=list)
+
+    @model_serializer(mode="wrap")
+    def preserve_legacy_shape(self, serialize):
+        data = serialize(self)
+        if self.time_intent is None:
+            data.pop("time_intent", None)
+            data.pop("memory_refs", None)
+        return data
 
 
 class VerificationResult(_Model):
@@ -1072,6 +1085,17 @@ class CandidateResult(_Model):
     artifact_refs: dict[str, str] = Field(default_factory=dict)
     evidence_refs: list[str] = Field(default_factory=list)
     required_action_receipts: list[str] = Field(default_factory=list)
+    time_intent: AnalysisTimeIntent | None = None
+    memory_refs: list[str] = Field(default_factory=list, max_length=50)
+
+    @model_serializer(mode="wrap")
+    def preserve_legacy_shape(self, serialize):
+        data = serialize(self)
+        if self.time_intent is None:
+            data.pop("time_intent", None)
+        if not self.memory_refs:
+            data.pop("memory_refs", None)
+        return data
 
 
 class AssistantStep(_Model):

@@ -12,9 +12,10 @@ import re
 from collections.abc import Iterable, Sequence
 from typing import Any, Protocol
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from ...contracts import (
+    AnalysisTimeIntent,
     AssistantStep,
     CandidateResult,
     ContextBundle,
@@ -158,6 +159,8 @@ class _SubmitArgs(BaseModel):
     summary: str
     artifacts: dict[str, str] = {}
     evidence: list[str] = []
+    time_intent: AnalysisTimeIntent | None = None
+    memory_refs: list[str] = Field(default_factory=list, max_length=50)
 
 
 def _candidate_from_submit(part: ToolCallPart) -> CandidateResult | None:
@@ -171,6 +174,8 @@ def _candidate_from_submit(part: ToolCallPart) -> CandidateResult | None:
         summary=args.summary,
         artifact_refs=dict(args.artifacts),
         evidence_refs=list(args.evidence),
+        time_intent=args.time_intent,
+        memory_refs=list(args.memory_refs),
     )
 
 

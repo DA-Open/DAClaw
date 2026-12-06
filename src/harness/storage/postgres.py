@@ -67,6 +67,7 @@ from ..contracts import (
     assert_transition,
     new_id,
 )
+from ..personal.memory_lookup import memory_coordinates, verified_memory_refs
 from . import schema as s
 from .repositories import ActionRegistration, CreateResult, Repositories, new_resume_inputs, recovery_status, round_attempts
 from .postgres_memory import PgMemoryStore
@@ -685,6 +686,20 @@ class PgTaskRepository:
                     or verification["result_ref"] != outcome.result_ref
                 ):
                     raise VerificationRequired("succeeded needs a passed verification of the result", task_id=task.id)
+                # Lock the checked versions before the event-scope lock. Forget and
+                # revise use the same memory rows to order against publication.
+                coordinates = sorted(map(memory_coordinates, verified_memory_refs(_verification(verification).checks)))
+                for memory_id, version in coordinates:
+                    row = (await conn.execute(select(s.memories.c.version, s.memories.c.ended_at, s.memories.c.expires_at)
+                        .where(s.memories.c.scope_id == task.scope_id, s.memories.c.id == memory_id)
+                        .with_for_update())).first()
+                    if row is None or row.version != version or row.ended_at or (row.expires_at and row.expires_at <= now):
+                        outcome = outcome.model_copy(update={
+                            "status": TaskStatus.FAILED, "result_ref": None,
+                            "error": TaskError(code=ErrorCode.VERIFICATION_FAILED,
+                                               message="referenced memory was changed before publication"),
+                        })
+                        break
             old = task.status
             row = (
                 await conn.execute(

@@ -32,6 +32,7 @@ from ..contracts import (
 from ..interfaces import ArtifactStore
 from ..results.verifier import _norm, markdown_headings
 from ..storage.repositories import Repositories
+from .memory_lookup import VERSIONED_ANALYSIS, verified_memory_refs
 
 log = logging.getLogger(__name__)
 
@@ -87,12 +88,17 @@ class BaselineWriter:
             "queries": queries,
             "answer": await self._answer(task, outcome),
         }
-        if task.capability_ref == "data_analysis@4":
+        if task.capability_ref in VERSIONED_ANALYSIS:
             verification = await self._repos.verifications.get(outcome.verification_ref)
             checked = {result.id: result.evidence_refs for result in verification.checks}
+            memory_refs = verified_memory_refs(verification.checks)
+            if memory_refs:
+                archive["memory_refs"] = memory_refs
             archive["chart_refs"] = checked["chart_provenance"]
             archive["report_ref"] = None
             for ref in checked["report_numbers"]:
+                if not ref.startswith("art_"):
+                    continue
                 attachment = await self._repos.artifacts.get(task.scope_id, ref)
                 if attachment.media_type == "text/html" and (attachment.name or "").startswith("report/"):
                     archive["report_ref"] = ref
@@ -120,8 +126,8 @@ class BaselineWriter:
 
     async def _queries(self, task: Task, outcome: TaskOutcome) -> list[dict]:
         verification = await self._repos.verifications.get(outcome.verification_ref)
-        check = next((c for c in verification.checks if c.id == "query_evidence"), None)
-        refs = list(check.evidence_refs) if check is not None else []
+        check = next((c for c in verification.checks if c.id in {"query_evidence", "analysis_time_evidence"}), None)
+        refs = [ref for ref in check.evidence_refs if ref.startswith("art_")] if check else []
         found = []
         for ref in refs:
             evidence = json.loads((await self._artifacts.read(ref, self._actor(task))).content)

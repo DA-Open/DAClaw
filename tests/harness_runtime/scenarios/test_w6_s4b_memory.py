@@ -1,0 +1,498 @@
+"""S4b normal HTTP, authorization and publication regression cases."""
+from __future__ import annotations
+
+import asyncio
+import csv
+import io
+import json
+from dataclasses import replace
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+
+from harness.app import build_system
+from harness.config import HarnessConfig
+from harness.contracts import CandidateResult, ExecutionContext, MemoryKind, MemoryStatus, TaskStatus, ToolCall, VerificationStatus, utcnow
+from harness.runtime.messages import ANALYSIS_SUBMIT_RESULT_SPEC, ToolCallPart
+from harness.runtime.models import ModelConfig, OpenAIResponsesAdapter, ScriptedModelAdapter, result_step, tool_step
+from harness.runtime.models.base import _candidate_from_submit
+
+from ..fakes import ACTOR, Clock
+from ..unit.test_model_adapters import bundle, responses_response
+from ..unit.test_repositories import OTHER, repos
+from .test_data_analysis_end_to_end import query_refs, tool_texts, written_artifact
+from .test_delivery_feedback import api_client
+from .test_w4_http_ops import response_json
+from .test_w5_da1_analysis import LIMITS, annotated, ledger, outlet, published_archive, snapshots
+
+pytestmark = pytest.mark.asyncio
+
+V4 = ["chart_provenance", "query_evidence", "report_numbers"]
+V5 = ["chart_provenance", "report_numbers", "analysis_time_evidence"]
+SQL = "SELECT month AS period, sum(gross::DECIMAL(16,2)-refund::DECIMAL(16,2)) AS net FROM ledger GROUP BY month ORDER BY month"
+
+
+def setup(path, repos, model, enabled=True, *, clock=utcnow, paths=None):
+    paths = [str(path)] if paths is None else paths
+    return build_system(
+        HarnessConfig(artifact_root=path / "artifacts", data_version_root=path / "versions"),
+        model, repos=repos, clock=clock, policy_spec={
+            "features": {ACTOR.scope_id: {"main_memory_lookup": enabled}},
+            "users": {who.scope_id: {role: {"paths": paths} for role in ("main", "proactive")}
+                      for who in (ACTOR, OTHER)},
+        },
+    )
+
+
+async def post(api, path, key, goal, *, version=5, enabled=True, brief=False):
+    response = await api.post("/tasks", headers={"Idempotency-Key": key}, json={
+        "goal": goal, "capability_ref": f"data_analysis@{version}",
+        "input_refs": [f"file:{path}"] if path else [],
+        "limits": LIMITS.model_dump(mode="json"),
+        "acceptance": {"required_artifacts": ["analysis", "report"] if brief else ["analysis"],
+                       "checks": [{"id": name} for name in (V5 if version == 5 and enabled else V4)]},
+    })
+    assert response.status_code == 202, response.text
+    return response.json()
+
+
+def result(ctx, intent=None, refs=()):
+    fields = {"summary": "Analysis is ready.", "artifacts": {"analysis": written_artifact(ctx)},
+              "evidence": query_refs(ctx)}
+    if intent is not None:
+        fields.update(time_intent=intent, memory_refs=list(refs))
+    candidate = _candidate_from_submit(ToolCallPart(id="submit", name="submit_result", args=fields))
+    return result_step(fields["summary"]).model_copy(update={"candidate": candidate})
+
+
+def write(answer):
+    return tool_step(("artifacts.write", {"name": "analysis", "media_type": "text/markdown",
+                                         "content": f"## Question\nSales\n\n## Answer\n{answer}\n\n## Evidence\nQueries"}))
+
+
+def connect(path):
+    return tool_step(("data.connect", {"path": str(path), "name": "ledger"}))
+
+
+def current_steps(path, *, wrong=False):
+    def answer(ctx):
+        ref = query_refs(ctx)[-1]
+        number = "2307.39" if wrong else "2482.61"
+        return write(f"2027-03 当前净销售额 {annotated(number, outlet('mar', ref, 'net', 1, '2027-03'))}。")
+    return [connect(path), tool_step(("data.query", {"sql": SQL})), answer]
+
+
+def archive_steps(path, *, second_metric=False):
+    def answer(ctx):
+        ref = query_refs(ctx)[-1]
+        return write(f"2027-03 净销售额 {annotated('2307.39', outlet('mar', ref, 'net', 1, '2027-03'))}。")
+    sql = SQL.replace(" AS net FROM", " AS net, sum(gross::DECIMAL(16,2)-refund::DECIMAL(16,2)) AS unrelated FROM") if second_metric else SQL
+    return [connect(path), tool_step(("data.query", {"sql": sql})), answer,
+            lambda ctx: result_step("The analysis is ready.", {"analysis": written_artifact(ctx)}, query_refs(ctx))]
+
+
+async def archive_record(api, task_id):
+    ref, body = await published_archive(api, task_id)
+    memory_id = ref.removeprefix("memory:").split("@", 1)[0]
+    record = await response_json(api.get(f"/memories/{memory_id}"))
+    return ref, body | {"archived_at": record["record"]["created_at"]}
+
+
+def history_line(ref, body, *, current=False, wrong_row=False, wrong_metric=False, bad_label=None):
+    query = body["queries"][0]
+    history = {"memory_ref": ref, "query_ref": query["query_ref"], "row": 0 if wrong_row else 1,
+               "column": "unrelated" if wrong_metric else "net", "period": "2027-03"}
+    frame = "现在" if current else "当时"
+    day = "2001-01-02" if bad_label == "date" else body["archived_at"][:10]
+    version = "f" * 12 if bad_label == "revision" else body["sources"][0]["sha256"][:12]
+    return (f"{frame}归档于 {day}（数据版本 {version}），2027-03 净销售额 "
+            f"2307.39<!-- da-history: {json.dumps(history)} -->。")
+
+
+async def test_s4b_compare_verifies_versions_and_preserves_model_submit(repos, tmp_path):
+    path = tmp_path / "ledger.csv"
+    path.write_text("month,gross,refund\n", encoding="utf-8")
+    script = ScriptedModelAdapter()
+    system = setup(tmp_path, repos, script)
+    async with system.lifespan(), api_client(system) as api:
+        first, upload = await snapshots(api, path)
+        script._script.extend(archive_steps(first["version_path"]))
+        archived = await post(api, first["version_path"], "archive", "统计 2027-03 净销售额", version=4)
+        await system.worker().run_once()
+        ref, body = await archive_record(api, archived["task_id"])
+        second = await upload(2)
+
+        def comparison(ctx):
+            current = current_steps(second["version_path"])[-1](ctx)
+            answer = current.tool_calls[0].args["content"].split("## Answer\n")[1].split("\n\n## Evidence")[0]
+            return write(history_line(ref, body) + "\n" + answer)
+
+        script._script.extend([tool_step(("memory.read", {"ref": ref})),
+                             *current_steps(second["version_path"])[:2], comparison,
+                             lambda ctx: result(ctx, "compare", [ref])])
+        queued = await post(api, second["version_path"], "compare", "把上次报告的数和现在的数并排列出，期间是 2027-03。")
+        await system.worker().run_once()
+        task = await system.tasks.get(ACTOR.scope_id, queued["task_id"])
+        assert task.status is TaskStatus.SUCCEEDED, task.error
+        verdict = (await repos.verifications.list_for_task(task.id))[-1]
+        temporal = next(check for check in verdict.checks if check.id == "analysis_time_evidence")
+        assert temporal.time_intent == "compare" and temporal.memory_refs == [ref]
+        _, archived_current = await published_archive(api, task.id)
+        assert archived_current["sources"][0]["sha256"] == second["sha256"]
+        assert archived_current["chart_refs"] == [] and archived_current["report_ref"] is None
+        assert archived_current["memory_refs"] == [ref]
+
+
+HISTORY_GOAL = "上次那份报告里 2027-03 净销售额是多少？"
+
+
+@pytest.mark.parametrize("goal,case", [
+    ("只回看上次报告的数字，不要重算当前数据。2027-03 净销售额是多少？", "pure-history"),
+    ("现在 2027-03 净销售额是多少？", "current-goal"),
+    ("2027-03 净销售额是多少？", "ambiguous-goal"),
+    (HISTORY_GOAL, "wrong-row"),
+    (HISTORY_GOAL, "wrong-metric"),
+    (HISTORY_GOAL, "current-wording"),
+    (HISTORY_GOAL, "wrong-date"),
+    (HISTORY_GOAL, "wrong-revision"),
+], ids=["pure-history", "current-goal", "ambiguous-goal", "wrong-row", "wrong-metric", "current-wording",
+        "wrong-date", "wrong-revision"])
+async def test_s4b_historical_does_not_pass_as_current(repos, tmp_path, goal, case):
+    path = tmp_path / "ledger.csv"
+    path.write_text("month,gross,refund\n", encoding="utf-8")
+    script = ScriptedModelAdapter()
+    system = setup(tmp_path, repos, script)
+    async with system.lifespan(), api_client(system) as api:
+        first, upload = await snapshots(api, path)
+        script._script.extend(archive_steps(first["version_path"], second_metric=case == "wrong-metric"))
+        archived = await post(api, first["version_path"], "archive", "统计 2027-03 净销售额", version=4)
+        assert (await system.worker().run_once()).status is TaskStatus.SUCCEEDED
+        ref, body = await archive_record(api, archived["task_id"])
+        second = await upload(2)
+        line = history_line(
+            ref, body, current=case == "current-wording", wrong_row=case == "wrong-row",
+            wrong_metric=case == "wrong-metric", bad_label=case.removeprefix("wrong-"),
+        )
+        script._script.extend([tool_step(("memory.read", {"ref": ref})), write(line),
+                               lambda ctx: result(ctx, "historical", [ref])])
+        queued = await post(api, second["version_path"], "history", goal)
+        await system.worker().run_once()
+        task = await system.tasks.get(ACTOR.scope_id, queued["task_id"])
+        assert (task.status is TaskStatus.SUCCEEDED) == (case == "pure-history"), task.error
+        if case == "pure-history":
+            assert task.result_ref
+            assert all(action.tool != "data.query" for action in await repos.actions.list_for_task(task.id))
+        else:
+            assert task.status is TaskStatus.FAILED and task.result_ref is None
+            if case == "wrong-metric":
+                assert "archived answer's cited cell" in task.error.message
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_s4b_fact_scope_and_feature_gate(repos, tmp_path, enabled):
+    source_a, source_b = tmp_path / "a.csv", tmp_path / "b.csv"
+    source_a.write_text("net\n3\n", encoding="utf-8")
+    source_b.write_text("net\n5\n", encoding="utf-8")
+    system = setup(tmp_path, repos, ScriptedModelAdapter(), enabled)
+    for other in ("analysis_watch@1", "personal_watch@1"):
+        assert not system.policy.check_tool("memory.read", scope_id=ACTOR.scope_id, role="main",
+                                            tool_policy_ref="main_tools@1", capability_ref=other).allowed
+    async with system.lifespan(), api_client(system) as api:
+        for key, source in [("scope-a", source_a), ("scope-b", source_b)]:
+            await response_json(api.put("/datasets/versions", params={"source_path": str(source)},
+                                        headers={"Idempotency-Key": key}, content=source.read_bytes()))
+
+        async def fact(summary, source=None, status="confirmed"):
+            content = {"kind": "fact", "text": summary, "summary": summary, "status": status}
+            if source:
+                content["source_refs"] = [f"file:{source}"]
+            return await response_json(api.post("/memories", json=content))
+
+        a = await fact("SCOPE-A shared policy", source_a)
+        await fact("SCOPE-B shared policy", source_b)
+        await fact("LEGACY shared policy")
+        candidate = await fact("CANDIDATE shared policy", source_a, "candidate")
+        await response_json(api.post("/memories", json={
+            "kind": "preference", "text": "PREFERENCE shared", "summary": "PREFERENCE shared",
+        }))
+        foreign = await system.memory.remember(
+            OTHER.scope_id, OTHER.actor_id, MemoryKind.FACT, "FOREIGN shared",
+            status=MemoryStatus.CONFIRMED, summary="FOREIGN shared", tags=[], source_ref="user:other",
+            subject_ref=a["subject_ref"], expires_at=None,
+        )
+        revision = await response_json(api.post(f"/memories/{a['id']}/revise", json={
+            "text": "active revised policy", "summary": "ACTIVE shared policy", "tags": [],
+        }))
+        ref = f"memory:{revision['id']}@{revision['version']}"
+        assert revision["version"] == 2
+
+        queued = await post(api, source_a, "scope", "按已确认的口径查看当前销售", enabled=enabled)
+        lease = await system.tasks.claim("scope", [queued["run_lane"]])
+        ctx = ExecutionContext(lease=lease, actor=ACTOR, agent_role=queued["agent_role"], run_lane=queued["run_lane"])
+        call = ToolCall(tool="memory.search", args={"query": "shared", "kinds": ["fact", "episode", "result"]},
+                        logical_key="search")
+        found = await system.gateway.invoke(ctx, call)
+        if not enabled:
+            assert found.status == "denied"
+            return
+        assert found.status == "succeeded", found
+        summaries = json.loads(found.summary)
+        assert [row["ref"] for row in summaries] == [ref]
+        filtered = await system.gateway.invoke(ctx, ToolCall(tool="memory.search", args={
+            "query": "shared", "kinds": ["episode", "preference", "result"],
+        }, logical_key="excluded-kinds"))
+        assert filtered.summary == "[]"
+        for key, invalid in [("v1", f"memory:{a['id']}@1"),
+                             ("candidate", f"memory:{candidate['id']}@1"),
+                             ("foreign", f"memory:{foreign.id}@1")]:
+            denied = await system.gateway.invoke(ctx, ToolCall(tool="memory.read", args={"ref": invalid}, logical_key=key))
+            assert denied.error.code == "not_found" and "shared" not in denied.summary
+        direct = ToolCall(tool="memory.read", args={"ref": ref}, logical_key="read")
+        assert (await system.gateway.invoke(ctx, direct)).status == "succeeded"
+        await response_json(api.post(f"/memories/{revision['id']}/forget"))
+        replay = await system.gateway.invoke(ctx, direct)
+        assert replay.error.code == "not_found" and "ACTIVE" not in replay.summary
+
+
+async def test_s4b_structured_adapter_fields():
+    client = ResponsesScript([wire_call("submit", "submit_result", {
+        "summary": "A finished report", "time_intent": "compare", "memory_refs": ["memory:mem_" + "a" * 32 + "@1"],
+    })])
+    step = await wire_adapter(client).next_step(bundle([], tools=[ANALYSIS_SUBMIT_RESULT_SPEC]))
+    assert step.candidate.time_intent == "compare" and len(step.candidate.memory_refs) == 1
+    assert set(CandidateResult(summary="legacy").model_dump()) == {
+        "summary", "artifact_refs", "evidence_refs", "required_action_receipts",
+    }
+
+def report_ref(ctx):
+    return next((line.removeprefix("report_ref: ") for text in tool_texts(ctx)
+                 for line in text.splitlines() if line.startswith("report_ref: ")), None)
+
+
+@pytest.mark.parametrize("bad_label", [None, "date", "revision"], ids=["source-ok", "source-date", "source-revision"])
+async def test_s4b_historical_brief_source_metadata(repos, tmp_path, bad_label):
+    path = tmp_path / "ledger.csv"
+    path.touch()
+    script = ScriptedModelAdapter()
+    system = setup(tmp_path, repos, script)
+    async with system.lifespan(), api_client(system) as api:
+        first, _ = await snapshots(api, path)
+        script._script.extend(archive_steps(first["version_path"]))
+        archived = await post(api, first["version_path"], "archive", "March sales snapshot", version=4)
+        await system.worker().run_once()
+        ref, body = await archive_record(api, archived["task_id"])
+        line = history_line(ref, body, bad_label=bad_label)
+
+        def submit(ctx):
+            outcome = result(ctx, "historical", [ref])
+            published = report_ref(ctx)
+            if bad_label:
+                assert published is None
+                assert any("state the archived date and data version" in text for text in tool_texts(ctx))
+            else:
+                outcome.candidate.artifact_refs["report"] = published
+            return outcome
+
+        script._script.extend([
+            tool_step(("memory.read", {"ref": ref})),
+            tool_step(("reports.render", {"title": "Historical results", "sections": [{"type": "narrative", "text": line}]})),
+            write(history_line(ref, body)),
+            submit,
+        ])
+        task = await post(api, None, "history-brief", "上次报告里 2027-03 净销是多少？请给简报。", brief=True)
+        completed = await system.worker().run_once()
+        assert completed.committed and completed.status == (TaskStatus.FAILED if bad_label else TaskStatus.SUCCEEDED)
+        html = [meta for meta in await repos.artifacts.list_for_task(ACTOR.scope_id, task["task_id"])
+                if meta.media_type == "text/html"]
+        if bad_label:
+            assert html == []
+        else:
+            metadata, = html
+            assert f"task:{archived['task_id']}" in metadata.source_refs
+            rendered = (await api.get(f"/artifacts/{metadata.id}")).text
+            assert body["archived_at"][:10] in rendered and body["sources"][0]["sha256"][:12] in rendered
+            assert "2307.39" in rendered and "da-history" not in rendered
+
+
+@pytest.mark.parametrize("case", ["apply-fact", "explicit-rule", "old-number", "forgotten", "publication-race"])
+async def test_s4b_current_values_and_fact_publication(repos, tmp_path, monkeypatch, case):
+    path = tmp_path / "ledger.csv"
+    path.touch()
+    script = ScriptedModelAdapter()
+    system = setup(tmp_path, repos, script)
+    async with system.lifespan(), api_client(system) as api:
+        first, upload = await snapshots(api, path)
+        if case == "old-number":
+            archived_task = await post(api, first["version_path"], "archive", "2027-03 销售额", version=4)
+            script._script.extend(archive_steps(first["version_path"]))
+            await system.worker().run_once()
+            previous, _ = await archive_record(api, archived_task["task_id"])
+        second = await upload(2)
+        fact = await response_json(api.post("/memories", json={
+            "kind": "fact", "text": "净销售额为毛额扣减退款", "summary": "已确认的净销口径",
+            "source_refs": [f"file:{path}"],
+        }))
+        fact_ref = f"memory:{fact['id']}@{fact['version']}"
+        explicit = case == "explicit-rule"
+        terms = list(csv.DictReader(io.StringIO(ledger(2).decode("utf-8"))))
+        independently_computed = sum(Decimal(row["gross"]) - (0 if explicit else Decimal(row["refund"]))
+                                     for row in terms if row["month"] == "2027-03")
+        sql = SQL.replace("-refund::DECIMAL(16,2)", "") if explicit else SQL
+        goal = "这次不扣退款，当前 2027-03 销售额多少？" if explicit else (
+            "沿用上次报告的口径，重新计算当前净销售额。期间是 2027-03。"
+        )
+
+        def answer(ctx):
+            amount = "2307.39" if case == "old-number" else str(independently_computed)
+            return write(f"2027-03 净销售额 {annotated(amount, outlet('mar', query_refs(ctx)[-1], 'net', 1, '2027-03'))}。")
+
+        if case in {"forgotten", "publication-race"}:
+            # Intercept the commit before the service recheck or after the
+            # service recheck and before the repository transaction.
+            target = system.tasks if case == "forgotten" else repos.tasks
+            owner = type(target)
+            original = owner.commit
+
+            async def forget_then_commit(self, lease, outcome, *args, **kwargs):
+                if self is target:
+                    verdict = await repos.verifications.get(outcome.verification_ref)
+                    assert verdict.status is VerificationStatus.PASSED
+                    await response_json(api.post(f"/memories/{fact['id']}/forget"))
+                return await original(self, lease, outcome, *args, **kwargs)
+
+            monkeypatch.setattr(owner, "commit", forget_then_commit)
+
+        script._script.extend([
+            tool_step(("memory.read", {"ref": fact_ref})),
+            *([tool_step(("memory.read", {"ref": previous}))] if case == "old-number" else []),
+            connect(second["version_path"]), tool_step(("data.query", {"sql": sql})), answer,
+            lambda ctx: result(ctx, "recompute", [] if explicit else [fact_ref]),
+        ])
+        queued = await post(api, second["version_path"], "current", goal)
+        await system.worker().run_once()
+        task = await response_json(api.get(f"/tasks/{queued['task_id']}"))
+        if case in {"apply-fact", "explicit-rule"}:
+            assert task["status"] == "succeeded", task["error"]
+            current, = [c for c in (await repos.verifications.list_for_task(queued["task_id"]))[-1].checks
+                        if c.id == "analysis_time_evidence"]
+            assert current.time_intent == "recompute" and current.memory_refs == ([] if explicit else [fact_ref])
+            fact_after = await response_json(api.get(f"/memories/{fact['id']}"))
+            assert fact_after["record"]["version"] == fact["version"] == 1
+            assert fact_after["text"] == "净销售额为毛额扣减退款"
+        else:
+            assert task["status"] == "failed" and task["result_ref"] is None
+            assert task["error"]["code"] == "verification_failed"
+            message = "displayed number does not match" if case == "old-number" else "referenced memory"
+            assert message in task["error"]["message"]
+
+
+async def test_s4b_disabled_v5_sends_the_legacy_pack(repos, tmp_path):
+    path = tmp_path / "ledger.csv"
+    path.touch()
+    script = ScriptedModelAdapter()
+    system = setup(tmp_path, repos, script, enabled=False)
+    async with system.lifespan(), api_client(system) as api:
+        first, _ = await snapshots(api, path)
+        first_contexts = []
+        for version in (4, 5):
+            start = len(script.calls)
+            script._script.extend(archive_steps(first["version_path"]))
+            task = await post(api, first["version_path"], f"v{version}", "March sales snapshot",
+                              version=version, enabled=False)
+            outcome = await system.worker().run_once()
+            assert outcome.status is TaskStatus.SUCCEEDED, outcome.error
+            trace = await response_json(api.get(f"/tasks/{task['task_id']}/trace"))
+            check, = [s for s in trace["steps"] if s["type"] == "verification_recorded"]
+            assert check["checks"]["query_evidence"] == "passed" and "analysis_time_evidence" not in check["checks"]
+            first_contexts.append(script.calls[start])
+        legacy, fallback = first_contexts
+        assert fallback.tool_specs == legacy.tool_specs and fallback.messages == legacy.messages
+        assert {"memory.search", "memory.read"}.isdisjoint(tool.name for tool in fallback.tool_specs)
+        submit, = [tool for tool in fallback.tool_specs if tool.name == "submit_result"]
+        assert {"time_intent", "memory_refs"}.isdisjoint(submit.input_schema["properties"])
+
+
+class ResponsesScript:
+    def __init__(self, steps):
+        self.responses = self
+        self.steps = steps
+        self.requests = []
+
+    async def create(self, **request):
+        index = len(self.requests)
+        self.requests.append(request)
+        step = self.steps[index]
+        if isinstance(step, BaseException):
+            raise step
+        return step(request) if callable(step) else step
+
+
+def wire_call(call_id, tool, args, *, native_reasoning=None):
+    items = []
+    if native_reasoning:
+        items.append({"type": "reasoning", "id": f"r_{call_id}", "summary": [], "encrypted_content": native_reasoning})
+    items.append({
+        "type": "function_call", "id": f"f_{call_id}", "call_id": call_id, "name": tool,
+        "arguments": json.dumps(args, ensure_ascii=False), "status": "completed",
+    })
+    return responses_response(items)
+
+
+def wire_adapter(client):
+    return OpenAIResponsesAdapter(ModelConfig(provider="openai", model="gpt-6.2-sol", reasoning_effort="low"), client=client)
+
+
+async def test_s4b_restore_with_revoked_archive_keeps_wire_pairs(repos, tmp_path):
+    old, new = tmp_path / "previous", tmp_path / "current"
+    old.mkdir()
+    new.mkdir()
+    source, permitted_file = old / "archive.csv", new / "notes.txt"
+    source.touch()
+    permitted_file.write_text("independent receipt kept", encoding="utf-8")
+    version_dir = str(tmp_path / "versions")
+    clock = Clock(utcnow())
+    seed = ScriptedModelAdapter()
+    system = setup(tmp_path, repos, seed, clock=clock, paths=[str(old), str(new), version_dir])
+    marker = "archive-origin-sentinel"
+    async with system.lifespan(), api_client(system) as api:
+        first, _ = await snapshots(api, source)
+        seed._script.extend(archive_steps(first["version_path"]))
+        archived = await post(api, first["version_path"], "archive", f"March sales snapshot {marker}", version=4)
+        assert (await system.worker().run_once()).status is TaskStatus.SUCCEEDED
+        archive, _ = await archive_record(api, archived["task_id"])
+
+        client = ResponsesScript([
+            wire_call("independent", "files_read", {"path": str(permitted_file)}),
+            wire_call("search", "memory_search", {"query": "March", "kinds": ["analysis"]}),
+            wire_call("archive", "memory_read", {"ref": archive}),
+            wire_call("dependent", "artifacts_write", {"name": "partial", "media_type": "text/plain", "content": marker},
+                      native_reasoning=marker),
+            asyncio.CancelledError(),
+            wire_call("finish", "submit_result", {"summary": "The saved report is unavailable.", "time_intent": "historical"}),
+        ])
+        system.runner._model = wire_adapter(client)
+        pending = await post(api, None, "resumable", "请回看当时归档的那份历史报告。")
+        with pytest.raises(asyncio.CancelledError):
+            await system.worker().run_once()
+        assert marker in json.dumps(client.requests[-1], ensure_ascii=False)
+        task = await system.tasks.get(ACTOR.scope_id, pending["task_id"])
+        assert task.status is TaskStatus.RUNNING and task.checkpoint_ref
+
+        grants = system.policy.users[ACTOR.scope_id]
+        grants["main"] = replace(grants["main"], paths=(str(new), version_dir))
+        # Keep access to physical snapshots. Removing only the logical source
+        # must still hide the archive and any saved model text derived from it.
+        assert system.policy.check_path(Path(first["version_path"]), scope_id=ACTOR.scope_id, role="main").allowed
+        clock.advance(system.config.lease_ttl_sec + 1)
+        await system.scheduler.tick()
+        assert (await system.tasks.get(ACTOR.scope_id, task.id)).status is TaskStatus.QUEUED
+        completed = await system.worker().run_once()
+        assert completed.committed and completed.status is TaskStatus.FAILED
+        restored = client.requests[-1]["input"]
+        assert marker not in json.dumps(restored, ensure_ascii=False)
+        calls = [item.get("call_id") for item in restored if item.get("type") == "function_call"]
+        replies = {item.get("call_id"): item["output"] for item in restored if item.get("type") == "function_call_output"}
+        assert calls == ["independent", "search", "archive", "dependent"] and set(calls) == replies.keys()
+        assert "independent receipt kept" in replies["independent"]
+        assert "not_found" in replies["archive"] and "unavailable" in replies["dependent"]
