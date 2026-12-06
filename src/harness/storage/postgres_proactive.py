@@ -55,7 +55,7 @@ class PgSubscriptionRepository:
         return _subscription(body)
 
     async def get(self, scope_id, subscription_id):
-        async with self._db.engine.connect() as conn:
+        async with self._db.read() as conn:
             return await self._get(conn, scope_id, subscription_id)
 
     async def preferences(self, scope_id, subscription_id, changes, now, *, expected_version=None):
@@ -123,14 +123,14 @@ class PgSubscriptionRepository:
             return _event(row)
 
     async def latest_event(self, scope_id, subject_ref):
-        async with self._db.engine.connect() as conn:
+        async with self._db.read() as conn:
             row = (await conn.execute(select(s.events).where(s.events.c.scope_id == scope_id,
                 s.events.c.subject_ref == subject_ref, s.events.c.type == "external", s.events.c.source != "scheduler")
                 .order_by(s.events.c.seq.desc()).limit(1))).mappings().first()
             return _event(row) if row else None
 
     async def changes(self, scope_id, subject_ref, since, until, *, source):
-        async with self._db.engine.connect() as conn:
+        async with self._db.read() as conn:
             rows = (await conn.execute(select(s.events).where(
                 s.events.c.scope_id == scope_id, s.events.c.subject_ref == subject_ref,
                 s.events.c.type == "external", s.events.c.source == source,
@@ -149,7 +149,7 @@ class PgSubscriptionRepository:
         return {row["subject_ref"]: _event(row) for row in rows}
 
     async def current_versions(self, scope_id, paths):
-        async with self._db.engine.connect() as conn:
+        async with self._db.read() as conn:
             return await self._current_versions(conn, scope_id, paths)
 
     async def version_subject(self, scope_id, version_path):

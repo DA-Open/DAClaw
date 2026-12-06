@@ -23,6 +23,8 @@ Rows map to and from the pydantic models in ``contracts.py`` field by field;
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -67,6 +69,8 @@ from ..contracts import (
     assert_transition,
     new_id,
 )
+from ..delivery.inbox import inbox_mutation
+from ..proactive_types import InboxItem
 from . import schema as s
 from .repositories import ActionRegistration, CreateResult, Repositories, new_resume_inputs, recovery_status, round_attempts
 from .postgres_memory import PgMemoryStore
@@ -170,6 +174,21 @@ def _latest_event_seqs(*filters):
 class _Db:
     def __init__(self, engine: AsyncEngine) -> None:
         self.engine = engine
+        self.inbox_connection: ContextVar[AsyncConnection | None] = ContextVar("inbox_connection", default=None)
+
+    @asynccontextmanager
+    async def read(self):
+        connection = self.inbox_connection.get()
+        if connection is not None:
+            yield connection
+        else:
+            async with self.engine.connect() as connection:
+                yield connection
+
+    async def lock_events(self, conn: AsyncConnection, scope_id: str):
+        await conn.execute(
+            select(func.pg_advisory_xact_lock(func.hashtextextended(f"harness.events:{scope_id}", 0)))
+        )
 
     async def release_reconciliation(self, conn: AsyncConnection, task: Task, now: datetime) -> Task:
         if (task.wait_condition is not WaitCondition.RECONCILIATION
@@ -190,9 +209,7 @@ class _Db:
         # that commits later, including events without a task_id. Take this
         # lock after task/usage locks; callers must not acquire those after
         # appending an event. It is released when the whole transaction ends.
-        await conn.execute(
-            select(func.pg_advisory_xact_lock(func.hashtextextended(f"harness.events:{event.scope_id}", 0)))
-        )
+        await self.lock_events(conn, event.scope_id)
         row = _event_row(event)
         if event.source_event_id is not None:
             stmt = (
@@ -427,8 +444,16 @@ class PgTaskRepository:
             )
             return CreateResult(task=stored, created=True)
 
+    async def recent_subscription_tasks(self, scope_id, subscription_id, *, terminal, limit):
+        task = s.tasks.c
+        states = [status.value for status in TaskStatus if status.terminal == terminal]
+        query = select(s.tasks).where(task.scope_id == scope_id, task.subscription_id == subscription_id,
+                                      task.status.in_(states)).order_by(task.updated_at.desc(), task.id).limit(limit)
+        async with self._db.read() as conn:
+            return [_task(row) for row in (await conn.execute(query)).mappings()]
+
     async def get(self, scope_id: str, task_id: str) -> Task:
-        async with self._db.engine.connect() as conn:
+        async with self._db.read() as conn:
             row = (
                 await conn.execute(select(s.tasks).where(s.tasks.c.id == task_id, s.tasks.c.scope_id == scope_id))
             ).mappings().first()
@@ -950,8 +975,13 @@ class PgTaskRepository:
                 task.updated_at = now
                 await conn.execute(update(s.tasks).where(s.tasks.c.id == task.id).values(**_task_row(task)))
                 await self._record_transition(conn, task, old, now)
-            await conn.execute(update(s.inbox_items).where(s.inbox_items.c.subscription_id == sub.id,
-                               s.inbox_items.c.status == "pending").values(status="cancelled"))
+            inbox = s.inbox_items
+            await conn.execute(update(inbox).where(inbox.c.subscription_id == sub.id,
+                               inbox.c.status == "pending").values(status="cancelled"))
+            bodies = (await conn.execute(select(inbox.c.body).where(inbox.c.subscription_id == sub.id,
+                        inbox.c.scope_id == scope_id, inbox.c.body["mode"].astext != "silent"))).scalars()
+            for body in bodies:
+                await self._db.append_event(conn, inbox_mutation(InboxItem.model_validate(body), now, "invalidate"))
             return sub
 
 class PgEventRepository:
@@ -985,7 +1015,7 @@ class PgEventRepository:
         events = s.events.c
         query = self._latest_notice_events(sources, events.scope_id == scope_id,
                                            events.payload["inbox_item_id"].as_string().in_(item_ids))
-        async with self._db.engine.connect() as conn:
+        async with self._db.read() as conn:
             return {row["payload"]["inbox_item_id"]: _event(row)
                     for row in (await conn.execute(query)).mappings()}
 
@@ -1012,7 +1042,7 @@ class PgEventRepository:
         query = select(s.events).where(s.events.c.scope_id == scope_id, s.events.c.seq > after_seq)
         if task_id is not None:
             query = query.where(s.events.c.task_id == task_id)
-        async with self._db.engine.connect() as conn:
+        async with self._db.read() as conn:
             rows = (await conn.execute(query.order_by(s.events.c.seq).limit(limit))).mappings().all()
         return [_event(r) for r in rows]
 
@@ -1222,7 +1252,7 @@ class PgVerificationRepository:
         return _verification(row)
 
     async def list_for_task(self, task_id: str) -> list[VerificationResult]:
-        async with self._db.engine.connect() as conn:
+        async with self._db.read() as conn:
             rows = (
                 await conn.execute(
                     select(s.verifications)

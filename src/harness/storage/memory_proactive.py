@@ -50,7 +50,7 @@ class InMemorySubscriptionRepository:
         return sub
 
     async def get(self, scope_id, subscription_id):
-        async with self._s.lock:
+        async with self._s.read():
             return _copy(self._get(scope_id, subscription_id))
 
     async def preferences(self, scope_id, subscription_id, changes, now, *, expected_version=None):
@@ -90,13 +90,13 @@ class InMemorySubscriptionRepository:
             raise NotFound("event not found")
 
     async def latest_event(self, scope_id, subject_ref):
-        async with self._s.lock:
+        async with self._s.read():
             return next((_copy(e) for e in reversed(self._s.events)
                          if e.scope_id == scope_id and e.subject_ref == subject_ref
                          and e.type == EventType.EXTERNAL and e.source != "scheduler"), None)
 
     async def changes(self, scope_id, subject_ref, since, until, *, source):
-        async with self._s.lock:
+        async with self._s.read():
             events = [e for e in self._s.events if e.scope_id == scope_id and e.subject_ref == subject_ref
                       and e.type == EventType.EXTERNAL and e.source == source and since < e.occurred_at <= until]
             return [_copy(e) for e in sorted(events, key=lambda e: (e.occurred_at, e.seq))]
@@ -105,7 +105,7 @@ class InMemorySubscriptionRepository:
         return current_versions(self._s, scope_id, paths)
 
     async def current_versions(self, scope_id, paths):
-        async with self._s.lock:
+        async with self._s.read():
             return self._current_versions(scope_id, set(paths))
 
     async def version_subject(self, scope_id, version_path):

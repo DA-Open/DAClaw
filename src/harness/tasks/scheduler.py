@@ -18,6 +18,14 @@ log = logging.getLogger(__name__)
 HEARTBEAT_FILE = ".scheduler-heartbeat.json"
 
 
+def next_scheduled_check(sub, now):
+    from croniter import croniter
+
+    effective = sub.schedule_effective_at or sub.created_at
+    after = max(now, effective - timedelta(microseconds=1))
+    return croniter(sub.schedule, after).get_next(type(now))
+
+
 class Scheduler:
     def __init__(self, repos, controller, recovery: Recovery, calendar: MockCalendarSource, *,
                  habits=None, clock=utcnow, heartbeat_root: Path | None = None,

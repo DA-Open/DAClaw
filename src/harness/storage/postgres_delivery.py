@@ -3,10 +3,11 @@ from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert
 
 from ..contracts import Event, EventType, NoticeReservation, NotFound
+from ..delivery.inbox import INBOX_SOURCE, delta, inbox_mutation, projection_changes, snapshot
 from ..delivery.rules import acknowledged_item, ack_transition, auto_delivery_allowed, suppress_duplicate, versions_are_current
 from ..proactive_types import InboxItem, NoticeRecord
 from . import schema as s
-from .postgres import _dump
+from .postgres import _dump, _event
 from .postgres_proactive import lock_scope, PgSubscriptionRepository
 from .runtime_controls import pause_keys
 from ..tasks.proactive_controller import active
@@ -24,8 +25,32 @@ class PgDeliveryRepository:
         query = select(s.inbox_items).where(s.inbox_items.c.scope_id == scope_id)
         if subscription_id is not None:
             query = query.where(s.inbox_items.c.subscription_id == subscription_id)
-        async with self._db.engine.connect() as conn:
+        async with self._db.read() as conn:
             return [_item(r) for r in (await conn.execute(query)).mappings()]
+
+    async def sync_inbox(self, scope_id, clock, read_views, *, after, limit):
+        async with self._db.engine.begin() as conn:
+            await lock_scope(conn, scope_id)
+            # Snapshot reads do not acquire task/usage row locks.
+            await self._db.lock_events(conn, scope_id)
+            reader = self._db.inbox_connection.set(conn)
+            try:
+                now = clock()
+                views = {row["id"]: row for row in await read_views(now)}
+            finally:
+                self._db.inbox_connection.reset(reader)
+            events = s.events.c
+            feed = select(s.events).where(events.scope_id == scope_id, events.source == INBOX_SOURCE,
+                                          events.type == EventType.INBOX_CHANGED.value)
+            identity = events.payload["id"].astext
+            rows = (await conn.execute(feed.distinct(identity).order_by(identity, events.seq.desc()))).mappings()
+            latest = {row["payload"]["id"]: _event(row) for row in rows}
+            for event in projection_changes(scope_id, views, latest, now):
+                latest[event.payload["id"]] = await self._db.append_event(conn, event)
+            if after is None:
+                return snapshot(views, latest)
+            rows = (await conn.execute(feed.where(events.seq > after).order_by(events.seq).limit(limit))).mappings()
+            return delta(views, latest, [_event(row) for row in rows], after)
 
     async def _get(self, conn, scope_id, item_id):
         row = (await conn.execute(select(s.inbox_items).where(s.inbox_items.c.id == item_id,
@@ -105,6 +130,8 @@ class PgDeliveryRepository:
                                       channel="inbox", severity=item.score, valid_until=item.valid_until)
                 await conn.execute(insert(s.delivery_counters).values(scope_id=scope_id, dedup_key=item.dedup_key,
                     body=_dump(notice)).on_conflict_do_update(index_elements=["scope_id", "dedup_key"], set_={"body": _dump(notice)}))
+                if item.mode != "silent":
+                    await self._db.append_event(conn, inbox_mutation(item, now, "ack"))
             return acknowledged_item(item, record)
 
 
@@ -124,6 +151,8 @@ async def publish(db, conn, item, now):
         subject_ref=item.subject_ref, payload={"inbox_id": item.id, "result_ref": item.result_ref,
         "mode": item.mode, "score": item.score, "policy_version": "proactive-delivery@1",
         "valid_until": item.valid_until.isoformat()}, occurred_at=now, received_at=now))
+    if item.mode != "silent":
+        await db.append_event(conn, inbox_mutation(item, now, "publish"))
 
 
 async def _is_current(db, conn, item):

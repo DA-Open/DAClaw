@@ -1,5 +1,8 @@
 """Atomic inbox, notice deduplication and feedback in the memory store."""
+import asyncio
+
 from ..contracts import Event, EventType, NoticeReservation, NotFound
+from ..delivery.inbox import INBOX_SOURCE, delta, inbox_mutation, projection_changes, snapshot
 from ..delivery.rules import acknowledged_item, ack_transition, auto_delivery_allowed, suppress_duplicate, versions_are_current
 from ..proactive_types import NoticeRecord
 from .memory import _copy, _replace
@@ -13,9 +16,28 @@ class InMemoryDeliveryRepository:
         store.inbox, store.notices = {}, {}
 
     async def list(self, scope_id, *, subscription_id=None):
-        async with self._s.lock:
+        async with self._s.read():
             return [_copy(i) for i in self._s.inbox.values()
                     if i.scope_id == scope_id and (subscription_id is None or i.subscription_id == subscription_id)]
+
+    async def sync_inbox(self, scope_id, clock, read_views, *, after, limit):
+        async with self._s.lock:
+            self._s.inbox_reader = asyncio.current_task()
+            try:
+                now = clock()
+                views = {row["id"]: row for row in await read_views(now)}
+            finally:
+                self._s.inbox_reader = None
+            feed = [event for event in self._s.events if event.scope_id == scope_id
+                    and event.source == INBOX_SOURCE and event.type == EventType.INBOX_CHANGED]
+            latest = {event.payload["id"]: event for event in feed}
+            for event in projection_changes(scope_id, views, latest, now):
+                stored = self._s.append_event(event)
+                latest[stored.payload["id"]] = stored
+                feed.append(stored)
+            if after is None:
+                return snapshot(views, latest)
+            return delta(views, latest, [event for event in feed if event.seq > after][:limit], after)
 
     async def get(self, scope_id, item_id):
         async with self._s.lock:
@@ -70,6 +92,8 @@ class InMemoryDeliveryRepository:
                 self._s.notices[(scope_id, item.dedup_key)] = NoticeRecord(scope_id=scope_id,
                     dedup_key=item.dedup_key, task_id=item.task_id, channel="inbox",
                     severity=item.score, valid_until=item.valid_until)
+                if item.mode != "silent":
+                    self._s.append_event(inbox_mutation(item, now, "ack"))
             return acknowledged_item(item, record)
 
 
@@ -86,6 +110,8 @@ def publish(store, item, now):
         subject_ref=item.subject_ref, payload={"inbox_id": item.id, "result_ref": item.result_ref,
         "mode": item.mode, "score": item.score, "policy_version": "proactive-delivery@1",
         "valid_until": item.valid_until.isoformat()}, occurred_at=now, received_at=now))
+    if item.mode != "silent":
+        store.append_event(inbox_mutation(item, now, "publish"))
 
 
 def _is_current(store, item):
