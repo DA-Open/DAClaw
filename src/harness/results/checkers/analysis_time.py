@@ -16,8 +16,9 @@ from .analysis_evidence import (
 )
 from .analysis_numbers import (
     _CITATION, _COMMENT, _NON_AMOUNT, _NUMBER, _NUMBER_TEXT, _PERIOD, _PLACEHOLDER,
-    _has_spelled_out_quantity, _matches_period, _period_near, fill_numbers, verify_numbers,
+    _has_spelled_out_quantity, _matches_period, fill_numbers, verify_numbers,
 )
+from .analysis_periods import ReportPeriods
 
 _CURRENT_TIME = r"现在|当前|最新|现时|目前|如今|本次数据|本轮数据|新版本|\b(?:now|current|latest|today)\b"
 _RECALCULATE = r"重新(?:算|计算)|重算|\b(?:recomput(?:e|ing)|recalculat(?:e|ing))\b"
@@ -56,6 +57,7 @@ _VERSION_TOKEN = rf"(?:`{_SHA}`|{_SHA})"
 _VERSION_SEPARATOR = r"(?:[ \t]*(?:[,，、/+]|与|\band\b)[ \t]*|[ \t]+)"
 _VERSION_LIST = re.compile(rf"{_VERSION_TOKEN}(?:{_VERSION_SEPARATOR}{_VERSION_TOKEN})*", re.I)
 _VERSION_HASHES = re.compile(_SHA, re.I)
+_VERSION_START = re.compile(r"`?[a-f0-9]{12}", re.I)
 _VERSION_BRACKETS = {"(": ")", "（": "）", "[": "]", "【": "】"}
 _VERSION_END = "），,.;；。!?！？)]】|"
 
@@ -63,6 +65,7 @@ _HISTORY_LINE = re.compile(r"当时|历史|此前|上次|旧版|过去|\b(?:hist
 _HISTORY = re.compile(
     rf"(?<![\d.])(?P<value>{_NUMBER_TEXT})[ \t]*<!--\s*da-history:\s*(?P<ref>\{{[^\r\n]*?\}})\s*-->"
 )
+_REFERENCE_MARKER = re.compile(r"<!--\s*da-(?:ref|history)(?![\w-])", re.I)
 
 
 def required_time_intent(goal: str) -> str:
@@ -109,7 +112,6 @@ class HistoricalReference(BaseModel, extra="forbid"):
 
 @dataclass
 class HistoricalText:
-    visible: str
     current: str
     sources: list[str] = field(default_factory=list)
 
@@ -203,13 +205,19 @@ class HistoricalNumbers:
             )
         return [*matching_days, versions]
 
-    async def strip(self, text: str, *, allow_history: bool = True) -> HistoricalText:
-        visible_lines, current_lines, sources = [], [], []
-        for line in text.splitlines():
+    async def _strip(self, text: str, periods: ReportPeriods, *, allow_history: bool) -> HistoricalText:
+        current_lines, sources = [], []
+        for index, line in enumerate(text.splitlines()):
+            visible = _COMMENT.sub(lambda m: " " * len(m[0]), line)
+            current = _HISTORY.sub(lambda m: " " * len(m[0]), line)
+            if _REFERENCE_MARKER.search(_CITATION.sub("", current)):
+                raise AnalysisEvidenceError(
+                    "use <!-- da-ref: {...} --> or <!-- da-history: {...} --> immediately after the number, "
+                    "before any closing Markdown emphasis marks"
+                )
             matches = list(_HISTORY.finditer(line))
-            source_labels = []
+            labels = []
             if matches:
-                visible = _COMMENT.sub(lambda m: " " * len(m[0]), line)
                 if not allow_history:
                     raise AnalysisEvidenceError("current results cannot present historical cells")
                 if not _HISTORY_LINE.search(visible) or _CURRENT.search(visible):
@@ -217,33 +225,51 @@ class HistoricalNumbers:
                 for match in matches:
                     citation = HistoricalReference.model_validate_json(match["ref"])
                     record, table = await self._cell(citation, match["value"])
-                    labels = self._source_labels(record, table, visible)
-                    source_labels.extend(labels)
-                    data_text = _mask(visible, labels)
-                    period = _period_near(data_text, match.start())
+                    source_labels = self._source_labels(record, table, visible)
+                    period = periods.at(index, _mask(visible, source_labels), match.start())
                     if not period or not _matches_period(period, citation.period):
                         raise AnalysisEvidenceError("the stated historical period does not match the citation")
+                    labels.extend(source_labels)
                     sources.append(record.source_ref)
-            current = _HISTORY.sub(lambda m: " " * len(m[0]), line)
-            if re.search(r"<!--\s*da-history\s*:", current):
-                raise AnalysisEvidenceError("put each historical citation immediately after its displayed number")
-            visible_lines.append(_HISTORY.sub(lambda match: match["value"], line))
-            current_lines.append(_mask(current, source_labels))
-        return HistoricalText("\n".join(visible_lines), "\n".join(current_lines), sources)
+            elif any(_VERSION_START.match(visible, field.end()) for field in _VERSION_FIELD.finditer(visible)):
+                labels = [await self._current_version_span(line, visible)]
+            current_lines.append(_mask(current, labels))
+        return HistoricalText("\n".join(current_lines), sources)
+
+    async def _current_version_span(self, line: str, visible: str) -> tuple[int, int]:
+        digests = []
+        for match in _CITATION.finditer(line):
+            ref = NumberReference.model_validate_json(match["ref"])
+            table = await self.evidence.table(ref.query_ref)
+            digests.append({sha.lower() for sha in table.record.source_versions.values()})
+        span = _version_field_span(visible, digests[0]) if digests else None
+        if span is None or any(group != digests[0] for group in digests):
+            raise AnalysisEvidenceError(
+                "the current data version field must match the locked versions of every query cited on that line. "
+                "Put values from different versions on separate lines."
+            )
+        return span
+
+    async def check(self, text: str, *, allow_history: bool, history_only: bool) -> tuple[HistoricalText, list[str]]:
+        periods = ReportPeriods(text)
+        stripped = await self._strip(text, periods, allow_history=allow_history)
+        if history_only:
+            _reject_current_text(stripped.current)
+            return stripped, []
+        return stripped, await verify_numbers(self.evidence, stripped.current, period_at=periods.at)
 
     async def fill(self, evidence: AnalysisEvidence, text: str, refs: list[NumberReference],
                    *, allow_history: bool = True, history_only: bool = False) -> tuple[str, list[str]]:
-        if "da-history" not in text and not history_only:
-            return await fill_numbers(evidence, text, refs)
-        stripped = await self.strip(text, allow_history=allow_history)
-        if history_only:
-            if refs or _PLACEHOLDER.search(stripped.current):
-                raise AnalysisEvidenceError("a historical brief may only use archived numeric evidence")
-            _reject_current_text(stripped.current)
-            return stripped.visible, stripped.sources
-        _, current_refs = await fill_numbers(evidence, stripped.current, refs)
-        values = {ref.label: (await evidence.table(ref.query_ref)).number(ref) for ref in refs}
-        return _PLACEHOLDER.sub(lambda match: values[match[1]], stripped.visible), stripped.sources + current_refs
+        if history_only and (refs or _PLACEHOLDER.search(text)):
+            raise AnalysisEvidenceError("a historical brief may only use archived numeric evidence")
+
+        async def check(_evidence, annotated):
+            stripped, current = await self.check(annotated, allow_history=allow_history, history_only=history_only)
+            return stripped.sources + current
+
+        rendered, sources = await fill_numbers(evidence, text, refs, check=check)
+        rendered = _HISTORY.sub(lambda match: match["value"], rendered)
+        return _CITATION.sub(lambda match: match["value"], rendered), sources
 
 
 def _mask(line: str, spans: list[tuple[int, int]]) -> str:
@@ -318,12 +344,9 @@ class AnalysisTimeChecks:
             return _failed(spec, error)
 
         async def check(evidence, text, *, answer=False):
-            stripped = await history.strip(text, allow_history=intent != "recompute")
-            if intent == "historical":
-                _reject_current_text(stripped.current)
-                current = []
-            else:
-                current = await verify_numbers(evidence, stripped.current)
+            stripped, current = await history.check(
+                text, allow_history=intent != "recompute", history_only=intent == "historical",
+            )
             if answer and intent in ("historical", "compare") and not stripped.sources:
                 raise AnalysisEvidenceError("the historical part needs at least one checked archive value")
             if intent == "compare" and current:
