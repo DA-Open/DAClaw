@@ -159,6 +159,7 @@ class EventType(StrEnum):
     VERIFICATION_RECORDED = "verification_recorded"
     RECOMPUTE_RECORDED = "recompute_recorded"
     BACKGROUND_RESULT_READY = "background_result_ready"
+    INBOX_CHANGED = "inbox_changed"
     EXTERNAL = "external"
     # DaraOS additions, see ModelCallRecord and BudgetReminderRecord
     MODEL_CALL = "model_call"
@@ -177,6 +178,7 @@ class ErrorCode(StrEnum):
     IDEMPOTENCY_CONFLICT = "idempotency_conflict"
     VERSION_CONFLICT = "version_conflict"
     LIMITS_EXCEEDED = "limits_exceeded"
+    PARSER_OOM = "parser_oom"
     BUDGET_EXHAUSTED = "budget_exhausted"
     DEADLINE_EXCEEDED = "deadline_exceeded"
     VERIFICATION_FAILED = "verification_failed"

@@ -46,6 +46,7 @@ import yaml
 from .app import build_system
 from .config import HarnessConfig
 from .contracts import Actor, AgentRole, RunLane, TaskOrigin, TaskRequest, TriggerType
+from .tools.parse_client import parser_ready
 from .trace import build_trace, render_trace
 
 
@@ -96,6 +97,7 @@ def _submit_step(summary: str, refs: dict[str, str], result_step):
 
 async def _main(args: argparse.Namespace) -> int:
     config = HarnessConfig.from_env()
+    await parser_ready()
     async with build_system(config, _model(args)).lifespan() as system:
         if args.submit:
             body = dict(_load(args.submit))

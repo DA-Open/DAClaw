@@ -4,7 +4,7 @@ import shutil
 from datetime import datetime
 from typing import Literal
 
-from fastapi import APIRouter, Header, Request
+from fastapi import APIRouter, Header, Query, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -16,8 +16,9 @@ from ..personal.analysis_types import SourceChangedEvent, VERSION_SOURCE, watch_
 from ..personal.silent_digest import check_feedback_target, silent_digest
 from ..proactive_types import DataEvent, default_daily_budget
 from ..storage.runtime_controls import pause_keys
-from ..tasks.scheduler import HEARTBEAT_FILE
+from ..tasks.scheduler import HEARTBEAT_FILE, next_scheduled_check
 from .errors import ApiError
+from .inbox_cursor import InboxCursor
 
 
 class CreateSubscription(BaseModel):
@@ -106,6 +107,7 @@ class Preferences(BaseModel):
 
 def routes(system):
     router = APIRouter()
+    inbox_cursor = InboxCursor(system.config.artifact_root)
 
     @router.post("/subscriptions", status_code=201)
     async def create_subscription(payload: CreateSubscription, request: Request):
@@ -174,6 +176,7 @@ def routes(system):
             scheduler = None
         disk_free = shutil.disk_usage(root).free if root.exists() else None
         inbox = await system.delivery.inbox(actor.scope_id)
+        now = system.delivery.clock()
         runtime = []
         for sub in await system.repos.subscriptions.list_for_scope(actor.scope_id):
             records = await system.repos.subscriptions.decisions(actor.scope_id, sub.id)
@@ -194,7 +197,36 @@ def routes(system):
                 state = "result_ready"
             elif last and last.decision != "defer":
                 state = "silent"
-            runtime.append({"id": sub.id, "state": state, "reason": reason,
+            if task and task.error and reason == task.error.message and not await system.delivery.task_permitted(task):
+                reason = task.error.code
+            pending = await system.repos.tasks.recent_subscription_tasks(
+                actor.scope_id, sub.id, terminal=False, limit=1,
+            )
+            if pending and state not in ("revoked", "paused"):
+                state, reason = "checking", None
+            finished = await system.repos.tasks.recent_subscription_tasks(
+                actor.scope_id, sub.id, terminal=True, limit=5,
+            )
+            recent = []
+            for result in finished:
+                authorized = await system.delivery.task_permitted(result)
+                error = result.error.message if result.error and authorized else None
+                recent.append({"task_id": result.id, "status": result.status, "completed_at": result.updated_at,
+                               "reason": error or (result.error.code if result.error else None)})
+            next_at, next_reason = None, None
+            if state in ("revoked", "paused"):
+                next_reason = state
+            elif sub.expires_at is not None and sub.expires_at <= now:
+                next_reason = "expired"
+            elif not sub.schedule:
+                next_reason = "waiting_for_data"
+            else:
+                next_at = next_scheduled_check(sub, now)
+                if sub.expires_at is not None and sub.expires_at <= next_at:
+                    next_at, next_reason = None, "expires_before_next_check"
+            runtime.append({"id": sub.id, "state": state, "reason": reason, "recent": recent,
+                            "checking_task_id": pending[0].id if state == "checking" and pending else None,
+                            "next_check_at": next_at, "next_check_reason": next_reason,
                             "last_check": last.decided_at if last else None,
                             "paused": f"subscription:{sub.id}" in paused})
         return {"scope_id": actor.scope_id, "actor_id": actor.actor_id, "global_paused": "global" in paused,
@@ -264,8 +296,19 @@ def routes(system):
         return {"revision": event.seq, "event_id": event.id, "tasks": tasks, **event.payload}
 
     @router.get("/inbox")
-    async def inbox(request: Request, delivery_history: bool = False):
-        return await system.delivery.inbox_view(request.state.actor.scope_id, delivery_history=delivery_history)
+    async def inbox(request: Request, delivery_history: bool = False, snapshot: bool = False,
+                    after: str | None = Query(None, max_length=128), limit: int = Query(100, ge=1, le=100)):
+        scope_id = request.state.actor.scope_id
+        if not snapshot and after is None:
+            return await system.delivery.inbox_view(scope_id, delivery_history=delivery_history)
+        if delivery_history or (snapshot and after is not None):
+            raise ApiError(400, ErrorCode.INVALID_REQUEST, "choose a snapshot or a current inbox cursor")
+        checkpoint = inbox_cursor.decode(scope_id, after) if after is not None else None
+        page, sequence = await system.repos.delivery.sync_inbox(
+            scope_id, system.delivery.clock, lambda now: system.delivery.inbox_view(scope_id, now=now),
+            after=checkpoint, limit=limit,
+        )
+        return page | {"cursor": inbox_cursor.encode(scope_id, sequence)}
 
     @router.get("/inbox/{item_id}/result")
     async def inbox_result(item_id: str, request: Request):

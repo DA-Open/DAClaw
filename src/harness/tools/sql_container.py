@@ -82,38 +82,48 @@ async def _remove(name, owner):
             raise LocalProcessTerminated("SQL container did not stop")
 
 
-async def run_sql_container(image, request, *, timeout):
+async def run_prepared_container(image, request, mounts, *, timeout, user="10000:10000", operation=""):
+    """Run a parser prepared by the trusted daemon-side service."""
     if sys.platform != "linux":
-        raise ValueError("the Docker SQL backend requires a Linux host")
-    staged, mounts = _staged_request(request)
+        raise ValueError("the Docker parser backend requires a Linux host")
     owner = uuid4().hex
     name = f"daraos-sql-{owner}"
-    uid = os.getuid() or 65534
-    gid = os.getgid() or 65534
     child = None
+    command = ["harness.tools.parse_worker", operation] if operation else ["harness.tools.connectors.data_sql"]
     try:
-        rc, container, _ = await _control(
-            "create", "--rm", "-i", "--pull=never", "--name", name, "--label", f"{OWNER_LABEL}={owner}",
-            "--network", "none", "--read-only", "--pids-limit", "64",
-            "--memory", "1792m", "--memory-swap", "1792m", "--user", f"{uid}:{gid}",
+        rc, container, error = await _control(
+            "create", "-i", "--pull=never", "--name", name, "--label", f"{OWNER_LABEL}={owner}",
+            "--network", "none", "--read-only", "--pids-limit", "64", "--cpus", "1",
+            "--memory", "1792m", "--memory-swap", "1792m", "--user", user,
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
             "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=640m,mode=1777", "--workdir", "/tmp",
             "-e", "OPENBLAS_NUM_THREADS=1", "-e", "OMP_NUM_THREADS=1", "-e", "MKL_NUM_THREADS=1",
             "-e", "MALLOC_ARENA_MAX=2",
-            *mounts, "--", image, "harness.tools.connectors.data_sql",
+            *mounts, "--", image, *command,
         )
         if rc:
-            raise LocalProcessTerminated("could not create the isolated SQL container from the configured local image")
+            raise LocalProcessTerminated(f"could not create the isolated parser: {error[-500:]}")
         child = await asyncio.create_subprocess_exec(
             "docker", "start", "-a", "-i", container, stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
-        stdout, _ = await asyncio.wait_for(_exchange(child, staged), timeout)
+        stdout, stderr = await asyncio.wait_for(_exchange(child, request), timeout)
         if child.returncode:
-            raise LocalProcessTerminated(f"isolated SQL container exited ({child.returncode})")
+            _, state, _ = await _control("container", "inspect", "--format", "{{json .State}}", container)
+            if not state:
+                raise LocalProcessTerminated(f"isolated parser disappeared (attach exit {child.returncode})")
+            detail = json.loads(state)
+            if detail["OOMKilled"]:
+                return {"container_oom": "isolated parser container was OOM-killed"}
+            exit_code = detail["ExitCode"] or child.returncode
+            reason = (detail["Error"] or stderr.decode(errors="replace"))[-500:].strip()
+            raise LocalProcessTerminated(f"isolated parser exited ({exit_code}): {reason}".rstrip(": "))
         reply = json.loads(stdout)
-        if "statements" not in request and "result" in reply:
-            reply["result"]["path"] = request["path"]
+        if operation:
+            prefix = "parser-memory-peak-bytes="
+            peak = next((line[len(prefix):] for line in stderr.decode(errors="replace").splitlines()
+                         if line.startswith(prefix)), "")
+            reply["_memory_peak_bytes"] = int(peak) if peak.isdecimal() else None
         return reply
     finally:
         try:
@@ -122,3 +132,14 @@ async def run_sql_container(image, request, *, timeout):
             if child is not None and child.returncode is None:
                 child.kill()
                 await child.wait()
+
+
+async def run_sql_container(image, request, *, timeout):
+    """Run the existing local-daemon smoke path outside the Worker."""
+    staged, mounts = _staged_request(request)
+    reply = await run_prepared_container(image, staged, mounts,
+                                         timeout=timeout,
+                                         user=f"{os.getuid() or 65534}:{os.getgid() or 65534}")
+    if "statements" not in request and "result" in reply:
+        reply["result"]["path"] = request["path"]
+    return reply

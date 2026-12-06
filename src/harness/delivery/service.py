@@ -183,8 +183,9 @@ class DeliveryService:
                            and calendar_ids.intersection(row.tags))
         return visible, sources
 
-    async def accessible(self, scope_id, item, *, explicit=False):
-        now = self.clock()
+    async def accessible(self, scope_id, item, *, explicit=False, now=None):
+        if now is None:
+            now = self.clock()
         sub = await self.repos.subscriptions.get(scope_id, item.subscription_id)
         if not self.item_permitted(sub, item, now):
             return False
@@ -242,7 +243,7 @@ class DeliveryService:
     async def inbox(self, scope_id):
         return [item for item in await self._inbox_items(scope_id) if await self.accessible(scope_id, item)]
 
-    async def inbox_view(self, scope_id, *, delivery_history=False):
+    async def inbox_view(self, scope_id, *, delivery_history=False, now=None):
         items = await self._inbox_items(scope_id)
         if not items:
             return []
@@ -254,7 +255,7 @@ class DeliveryService:
             event = events.get(item.id)
             if delivery_history and event is None:
                 continue
-            if not await self.accessible(scope_id, item, explicit=delivery_history):
+            if not await self.accessible(scope_id, item, explicit=delivery_history, now=now):
                 continue
             view = item.model_dump(mode="json")
             if event:

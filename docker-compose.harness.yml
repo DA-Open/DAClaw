@@ -15,10 +15,10 @@ x-runtime: &runtime
     DARAOS_HARNESS_SCOPE_DAILY_MODEL_TOKENS: ${HARNESS_SCOPE_DAILY_MODEL_TOKENS:-200000}
     DARAOS_HARNESS_GLOBAL_DAILY_MODEL_TOKENS: ${HARNESS_GLOBAL_DAILY_MODEL_TOKENS:-800000}
   volumes:
-    - ${HARNESS_PILOT_CONFIG:?Set a config directory}:/etc/harness:ro
-    - ${HARNESS_PILOT_DATA:?Set the dataset directory}:/data:ro
-    - ${HARNESS_PILOT_STATE:?Set a separate state directory}/artifacts:/state/artifacts
-    - ${HARNESS_PILOT_STATE:?Set a separate state directory}/versions:/state/versions:ro
+    - &policy-mount ${HARNESS_PILOT_CONFIG:?Set a config directory}:/etc/harness:ro
+    - &data-mount ${HARNESS_PILOT_DATA:?Set the dataset directory}:/data:ro
+    - &artifact-mount ${HARNESS_PILOT_STATE:?Set a separate state directory}/artifacts:/state/artifacts
+    - &version-mount ${HARNESS_PILOT_STATE:?Set a separate state directory}/versions:/state/versions:ro
   restart: unless-stopped
   depends_on:
     migrate: { condition: service_completed_successfully }
@@ -30,6 +30,17 @@ x-worker: &worker
   environment:
     <<: *settings
     DARAOS_HARNESS_SQL_NETWORK_ISOLATION: "1"
+    DARAOS_HARNESS_SQL_CONTAINER_IMAGE: ${HARNESS_RUNTIME_IMAGE:-daraos-harness:local}
+    DARAOS_HARNESS_PARSER_SOCKET: /run/harness-parser/parse.sock
+  volumes:
+    - *policy-mount
+    - *data-mount
+    - *artifact-mount
+    - *version-mount
+    - parser_socket:/run/harness-parser:ro
+  depends_on:
+    migrate: { condition: service_completed_successfully }
+    parser: { condition: service_healthy }
   mem_limit: 2g
   pids_limit: 128
   tmpfs: ["/tmp:size=1200m,mode=1777"]
@@ -62,6 +73,40 @@ services:
       - ${HARNESS_PILOT_DATA:?Set the dataset directory}:/data:ro
       - ${HARNESS_PILOT_STATE:?Set a separate state directory}/artifacts:/state/artifacts
       - ${HARNESS_PILOT_STATE:?Set a separate state directory}/versions:/state/versions
+  parser:
+    image: ${HARNESS_PARSER_CONTROL_IMAGE:-daraos-harness-parser-control:local}
+    build:
+      context: .
+      dockerfile: docker/harness/Dockerfile
+      target: parser-control
+    environment:
+      <<: *settings
+      DARAOS_HARNESS_SQL_CONTAINER_IMAGE: ${HARNESS_RUNTIME_IMAGE:-daraos-harness:local}
+      DARAOS_HARNESS_PARSER_SOCKET: /run/harness-parser/parse.sock
+      DARAOS_HARNESS_PARSER_HOST_STAGE: ${HARNESS_PILOT_STATE:?Set a separate state directory}/parse-staging
+      GOMAXPROCS: "2"
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+    command: ["harness.tools.parse_executor"]
+    volumes:
+      - *policy-mount
+      - *data-mount
+      - *version-mount
+      - ${HARNESS_PILOT_STATE:?Set a separate state directory}/artifacts:/state/artifacts:ro
+      - ${HARNESS_PILOT_STATE:?Set a separate state directory}/parse-staging:/state/parse-staging
+      - parser_socket:/run/harness-parser
+      - /var/run/docker.sock:/var/run/docker.sock
+    mem_limit: 256m
+    pids_limit: 64
+    restart: unless-stopped
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD", "/opt/harness/.venv/bin/python", "-m", "harness.tools.parse_executor", "--healthcheck"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
   foreground:
     <<: *worker
     command: ["harness.worker", "--lanes", "foreground", "--model-config", "/etc/harness/model.yaml"]
@@ -82,3 +127,4 @@ services:
     restart: unless-stopped
 volumes:
   postgres_data:
+  parser_socket:

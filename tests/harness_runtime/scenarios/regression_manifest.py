@@ -46,6 +46,9 @@ PERSONAS = f"{SCENARIOS}/test_sim1_personas.py"
 W4 = f"{SCENARIOS}/test_w4_ops_recovery.py"
 W4_PG = "tests/harness_runtime/integration/test_w4_pg_ops_harden.py"
 DA1 = f"{SCENARIOS}/test_w5_da1_analysis.py"
+S4B = f"{SCENARIOS}/test_w6_s4b_memory.py"
+OPS_H2 = f"{SCENARIOS}/test_w6_ops_h2.py"
+PARSER = "tests/harness_runtime/unit/test_w6_parse_executor.py"
 
 REGRESSION_MANIFEST = (
     RegressionCase("analysis-baseline-recompute", "analysis", "active_now", "INT-1", "pilot_seams", (
@@ -119,7 +122,30 @@ REGRESSION_MANIFEST = (
         f"{DA1}::test_da1_concurrent_scopes_and_other_task_refs_are_isolated",
         f"{DA1}::test_da1_archive_cold_restart_and_explicit_metric_recompute",
     )),
-    RegressionCase("main-fact-and-analysis-no-stale-numbers", "memory", "pending_by_card", "S4b", "feature_enable"),
+    RegressionCase("main-fact-and-analysis-no-stale-numbers", "memory", "active_now", "S4b", "feature_enable", (
+        f"{S4B}::test_s4b_fact_scope_and_feature_gate",
+        f"{S4B}::test_s4b_compare_verifies_versions_and_preserves_model_submit",
+        f"{S4B}::test_s4b_historical_does_not_pass_as_current",
+        f"{S4B}::test_s4b_historical_brief_source_metadata",
+        f"{S4B}::test_s4b_current_values_and_fact_publication",
+        f"{S4B}::test_s4b_disabled_v5_sends_the_legacy_pack",
+        f"{S4B}::test_s4b_restore_with_revoked_archive_keeps_wire_pairs",
+    )),
+    RegressionCase("inbox-incremental-cursor", "delivery", "active_now", "OPS-H2", "pre_gray", (
+        f"{OPS_H2}::test_inbox_snapshot_ack_expiry_and_scope",
+        f"{OPS_H2}::test_inbox_visibility_rechecked_on_retry",
+        f"{OPS_H2}::test_inbox_offline_watch_delivery_while_main_runs",
+        f"{OPS_H2}::test_inbox_crosses_obsolete_events_at_page_boundary",
+        f"{OPS_H2}::test_inbox_cursor_survives_independent_api",
+        f"{OPS_H2}::test_inbox_http_two_acks_cannot_commit_out_of_order",
+        f"{OPS_H2}::test_runtime_status_terminal_failure_cancel_and_data_wait",
+    )),
+    RegressionCase("container-default-parsing", "storage", "active_now", "OPS-H2", "pre_gray", (
+        f"{PARSER}::test_staging_copies_only_the_authorized_version",
+        f"{PARSER}::test_staging_refuses_unregistered_or_changed_files",
+        f"{PARSER}::test_worker_image_cannot_control_daemon_socket",
+        f"{PARSER}::test_profile_keeps_parser_failure_codes",
+    )),
     RegressionCase("main-display-preferences-whitelist", "memory", "active_now", "S4a", "feature_enable", (
         f"{S4A}::test_display_whitelist_resolves_slots_and_temporary_overrides",
         f"{S4A}::test_display_invalid_preference_keeps_actual_sql_and_result",
