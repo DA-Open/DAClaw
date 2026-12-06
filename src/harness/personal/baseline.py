@@ -78,7 +78,7 @@ class BaselineWriter:
         sources = await self._sources(task)
         if not sources:
             return
-        body = json.dumps({
+        archive = {
             "task_id": task.id,
             "actor_id": task.actor_id,
             "conversation_id": task.conversation_id,
@@ -86,7 +86,18 @@ class BaselineWriter:
             "sources": sources,
             "queries": queries,
             "answer": await self._answer(task, outcome),
-        }, ensure_ascii=False, sort_keys=True)
+        }
+        if task.capability_ref == "data_analysis@4":
+            verification = await self._repos.verifications.get(outcome.verification_ref)
+            checked = {result.id: result.evidence_refs for result in verification.checks}
+            archive["chart_refs"] = checked["chart_provenance"]
+            archive["report_ref"] = None
+            for ref in checked["report_numbers"]:
+                attachment = await self._repos.artifacts.get(task.scope_id, ref)
+                if attachment.media_type == "text/html" and (attachment.name or "").startswith("report/"):
+                    archive["report_ref"] = ref
+                    break
+        body = json.dumps(archive, ensure_ascii=False, sort_keys=True)
         tables = [label for source in sources for label in source["tables"]]
         tags = list(dict.fromkeys([*tables, *[Path(source["path"]).stem for source in sources]]))
         pilot = self._pilot_clock

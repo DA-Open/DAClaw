@@ -9,6 +9,10 @@ from ..interfaces import ArtifactStore, ContextBuilder
 from ..runtime import messages as msg
 
 
+DISPLAY_PREFERENCES_BRIEF = "main_display_preferences"
+DISPLAY_PREFERENCES_HEADER = "\n\n## 展示偏好（只影响呈现，不影响口径和计算；用户当次明确要求优先）\n"
+
+
 class CheckpointUnreadable(HarnessError):
     """A checkpoint cannot be restored; starting over would risk repeating work."""
 
@@ -35,6 +39,19 @@ class ResumingContextBuilder:
         except (NotFound, ValidationError) as exc:
             raise CheckpointUnreadable(f"checkpoint {task.checkpoint_ref}: {exc}") from exc
         messages = context.messages[:1] + [message.to_dict() for message in saved.messages[1:]]
+        if len(messages) > 1 and len(context.messages) > 1:
+            replayed, fresh = messages[1], context.messages[1]
+            had_preferences = replayed.get("name") == DISPLAY_PREFERENCES_BRIEF
+            has_preferences = fresh.get("name") == DISPLAY_PREFERENCES_BRIEF
+            if had_preferences or has_preferences:
+                content = replayed["content"]
+                if had_preferences:
+                    content = content.rsplit(DISPLAY_PREFERENCES_HEADER, 1)[0]
+                messages[1] = msg.user(content)
+                if has_preferences:
+                    _, header, section = fresh["content"].rpartition(DISPLAY_PREFERENCES_HEADER)
+                    messages[1]["content"] += header + section
+                    messages[1]["name"] = DISPLAY_PREFERENCES_BRIEF
         if not saved.checkpoint.pending_calls and task.input_refs:
             # Match complete references in briefs and user prose. Prefer the full
             # name when two paths share a prefix, including a prefix ending in a space.

@@ -1,0 +1,28 @@
+id: data_analysis
+version: "4"
+description: Analyze the connected dataset and deliver grounded Markdown, charts and HTML briefs.
+instructions_ref: ../prompts/data_analysis_v4.md
+tools:
+  - files.read
+  - data.list
+  - data.connect
+  - data.query
+  - artifacts.read
+  - artifacts.write
+  - background_results.read
+  - background_results.mention
+  - charts.render
+  - reports.render
+result_schema: schemas/data_analysis_v4_result.json
+result_artifact: analysis
+verifiers:
+  - artifact_readable
+  - required_sections
+  - query_evidence
+  - chart_provenance
+  - report_numbers
+required_checks:
+  - query_evidence
+  - chart_provenance
+  - report_numbers
+default_mode: analysis

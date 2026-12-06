@@ -47,8 +47,9 @@ from ..contracts import (
     utcnow,
 )
 from ..interfaces import ArtifactStore
-from ..storage.repositories import Repositories
+from ..storage.repositories import ArtifactRepository, Repositories
 from .checkers import query_evidence
+from .checkers.analysis_artifacts import chart_provenance, report_numbers
 
 CHECKER_VERSION = "verifier@1"
 PASSED, FAILED, INCONCLUSIVE = VerificationStatus.PASSED, VerificationStatus.FAILED, VerificationStatus.INCONCLUSIVE
@@ -67,6 +68,7 @@ class CheckContext:
     actor: Actor
     artifacts: ArtifactStore
     actions: Sequence[Action] = ()
+    artifact_records: ArtifactRepository | None = None
 
     def target_names(self, spec: CheckSpec) -> list[str]:
         """Artifacts a document check applies to: ``artifact`` / ``artifacts``
@@ -189,6 +191,8 @@ DEFAULT_CHECKERS: dict[str, Checker] = {
     "artifact_readable": artifact_readable,
     "required_sections": required_sections,
     "query_evidence": query_evidence,
+    "chart_provenance": chart_provenance,
+    "report_numbers": report_numbers,
 }
 
 
@@ -311,9 +315,10 @@ class CapabilityVerifier:
             pack = None
             unverified.append(f"capability {task.capability_ref}: {exc}")
 
+        needs_number_receipts = pack is not None and "report_numbers" in pack.verifiers
         task_actions = (
             await self._repos.actions.list_for_task(task.id)
-            if result.evidence_refs or result.required_action_receipts else []
+            if result.evidence_refs or result.required_action_receipts or needs_number_receipts else []
         )
         for built_in in (
             await _required_artifacts(task, result, self._artifacts),
@@ -332,6 +337,7 @@ class CapabilityVerifier:
                 actor=Actor(actor_id=task.actor_id, scope_id=task.scope_id),
                 artifacts=self._artifacts,
                 actions=task_actions,
+                artifact_records=self._repos.artifacts,
             )
             for spec in task.acceptance.checks:
                 checks.append(await self._run(spec, ctx, pack, unverified))

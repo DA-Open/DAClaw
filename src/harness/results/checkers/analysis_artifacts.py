@@ -1,0 +1,287 @@
+"""Rebuild chart and report bytes from scoped receipts for rendering and verification."""
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import re
+from dataclasses import dataclass
+from typing import Literal
+
+from agent.data_agent import document, viz
+from agent.data_agent.artifacts import ResultTable
+from pydantic import BaseModel, Field, ValidationError
+
+from ...contracts import CheckResult, HarnessError, ToolResult, VerificationStatus
+from .analysis_evidence import AnalysisEvidence, AnalysisEvidenceError, NumberReference, QueryTable, decimal
+from .analysis_numbers import fill_numbers, verify_numbers
+
+ChartType = Literal["bar", "bar_horizontal", "line", "area", "pie", "scatter", "heatmap"]
+
+# Bump when the deterministic chart template or formatting changes.
+# The ECharts asset is versioned by its contents.
+_CHART_TEMPLATE_REVISION = "1"
+
+
+class ChartRequest(BaseModel, extra="forbid"):
+    query_ref: str = Field(min_length=1)
+    title: str = Field(min_length=1, max_length=500)
+    subtitle: str = Field(default="", max_length=500)
+    chart_type: ChartType | None = None
+    number_refs: list[NumberReference] = Field(default_factory=list, max_length=30)
+
+
+class NarrativeSection(BaseModel, extra="forbid"):
+    type: Literal["narrative"]
+    text: str = Field(min_length=1, max_length=12_000)
+    number_refs: list[NumberReference] = Field(default_factory=list, max_length=50)
+
+
+class ChartSection(BaseModel, extra="forbid"):
+    type: Literal["chart"]
+    chart_ref: str = Field(min_length=1)
+
+
+class TableSection(BaseModel, extra="forbid"):
+    type: Literal["table"]
+    query_ref: str = Field(min_length=1)
+
+
+class ReportRequest(BaseModel, extra="forbid"):
+    title: str = Field(min_length=1, max_length=500)
+    number_refs: list[NumberReference] = Field(default_factory=list, max_length=30)
+    sections: list[NarrativeSection | ChartSection | TableSection] = Field(min_length=1, max_length=30)
+
+
+@dataclass(frozen=True)
+class RenderedOutput:
+    content: bytes
+    source_refs: list[str]
+    renderer_version: str | None = None
+
+
+def _number(value: str):
+    if not value:
+        return None
+    exact = decimal(value)
+    as_float = float(exact)
+    if decimal(str(as_float)) != exact:
+        raise AnalysisEvidenceError("query measure cannot be represented without rounding in a chart")
+    return as_float
+
+
+def _result_table(query: QueryTable, *, chart: bool) -> ResultTable:
+    numeric = set(query.record.series_numeric_columns)
+    columns = [{"name": name, "type": "DOUBLE" if name in numeric else "DATE" if name == "period" else "VARCHAR"}
+               for name in query.columns]
+    rows = [[_number(value) if name in numeric else value for name, value in zip(query.columns, row)]
+            for row in query.rows] if chart else query.rows
+    return ResultTable(query.ref, "sql_result", columns, rows, query.record.row_count, query_ref=query.ref)
+
+
+def _complete_table(query: QueryTable) -> None:
+    if query.record.row_count_capped:
+        raise AnalysisEvidenceError("query rows were capped; regroup or narrow data.query before rendering")
+
+
+async def _chart_inputs(evidence: AnalysisEvidence, request: ChartRequest) -> tuple[dict, list[str], str]:
+    query = await evidence.table(request.query_ref)
+    _complete_table(query)
+    if not query.rows or not query.record.series_numeric_columns or len(set(query.columns)) != len(query.columns):
+        raise AnalysisEvidenceError("query a nonempty chart result with unique columns and numeric measures")
+    table = _result_table(query, chart=True)
+    chart_type = request.chart_type or viz.select_chart_type(table)
+    # Render numeric-looking text as a category or reject the shape. It cannot
+    # silently become a measure when the executor identified it as SQL text.
+    measures = {name for name, role in viz._roles(table).items() if role == "measure"}
+    if not measures or not measures.issubset(query.record.series_numeric_columns):
+        raise AnalysisEvidenceError("chart series must come from numeric SQL columns")
+    if not viz.build_chart_option(table, chart_type=chart_type).get("series"):
+        raise AnalysisEvidenceError("the query shape cannot render this chart type; choose another type or projection")
+    title, subtitle, number_sources = await _chart_text(evidence, request)
+    inputs = {"title": title, "result": table, "chart_type": chart_type, "provenance": query.record.sql}
+    return inputs, list(dict.fromkeys([query.ref, *number_sources])), subtitle
+
+
+async def _chart_text(evidence: AnalysisEvidence, request: ChartRequest):
+    # Allow references to be used in either title or subtitle, never in JSON or SQL.
+    title_labels = [reference for reference in request.number_refs if "{{" + reference.label + "}}" in request.title]
+    subtitle_labels = [reference for reference in request.number_refs
+                       if "{{" + reference.label + "}}" in request.subtitle]
+    if len(set(ref.label for ref in title_labels + subtitle_labels)) != len(request.number_refs):
+        raise AnalysisEvidenceError("chart number_refs must be unique and used by the title or subtitle")
+    title, title_refs = await fill_numbers(evidence, request.title, title_labels)
+    subtitle, subtitle_refs = await fill_numbers(evidence, request.subtitle, subtitle_labels)
+    return title, subtitle, title_refs + subtitle_refs
+
+
+def _script_safe_html(rendered: str) -> bytes:
+    head, marker, body = rendered.partition("\n<body>")
+    if not marker:
+        raise AnalysisEvidenceError("the HTML renderer did not emit a document body")
+    prelude, script, body = body.partition("<script>")
+    if not script:
+        return rendered.encode()
+    decoder = json.JSONDecoder()
+    prefix = "ch.setOption("
+    pieces = []
+    while prefix in body:
+        before, match, tail = body.partition(prefix)
+        _, end = decoder.raw_decode(tail)
+        option = tail[:end].replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+        pieces.append(before + match + option)
+        body = tail[end:]
+    return (head + marker + prelude + script + "".join(pieces) + body).encode()
+
+
+def _chart_renderer_version() -> str:
+    script = viz._echarts_script_tag(inline=True)
+    return f"{_CHART_TEMPLATE_REVISION}:{hashlib.sha256(script.encode()).hexdigest()}"
+
+
+def _check_chart_renderer_version(receipt: ToolResult) -> str | None:
+    recorded = (receipt.data or {}).get("renderer_version")
+    if recorded is not None and recorded != _chart_renderer_version():
+        raise AnalysisEvidenceError("chart renderer version differs from the receipt; restart the analysis")
+    return recorded
+
+
+async def render_chart(evidence: AnalysisEvidence, request: ChartRequest) -> RenderedOutput:
+    args, refs, subtitle = await _chart_inputs(evidence, request)
+    chart = viz.render_chart_html(**args, subtitle=subtitle, inline_echarts=True)
+    return RenderedOutput(_script_safe_html(chart), refs, renderer_version=_chart_renderer_version())
+
+
+async def render_report(evidence: AnalysisEvidence, request: ReportRequest) -> RenderedOutput:
+    title, refs = await fill_numbers(evidence, request.title, request.number_refs)
+    sections = []
+    for section in request.sections:
+        if isinstance(section, NarrativeSection):
+            text, sources = await fill_numbers(evidence, section.text, section.number_refs)
+            refs.extend(sources)
+            sections.append({"type": section.type, "text": text})
+        elif isinstance(section, TableSection):
+            query = await evidence.table(section.query_ref)
+            _complete_table(query)
+            refs.append(query.ref)
+            sections.append({"type": section.type, "result": _result_table(query, chart=False),
+                             "provenance": query.record.sql})
+        else:
+            returned = (await evidence.receipts("charts.render")).get(section.chart_ref)
+            if returned is None:
+                raise AnalysisEvidenceError("chart_ref was not returned by charts.render on this task")
+            action, receipt = returned
+            _check_chart_renderer_version(receipt)
+            args, sources, subtitle = await _chart_inputs(evidence, ChartRequest.model_validate(
+                await evidence.tool_args(action)))
+            await evidence.output("chart", section.chart_ref, "text/html", sources)
+            refs.append(section.chart_ref)
+            refs.extend(sources)
+            sections.append({"type": section.type, **args, "caption": subtitle})
+    return RenderedOutput(_script_safe_html(document.build_report_html(title, sections, inline_echarts=True)),
+                          list(dict.fromkeys(refs)))
+
+
+# The tool and verifier both use the same parsing errors, but a failed check
+# states only the violated contract, never a replacement amount.
+RENDER_ERRORS = (AnalysisEvidenceError, ValidationError, HarnessError, UnicodeError, csv.Error, json.JSONDecodeError)
+
+
+def render_error(error: Exception) -> str:
+    if isinstance(error, AnalysisEvidenceError):
+        return str(error)
+    return "rendered output or its source evidence is invalid or unavailable"
+
+
+def _failed(spec, error: Exception) -> CheckResult:
+    return CheckResult(id=spec.id, status=VerificationStatus.FAILED, detail=render_error(error))
+
+
+def _reader(ctx) -> AnalysisEvidence:
+    if ctx.artifact_records is None:
+        raise AnalysisEvidenceError("analysis verification requires task artifact metadata")
+    return AnalysisEvidence(ctx.task, ctx.artifacts, ctx.artifact_records, ctx.actions)
+
+
+async def chart_provenance(spec, ctx) -> CheckResult:
+    refs = []
+    try:
+        evidence = _reader(ctx)
+        returned = await evidence.receipts("charts.render")
+        submitted = ctx.candidate.artifact_refs.get("chart")
+        if submitted and submitted not in returned:
+            raise AnalysisEvidenceError("chart must be returned by charts.render on this task")
+        for ref, (action, receipt) in returned.items():
+            recorded = _check_chart_renderer_version(receipt)
+            request = ChartRequest.model_validate(await evidence.tool_args(action))
+            expected = await render_chart(evidence, request)
+            actual = await evidence.output("chart", ref, "text/html", expected.source_refs)
+            if actual.content != expected.content:
+                if recorded is None:
+                    raise AnalysisEvidenceError(
+                        "chart HTML differs from the current rendering and its original renderer version was not recorded"
+                    )
+                raise AnalysisEvidenceError("chart HTML does not match the series rendered from its query CSV")
+            refs.append(ref)
+    except RENDER_ERRORS as error:
+        return _failed(spec, error)
+    return CheckResult(id=spec.id, status=VerificationStatus.PASSED, evidence_refs=refs,
+                       detail="chart output matches its query CSV" if refs else "no chart output")
+
+
+_HEADING = re.compile(r"^[ \t]{0,3}#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$")
+
+
+def _answer(text: str) -> str:
+    active = fenced = False
+    answer: list[str] = []
+    for line in text.splitlines():
+        if line.lstrip().startswith(("~~~", "\x60\x60\x60")):
+            fenced = not fenced
+        heading = None if fenced else _HEADING.fullmatch(line)
+        if heading:
+            if active:
+                break
+            active = heading[1].strip().casefold() == "answer"
+            continue
+        if active:
+            answer.append(line)
+    if not "\n".join(answer).strip():
+        raise AnalysisEvidenceError("the analysis needs a nonempty Markdown Answer section")
+    return "\n".join(answer)
+
+
+async def report_numbers(spec, ctx) -> CheckResult:
+    refs = []
+    try:
+        evidence = _reader(ctx)
+        analysis_ref = ctx.candidate.artifact_refs.get("analysis")
+        if not analysis_ref:
+            raise AnalysisEvidenceError("the task must submit an analysis artifact")
+        metadata = await evidence.records.get(ctx.task.scope_id, analysis_ref)
+        if metadata.task_id != ctx.task.id:
+            raise AnalysisEvidenceError("analysis must be a Markdown artifact of this task")
+        for ref in ctx.candidate.evidence_refs:
+            await evidence.table(ref)
+        text, problem = await ctx.read_text("analysis")
+        if text is None:
+            raise AnalysisEvidenceError("the analysis Markdown is unavailable: " + problem)
+        # A Markdown answer is the deliverable, even if a chart or brief was also requested.
+        refs.extend(await verify_numbers(evidence, _answer(text)))
+        refs.extend(await verify_numbers(evidence, ctx.candidate.summary))
+        returned = await evidence.receipts("reports.render")
+        submitted = ctx.candidate.artifact_refs.get("report")
+        if submitted and submitted not in returned:
+            raise AnalysisEvidenceError("report must be returned by reports.render on this task")
+        for ref, (action, _) in returned.items():
+            request = ReportRequest.model_validate(await evidence.tool_args(action))
+            expected = await render_report(evidence, request)
+            actual = await evidence.output("report", ref, "text/html", expected.source_refs)
+            if actual.content != expected.content:
+                raise AnalysisEvidenceError("report HTML does not match its verified narrative and query tables")
+        if submitted:
+            refs.append(submitted)
+    except RENDER_ERRORS as error:
+        return _failed(spec, error)
+    return CheckResult(id=spec.id, status=VerificationStatus.PASSED, evidence_refs=list(dict.fromkeys(refs)),
+                       detail="checked Markdown and rendered report numbers against versioned query evidence")

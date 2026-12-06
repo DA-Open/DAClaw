@@ -1,0 +1,179 @@
+"""Recover versioned CSV evidence from this task's authorized tool receipts."""
+from __future__ import annotations
+
+import csv
+import io
+from collections import defaultdict
+from collections.abc import Sequence
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
+
+from ...contracts import Action, Actor, NotFound, Task, ToolResult
+from ...interfaces import ArtifactStore
+from ...storage.repositories import ArtifactRepository
+from . import successful_tool_results
+
+
+_JSON_OBJECT = TypeAdapter(dict)
+
+
+class AnalysisEvidenceError(ValueError):
+    """The output cannot be supported by the task's durable evidence."""
+
+
+class NumberReference(BaseModel, extra="forbid"):
+    label: str = Field(pattern=r"^[a-zA-Z_][a-zA-Z_0-9]*$", max_length=80)
+    query_ref: str = Field(min_length=1)
+    column: str = Field(min_length=1)
+    row: int = Field(ge=0, strict=True)
+    period: str = Field(min_length=1)
+
+
+class _QueryRecord(BaseModel):
+    sql: str
+    columns: list[str]
+    row_count: int = Field(ge=0)
+    row_count_capped: bool
+    csv_ref: str
+    source_versions: dict[str, str]
+    series_numeric_columns: list[str]
+
+
+@dataclass(frozen=True)
+class QueryTable:
+    ref: str
+    record: _QueryRecord
+    rows: list[list[str]]
+
+    @property
+    def columns(self) -> list[str]:
+        return self.record.columns
+
+    def number(self, reference: NumberReference) -> str:
+        if reference.row >= len(self.rows):
+            raise AnalysisEvidenceError("number reference row is outside the query result")
+        if reference.column not in self.record.series_numeric_columns or self.columns.count(reference.column) != 1:
+            raise AnalysisEvidenceError("number reference column must be a unique numeric output")
+        if self.columns.count("period") != 1:
+            raise AnalysisEvidenceError("number reference requires a unique period column")
+        row = self.rows[reference.row]
+        if row[self.columns.index("period")] != reference.period:
+            raise AnalysisEvidenceError("number reference period does not match the selected query row")
+        value = row[self.columns.index(reference.column)]
+        decimal(value)
+        return value
+
+
+def decimal(value: str) -> Decimal:
+    try:
+        number = Decimal(value.replace(",", "").replace("−", "-"))
+    except InvalidOperation:
+        raise AnalysisEvidenceError("refer to a finite numeric cell") from None
+    if not number.is_finite():
+        raise AnalysisEvidenceError("refer to a finite numeric cell")
+    return number
+
+
+class AnalysisEvidence:
+    def __init__(self, task: Task, artifacts: ArtifactStore, records: ArtifactRepository, actions: Sequence[Action]):
+        self.task = task
+        self.artifacts = artifacts
+        self.records = records
+        self.actions = actions
+        self.actor = Actor(scope_id=task.scope_id, actor_id=task.actor_id)
+        self._receipts: dict[str, dict[str, tuple[Action, ToolResult]]] = {}
+        self._tables: dict[str, QueryTable] = {}
+        self._locks: dict[str, set[str]] | None = None
+
+    async def receipts(self, tool: str) -> dict[str, tuple[Action, ToolResult]]:
+        if tool not in self._receipts:
+            receipts = await successful_tool_results(self.actions, self.artifacts, self.actor, self.task.id, tool)
+            refs = {}
+            for action, result in receipts:
+                ref = (result.data or {}).get({"data.query": "query_ref", "charts.render": "chart_ref",
+                                              "reports.render": "report_ref"}[tool])
+                if isinstance(ref, str) and ref in result.artifact_refs:
+                    refs[ref] = (action, result)
+            self._receipts[tool] = refs
+        return self._receipts[tool]
+
+    async def _connection_locks(self) -> dict[str, set[str]]:
+        if self._locks is None:
+            locks: dict[str, set[str]] = defaultdict(set)
+            for action, result in await successful_tool_results(
+                self.actions, self.artifacts, self.actor, self.task.id, "data.connect"
+            ):
+                args = await self.tool_args(action)
+                sha = (result.data or {}).get("sha256")
+                if isinstance(sha, str):
+                    locks[args["path"]].add(sha)
+            self._locks = dict(locks)
+        return self._locks
+
+    async def tool_args(self, action: Action) -> dict:
+        if not action.args_ref:
+            raise AnalysisEvidenceError("the tool action has no recorded arguments")
+        content = await self.artifacts.read(action.args_ref, self.actor)
+        return _JSON_OBJECT.validate_json(content.content)
+
+    async def output(self, key: str, ref: str, media_type: str, source_refs: list[str]):
+        metadata = await self.records.get(self.actor.scope_id, ref)
+        if metadata.task_id != self.task.id or metadata.media_type != media_type:
+            raise AnalysisEvidenceError(f"{key} must be a {media_type} artifact of this task")
+        if metadata.source_refs != source_refs:
+            raise AnalysisEvidenceError(f"{key} source references do not match its tool receipt")
+        return await self.artifacts.read(ref, self.actor)
+
+    async def valid_query_tables(self) -> list[QueryTable]:
+        """Collect the task's usable, version-locked tables for uncited numbers."""
+        tables = []
+        for ref in await self.receipts("data.query"):
+            try:
+                tables.append(await self.table(ref))
+            except (AnalysisEvidenceError, NotFound, ValidationError, UnicodeError, csv.Error):
+                continue
+        return tables
+
+    async def table(self, ref: str) -> QueryTable:
+        if ref in self._tables:
+            return self._tables[ref]
+        receipt = (await self.receipts("data.query")).get(ref)
+        if receipt is None:
+            raise AnalysisEvidenceError("query_ref was not returned by a successful data.query on this task")
+        _, result = receipt
+        metadata = await self.records.get(self.actor.scope_id, ref)
+        if metadata.task_id != self.task.id or metadata.media_type != "application/json":
+            raise AnalysisEvidenceError("query_ref must identify this task's query record")
+        data = (await self.artifacts.read(ref, self.actor)).content
+        raw = _JSON_OBJECT.validate_json(data)
+        if "source_versions" not in raw:
+            raise AnalysisEvidenceError("query record does not carry a locked dataset version")
+        record = _QueryRecord.model_validate(raw)
+        if record.csv_ref not in result.artifact_refs or metadata.source_refs != [record.csv_ref]:
+            raise AnalysisEvidenceError("query record does not point to the CSV returned by its action")
+
+        declared = {str(Path(path.removeprefix("file:")).expanduser().resolve())
+                    for path in self.task.input_refs if path.startswith("file:")}
+        locks = await self._connection_locks()
+        if (not record.source_versions
+                or (declared and not declared.issuperset(record.source_versions))
+                or any(locks.get(path) != {sha} for path, sha in record.source_versions.items())):
+            raise AnalysisEvidenceError("query dataset version does not match this task's locked inputs")
+
+        csv_artifact = await self.records.get(self.actor.scope_id, record.csv_ref)
+        if csv_artifact.task_id != self.task.id or csv_artifact.media_type != "text/csv":
+            raise AnalysisEvidenceError("the query CSV is outside this task")
+        content = (await self.artifacts.read(record.csv_ref, self.actor)).content.decode("utf-8")
+        reader = csv.reader(io.StringIO(content))
+        if next(reader, None) != record.columns:
+            raise AnalysisEvidenceError("query CSV columns do not match the query record")
+        rows = list(reader)
+        if (any(len(row) != len(record.columns) for row in rows)
+                or (not record.row_count_capped and len(rows) != record.row_count)):
+            raise AnalysisEvidenceError("query CSV rows do not match the query record")
+        table = QueryTable(ref, record, rows)
+        self._tables[ref] = table
+        return table
