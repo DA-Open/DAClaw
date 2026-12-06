@@ -372,6 +372,9 @@ async def query(system, lease, actor, path, *, sql=TWO_MONTHS):
     pytest.param("三月净销一万二千元。", id="amount"),
     pytest.param("三月净销一万二千。", id="amount-without-unit"),
     pytest.param("三月 Web 渠道占净销三成。", id="share"),
+    pytest.param("三成订单来自线上", id="share-order-noun"),
+    pytest.param("线上渠道占三成份额", id="share-fraction-noun"),
+    pytest.param("三成交易量来自线上", id="share-trade-noun"),
     pytest.param("三月 Web 渠道占净销三成不变。", id="share-described-as-unchanged"),
     pytest.param("三月 Web 渠道占净销百分之三十。", id="percent"),
 ])
@@ -394,12 +397,13 @@ async def test_da1_chinese_quantitative_claim_requires_digits_and_reference(repo
         verification = await system.verifier.verify(CandidateResult(
             summary="Analysis", artifact_refs={"analysis": analysis.artifact_refs[0]}, evidence_refs=[query_ref]), task)
         check, = [check for check in verification.checks if check.id == "report_numbers"]
-        assert check.status == "failed", check.detail
-        assert "Arabic digits" in check.detail and "query cell" in check.detail
-
         brief = await invoke(system, lease, ACTOR, "reports.render", "brief", title="净销简报",
                              sections=[{"type": "narrative", "text": statement}])
-        assert brief.status == "failed" and not brief.artifact_refs
+        assert (check.status, brief.status) == ("failed", "failed"), (
+            check.status, brief.status, check.detail, brief.error,
+        )
+        assert "Arabic digits" in check.detail and "query cell" in check.detail
+        assert not brief.artifact_refs
         assert "Arabic digits" in brief.error.message and "query cell" in brief.error.message
 
 

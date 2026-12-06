@@ -29,8 +29,10 @@ _HAN_NUMERAL_CHARS = _HAN_DIGITS + "十百千万亿"
 _HAN_NUMBER = re.compile(
     rf"(?<![{_HAN_NUMERAL_CHARS}])[{_HAN_DIGITS}十][{_HAN_NUMERAL_CHARS}]*(?:点[{_HAN_DIGITS}]+)?"
 )
-# 成 is a ratio unit at a text boundary or before a ratio modifier.
-_HAN_QUANTITY_UNIT = re.compile(r"[ \t]*(?:元(?!化|回归|分类|组)|块钱|成(?=$|\W|半|多|左右|上下|以上|以下|不变|的))")
+_HAN_MONEY_UNIT = re.compile(r"[ \t]*(?:元(?!化|回归|分类|组)|块钱)")
+# A noun in Chinese can follow 成 directly. Read 成交 as one word after a weekday.
+_HAN_SHARE_UNIT = re.compile(r"[ \t]*成(?=$|\W|[\u3400-\u4dbf\u4e00-\u9fff])")
+_TRADE_AFTER_WEEKDAY = re.compile(r"(?:(?<=周)|(?<=星期)|(?<=礼拜))[一二三四五六][ \t]*成交")
 _HAN_FRACTION = re.compile(r"[百千万]分之[ \t]*" + _HAN_NUMBER.pattern)
 
 
@@ -89,7 +91,9 @@ def _has_spelled_out_quantity(text: str) -> bool:
     for number in _HAN_NUMBER.finditer(text):
         if number[0] == "一" and text.startswith("成不变", number.end()):
             continue
-        if _HAN_QUANTITY_UNIT.match(text, number.end()):
+        if _HAN_MONEY_UNIT.match(text, number.end()):
+            return True
+        if _HAN_SHARE_UNIT.match(text, number.end()) and not _TRADE_AFTER_WEEKDAY.match(text, number.start()):
             return True
         # A major unit between numerals also identifies forms such as 一万二千 without 元.
         if "万" in number[0][1:-1] or "亿" in number[0][1:-1]:
