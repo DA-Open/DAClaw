@@ -40,9 +40,10 @@ _OUTPUT_PREFIX = (
     r"|\b(?:showing|show|include|give|me|the)\b){0,8}"
 )
 _SIDE_LIMIT = re.compile(
-    r"(?:(?P<exclude>不要|不需要|无须|无需|不必|不用|别|不再|而非|而不是|不是|不看|不问|不查"
+    r"(?:(?P<exclude>不要|不需要|无须|无需|不必|不用|不再|而非|而不是|不是|不看|不问|不查"
+    r"|(?<![\u3400-\u9fff])别|(?:请|先|也|都|再|可|但|就|千万)别"
     r"|\b(?:without|do not|don't|not)\b)(?:[ \t]*(?:使用|用|\busing\b))?"
-    r"|只(?:想|需|要)?|仅(?:想|需|要)?|\b(?:only|just)\b)"
+    r"|(?<!不)(?:只|仅)(?:想|需|要)?|\b(?:only|just)\b)"
     rf"{_OUTPUT_PREFIX}(?:(?P<past>{_PAST.pattern})|(?:{_CURRENT.pattern}))",
     re.I,
 )
