@@ -2,9 +2,11 @@
 import asyncio
 import json
 from dataclasses import replace
+from datetime import datetime
 
 import pytest
 
+from harness.contracts import RunLane
 from harness.storage.postgres import PgRepositories
 
 from .test_proactive import system
@@ -97,13 +99,13 @@ async def test_runtime_status_uses_task_finish_and_cron(repos, tmp_path):
 
 
 
-async def run_second_watch(repos, tmp_path, first):
-    directory = tmp_path / "two"
+async def run_other_watch(repos, tmp_path, first, item_id, *, silent=False):
+    directory = tmp_path / item_id
     directory.mkdir()
     change, = json.loads(FIXTURE.read_text(encoding="utf-8"))["changes"]
     second = await calendar_case(directory, repos, focus=["日程更新"],
-                                 changes=[change | {"item_id": "project-meeting"}])
-    assert (await second.run()).status == "succeeded"
+                                 changes=[change | {"item_id": item_id}])
+    assert (await second.run(silent=silent)).status == "succeeded"
     for role, grant in first.system.policy.users["s1"].items():
         first.system.policy.users["s1"][role] = replace(grant, paths=(str(tmp_path),))
 
@@ -113,7 +115,7 @@ async def two_completed_watches(repos, tmp_path):
     directory.mkdir()
     first = await calendar_case(directory, repos, focus=["日程更新"])
     assert (await first.run()).status == "succeeded"
-    await run_second_watch(repos, tmp_path, first)
+    await run_other_watch(repos, tmp_path, first, "project-meeting")
     return first
 
 
@@ -125,7 +127,7 @@ async def test_inbox_crosses_obsolete_events_at_page_boundary(repos, tmp_path):
     async with api_client(first.system) as api:
         cursor = (await get(api, "/inbox?snapshot=true"))["cursor"]
         assert (await first.run()).status == "succeeded"
-        await run_second_watch(repos, tmp_path, first)
+        await run_other_watch(repos, tmp_path, first, "project-meeting")
         first_page = await get(api, "/inbox", params={"after": cursor, "limit": 1})
         first, = first_page["changes"]
         assert first_page["has_more"]
@@ -139,6 +141,73 @@ async def test_inbox_crosses_obsolete_events_at_page_boundary(repos, tmp_path):
         assert len({change["id"] for change in seen}) == len(seen) == 2
         changed = next(change for change in seen if change["id"] == first["id"])
         assert changed["version"] == first["version"] + 1 and changed["item"]["status"] == "read"
+
+
+async def test_inbox_offline_watch_delivery_while_main_runs(repos, tmp_path):
+    directory = tmp_path / "first"
+    directory.mkdir()
+    first = await calendar_case(directory, repos, focus=["日程更新"])
+    async with api_client(first.system) as api:
+        main = await api.post("/tasks", headers={"Idempotency-Key": "main-in-progress"},
+                              json={"goal": "Draft a note", "capability_ref": "document_draft@1"})
+        assert main.status_code == 202, main.text
+        main_id = main.json()["task_id"]
+        lease = await first.system.tasks.claim("foreground-check", [RunLane.FOREGROUND])
+        assert lease.task_id == main_id
+        cursor = (await get(api, "/inbox?snapshot=true"))["cursor"]
+    assert (await first.run()).status == "succeeded"
+    await run_other_watch(repos, tmp_path, first, "project-meeting")
+    await run_other_watch(repos, tmp_path, first, "other-meeting", silent=True)
+    async with api_client(first.system) as api:
+        assert (await get(api, f"/tasks/{main_id}"))["status"] == "running"
+        replay = await get(api, "/inbox", params={"after": cursor})
+        assert len(replay["changes"]) == 2
+        assert {row["type"] for row in replay["changes"]} == {"upsert"}
+        assert (await get(api, "/inbox", params={"after": replay["cursor"]}))["changes"] == []
+
+
+async def test_runtime_status_terminal_failure_cancel_and_data_wait(repos, tmp_path):
+    case = await calendar_case(tmp_path, repos, focus=["日程更新"])
+    async with api_client(case.system) as api:
+        state = (await get(api, "/runtime/status"))["subscriptions"][0]
+        next_at = datetime.fromisoformat(state["next_check_at"])
+        assert state["checking_task_id"] == case.task.id
+        response = await api.post(f"/tasks/{case.task.id}/cancel", json={"reason": "test cancellation"})
+        assert response.status_code == 200, response.text
+        cancelled = await case.system.tasks.get("s1", case.task.id)
+        assert cancelled.status == "cancelled", cancelled
+        state = (await get(api, "/runtime/status"))["subscriptions"][0]
+        assert state["checking_task_id"] is None
+        assert state["recent"][0]["status"] == "cancelled"
+        assert state["recent"][0]["completed_at"] == cancelled.updated_at.isoformat()
+        case.clock.advance((next_at - case.clock()).total_seconds())
+        await case.system.scheduler.tick()
+        decisions = await repos.subscriptions.decisions("s1", case.sub.id)
+        trigger = await repos.subscriptions.event("s1", decisions[-1].event_id)
+        assert trigger.occurred_at == next_at
+
+        created = await api.post("/subscriptions", json={
+            "goal": "Profile a data event", "subject_ref": str(case.path), "resources": [str(case.path)],
+            "capability_ref": "data_card@1", "event_filter": {"source": "dataset"},
+        })
+        assert created.status_code == 201, created.text
+        data_sub = created.json()["id"]
+        data_status = next(row for row in (await get(api, "/runtime/status"))["subscriptions"] if row["id"] == data_sub)
+        assert data_status["next_check_at"] is None and data_status["next_check_reason"] == "waiting_for_data"
+
+    failed_dir = tmp_path / "failed"
+    failed_dir.mkdir()
+    # Give the failed run a distinct business record within the same scope.
+    change, = json.loads(FIXTURE.read_text(encoding="utf-8"))["changes"]
+    bad = await calendar_case(failed_dir, repos, focus=["日程更新"], changes=[change | {"item_id": "failed"}])
+    failed = await bad.run(edit=lambda proposal, _obs: proposal.update(evidence_refs=[]))
+    assert failed.status == "failed", failed
+    async with api_client(bad.system) as api:
+        failed_status = next(row for row in (await get(api, "/runtime/status"))["subscriptions"] if row["id"] == bad.sub.id)
+        assert failed_status["state"] == "failed"
+        item, = failed_status["recent"]
+        assert item["task_id"] == failed.id and item["status"] == "failed"
+        assert item["reason"] and item["completed_at"] == failed.updated_at.isoformat()
 
 
 @pytest.mark.integration

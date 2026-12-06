@@ -197,6 +197,8 @@ def routes(system):
                 state = "result_ready"
             elif last and last.decision != "defer":
                 state = "silent"
+            if task and task.error and reason == task.error.message and not await system.delivery.task_permitted(task):
+                reason = task.error.code
             pending = await system.repos.tasks.recent_subscription_tasks(
                 actor.scope_id, sub.id, terminal=False, limit=1,
             )
