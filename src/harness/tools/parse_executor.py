@@ -30,7 +30,7 @@ from ..storage.postgres import PgRepositories
 from .local_process import LocalProcessTerminated
 from .parse_client import MAX_REPLY_BYTES, MAX_REQUEST_BYTES, parser_image, parser_ready, parser_socket
 from .policy import WhitelistPolicy
-from .sql_container import _control, _mount, remove_inactive_parser, run_prepared_container
+from .sql_container import _control, _mount, recover_parser_job, run_prepared_container
 
 ROOTS = {"/data": Path("/data"), "/state/versions": Path("/state/versions")}
 INPUT_BYTES = 500 * 1024 * 1024
@@ -39,6 +39,8 @@ UID = 10000
 STAGING_ROOT = Path("/state/parse-staging")
 _STAGE_DIRECTORY = re.compile(r"parse-([a-f0-9]{32})")
 _STAGE_OWNER = ".daraos-parser-owner"
+_SQL_TIMEOUT = 120
+_RECOVERY_WINDOW = _SQL_TIMEOUT
 _RECOVERY_INTERVAL = 2
 
 
@@ -138,7 +140,7 @@ def _owns_stage(directory, name, owner):
         return False
 
 
-async def recover_staging(directory, host_stage, pending=None):
+async def recover_staging(directory, host_stage, pending=None, *, expired=False):
     """Recover marked staging while the deployment's executor lock is held."""
     initial = pending is None
     waiting = set()
@@ -147,7 +149,7 @@ async def recover_staging(directory, host_stage, pending=None):
         if not match or not _owns_stage(directory, name, match[1]):
             continue
         try:
-            unused = await remove_inactive_parser(match[1], host_stage / name)
+            unused = await recover_parser_job(match[1], host_stage / name, expired=expired)
         except (OSError, ValueError):
             if not initial:
                 waiting.add(name)
@@ -158,7 +160,8 @@ async def recover_staging(directory, host_stage, pending=None):
                 shutil.rmtree(name, dir_fd=directory)
             except FileNotFoundError:
                 continue
-            print(f"parser-recovery removed {name}", flush=True)
+            detail = " after recovery deadline" if expired else ""
+            print(f"parser-recovery removed {name}{detail}", flush=True)
         elif unused is False:
             waiting.add(name)
             if initial:
@@ -168,10 +171,15 @@ async def recover_staging(directory, host_stage, pending=None):
     return waiting
 
 
-async def _finish_recovery(directory, host_stage, pending):
+async def _finish_recovery(directory, host_stage, pending, deadline):
+    loop = asyncio.get_running_loop()
     while pending:
-        await asyncio.sleep(_RECOVERY_INTERVAL)
-        pending = await recover_staging(directory, host_stage, pending)
+        delay = max(0, deadline - loop.time())
+        await asyncio.sleep(min(delay, _RECOVERY_INTERVAL))
+        expired = loop.time() >= deadline
+        pending = await recover_staging(directory, host_stage, pending, expired=expired)
+        if expired and pending:
+            raise LocalProcessTerminated("could not stop the old parser job after the recovery deadline")
 
 
 def _copy_input(root, parts, target, remaining):
@@ -410,7 +418,7 @@ class Parser:
                 result = await run_prepared_container(
                     self.image_id, work.prepared, mounts, operation=request.operation,
                     owner=work.owner, on_removed=work.release,
-                    timeout=30 if request.operation == "profile" else 120,
+                    timeout=30 if request.operation == "profile" else _SQL_TIMEOUT,
                 )
             print("parser-metrics " + json.dumps({"operation": request.operation,
                   "memory_peak_bytes": result.pop("_memory_peak_bytes", None)}), flush=True)
@@ -424,6 +432,8 @@ class Parser:
         try:
             data = json.loads(await asyncio.wait_for(reader.readline(), 5))
             if data == {"operation": "ready"}:
+                if self.recovery and self.recovery.done():
+                    self.recovery.result()
                 reply = {"image": self.image}
             else:
                 peer = writer.get_extra_info("socket").getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
@@ -475,9 +485,10 @@ async def serve(local_stage, stage_directory):
     recovery = None
     try:
         await repos.check_ready()
+        deadline = asyncio.get_running_loop().time() + _RECOVERY_WINDOW
         pending = await recover_staging(stage_directory, host_stage)
         if pending:
-            recovery = asyncio.create_task(_finish_recovery(stage_directory, host_stage, pending))
+            recovery = asyncio.create_task(_finish_recovery(stage_directory, host_stage, pending, deadline))
         endpoint.unlink(missing_ok=True)
         parser = Parser(config, repos, image, image_id, local_stage, host_stage, recovery=recovery)
         server = await asyncio.start_unix_server(parser.handle, path=endpoint, limit=MAX_REQUEST_BYTES)

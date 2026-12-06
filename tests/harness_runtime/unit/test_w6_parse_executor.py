@@ -1,4 +1,5 @@
 """The parser service owns the file mapping, image and sandbox settings."""
+import asyncio
 import json
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -65,7 +66,8 @@ def test_only_one_executor_can_own_a_staging_root(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_recovery_keeps_active_and_unproven_staging(tmp_path, monkeypatch):
+@pytest.mark.parametrize("expired", [False, True], ids=["natural-exit", "deadline"])
+async def test_recovery_keeps_active_and_unproven_staging(tmp_path, monkeypatch, expired):
     source = tmp_path / "sales.csv"
     source.write_text("amount\n3\n", encoding="utf-8")
     staging = tmp_path / "scratch"
@@ -97,9 +99,16 @@ async def test_recovery_keeps_active_and_unproven_staging(tmp_path, monkeypatch)
             unknown: ("other-job", "different-owner"), relocated: ("relocated-job", relocated)}
     mounts = {"exited-job": orphan, "paused-job": active, "relocated-job": tmp_path / "some-other-project"}
     states = {"exited-job": "exited", "paused-job": "paused", "relocated-job": "exited"}
+    if expired:
+        mounts["relocated-job"] = different_root
+        states["relocated-job"] = "paused"
     removed = []
 
     async def docker(command, action, *args):
+        if command == "rm":
+            assert expired and action == "-f" and args == ("paused-job",)
+            removed.append(jobs.pop(running)[0])
+            return 0, "paused-job", ""
         assert command == "container"
         if action == "inspect":
             target = args[-1]
@@ -120,12 +129,16 @@ async def test_recovery_keeps_active_and_unproven_staging(tmp_path, monkeypatch)
     monkeypatch.setattr(parse_executor, "_RECOVERY_INTERVAL", 0)
     with parse_executor.staging_lock(staging) as directory:
         waiting = await parse_executor.recover_staging(directory, staging)
-        assert waiting == {active.name}
+        assert waiting == ({active.name, different_root.name} if expired else {active.name})
         assert removed == ["exited-job"]
         assert not interrupted_copy.exists() and not orphan.exists()
         assert (active / "0/sales.csv").read_bytes() == source.read_bytes()
-        states["paused-job"] = "exited"
-        await parse_executor._finish_recovery(directory, staging, waiting)
+        if expired:
+            mounts["relocated-job"] = tmp_path / "some-other-project"
+        else:
+            states["paused-job"] = "exited"
+        deadline = asyncio.get_running_loop().time() + (0 if expired else 1)
+        await parse_executor._finish_recovery(directory, staging, waiting, deadline)
         assert not await parse_executor.recover_staging(directory, staging)
     assert removed == ["exited-job", "paused-job"]
     assert not active.exists()

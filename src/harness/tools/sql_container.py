@@ -86,7 +86,7 @@ async def _remove(name, owner):
             raise LocalProcessTerminated("SQL container did not stop")
 
 
-async def remove_inactive_parser(owner, stage) -> bool | None:
+async def recover_parser_job(owner, stage, *, expired=False) -> bool | None:
     """True if unused, False if an owned job remains, None if the mount is unconfirmed."""
     container = await _inspect(_container_name(owner), owner)
     if not container:
@@ -99,6 +99,11 @@ async def remove_inactive_parser(owner, stage) -> bool | None:
     binds = [Path(mount["Source"]) for mount in (json.loads(mounts) or []) if mount["Type"] == "bind"]
     if not binds or any(stage not in source.parents for source in binds):
         return None
+    if expired:
+        # Only a job whose actual bind sources and owner were just confirmed
+        # can be stopped. _remove checks the immutable container ID again.
+        await _remove(container, owner)
+        return True
     if state in {"running", "paused", "restarting"}:
         return False
     rc, _, _ = await _control("container", "rm", container)
