@@ -4,8 +4,10 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from ...contracts import AgentRole, ErrorCode, MemoryKind, NotFound, ToolResult, ToolSpec, ToolStatus, canonical_json
+from ...personal.analysis_types import BaselineBody
 from ...personal.memory import ALL_RECORDS
 from ...personal.memory_lookup import ANALYSIS_V5, MAIN_MEMORY_KINDS, MainMemoryLookup
+from ...results.checkers.analysis_evidence import ARCHIVE_QUERY_ERRORS, AnalysisEvidence
 from ...storage.memory_store import is_current
 from .files import _Base, _failed
 
@@ -24,6 +26,10 @@ class MainSearchArgs(SearchArgs):
 class ReadArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
     ref: str = Field(pattern=r"^memory:mem_[0-9a-f]{32}@[1-9]\d*$")
+
+
+class MainReadArgs(ReadArgs):
+    query_ref: str | None = Field(None, min_length=1, max_length=256)
 
 
 def _view(record):
@@ -95,7 +101,8 @@ class MemoryReadConnector(_Base):
         input_schema=ReadArgs.model_json_schema(), read_only=True, side_effects=False, idempotent=True)
 
     main_spec = spec.model_copy(update={
-        "description": "读取当前获授权的已确认口径或历史分析。引用必须包含 memory ID 和版本。",
+        "description": "读取当前获授权的已确认口径或历史分析。历史分析返回每条查询的锁定版本。可指定 query_ref 只取该查询的版本。",
+        "input_schema": MainReadArgs.model_json_schema(),
     })
 
     def __init__(self, memory, delivery, main: MainMemoryLookup | None = None):
@@ -104,16 +111,13 @@ class MemoryReadConnector(_Base):
         self.main = main
 
     async def execute(self, call):
-        args = ReadArgs.model_validate(call.args)
-        memory_id, version = args.ref.removeprefix("memory:").split("@")
         try:
             if call.agent_role == AgentRole.MAIN and self.main:
                 task = await self.delivery.repos.tasks.get(call.scope_id, call.task_id)
                 if task.capability_ref == ANALYSIS_V5:
-                    record = await self.main.resolve(task, args.ref)
-                    text = await self.main.contents(task, record)
-                    data = {**_view(record), "text": text[:8000], "archived_at": record.created_at.isoformat()}
-                    return ToolResult(status=ToolStatus.SUCCEEDED, summary=canonical_json(data), data=data)
+                    return await self._main_read(task, MainReadArgs.model_validate(call.args))
+            args = ReadArgs.model_validate(call.args)
+            memory_id, version = args.ref.removeprefix("memory:").split("@")
             record = await self.memory.memories.get(call.scope_id, memory_id)
             if (not is_current(record, self.memory.clock()) or record.version != int(version)
                     or not await self.delivery.memory_permitted(record)):
@@ -124,3 +128,39 @@ class MemoryReadConnector(_Base):
             return _failed(ErrorCode.NOT_FOUND, "memory not found")
         data = {**_view(record), "text": text[:4000]}
         return ToolResult(status=ToolStatus.SUCCEEDED, summary=canonical_json(data), data=data)
+
+    async def _main_read(self, task, args: MainReadArgs) -> ToolResult:
+        record = await self.main.resolve(task, args.ref)
+        text = await self.main.contents(task, record)
+        data = {**_view(record), "archived_at": record.created_at.isoformat()}
+        if args.query_ref is None:
+            data["text"] = text[:8000]
+        elif record.kind is not MemoryKind.ANALYSIS:
+            return _failed(ErrorCode.INVALID_REQUEST, "query_ref requires an analysis archive")
+        if record.kind is MemoryKind.ANALYSIS:
+            try:
+                data["query_source_versions"] = await self._query_versions(record, text, args.query_ref)
+            except ValueError as exc:
+                return _failed(ErrorCode.INVALID_REQUEST, str(exc))
+        return ToolResult(status=ToolStatus.SUCCEEDED, summary=canonical_json(data), data=data)
+
+    async def _query_versions(self, record, text, query_ref):
+        archive = BaselineBody.model_validate_json(text)
+        refs = [query.query_ref for query in archive.queries if query_ref is None or query.query_ref == query_ref]
+        if query_ref is not None and not refs:
+            raise ValueError("query_ref is not recorded in the analysis archive")
+        versions: dict[str, list[str] | None] = dict.fromkeys(refs)
+        try:
+            evidence = await AnalysisEvidence.for_archive(self.delivery.repos, self.memory.artifacts, record)
+        except ARCHIVE_QUERY_ERRORS:
+            return versions
+
+        for ref in versions:
+            try:
+                table = await evidence.table(ref)
+            except ARCHIVE_QUERY_ERRORS:
+                continue
+            digests = sorted(set(table.record.source_versions.values()))
+            prefixes = [digest[:12] for digest in digests]
+            versions[ref] = prefixes if len(set(prefixes)) == len(digests) else digests
+        return versions

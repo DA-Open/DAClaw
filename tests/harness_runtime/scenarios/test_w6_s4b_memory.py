@@ -315,6 +315,137 @@ async def test_s4b_historical_brief_source_metadata(repos, tmp_path, bad_label):
             assert "2307.39" in rendered and "da-history" not in rendered
 
 
+@pytest.mark.parametrize("output", ["markdown", "brief"])
+@pytest.mark.parametrize(("case", "expected"), [
+    ("single", True),
+    ("late-correct", True),
+    ("late-wrong", False),
+    ("late-extra", False),
+    ("late-unlabeled", False),
+    ("multi-complete", True),
+    ("multi-partial", False),
+    ("legacy-unlocked", False),
+], ids=["single", "late-correct", "late-wrong", "late-extra", "late-unlabeled",
+        "multi-complete", "multi-partial", "legacy-unlocked"])
+async def test_s4b_historical_version_labels_follow_the_cited_query(repos, tmp_path, output, case, expected):
+    sales, regions = tmp_path / "sales.csv", tmp_path / "regions.csv"
+    sales.write_bytes(ledger())
+    regions.write_text("month,region\n2027-02,north\n2027-03,north\n", encoding="utf-8")
+    connect_regions = tool_step(("data.connect", {"path": str(regions), "name": "regions"}))
+    joined = case.startswith("multi-")
+    old = case == "legacy-unlocked"
+    select_query = case == "late-correct" and output == "markdown"
+    row = 0 if old else 1
+    joined_sql = (
+        "SELECT sales.month AS period, sum(gross::DECIMAL(16,2)-refund::DECIMAL(16,2)) AS net "
+        "FROM ledger AS sales JOIN regions ON sales.month=regions.month GROUP BY sales.month ORDER BY sales.month"
+    )
+    sql = joined_sql if joined else (SQL.replace(" GROUP BY", " WHERE month='2027-03' GROUP BY") if old else SQL)
+
+    def archive_answer(ctx):
+        refs = query_refs(ctx)
+        assert len(refs) == (2 if select_query else 1), tool_texts(ctx)
+        ref = outlet("archive", refs[0], "net", row, "2027-03")
+        return write(f"2027-03 净销售额 {annotated('2307.39', ref)}。")
+
+    steps = [connect(sales)]
+    if joined:
+        steps.append(connect_regions)
+    steps.append(tool_step(("data.query", {"sql": sql})))
+    if case.startswith("late-"):
+        steps.append(connect_regions)
+    if select_query:
+        steps.append(tool_step(("data.query", {"sql": joined_sql})))
+    steps.extend([archive_answer, lambda ctx: result(ctx)])
+    model = ScriptedModelAdapter(steps)
+    system = setup(tmp_path, repos, model)
+    async with system.lifespan(), api_client(system) as api:
+        inputs = [f"file:{sales}"]
+        if joined or case.startswith("late-"):
+            inputs.append(f"file:{regions}")
+        archived_task = await response_json(api.post("/tasks", headers={"Idempotency-Key": "source-archive"}, json={
+            "capability_ref": "data_analysis@2" if old else "data_analysis@4",
+            "goal": "Archive March sales totals", "input_refs": inputs, "limits": LIMITS.model_dump(mode="json"),
+            "acceptance": {"required_artifacts": ["analysis"],
+                           "checks": [{"id": name} for name in (["query_evidence"] if old else V4)]},
+        }))
+        first = await system.worker().run_once()
+        assert first.status is TaskStatus.SUCCEEDED, first.error
+        ref, archive = await archive_record(api, archived_task["task_id"])
+        query, *other_queries = archive["queries"]
+        assert "source_versions" not in query  # Same shape as previously persisted v4 archives.
+        hashes = {Path(item["path"]).name: item["sha256"] for item in archive["sources"]}
+        a = hashes[sales.name][:12]
+        b = hashes.get(regions.name, "")[:12]
+        evidence = await response_json(api.get(f"/artifacts/{query['query_ref']}"))
+        if old:
+            assert "source_versions" not in evidence
+        else:
+            assert evidence["source_versions"] == ({str(sales): hashes[sales.name], str(regions): hashes[regions.name]}
+                                                  if joined else {str(sales): hashes[sales.name]})
+
+        citation = {"memory_ref": ref, "query_ref": query["query_ref"], "row": row, "column": "net", "period": "2027-03"}
+        field = "数据版本"
+        chosen = b if case in {"late-wrong", "late-unlabeled"} else a
+        if case == "late-correct":
+            chosen = hashes[sales.name]
+        if case in {"late-extra", "multi-complete"}:
+            chosen = f"{a}、{b}"
+        if case == "multi-complete" and output == "markdown":
+            field, chosen = "data versions", f"{a}, {b}"
+        outside = f"{a} " if case == "late-unlabeled" else ""
+
+        def line(versions, prefix=""):
+            return (f"当时归档于 {archive['archived_at'][:10]}（{field} {versions}），{prefix}2027-03 净销售额 "
+                    f"2307.39<!-- da-history: {json.dumps(citation)} -->。")
+
+        def submit(ctx):
+            outcome = result(ctx, "historical", [ref])
+            if rendered := report_ref(ctx):
+                outcome.candidate.artifact_refs["report"] = rendered
+            return outcome
+
+        model._script.append(tool_step(("memory.read", {"ref": ref})))
+        if select_query:
+            model._script.append(tool_step(("memory.read", {"ref": ref, "query_ref": query["query_ref"]})))
+        if output == "brief":
+            model._script.append(tool_step(("reports.render", {"title": "Historical results",
+                "sections": [{"type": "narrative", "text": line(chosen, outside)}]})))
+            correct = f"{a}、{b}" if joined else a
+            model._script.append(write(line(correct)))
+        else:
+            model._script.append(write(line(chosen, outside)))
+        model._script.append(submit)
+
+        queued = await post(api, None, "history-source-version", HISTORY_GOAL, brief=output == "brief")
+        finished = await system.worker().run_once()
+        assert finished.status is (TaskStatus.SUCCEEDED if expected else TaskStatus.FAILED), finished.error
+        task = await system.tasks.get(ACTOR.scope_id, queued["task_id"])
+        read_results = [json.loads(message.splitlines()[1]) for message in tool_texts(model.calls[-1])
+                        if '"query_source_versions":' in message]
+        versions = sorted([a, b]) if joined else ([a] if not old else None)
+        expected_map = {query["query_ref"]: versions}
+        if select_query:
+            second, = other_queries
+            assert len(read_results) == 2
+            assert read_results[0]["query_source_versions"] == expected_map | {second["query_ref"]: sorted([a, b])}
+            assert read_results[1]["query_source_versions"] == expected_map
+            assert "text" in read_results[0] and "text" not in read_results[1]
+        else:
+            snapshot, = read_results
+            assert snapshot["query_source_versions"] == expected_map
+        if not expected and output == "markdown":
+            reason = "cannot confirm the cited query's locked data versions" if old else "the cited query's locked data versions"
+            assert reason in task.error.message, task.error
+        if output == "brief":
+            html = [meta for meta in await repos.artifacts.list_for_task(ACTOR.scope_id, task.id)
+                    if meta.media_type == "text/html"]
+            assert len(html) == int(expected)
+            if not expected:
+                reason = "cannot confirm the cited query's locked data versions" if old else "the cited query's locked data versions"
+                assert any(reason in message for message in tool_texts(model.calls[-1]))
+
+
 @pytest.mark.parametrize("case", ["apply-fact", "explicit-rule", "old-number", "forgotten", "publication-race"])
 async def test_s4b_current_values_and_fact_publication(repos, tmp_path, monkeypatch, case):
     path = tmp_path / "ledger.csv"

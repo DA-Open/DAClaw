@@ -127,6 +127,7 @@ REGRESSION_MANIFEST = (
         f"{S4B}::test_s4b_compare_verifies_versions_and_preserves_model_submit",
         f"{S4B}::test_s4b_historical_does_not_pass_as_current",
         f"{S4B}::test_s4b_historical_brief_source_metadata",
+        f"{S4B}::test_s4b_historical_version_labels_follow_the_cited_query",
         f"{S4B}::test_s4b_current_values_and_fact_publication",
         f"{S4B}::test_s4b_disabled_v5_sends_the_legacy_pack",
         f"{S4B}::test_s4b_restore_with_revoked_archive_keeps_wire_pairs",

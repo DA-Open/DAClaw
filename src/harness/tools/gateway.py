@@ -68,7 +68,7 @@ from ..contracts import (
 )
 from ..interfaces import ArtifactStore, Connector
 from ..personal.memory_lookup import ANALYSIS_V5, MAIN_MEMORY_TOOLS, MainMemoryLookup
-from .connectors.memory import MemorySearchConnector
+from .connectors.memory import MemoryReadConnector, MemorySearchConnector
 from ..storage.repositories import EventRepository, Repositories
 from ..storage.runtime_controls import pause_keys
 from .local_process import LocalTaskCancelled, run_while_active
@@ -275,7 +275,9 @@ class ToolGateway:
         )
         if not decision.allowed:
             return _refused(ToolStatus.DENIED, ErrorCode.FORBIDDEN, decision.reason)
-        spec = MemorySearchConnector.main_execution_spec if main_lookup and call.tool == "memory.search" else connector.spec
+        spec = connector.spec
+        if main_lookup:
+            spec = MemorySearchConnector.main_execution_spec if call.tool == "memory.search" else MemoryReadConnector.main_spec
         problem = _schema_problem(spec, call.args)
         if problem is not None:
             return _refused(ToolStatus.FAILED, ErrorCode.INVALID_REQUEST, problem)

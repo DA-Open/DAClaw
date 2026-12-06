@@ -11,7 +11,9 @@ from ...personal.analysis_types import BaselineBody
 from ...personal.memory_lookup import ANALYSIS_V5, MEMORY_REF_PATTERN, MainMemoryLookup
 from . import query_evidence, successful_tool_results
 from .analysis_artifacts import RENDER_ERRORS, _failed, _reader, report_numbers
-from .analysis_evidence import AnalysisEvidence, AnalysisEvidenceError, NumberReference, decimal
+from .analysis_evidence import (
+    ARCHIVE_QUERY_ERRORS, AnalysisEvidence, AnalysisEvidenceError, NumberReference, QueryTable, decimal,
+)
 from .analysis_numbers import (
     _CITATION, _COMMENT, _NON_AMOUNT, _NUMBER, _NUMBER_TEXT, _PERIOD, _PLACEHOLDER,
     _has_spelled_out_quantity, _matches_period, _period_near, fill_numbers, verify_numbers,
@@ -48,6 +50,15 @@ _PAST_COMPARISON = re.compile(
     re.I,
 )
 _ARCHIVED_DATE = re.compile(r"(?:归档(?:于|日期|时间)?|\barchived(?: on| at)?)[ \t:：]*(\d{4}-\d{2}-\d{2})(?!\d)", re.I)
+_VERSION_FIELD = re.compile(r"(?:数据版本|\bdata versions?\b)[ \t:：]*", re.I)
+_SHA = r"(?:[a-f0-9]{64}|[a-f0-9]{12})(?![a-f0-9])"
+_VERSION_TOKEN = rf"(?:`{_SHA}`|{_SHA})"
+_VERSION_SEPARATOR = r"(?:[ \t]*(?:[,，、/+]|与|\band\b)[ \t]*|[ \t]+)"
+_VERSION_LIST = re.compile(rf"{_VERSION_TOKEN}(?:{_VERSION_SEPARATOR}{_VERSION_TOKEN})*", re.I)
+_VERSION_HASHES = re.compile(_SHA, re.I)
+_VERSION_BRACKETS = {"(": ")", "（": "）", "[": "]", "【": "】"}
+_VERSION_END = "），,.;；。!?！？)]】|"
+
 _HISTORY_LINE = re.compile(r"当时|历史|此前|上次|旧版|过去|\b(?:historical|previous|archived|as of|then)\b", re.I)
 _HISTORY = re.compile(
     rf"(?<![\d.])(?P<value>{_NUMBER_TEXT})[ \t]*<!--\s*da-history:\s*(?P<ref>\{{[^\r\n]*?\}})\s*-->"
@@ -64,6 +75,28 @@ def required_time_intent(goal: str) -> str:
     if _CURRENT.search(requested) or _PAST_COMPARISON.search(requested):
         return "compare"
     return "historical"
+
+
+def _version_field_span(visible: str, expected: set[str]) -> tuple[int, int] | None:
+    labels = list(_VERSION_FIELD.finditer(visible))
+    if len(labels) != 1:
+        return None
+    label = labels[0]
+    versions = _VERSION_LIST.match(visible, label.end())
+    if versions is None:
+        return None
+    tail = visible[versions.end():].lstrip()
+    opener = visible[:label.start()].rstrip()[-1:]
+    closer = _VERSION_BRACKETS.get(opener)
+    if (closer and not tail.startswith(closer)) or (not closer and tail and tail[0] not in _VERSION_END):
+        return None
+    supplied = set()
+    for token in _VERSION_HASHES.findall(versions[0].lower()):
+        matches = {digest for digest in expected if digest.startswith(token)}
+        if len(matches) != 1:
+            return None
+        supplied.update(matches)
+    return versions.span() if supplied == expected else None
 
 
 class HistoricalReference(BaseModel, extra="forbid"):
@@ -118,7 +151,7 @@ class HistoricalNumbers:
             self.archives[ref] = record, archive
         return self.archives[ref]
 
-    async def _cell(self, citation: HistoricalReference, displayed: str) -> str:
+    async def _cell(self, citation: HistoricalReference, displayed: str) -> tuple[MemoryRecord, QueryTable]:
         record, archive = await self.archive(citation.memory_ref)
         queries = [query for query in archive.queries if query.query_ref == citation.query_ref]
         if len(queries) != 1:
@@ -139,35 +172,36 @@ class HistoricalNumbers:
         if len(row) != len(query.columns) or str(row[query.columns.index("period")]) != citation.period:
             raise AnalysisEvidenceError("historical citation does not match the selected period row")
         archived_value = str(row[query.columns.index(citation.column)])
-        # The baseline's numeric_columns records watchable scalars. Use the
-        # original verified query for numeric types in older multirow archives.
-        if citation.column not in (query.numeric_columns or ()):
+        try:
             if archive.task_id not in self.archived_evidence:
-                repos = self.lookup.delivery.repos
-                task = await repos.tasks.get(record.scope_id, archive.task_id)
-                actions = await repos.actions.list_for_task(task.id)
-                self.archived_evidence[archive.task_id] = AnalysisEvidence(
-                    task, self.evidence.artifacts, self.evidence.records, actions,
+                self.archived_evidence[archive.task_id] = await AnalysisEvidence.for_archive(
+                    self.lookup.delivery.repos, self.evidence.artifacts, record,
                 )
             table = await self.archived_evidence[archive.task_id].table(citation.query_ref)
-            cell = NumberReference(label="history", query_ref=citation.query_ref, row=citation.row,
-                                   column=citation.column, period=citation.period)
-            if table.number(cell) != archived_value:
-                raise AnalysisEvidenceError("archived preview does not match the original query cell")
+        except ARCHIVE_QUERY_ERRORS as error:
+            raise AnalysisEvidenceError(
+                "cannot confirm the cited query's locked data versions. Restore its original query receipt "
+                "or say the archived value is unavailable."
+            ) from error
+
+        cell = NumberReference(label="history", query_ref=citation.query_ref, row=citation.row,
+                               column=citation.column, period=citation.period)
+        if decimal(table.number(cell)) != decimal(archived_value):
+            raise AnalysisEvidenceError("archived preview does not match the original query cell")
         if decimal(archived_value) != decimal(displayed):
             raise AnalysisEvidenceError("displayed historical number does not match its cited archive cell")
-        return record.source_ref
+        return record, table
 
-    async def _source_labels(self, citation: HistoricalReference, visible: str) -> list[tuple[int, int]]:
-        record, archive = await self.archive(citation.memory_ref)
+    def _source_labels(self, record: MemoryRecord, table: QueryTable, visible: str) -> list[tuple[int, int]]:
         day = record.created_at.date().isoformat()
         matching_days = [match.span() for match in _ARCHIVED_DATE.finditer(visible) if match[1] == day]
-        versions = {value for source in archive.sources for value in (source.sha256, source.sha256[:12])}
-        matching_versions = [match.span() for version in versions
-                             for match in re.finditer(rf"(?<![a-fA-F0-9]){re.escape(version)}(?![a-fA-F0-9])", visible)]
-        if not matching_days or not matching_versions:
-            raise AnalysisEvidenceError("state the archived date and data version alongside each historical value")
-        return matching_days + matching_versions
+        versions = _version_field_span(visible, {sha.lower() for sha in table.record.source_versions.values()})
+        if not matching_days or versions is None:
+            raise AnalysisEvidenceError(
+                "state the archived date and data version alongside each historical value. "
+                "The version field must list exactly the cited query's locked data versions."
+            )
+        return [*matching_days, versions]
 
     async def strip(self, text: str, *, allow_history: bool = True) -> HistoricalText:
         visible_lines, current_lines, sources = [], [], []
@@ -182,13 +216,14 @@ class HistoricalNumbers:
                     raise AnalysisEvidenceError("put a historical value on its own line and identify it as historical")
                 for match in matches:
                     citation = HistoricalReference.model_validate_json(match["ref"])
-                    labels = await self._source_labels(citation, visible)
+                    record, table = await self._cell(citation, match["value"])
+                    labels = self._source_labels(record, table, visible)
                     source_labels.extend(labels)
                     data_text = _mask(visible, labels)
                     period = _period_near(data_text, match.start())
                     if not period or not _matches_period(period, citation.period):
                         raise AnalysisEvidenceError("the stated historical period does not match the citation")
-                    sources.append(await self._cell(citation, match["value"]))
+                    sources.append(record.source_ref)
             current = _HISTORY.sub(lambda m: " " * len(m[0]), line)
             if re.search(r"<!--\s*da-history\s*:", current):
                 raise AnalysisEvidenceError("put each historical citation immediately after its displayed number")

@@ -18,8 +18,14 @@ Always write the Markdown artifact named analysis with headings ## Question,
 and current lines. Use present-time wording on the line with each current
 comparison value. On each historical value's line give the archive date
 (use “Archived on YYYY-MM-DD” or “归档于 YYYY-MM-DD”, from archived_at) and the
-archived source SHA-256 or its first 12 characters. Keep the archive date
-separate from the period in the data. Use Arabic digits for amounts and shares.
+locked source versions for that exact query_ref in memory.read's
+query_source_versions. Give all the listed versions in a single visible field
+using "(data versions HASH, HASH)" or "（数据版本 HASH、HASH）". For a single
+version include just its SHA-256 or unique 12-character prefix. A missing or
+null entry means the archived number cannot be verified. If a receipt is
+truncated or has no version field, call memory.read with the same ref and the
+specific query_ref to fetch its versions. Keep the archive date separate from
+the period in the data. Use Arabic digits for amounts and shares.
 
 For a historical value place a da-history JSON comment immediately after the
 visible number. Fields are memory_ref (the exact versioned archive you read),
