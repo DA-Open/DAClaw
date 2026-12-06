@@ -37,7 +37,8 @@ class InMemoryDeliveryRepository:
                 feed.append(stored)
             if after is None:
                 return snapshot(views, latest)
-            return delta(views, latest, [event for event in feed if event.seq > after][:limit], after)
+            page = [event for event in feed if event.seq > after][:limit + 1]
+            return delta(views, latest, page, after, limit)
 
     async def get(self, scope_id, item_id):
         async with self._s.lock:

@@ -107,7 +107,7 @@ class Preferences(BaseModel):
 
 def routes(system):
     router = APIRouter()
-    inbox_cursor = InboxCursor()
+    inbox_cursor = InboxCursor(system.config.artifact_root)
 
     @router.post("/subscriptions", status_code=201)
     async def create_subscription(payload: CreateSubscription, request: Request):

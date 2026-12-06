@@ -49,8 +49,8 @@ class PgDeliveryRepository:
                 latest[event.payload["id"]] = await self._db.append_event(conn, event)
             if after is None:
                 return snapshot(views, latest)
-            rows = (await conn.execute(feed.where(events.seq > after).order_by(events.seq).limit(limit))).mappings()
-            return delta(views, latest, [_event(row) for row in rows], after)
+            rows = (await conn.execute(feed.where(events.seq > after).order_by(events.seq).limit(limit + 1))).mappings()
+            return delta(views, latest, [_event(row) for row in rows], after, limit)
 
     async def _get(self, conn, scope_id, item_id):
         row = (await conn.execute(select(s.inbox_items).where(s.inbox_items.c.id == item_id,

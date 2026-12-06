@@ -41,11 +41,12 @@ def snapshot(views, latest):
     return {"items": items}, max((event.seq for event in latest.values()), default=0)
 
 
-def delta(views, latest, page, after):
+def delta(views, latest, page, after, limit):
     # An obsolete event has no body. The newest projection covers its state,
     # and a result that lost authorization is represented solely by its removal.
     changes = []
-    for event in page:
+    scanned = page[:limit]
+    for event in scanned:
         item_id = event.payload["id"]
         if latest[item_id].seq != event.seq:
             continue
@@ -53,4 +54,4 @@ def delta(views, latest, page, after):
         if change["type"] == "upsert":
             change["item"] = views[item_id] | {"version": change["version"]}
         changes.append(change)
-    return {"changes": changes}, page[-1].seq if page else after
+    return {"changes": changes, "has_more": len(page) > limit}, scanned[-1].seq if scanned else after
