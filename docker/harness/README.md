@@ -62,7 +62,7 @@ Compose 默认启用 `parser`。前后台 Worker 通过专用 Unix socket 请求
 
 `HARNESS_PILOT_DATA` 映射为 `/data`，`HARNESS_PILOT_STATE/versions` 映射为 `/state/versions`。这两处均向执行器只读挂载。使用 Docker daemon 能直接访问的 Linux 绝对目录。执行器把已登记文件复制到独立的 `HARNESS_PILOT_STATE/parse-staging`，从同一物理目录向临时容器挂载单个只读文件。将 DuckDB 文件登记前先保存已 checkpoint 的快照。可执行进程只读取对应请求的文件，临时副本随请求清理。修改部署路径要同时维持这组 Compose 映射。
 
-每个部署使用自己的 staging 目录和 socket。启动时执行器先独占锁定 staging，再核对有所有权标记的目录及对应的 Docker 作业。已确认无作业使用的副本在监听前清理。仍有作业使用或无法确认状态的目录保留到下次启动检查。升级前遗留的无标记目录由运维在维护窗口核对后处理。
+每个部署使用自己的 staging 目录和 socket。启动时执行器先独占锁定 staging，再核对有所有权标记的目录、Docker 作业及实际挂载。已确认无作业使用的副本在监听前清理。仍使用副本的本部署旧作业继续运行，执行器在其退出后回收副本，新解析请求等候这一步完成。无法确认归属的目录和升级前无标记的旧目录由运维在维护窗口核对后处理。
 
 排查时从任务轨迹取工具结果引用，打开对应结果查询 `parser_oom`（Docker 报 OOM kill）、`deadline_exceeded`（解析超时）、`limits_exceeded`（引擎内存限制）和 `tool_error`（执行器停止及退出码）。`parser` 日志里的 `parser-metrics` 记录操作类型和临时容器 cgroup v2 内存峰值。
 

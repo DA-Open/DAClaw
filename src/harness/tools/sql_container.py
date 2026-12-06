@@ -86,16 +86,20 @@ async def _remove(name, owner):
             raise LocalProcessTerminated("SQL container did not stop")
 
 
-async def remove_inactive_parser(owner, stage):
-    """Remove an owned old job only if Docker can do so without stopping it."""
+async def remove_inactive_parser(owner, stage) -> bool | None:
+    """True if unused, False if an owned job remains, None if the mount is unconfirmed."""
     container = await _inspect(_container_name(owner), owner)
     if not container:
         return True
-    rc, output, _ = await _control("container", "inspect", "--format", "{{json .Mounts}}", container)
+    rc, output, _ = await _control("container", "inspect", "--format",
+                                   "{{.State.Status}}\n{{json .Mounts}}", container)
     if rc:
-        return not await _inspect(container, owner)
-    binds = [Path(mount["Source"]) for mount in json.loads(output) if mount["Type"] == "bind"]
+        return None if await _inspect(container, owner) else True
+    state, _, mounts = output.partition("\n")
+    binds = [Path(mount["Source"]) for mount in (json.loads(mounts) or []) if mount["Type"] == "bind"]
     if not binds or any(stage not in source.parents for source in binds):
+        return None
+    if state in {"running", "paused", "restarting"}:
         return False
     rc, _, _ = await _control("container", "rm", container)
     return rc == 0 or not await _inspect(container, owner)

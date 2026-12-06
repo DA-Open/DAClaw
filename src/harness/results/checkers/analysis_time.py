@@ -21,7 +21,7 @@ from .analysis_numbers import (
 from .analysis_periods import ReportPeriods
 
 _CURRENT_TIME = r"现在|当前|最新|现时|目前|如今|本次|本轮|这次|新版本|\b(?:now|current|latest|today)\b"
-_RECALCULATE = r"重新(?:算|计算)|重算|\b(?:recomput(?:e|ing)|recalculat(?:e|ing))\b"
+_RECALCULATE = r"(?:重新|再)(?:算|计算|核算)|重算|\b(?:recomput(?:e|ing)|recalculat(?:e|ing))\b"
 _CURRENT = re.compile(rf"{_CURRENT_TIME}|{_RECALCULATE}", re.I)
 _PAST = re.compile(
     r"(?:上次|上回|之前|此前|旧版|先前)[^，。,.;！？!?\n]{0,12}?(?:报告|档案|分析|结果|数据|数值|多少)"
@@ -36,7 +36,7 @@ _TIME_RULE = re.compile(
     re.I,
 )
 _OUTPUT_PREFIX = (
-    r"(?:想|需要|再|进行|给(?:我|出)?|列(?:出)?|提供|展示|复述|复盘|回顾|回看|看|问|查|统计|[ \t]"
+    r"(?:想|需要|再|进行|告诉(?:我)?|给(?:我|出)?|列(?:出)?|提供|展示|复述|复盘|回顾|回看|看|问|查|统计|[ \t]"
     r"|\b(?:showing|show|include|give|me|the)\b){0,8}"
 )
 _SIDE_LIMIT = re.compile(
@@ -63,6 +63,8 @@ _PAST_COMPARISON = re.compile(
     rf"|\b(?:compared\s+with|compared\s+to|versus)\s+(?:the\s+)?(?:{_PAST.pattern})",
     re.I,
 )
+_CLAUSE = re.compile(r"[，,。；;！!\n]+|(?<=[？?])")
+_VALUE_QUESTION = re.compile(r"多少|怎样|怎么样|如何|[呢吗？?]\s*$|\b(?:how much|what (?:is|was|are|were))\b", re.I)
 _ARCHIVED_DATE = re.compile(r"(?:归档(?:于|日期|时间)?|\barchived(?: on| at)?)[ \t:：]*(\d{4}-\d{2}-\d{2})(?!\d)", re.I)
 _VERSION_FIELD = re.compile(r"(?:数据版本|\bdata versions?\b)[ \t:：]*", re.I)
 _SHA = r"(?:[a-f0-9]{64}|[a-f0-9]{12})(?![a-f0-9])"
@@ -79,6 +81,22 @@ _HISTORY = re.compile(
     rf"(?<![\d.])(?P<value>{_NUMBER_TEXT})[ \t]*<!--\s*da-history:\s*(?P<ref>\{{[^\r\n]*?\}})\s*-->"
 )
 _REFERENCE_MARKER = re.compile(r"<!--\s*da-(?:ref|history)(?![\w-])", re.I)
+
+
+def _asks_for_both(goal: str) -> bool:
+    # Separate questions about each side also request both values, even when
+    # the second question only says "and now?".
+    asked = set()
+    for clause in _CLAUSE.split(goal):
+        if not _VALUE_QUESTION.search(clause):
+            continue
+        past = _PAST.search(clause)
+        current = _CURRENT.search(clause)
+        if past and not current:
+            asked.add("historical")
+        elif current and not past:
+            asked.add("current")
+    return len(asked) == 2
 
 
 def allowed_time_intents(goal: str) -> set[str]:
@@ -98,7 +116,7 @@ def allowed_time_intents(goal: str) -> set[str]:
     if not _PAST.search(requested):
         return {"recompute"}
     current = _CURRENT.search(requested)
-    if _PAST_COMPARISON.search(requested) or (current and _COMPARE_OUTPUT.search(requested)):
+    if _PAST_COMPARISON.search(requested) or (current and (_COMPARE_OUTPUT.search(requested) or _asks_for_both(requested))):
         return {"compare"}
     if current or _NEW_ANALYSIS.search(requested):
         return {"recompute", "compare"}

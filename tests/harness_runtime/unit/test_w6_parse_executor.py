@@ -96,33 +96,39 @@ async def test_recovery_keeps_active_and_unproven_staging(tmp_path, monkeypatch)
     jobs = {stopped: ("exited-job", stopped), running: ("paused-job", running),
             unknown: ("other-job", "different-owner"), relocated: ("relocated-job", relocated)}
     mounts = {"exited-job": orphan, "paused-job": active, "relocated-job": tmp_path / "some-other-project"}
+    states = {"exited-job": "exited", "paused-job": "paused", "relocated-job": "exited"}
     removed = []
 
     async def docker(command, action, *args):
         assert command == "container"
         if action == "inspect":
             target = args[-1]
-            if args[-2] == "{{json .Mounts}}":
-                return 0, json.dumps([{"Type": "bind", "Source": str(mounts[target] / "0/sales.csv")}]), ""
+            if args[-2] == "{{.State.Status}}\n{{json .Mounts}}":
+                binds = [{"Type": "bind", "Source": str(mounts[target] / "0/sales.csv")}]
+                return 0, states[target] + "\n" + json.dumps(binds), ""
             key = target.removeprefix("daraos-sql-")
             assert key in {unlaunched, stopped, running, unknown, relocated} or target == "paused-job"
             job = jobs.get(key) or next((entry for entry in jobs.values() if entry[0] == target), None)
             return (0, " ".join(job), "") if job else (1, "", "No such container")
         assert action == "rm"
         container, = args
-        if container == "paused-job":
-            return 1, "", "container is running"
-        assert container == "exited-job"
-        removed.append(jobs.pop(stopped)[0])
+        assert states[container] == "exited"
+        removed.append(jobs.pop(stopped if container == "exited-job" else running)[0])
         return 0, container, ""
 
     monkeypatch.setattr(sql_container, "_control", docker)
+    monkeypatch.setattr(parse_executor, "_RECOVERY_INTERVAL", 0)
     with parse_executor.staging_lock(staging) as directory:
-        await parse_executor.recover_staging(directory, staging)
-        await parse_executor.recover_staging(directory, staging)
-    assert removed == ["exited-job"]
-    assert not interrupted_copy.exists() and not orphan.exists()
-    assert (active / "0/sales.csv").read_bytes() == source.read_bytes()
+        waiting = await parse_executor.recover_staging(directory, staging)
+        assert waiting == {active.name}
+        assert removed == ["exited-job"]
+        assert not interrupted_copy.exists() and not orphan.exists()
+        assert (active / "0/sales.csv").read_bytes() == source.read_bytes()
+        states["paused-job"] = "exited"
+        await parse_executor._finish_recovery(directory, staging, waiting)
+        assert not await parse_executor.recover_staging(directory, staging)
+    assert removed == ["exited-job", "paused-job"]
+    assert not active.exists()
     assert (unconfirmed / "0/sales.csv").read_bytes() == source.read_bytes()
     assert (different_root / "0/sales.csv").read_bytes() == source.read_bytes()
     assert symlink.is_symlink() and (other / "sentinel").read_text(encoding="utf-8") == "unrelated"

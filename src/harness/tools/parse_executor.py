@@ -39,6 +39,7 @@ UID = 10000
 STAGING_ROOT = Path("/state/parse-staging")
 _STAGE_DIRECTORY = re.compile(r"parse-([a-f0-9]{32})")
 _STAGE_OWNER = ".daraos-parser-owner"
+_RECOVERY_INTERVAL = 2
 
 
 class _Input(BaseModel):
@@ -137,21 +138,40 @@ def _owns_stage(directory, name, owner):
         return False
 
 
-async def recover_staging(directory, host_stage):
+async def recover_staging(directory, host_stage, pending=None):
     """Recover marked staging while the deployment's executor lock is held."""
-    for name in os.listdir(directory):
+    initial = pending is None
+    waiting = set()
+    for name in os.listdir(directory) if initial else pending:
         match = _STAGE_DIRECTORY.fullmatch(name)
         if not match or not _owns_stage(directory, name, match[1]):
             continue
         try:
             unused = await remove_inactive_parser(match[1], host_stage / name)
         except (OSError, ValueError):
-            unused = False
-        if unused:
-            shutil.rmtree(name, dir_fd=directory)
+            if not initial:
+                waiting.add(name)
+                continue
+            unused = None
+        if unused is True:
+            try:
+                shutil.rmtree(name, dir_fd=directory)
+            except FileNotFoundError:
+                continue
             print(f"parser-recovery removed {name}", flush=True)
-        else:
-            print(f"parser-recovery retained {name}; Docker job may still use it", flush=True)
+        elif unused is False:
+            waiting.add(name)
+            if initial:
+                print(f"parser-recovery waiting for the old job for {name}", flush=True)
+        elif initial:
+            print(f"parser-recovery retained {name}; could not confirm the Docker job's ownership", flush=True)
+    return waiting
+
+
+async def _finish_recovery(directory, host_stage, pending):
+    while pending:
+        await asyncio.sleep(_RECOVERY_INTERVAL)
+        pending = await recover_staging(directory, host_stage, pending)
 
 
 def _copy_input(root, parts, target, remaining):
@@ -243,11 +263,12 @@ def staged(operation, request, authorized, roots, scratch, daemon_scratch):
 
 
 class Parser:
-    def __init__(self, config, repos, image, image_id, scratch, daemon_scratch):
+    def __init__(self, config, repos, image, image_id, scratch, daemon_scratch, *, recovery=None):
         self.config, self.repos, self.image, self.image_id = config, repos, image, image_id
         self.artifacts = FileArtifactStore(config.artifact_root, repos.artifacts)
         self.scratch, self.daemon_scratch = scratch, daemon_scratch
         self.slot = asyncio.Semaphore(1)
+        self.recovery = recovery
         self.agents = AgentRegistry.builtin()
 
     async def _json(self, task, ref):
@@ -368,6 +389,9 @@ class Parser:
         payload = _PAYLOADS[request.operation].model_validate(request.payload).model_dump()
         request = request.model_copy(update={"payload": payload})
         async with self.slot:
+            if self.recovery:
+                # Preserve one parser operation at a time across a restart.
+                await asyncio.shield(self.recovery)
             authorized = await self.authorize(request)
             with ExitStack() as cleanup:
                 preparing = asyncio.create_task(asyncio.to_thread(
@@ -448,17 +472,23 @@ async def serve(local_stage, stage_directory):
         raise ValueError("parser requires an absolute daemon-side staging root")
     endpoint = parser_socket()
     repos = PgRepositories.from_dsn(config.database_dsn, pool_size=2, max_overflow=0)
+    recovery = None
     try:
         await repos.check_ready()
-        await recover_staging(stage_directory, host_stage)
+        pending = await recover_staging(stage_directory, host_stage)
+        if pending:
+            recovery = asyncio.create_task(_finish_recovery(stage_directory, host_stage, pending))
         endpoint.unlink(missing_ok=True)
-        parser = Parser(config, repos, image, image_id, local_stage, host_stage)
+        parser = Parser(config, repos, image, image_id, local_stage, host_stage, recovery=recovery)
         server = await asyncio.start_unix_server(parser.handle, path=endpoint, limit=MAX_REQUEST_BYTES)
         os.chown(endpoint, 0, UID)
         endpoint.chmod(0o660)
         async with server:
             await server.serve_forever()
     finally:
+        if recovery:
+            recovery.cancel()
+            await asyncio.gather(recovery, return_exceptions=True)
         await repos.close()
 
 
