@@ -1,11 +1,13 @@
 """Render a chart from a successful data.query in the current task."""
 from __future__ import annotations
 
+from typing import Protocol
+
 from ...contracts import ArtifactInput, AuthorizedCall, ErrorCode, ToolResult, ToolSpec, ToolStatus
 from ...interfaces import ArtifactStore
 from ...results.checkers.analysis_artifacts import ChartRequest, RENDER_ERRORS, render_chart, render_error
 from ...results.checkers.analysis_evidence import AnalysisEvidence
-from ...storage.repositories import Repositories
+from ...storage.repositories import ActionRepository, ArtifactRepository, TaskRepository
 from .files import _Base, _failed
 
 CHARTS_RENDER = ToolSpec(
@@ -19,8 +21,14 @@ CHARTS_RENDER = ToolSpec(
 )
 
 
+class _RenderEvidenceRepos(Protocol):
+    tasks: TaskRepository
+    artifacts: ArtifactRepository
+    actions: ActionRepository
+
+
 class _RenderConnector(_Base):
-    def __init__(self, artifacts: ArtifactStore, repos: Repositories):
+    def __init__(self, artifacts: ArtifactStore, repos: _RenderEvidenceRepos):
         self._artifacts = artifacts
         self._repos = repos
 

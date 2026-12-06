@@ -83,37 +83,13 @@ app = FastAPI(title="DAClaw Agent", version=__version__)
 _SESSION_TOKEN = os.environ.get("DACLAW_WEB_DEV_TOKEN", "").strip() or secrets.token_urlsafe(32)
 
 
-# Load ~/.daclaw/.env into the process environment at startup so the agent's
-# inference provider (e.g. ARK_API_KEY for custom:volcengine-ark) is available
-# when the web server is launched directly (uvicorn / start.sh) rather than
-# through the CLI. Existing real environment variables always win.
-#
-# Note: the demo launcher sets DACLAW_HOME=~/.daclaw_demo, but the installer
-# writes API keys to the canonical ~/.daclaw/.env. We therefore load BOTH the
-# DACLAW_HOME-scoped .env (via load_env) and the canonical ~/.daclaw/.env so the
-# key is found regardless of which home the process is scoped to.
 def _load_daclaw_env_into_environ() -> None:
-    merged: Dict[str, str] = {}
-    # 1) DACLAW_HOME-scoped .env (whatever load_env resolves to)
+    """Load the active profile's .env at startup, with process environment precedence."""
     try:
-        merged.update(load_env() or {})
+        profile_env = load_env() or {}
     except Exception:
-        pass
-    # 2) canonical ~/.daclaw/.env (parsed directly, independent of DACLAW_HOME)
-    try:
-        canonical = Path.home() / ".daclaw" / ".env"
-        if canonical.is_file():
-            for raw in canonical.read_text(encoding="utf-8", errors="replace").splitlines():
-                line = raw.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                k, _, v = line.partition("=")
-                k, v = k.strip(), v.strip().strip('"').strip("'")
-                if k:
-                    merged.setdefault(k, v)
-    except Exception:
-        pass
-    for _k, _v in merged.items():
+        return
+    for _k, _v in profile_env.items():
         if _k and _k not in os.environ:
             os.environ[_k] = _v
 
