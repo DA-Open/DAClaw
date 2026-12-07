@@ -3,7 +3,8 @@ import json
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+import duckdb
+from pydantic import BaseModel, ConfigDict, Field
 
 from ...contracts import ActionStatus, AuthorizedCall, CheckResult, VerificationStatus, canonical_json
 from ...tasks.proactive_controller import active, resources_allowed
@@ -75,11 +76,11 @@ class DataCardChecks:
         if canonical_json(stored["data"]["profile"]) != canonical_json(card.profile):
             return result(spec.id, False, "card statistics differ from the recorded action")
         call = AuthorizedCall(
-            scope_id=ctx.task.scope_id, task_id=ctx.task.id, attempt_id=action.attempt_id,
+            scope_id=ctx.task.scope_id, task_id=ctx.task.id, attempt_id=ctx.task.current_attempt_id,
             action_id=action.id, tool=action.tool, logical_key=action.logical_key, args=args,
         )
         try:
             replay = await self.profile.replay(call)
-        except (TimeoutError, ValueError) as exc:
+        except (OSError, ValueError, duckdb.OutOfMemoryException) as exc:
             return result(spec.id, False, f"could not replay the profile: {exc}")
         return result(spec.id, canonical_json(replay) == canonical_json(card.profile), "replayed profile compared with every computed value")

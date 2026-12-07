@@ -1,5 +1,3 @@
-from collections import Counter
-
 from ..scenarios.regression_manifest import (
     BASE_REVISION,
     KNOWN_BASELINE_ISSUES,
@@ -12,12 +10,11 @@ from ..scenarios.regression_manifest import (
 
 def test_manifest_freezes_fifteen_distinct_targets_at_the_merge_base():
     assert BASE_REVISION == "accdc848"
-    assert len(REGRESSION_MANIFEST) == len({case.case_id for case in REGRESSION_MANIFEST}) == 17
-    assert len(active_now) == 16 and len(pending_by_card) == 1
+    assert len(REGRESSION_MANIFEST) == len({case.case_id for case in REGRESSION_MANIFEST}) == 19
+    assert len(active_now) == 19 and not pending_by_card
     da1, = [case for case in active_now if case.owner_card == "DA-1"]
     assert da1.case_id == "da-chart-report-numeric-outlet" and da1.gate_stage == "pre_gray"
     assert all(case.evidence_tests for case in active_now)
-    assert Counter(case.owner_card for case in pending_by_card) == {"S4b": 1}
     hardened = [case for case in active_now if case.owner_card == "OPS-HARDEN"]
     assert {case.case_id for case in hardened} == {
         "postgres-atomic-version-race", "unknown-feishu-send-outcome", "revocation-artifact-export-recovery",
@@ -35,15 +32,18 @@ def test_manifest_freezes_fifteen_distinct_targets_at_the_merge_base():
     assert display.case_id == "main-display-preferences-whitelist" and display.gate_stage == "feature_enable"
     assert any(test.endswith("::test_next_watch_receives_explicit_feedback_in_actual_model_input")
                for test in feedback.evidence_tests)
-    assert all(case.gate_stage == ("feature_enable" if case.owner_card == "S4b" else "pre_gray")
-               and not case.evidence_tests for case in pending_by_card)
+    memory, = [case for case in active_now if case.owner_card == "S4b"]
+    assert memory.case_id == "main-fact-and-analysis-no-stale-numbers" and memory.gate_stage == "feature_enable"
+    ops = [case for case in active_now if case.owner_card == "OPS-H2"]
+    assert {case.case_id for case in ops} == {"inbox-incremental-cursor", "container-default-parsing"}
+    assert all(case.gate_stage == "pre_gray" for case in ops)
 
 
 def test_pass_count_excludes_pending_targets_even_if_reported_as_passing():
-    pending_ids = {case.case_id for case in pending_by_card}
+    pending_ids = {case.case_id for case in pending_by_card} | {"future-regression-case"}
     assert count_active_passes(pending_ids) == 0
     assert count_active_passes(pending_ids | {active_now[0].case_id}) == 1
-    assert count_active_passes({case.case_id for case in REGRESSION_MANIFEST}) == 16
+    assert count_active_passes({case.case_id for case in REGRESSION_MANIFEST}) == 19
 
 
 def test_scripted_d2_pass_does_not_change_the_real_model_baseline_failure():

@@ -56,6 +56,7 @@ from .tools.connectors.data_profile import DataProfileConnector
 from .tools.connectors.reports import ReportsRenderConnector
 from .results.checks.data_card import DataCardChecks
 from .results.checks.feishu import FeishuReceiptCheck
+from .results.checkers.analysis_time import AnalysisTimeChecks
 from .results.verifier import DEFAULT_CHECKERS
 from .delivery.dispatcher import NoticeDispatcher
 from .delivery.service import AuthorizedArtifactReadConnector, DeliveryService
@@ -67,6 +68,7 @@ from .personal.dataset_versions import DatasetVersions
 from .personal.decision import WatchChecks
 from .personal.habits import HabitDetector
 from .personal.memory import MemoryService
+from .personal.memory_lookup import MainMemoryLookup
 from .personal.recompute import Recomputer
 from .personal.suggestions import SuggestionService
 from .personal.watch_delivery import WatchAfterCommit
@@ -191,6 +193,7 @@ class HarnessSystem:
     dispatcher: NoticeDispatcher
     scheduler: Scheduler
     memory: MemoryService
+    main_memories: MainMemoryLookup
     suggestions: SuggestionService
     habits: HabitDetector
     _data: DataConnector
@@ -262,6 +265,7 @@ def build_system(
         roles=main_role_whitelist(),
         users=user_grants(spec),
         capabilities=capabilities.tool_map(),
+        features=features,
         disabled_tools=spec.get("disabled_tools") or (),
         allowed_recipients={"feishu.send_message": config.feishu_allowed_recipients},
     )
@@ -281,6 +285,7 @@ def build_system(
     suggestions = SuggestionService(repos, memory, controller=lambda: controller[0], clock=clock,
                                     pilot_clock=config.pilot_clock)
     delivery = DeliveryService(repos, artifacts, policy, memory=memory, suggestions=suggestions, clock=clock)
+    main_memories = MainMemoryLookup(memory, delivery, features)
     feishu = FeishuSendConnector(config, artifacts, runtime_clock)
     connect, *other_data = data_connectors(artifacts, tasks=repos.tasks)
     profile = DataProfileConnector(artifacts)
@@ -292,11 +297,11 @@ def build_system(
         *other_data,
         profile,
         ChartsRenderConnector(artifacts, repos),
-        ReportsRenderConnector(artifacts, repos),
+        ReportsRenderConnector(artifacts, repos, main_memories),
         BackgroundResultsConnector(delivery, suggestions, repos.tasks),
         BackgroundResultsMentionConnector(delivery, suggestions, repos.tasks),
-        MemorySearchConnector(memory, delivery),
-        MemoryReadConnector(memory, delivery),
+        MemorySearchConnector(memory, delivery, main_memories),
+        MemoryReadConnector(memory, delivery, main_memories),
     ]
     gateway = ToolGateway(
         repos,
@@ -309,11 +314,15 @@ def build_system(
         delivery=delivery,
         data_sessions=connect,
         suggestions=suggestions,
+        main_memories=main_memories,
     )
     data_checks = DataCardChecks(repos, policy, clock, profile)
     watch_checks = WatchChecks(repos, artifacts, repos.memories, clock=runtime_clock, policy=policy)
-    verifier = CapabilityVerifier(repos, artifacts, capabilities, clock=runtime_clock, checkers={
+    analysis_time = AnalysisTimeChecks(main_memories)
+    verifier = CapabilityVerifier(repos, artifacts, capabilities, clock=runtime_clock, features=features, checkers={
         **DEFAULT_CHECKERS,
+        "analysis_time_evidence": analysis_time.evidence,
+        "report_numbers": analysis_time.numbers,
         "data_card_schema": data_checks.schema,
         "stats_replay": data_checks.replay,
         "feishu_receipt": FeishuReceiptCheck(repos),
@@ -325,7 +334,7 @@ def build_system(
     builder = SimpleContextBuilder(
         repos,
         instructions=PackageInstructions(),
-        tools=PolicyToolCatalog(policy, gateway.specs),
+        tools=PolicyToolCatalog(policy, gateway.specs, main_specs=(MemorySearchConnector.main_spec, MemoryReadConnector.main_spec)),
         capabilities=capabilities,
         clock=clock,
         delivery=delivery,
@@ -333,13 +342,13 @@ def build_system(
         memory=memory,
         features=features,
     )
-    builder = WatchResumingContextBuilder(builder, artifacts, delivery)
+    builder = WatchResumingContextBuilder(builder, artifacts, delivery, main_memories)
     runner = AgentRunner(repos, model, gateway, verifier, artifacts, reminders=config.budget_reminder,
                          model_limits=config.model_limits, clock=runtime_clock, features=features)
     baseline_writer = BaselineWriter(repos, memory, artifacts, clock=clock, pilot_clock=config.pilot_clock)
     tasks = TaskService(
         repos.tasks, config, artifacts=artifacts, capabilities=capabilities, agents=agents, clock=clock,
-        system_clock=runtime_clock, delivery=delivery,
+        system_clock=runtime_clock, delivery=delivery, features=features, main_memories=main_memories,
         after_commit=[baseline_writer, WatchAfterCommit(memory, artifacts)],
     )
     versions = DatasetVersions(config.data_version_root, repos.subscriptions, policy, clock=clock) if config.data_version_root else None
@@ -372,6 +381,7 @@ def build_system(
                             heartbeat_root=config.artifact_root, system_clock=runtime_clock,
                             dispatch_pending=dispatcher.dispatch_pending if config.feishu_auto_dispatch else None),
         memory=memory,
+        main_memories=main_memories,
         suggestions=suggestions,
         habits=habits,
         _data=connect,

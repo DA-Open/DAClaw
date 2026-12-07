@@ -39,6 +39,7 @@ from ..contracts import (
     CheckSpec,
     Event,
     EventType,
+    FeatureFlags,
     HarnessError,
     NotFound,
     Task,
@@ -47,6 +48,7 @@ from ..contracts import (
     utcnow,
 )
 from ..interfaces import ArtifactStore
+from ..personal.memory_lookup import analysis_pack, effective_acceptance
 from ..storage.repositories import ArtifactRepository, Repositories
 from .checkers import query_evidence
 from .checkers.analysis_artifacts import chart_provenance, report_numbers
@@ -299,18 +301,22 @@ class CapabilityVerifier:
         *,
         checkers: Mapping[str, Checker] | None = None,
         clock: Callable[[], datetime] = utcnow,
+        features: Mapping[str, FeatureFlags] | None = None,
     ) -> None:
         self._repos = repos
         self._artifacts = artifacts
         self._capabilities = capabilities
         self._checkers = dict(DEFAULT_CHECKERS if checkers is None else checkers)
         self._clock = clock
+        self._features = features or {}
 
     async def verify(self, result: CandidateResult, task: Task) -> VerificationResult:
         checks: list[CheckResult] = []
         unverified: list[str] = []
+        effective = analysis_pack(task.capability_ref, task.agent_role, self._features.get(task.scope_id, FeatureFlags()))
+        acceptance = effective_acceptance(task.acceptance, task.capability_ref, effective)
         try:
-            pack = self._capabilities.resolve(task.capability_ref)
+            pack = self._capabilities.resolve(effective)
         except (NotFound, ValueError) as exc:
             pack = None
             unverified.append(f"capability {task.capability_ref}: {exc}")
@@ -339,9 +345,9 @@ class CapabilityVerifier:
                 actions=task_actions,
                 artifact_records=self._repos.artifacts,
             )
-            for spec in task.acceptance.checks:
+            for spec in acceptance.checks:
                 checks.append(await self._run(spec, ctx, pack, unverified))
-            scheduled = {spec.id for spec in task.acceptance.checks}
+            scheduled = {spec.id for spec in acceptance.checks}
             for required in pack.required_checks:
                 if required not in scheduled:
                     checks.append(await self._run(CheckSpec(id=required), ctx, pack, unverified))
@@ -350,7 +356,6 @@ class CapabilityVerifier:
         # whose acceptance asks for nothing (no required artifacts, no checks,
         # no actions) has nothing that can confirm it is done, so it must not
         # pass on the schema alone.
-        acceptance = task.acceptance
         if not (acceptance.required_artifacts or acceptance.checks or acceptance.required_actions):
             unverified.append("the task has no acceptance conditions to check")
         status = _overall(checks)

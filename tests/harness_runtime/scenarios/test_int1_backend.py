@@ -51,11 +51,14 @@ class Pilot:
                                  base_url="http://harness", headers={"Authorization": f"Bearer {who}"})
 
     async def submit(self, api, key, question, conversation, *, background=False):
-        response = await api.post("/tasks", headers={"Idempotency-Key": key}, json={
-            "goal": question, "conversation_id": conversation, "capability_ref": "data_analysis@2",
+        payload = {
+            "goal": question, "capability_ref": "data_analysis@2",
             "input_refs": [f"file:{self.path}"], "acceptance": ANALYSIS_ACCEPTANCE.model_dump(mode="json"),
             "prefer_background": background,
-        })
+        }
+        if conversation is not None:
+            payload["conversation_id"] = conversation
+        response = await api.post("/tasks", headers={"Idempotency-Key": key}, json=payload)
         assert response.status_code == 202, response.text
         return response.json()["task_id"]
 
@@ -126,6 +129,45 @@ async def test_watch_metric_stays_selected_when_query_or_column_order_changes(re
         result = (await api.get(f"/inbox/{item['id']}/result")).json()["decision"]
         assert result["claims"][0]["column"] == "net_revenue"
         assert "net_revenue 从 50.0 变为 69.0" in result["draft"]["body"]
+
+
+@pytest.mark.parametrize("conversation", ["one", None], ids=["same-conversation", "omitted-conversation"])
+async def test_habit_suggestion_without_changing_conversations(repos, tmp_path, conversation):
+    pilot = Pilot(tmp_path, repos, fast_forward=True)
+    task_ids, requests = [], []
+    days = (1, 4, 7)
+    question = "订单净销售额是多少？"
+    sql = ["SELECT sum(net) AS net_revenue FROM sales"]
+
+    async def capture_task_request(request):
+        if request.method == "POST" and request.url.path == "/tasks":
+            requests.append(json.loads(request.content))
+
+    async with pilot.client() as api:
+        api.event_hooks["request"].append(capture_task_request)
+        for day in days:
+            pilot.step_to(day)
+            task, baseline, body = await pilot.analyze(api, day, question, conversation, sql)
+            assert task.created_at == baseline.created_at == START + timedelta(days=day)
+            assert task.conversation_id == body["conversation_id"] == conversation
+            task_ids.append(task.id)
+            await pilot.system.scheduler.tick()
+
+        assert len(requests) == 3
+        for payload in requests:
+            assert ("conversation_id" in payload) == (conversation is not None)
+            assert payload.get("conversation_id") == conversation
+
+        listing = await api.get("/suggestions", params={"status": "pending"})
+        listing.raise_for_status()
+        suggestions = listing.json()
+        assert len(suggestions) == 1, f"expected one pending suggestion, got {len(suggestions)}"
+        suggestion, = suggestions
+        assert [row["task_id"] for row in suggestion["evidence"]] == task_ids
+        assert [datetime.fromisoformat(row["created_at"]) for row in suggestion["evidence"]] == [
+            START + timedelta(days=day) for day in days
+        ]
+        assert "问了 3 次" in suggestion["text"]
 
 
 async def test_conversation_id_is_retained_in_the_task_and_analysis_baseline(repos, tmp_path):

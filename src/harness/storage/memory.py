@@ -9,6 +9,7 @@ lost when the process ends.
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from typing import Any, TypeVar
 
@@ -50,8 +51,10 @@ from ..contracts import (
     assert_transition,
     new_id,
 )
+from ..delivery.inbox import inbox_mutation
 from .repositories import ActionRegistration, CreateResult, Repositories, new_resume_inputs, recovery_status, round_attempts
-from .memory_store import InMemoryMemoryStore
+from ..personal.memory_lookup import memory_coordinates, verified_memory_refs
+from .memory_store import InMemoryMemoryStore, is_current
 
 M = TypeVar("M", bound=BaseModel)
 
@@ -75,6 +78,7 @@ from .runtime_controls import CONTROL_SCOPE, GLOBAL, PAUSE_SOURCE, day_start, mo
 class _Store:
     def __init__(self) -> None:
         self.lock = asyncio.Lock()
+        self.inbox_reader: asyncio.Task | None = None
         self.tasks: dict[str, Task] = {}
         self.task_keys: dict[tuple[str, str], str] = {}
         self.attempts: dict[str, Attempt] = {}
@@ -87,6 +91,14 @@ class _Store:
         self.reservations: dict[str, UsageReservation] = {}
         self.reservation_results: dict[str, ReservationResult] = {}
         self.approvals: dict[tuple[str, str], Approval] = {}
+
+    @asynccontextmanager
+    async def read(self):
+        if self.inbox_reader is asyncio.current_task():
+            yield
+        else:
+            async with self.lock:
+                yield
 
     def unsettled(self, task_id: str) -> list[Action]:
         return [
@@ -270,8 +282,14 @@ class InMemoryTaskRepository:
             )
             return CreateResult(task=_copy(stored), created=True)
 
+    async def recent_subscription_tasks(self, scope_id, subscription_id, *, terminal, limit):
+        async with self._s.read():
+            tasks = [task for task in self._s.tasks.values() if task.scope_id == scope_id
+                     and task.subscription_id == subscription_id and task.status.terminal == terminal]
+            return [_copy(task) for task in sorted(tasks, key=lambda task: (-task.updated_at.timestamp(), task.id))[:limit]]
+
     async def get(self, scope_id: str, task_id: str) -> Task:
-        async with self._s.lock:
+        async with self._s.read():
             task = self._s.tasks.get(task_id)
             if task is None or task.scope_id != scope_id:
                 raise NotFound(f"task {task_id} not found")
@@ -464,6 +482,16 @@ class InMemoryTaskRepository:
                         "succeeded needs a passed verification of the result",
                         task_id=task.id,
                     )
+                for ref in verified_memory_refs(verification.checks):
+                    memory_id, version = memory_coordinates(ref)
+                    row = self._s.memories.get(memory_id)
+                    if row is None or row.scope_id != task.scope_id or row.version != version or not is_current(row, now):
+                        outcome = outcome.model_copy(update={
+                            "status": TaskStatus.FAILED, "result_ref": None,
+                            "error": TaskError(code=ErrorCode.VERIFICATION_FAILED,
+                                               message="referenced memory was changed before publication"),
+                        })
+                        break
             old = task.status
             updated = _replace(
                 task,
@@ -664,9 +692,12 @@ class InMemoryTaskRepository:
                                    cancel_reason="subscription revoked", version=task.version + 1, updated_at=now)
                 self._s.tasks[task.id] = changed
                 self._record_transition(changed, task.status, now)
-            for item in getattr(self._s, "inbox", {}).values():
-                if item.subscription_id == sub.id and item.status == "pending":
-                    item.status = "cancelled"
+            for item in self._s.inbox.values():
+                if item.subscription_id == sub.id:
+                    if item.status == "pending":
+                        item.status = "cancelled"
+                    if item.mode != "silent":
+                        self._s.append_event(inbox_mutation(item, now, "invalidate"))
             return _copy(sub)
 
 class InMemoryEventRepository:
@@ -692,7 +723,7 @@ class InMemoryEventRepository:
                     if event.payload["status"] in ("pending", "unknown")]
 
     async def latest_notice_events(self, scope_id, item_ids, sources):
-        async with self._s.lock:
+        async with self._s.read():
             events = (event for event in self._s.events if event.scope_id == scope_id
                       and event.payload.get("inbox_item_id") in item_ids)
             return {event.payload["inbox_item_id"]: _copy(event)
@@ -717,7 +748,7 @@ class InMemoryEventRepository:
         after_seq: int = 0,
         limit: int = 100,
     ) -> list[Event]:
-        async with self._s.lock:
+        async with self._s.read():
             found = [
                 e
                 for e in self._s.events
@@ -891,7 +922,7 @@ class InMemoryVerificationRepository:
             return _copy(verification)
 
     async def list_for_task(self, task_id: str) -> list[VerificationResult]:
-        async with self._s.lock:
+        async with self._s.read():
             found = [v for v in self._s.verifications.values() if v.task_id == task_id]
             found.sort(key=lambda v: (v.created_at, v.id))
             return [_copy(v) for v in found]

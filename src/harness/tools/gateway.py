@@ -67,6 +67,8 @@ from ..contracts import (
     utcnow,
 )
 from ..interfaces import ArtifactStore, Connector
+from ..personal.memory_lookup import ANALYSIS_V5, MAIN_MEMORY_TOOLS, MainMemoryLookup
+from .connectors.memory import MemoryReadConnector, MemorySearchConnector
 from ..storage.repositories import EventRepository, Repositories
 from ..storage.runtime_controls import pause_keys
 from .local_process import LocalTaskCancelled, run_while_active
@@ -153,6 +155,7 @@ class ToolGateway:
         delivery=None,
         data_sessions: DataConnector | None = None,
         suggestions=None,
+        main_memories: MainMemoryLookup | None = None,
     ) -> None:
         self._repos = repos
         self._artifacts = artifacts
@@ -164,6 +167,7 @@ class ToolGateway:
         self._delivery = delivery
         self._data_sessions = data_sessions
         self._suggestions = suggestions
+        self._main_memories = main_memories
 
     @property
     def specs(self) -> list[ToolSpec]:
@@ -178,6 +182,9 @@ class ToolGateway:
         if (await self._repos.events.pauses()).intersection(pause_scope):
             return _refused(ToolStatus.DENIED, ErrorCode.BUDGET_EXHAUSTED, "tool execution is paused")
         connector = self._connectors.get(call.tool)
+        main_lookup = task.capability_ref == ANALYSIS_V5 and call.tool in MAIN_MEMORY_TOOLS
+        if main_lookup and (not self._main_memories or not self._main_memories.tool_allowed(task, call.tool)):
+            return _refused(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "memory lookup is not granted")
         artifact = None
         # Cached content must obey current permissions, including subscription
         # revocation and (for incidental Main reads) freshness.
@@ -241,7 +248,7 @@ class ToolGateway:
                     action_id=earlier.id,
                 )
             if earlier.status is ActionStatus.SUCCEEDED:
-                return await self._reuse(task.scope_id, earlier)
+                return await self._reuse(task, earlier, call)
             refused = _not_retryable(earlier)
             if refused is not None:
                 return refused
@@ -268,7 +275,10 @@ class ToolGateway:
         )
         if not decision.allowed:
             return _refused(ToolStatus.DENIED, ErrorCode.FORBIDDEN, decision.reason)
-        problem = _schema_problem(connector.spec, call.args)
+        spec = connector.spec
+        if main_lookup:
+            spec = MemorySearchConnector.main_execution_spec if call.tool == "memory.search" else MemoryReadConnector.main_spec
+        problem = _schema_problem(spec, call.args)
         if problem is not None:
             return _refused(ToolStatus.FAILED, ErrorCode.INVALID_REQUEST, problem)
         args = dict(call.args)
@@ -337,7 +347,7 @@ class ToolGateway:
             if action.status is ActionStatus.SUCCEEDED:
                 # Another worker finished the same call between our lookup
                 # and registration; reuse it.
-                return await self._reuse(task.scope_id, action)
+                return await self._reuse(task, action, call)
             refused = _not_retryable(action)
             if refused is not None:
                 return refused
@@ -612,17 +622,28 @@ class ToolGateway:
             return "approved", f"{action.id}@{action.request_hash[:12]}"
         return "rejected", found.reason or "no reason given"
 
-    async def _reuse(self, scope_id: str, action: Action) -> ToolOutcome:
+    async def _reuse(self, task: Task, action: Action, call: ToolCall) -> ToolOutcome:
         """An earlier success of the same call: answer from its stored result."""
         summary = "(result of an earlier identical call)"
         refs: list[str] = []
         if action.result_ref:
             try:
-                stored = await self._read_json(scope_id, action.result_ref)
+                stored = await self._read_json(task.scope_id, action.result_ref)
                 summary = stored.get("summary") or summary
                 refs = list(stored.get("artifact_refs") or [])
             except (NotFound, HarnessError, ValueError):
                 pass
+        if task.capability_ref == ANALYSIS_V5 and call.tool in MAIN_MEMORY_TOOLS:
+            lookup = self._main_memories
+            try:
+                if not lookup.tool_allowed(task, call.tool):
+                    raise NotFound("memory lookup is not granted")
+                if call.tool == "memory.read":
+                    await lookup.resolve(task, str(call.args.get("ref", "")))
+                else:
+                    summary = canonical_json(await lookup.filter_search(task, summary))
+            except (NotFound, ValueError):
+                return _refused(ToolStatus.FAILED, ErrorCode.NOT_FOUND, "memory not found", action.id)
         return ToolOutcome(
             action_id=action.id,
             status=ToolStatus.SUCCEEDED,

@@ -96,8 +96,24 @@ def test_detect_habit_h1():
     assert habit.baseline_ref.startswith("memory:m3@")
 
 
-def test_same_conversation_not_habit_h2():
-    assert detect_habits(_four(conversations=("c1",) * 4), [], [], BASE + timedelta(days=10), "s1") == []
+def test_same_conversation_is_habit_h2():
+    habit, = detect_habits(_four(conversations=("c1",) * 4), [], [], BASE + timedelta(days=10), "s1")
+    assert len(habit.evidence) == 4
+
+
+def test_missing_conversation_is_habit():
+    habit, = detect_habits(_four(conversations=(None,) * 4), [], [], BASE + timedelta(days=10), "s1")
+    assert len(habit.evidence) == 4
+
+
+def test_same_conversation_on_one_day_is_not_a_habit():
+    burst = [_baseline(f"m{i}", f"t{i}", "c1", BASE + timedelta(hours=i)) for i in range(3)]
+    assert detect_habits(burst, [], [], BASE + timedelta(hours=2), "s1") == []
+
+
+def test_same_conversation_needs_a_five_day_span():
+    baselines = _four(days=(0, 2, 4), conversations=("c1",) * 3)
+    assert detect_habits(baselines, [], [], BASE + timedelta(days=4), "s1") == []
 
 
 def test_short_burst_not_habit_h3():

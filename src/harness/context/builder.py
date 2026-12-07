@@ -38,6 +38,7 @@ from ..personal.memory import ALL_RECORDS, MemoryService
 from ..personal.observation import (
     OBSERVATION_HEADER, WATCH_CAPABILITIES, build_observation, observation_refs, saved_history_task_ids,
 )
+from ..personal.memory_lookup import MainMemoryLookup, analysis_pack, effective_acceptance
 from ..runtime import messages as msg
 from ..runtime.budget import REMINDER_PREFIX
 from ..storage.memory_store import is_current
@@ -136,7 +137,9 @@ class SimpleContextBuilder:
         system_text = "\n\n".join(parts)
         materials = []
         memory_refs = []
-        brief = task_brief(task, artifacts)
+        effective = analysis_pack(task.capability_ref, task.agent_role, self._features.get(task.scope_id, FeatureFlags()))
+        acceptance = effective_acceptance(task.acceptance, task.capability_ref, effective)
+        brief = task_brief(task.model_copy(update={"acceptance": acceptance}), artifacts)
         if task.subscription_id:
             section, memory_refs = await self._subscription_section(task)
             brief += section
@@ -162,7 +165,7 @@ class SimpleContextBuilder:
         return ContextBundle(
             task_id=task.id,
             goal=task.goal,
-            acceptance=task.acceptance,
+            acceptance=acceptance,
             constraints=constraints_of(task),
             messages=[msg.system(system_text), user_message],
             tool_specs=tools,
@@ -225,7 +228,8 @@ class SimpleContextBuilder:
         capability this deployment does not have."""
         if self._capabilities is None:
             return ""
-        pack = self._capabilities.resolve(task.capability_ref)
+        ref = analysis_pack(task.capability_ref, task.agent_role, self._features.get(task.scope_id, FeatureFlags()))
+        pack = self._capabilities.resolve(ref)
         ref = getattr(pack, "instructions_ref", None)
         if not ref:
             return ""
@@ -235,8 +239,8 @@ class SimpleContextBuilder:
 class WatchResumingContextBuilder(ResumingContextBuilder):
     """Recheck history permissions before replaying a saved Watch observation."""
 
-    def __init__(self, builder, artifacts, delivery):
-        super().__init__(builder, artifacts)
+    def __init__(self, builder, artifacts, delivery, main_memories: MainMemoryLookup | None = None):
+        super().__init__(builder, artifacts, main_memories=main_memories)
         self._watch_delivery = delivery
 
     async def build(self, task: Task, profile: AgentProfile, lease: AttemptLease) -> ContextBundle:

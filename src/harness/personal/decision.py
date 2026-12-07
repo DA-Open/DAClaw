@@ -235,7 +235,7 @@ class WatchChecks:
                     raise ValueError(f"claim differs from recompute: {claim.query_ref} {claim.column}")
             evidence_items.append(evidence)
         results = await run_while_active(query_readonly(
-            sources, [evidence["sql"] for evidence in evidence_items], rows=INLINE_ROWS, digests=digests,
+            sources, [evidence["sql"] for evidence in evidence_items], rows=INLINE_ROWS, digests=digests, authority=task,
         ), self.repos, task, self.clock)
         for query, evidence, result in zip(recompute.queries, evidence_items, results):
             if (result["columns"] != evidence["columns"] or result["row_count"] != query.row_count

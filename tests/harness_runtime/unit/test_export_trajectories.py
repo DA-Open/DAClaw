@@ -33,7 +33,7 @@ def build_run(root, name) -> Path:
     # The file stored under the hash of b"original" was replaced by other bytes.
     digest = hashlib.sha256(b"original").hexdigest()
     corrupt_path = run_dir / "artifacts" / "s1" / digest[:2] / digest
-    corrupt_path.parent.mkdir(parents=True)
+    corrupt_path.parent.mkdir(parents=True, exist_ok=True)
     corrupt_path.write_bytes(b"changed after it was stored")
     (run_dir / "rounds" / "1" / "artifacts.json").write_text(json.dumps({
         "art_in": {"name": None, "media_type": "application/json", "content_hash": input_hash},

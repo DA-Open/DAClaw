@@ -20,6 +20,7 @@ class CreateMemory(BaseModel):
     status: MemoryStatus = MemoryStatus.CONFIRMED
     expires_at: datetime | None = None
     pinned: bool = False
+    source_refs: list[str] = Field(default_factory=list, max_length=32)
 
 
 def routes(system):
@@ -39,10 +40,17 @@ def routes(system):
         if payload.pinned and not has_pinned_tag(tags):
             tags.append("pinned")
         await check_pin(actor.scope_id, tags, [])
+        project = None
+        if payload.source_refs:
+            if payload.kind != MemoryKind.FACT or any(not ref.startswith("file:") for ref in payload.source_refs):
+                raise ApiError(400, ErrorCode.INVALID_REQUEST, "fact source_refs must be registered file references")
+            project = await system.main_memories.source_scope(actor.scope_id, payload.source_refs)
+            if not project:
+                raise ApiError(400, ErrorCode.INVALID_REQUEST, "fact source_refs are unavailable")
         try:
             return await service.remember(actor.scope_id, actor.actor_id, payload.kind, payload.text,
                 status=payload.status, summary=payload.summary, tags=tags, source_ref=f"user:{actor.actor_id}",
-                subject_ref=None, expires_at=payload.expires_at)
+                subject_ref=project, expires_at=payload.expires_at)
         except ValueError as exc:
             raise ApiError(400, ErrorCode.INVALID_REQUEST, str(exc)) from exc
 

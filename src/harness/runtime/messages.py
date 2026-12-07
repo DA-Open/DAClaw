@@ -67,6 +67,19 @@ class _Msg(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+ANALYSIS_SUBMIT_RESULT_SPEC = SUBMIT_RESULT_SPEC.model_copy(update={
+    "input_schema": SUBMIT_RESULT_SPEC.input_schema | {
+        "properties": SUBMIT_RESULT_SPEC.input_schema["properties"] | {
+            "time_intent": {"type": "string", "enum": ["historical", "recompute", "compare"],
+                            "description": "Whether the answer recalls a past result, computes a current result, or presents both."},
+            "memory_refs": {"type": "array", "items": {"type": "string"}, "maxItems": 50,
+                            "description": "Versioned memory references actually used for facts or historical evidence."},
+        },
+        "required": ["summary", "time_intent"],
+    },
+})
+
+
 class ToolCallPart(_Msg):
     id: str
     name: str

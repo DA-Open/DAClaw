@@ -75,6 +75,7 @@ from ..contracts import (
 from ..interfaces import ArtifactStore, ToolGateway, Verifier
 from ..storage.repositories import Repositories
 from . import context_sizes
+from ..personal.memory_lookup import ANALYSIS_V5, analysis_pack
 from . import messages as msg
 from .budget import MIN_OUTPUT_TOKENS, BudgetReminders, ModelBudget, ModelReservation, ReminderState
 from ..storage.runtime_controls import pause_keys
@@ -271,7 +272,9 @@ class AgentRunner:
     async def _call_model(
         self, task: Task, run: _Run, remaining: RemainingBudget, wrap_up: bool
     ) -> AssistantStep | TaskOutcome | None:
-        tools = [msg.SUBMIT_RESULT_SPEC] if wrap_up else [*run.tools, msg.SUBMIT_RESULT_SPEC]
+        effective = analysis_pack(task.capability_ref, task.agent_role, self._features.get(task.scope_id, FeatureFlags()))
+        submission = msg.ANALYSIS_SUBMIT_RESULT_SPEC if effective == ANALYSIS_V5 else msg.SUBMIT_RESULT_SPEC
+        tools = [submission] if wrap_up else [*run.tools, submission]
         sizes = context_sizes.measure(run.messages, tools)
         if run.context.checkpoint is not None:
             reserved_tokens = sum(

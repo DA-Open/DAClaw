@@ -92,11 +92,12 @@ class BaselineBody(_Model):
     answer: str = ""
     chart_refs: list[str] = Field(default_factory=list)
     report_ref: str | None = None
+    memory_refs: list[str] = Field(default_factory=list)
 
     @model_serializer(mode="wrap")
     def preserve_legacy_shape(self, serialize):
         body = serialize(self)
-        for field in ("chart_refs", "report_ref"):
+        for field in ("chart_refs", "report_ref", "memory_refs"):
             if field not in self.model_fields_set:
                 body.pop(field, None)
         return body

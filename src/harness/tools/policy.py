@@ -22,7 +22,8 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ..contracts import AgentProfile, AgentRole, ExecutionContext, Task, ToolSpec
+from ..contracts import AgentProfile, AgentRole, ExecutionContext, FeatureFlags, Task, ToolSpec
+from ..personal.memory_lookup import ANALYSIS_V5, MAIN_MEMORY_TOOLS, analysis_pack
 
 
 @dataclass(frozen=True)
@@ -74,6 +75,7 @@ class WhitelistPolicy:
     capabilities: Mapping[str, Iterable[str]] = field(default_factory=dict)
     disabled_tools: Iterable[str] = field(default_factory=frozenset)
     allowed_recipients: Mapping[str, Iterable[str]] = field(default_factory=dict)
+    features: Mapping[str, FeatureFlags] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.roles = {k: frozenset(v) for k, v in self.roles.items()}
@@ -93,16 +95,26 @@ class WhitelistPolicy:
     def user_grant(self, scope_id: str, role: AgentRole | str) -> UserGrant | None:
         return self.users.get(scope_id, {}).get(str(role))
 
+    def effective_capability(self, scope_id: str, role: str, ref: str | None) -> str | None:
+        return analysis_pack(ref, role, self.features.get(scope_id, FeatureFlags())) if ref else ref
+
+    def _capability_role_tools(self, tool_policy_ref: str, role: str, capability_ref: str | None) -> frozenset[str]:
+        tools = self.role_tools(tool_policy_ref)
+        if tool_policy_ref == "main_tools@1" and role == AgentRole.MAIN and capability_ref == ANALYSIS_V5:
+            tools |= MAIN_MEMORY_TOOLS
+        return tools
+
     def allowed_tools(
         self, *, scope_id: str, role: AgentRole | str, tool_policy_ref: str, capability_ref: str | None
     ) -> frozenset[str]:
-        tools = self.role_tools(tool_policy_ref)
+        capability_ref = self.effective_capability(scope_id, role, capability_ref)
+        tools = self._capability_role_tools(tool_policy_ref, role, capability_ref)
         grant = self.user_grant(scope_id, role)
         if grant is None:
             return frozenset()
         if grant.tools is not None:
             tools &= grant.tools
-        if capability_ref is not None and capability_ref in self.capabilities:
+        if capability_ref in self.capabilities:
             tools &= self.capabilities[capability_ref]
         return tools - self.disabled_tools
 
@@ -117,14 +129,15 @@ class WhitelistPolicy:
     ) -> Decision:
         if tool in self.disabled_tools:
             return _deny(f"tool {tool!r} is disabled in this deployment")
-        if tool not in self.role_tools(tool_policy_ref):
+        capability_ref = self.effective_capability(scope_id, role, capability_ref)
+        if tool not in self._capability_role_tools(tool_policy_ref, role, capability_ref):
             return _deny(f"tool {tool!r} is not allowed for this agent role")
         grant = self.user_grant(scope_id, role)
         if grant is None:
             return _deny("this user has not granted the agent any tools")
         if grant.tools is not None and tool not in grant.tools:
             return _deny(f"tool {tool!r} is not granted by this user")
-        if capability_ref is not None and capability_ref in self.capabilities:
+        if capability_ref in self.capabilities:
             if tool not in self.capabilities[capability_ref]:
                 return _deny(f"tool {tool!r} is not part of capability {capability_ref}")
         return Decision(True, grant_ref=grant.ref)
@@ -174,9 +187,11 @@ class PolicyToolCatalog:
     """``context.builder.ToolCatalog`` backed by a policy: the model is shown
     exactly the tools it may call (spec 7: 实际可用工具取交集)."""
 
-    def __init__(self, policy: WhitelistPolicy, specs: Sequence[ToolSpec]) -> None:
+    def __init__(self, policy: WhitelistPolicy, specs: Sequence[ToolSpec], *,
+                 main_specs: Sequence[ToolSpec] = ()) -> None:
         self._policy = policy
         self._specs = list(specs)
+        self._main_specs = {spec.name: spec for spec in main_specs}
 
     async def tools_for(self, task: Task, profile: AgentProfile) -> list[ToolSpec]:
         allowed = self._policy.allowed_tools(
@@ -185,4 +200,6 @@ class PolicyToolCatalog:
             tool_policy_ref=profile.tool_policy_ref,
             capability_ref=task.capability_ref,
         )
-        return [s for s in self._specs if s.name in allowed]
+        if self._policy.effective_capability(task.scope_id, task.agent_role, task.capability_ref) == ANALYSIS_V5:
+            return [self._main_specs.get(spec.name, spec) for spec in self._specs if spec.name in allowed]
+        return [spec for spec in self._specs if spec.name in allowed]

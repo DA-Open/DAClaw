@@ -11,13 +11,14 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
-from ...contracts import Action, Actor, NotFound, Task, ToolResult
+from ...contracts import Action, Actor, HarnessError, MemoryRecord, NotFound, Task, TaskStatus, ToolResult
 from ...interfaces import ArtifactStore
-from ...storage.repositories import ArtifactRepository
+from ...storage.repositories import ArtifactRepository, Repositories
 from . import successful_tool_results
 
 
 _JSON_OBJECT = TypeAdapter(dict)
+ARCHIVE_QUERY_ERRORS = (HarnessError, OSError, ValueError, csv.Error, KeyError)
 
 
 class AnalysisEvidenceError(ValueError):
@@ -87,6 +88,14 @@ class AnalysisEvidence:
         self._receipts: dict[str, dict[str, tuple[Action, ToolResult]]] = {}
         self._tables: dict[str, QueryTable] = {}
         self._locks: dict[str, set[str]] | None = None
+
+    @classmethod
+    async def for_archive(cls, repos: Repositories, artifacts: ArtifactStore, record: MemoryRecord) -> AnalysisEvidence:
+        """Construct a reader for the original task without resolving current data versions."""
+        task = await repos.tasks.get(record.scope_id, record.source_ref.removeprefix("task:"))
+        if task.status is not TaskStatus.SUCCEEDED:
+            raise AnalysisEvidenceError("the archived task is not a completed analysis")
+        return cls(task, artifacts, repos.artifacts, await repos.actions.list_for_task(task.id))
 
     async def receipts(self, tool: str) -> dict[str, tuple[Action, ToolResult]]:
         if tool not in self._receipts:

@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_serializer, model_validator
 
 # ---------------------------------------------------------------------------
 # helpers
@@ -159,6 +159,7 @@ class EventType(StrEnum):
     VERIFICATION_RECORDED = "verification_recorded"
     RECOMPUTE_RECORDED = "recompute_recorded"
     BACKGROUND_RESULT_READY = "background_result_ready"
+    INBOX_CHANGED = "inbox_changed"
     EXTERNAL = "external"
     # DaraOS additions, see ModelCallRecord and BudgetReminderRecord
     MODEL_CALL = "model_call"
@@ -177,6 +178,7 @@ class ErrorCode(StrEnum):
     IDEMPOTENCY_CONFLICT = "idempotency_conflict"
     VERSION_CONFLICT = "version_conflict"
     LIMITS_EXCEEDED = "limits_exceeded"
+    PARSER_OOM = "parser_oom"
     BUDGET_EXHAUSTED = "budget_exhausted"
     DEADLINE_EXCEEDED = "deadline_exceeded"
     VERIFICATION_FAILED = "verification_failed"
@@ -1034,11 +1036,24 @@ class ArtifactContent(_Model):
         return self.offset == 0 and len(self.content) == self.ref.size_bytes
 
 
+AnalysisTimeIntent = Literal["historical", "recompute", "compare"]
+
+
 class CheckResult(_Model):
     id: str
     status: VerificationStatus
     detail: str = ""
     evidence_refs: list[str] = Field(default_factory=list)
+    time_intent: AnalysisTimeIntent | None = None
+    memory_refs: list[str] = Field(default_factory=list)
+
+    @model_serializer(mode="wrap")
+    def preserve_legacy_shape(self, serialize):
+        data = serialize(self)
+        if self.time_intent is None:
+            data.pop("time_intent", None)
+            data.pop("memory_refs", None)
+        return data
 
 
 class VerificationResult(_Model):
@@ -1072,6 +1087,17 @@ class CandidateResult(_Model):
     artifact_refs: dict[str, str] = Field(default_factory=dict)
     evidence_refs: list[str] = Field(default_factory=list)
     required_action_receipts: list[str] = Field(default_factory=list)
+    time_intent: AnalysisTimeIntent | None = None
+    memory_refs: list[str] = Field(default_factory=list, max_length=50)
+
+    @model_serializer(mode="wrap")
+    def preserve_legacy_shape(self, serialize):
+        data = serialize(self)
+        if self.time_intent is None:
+            data.pop("time_intent", None)
+        if not self.memory_refs:
+            data.pop("memory_refs", None)
+        return data
 
 
 class AssistantStep(_Model):

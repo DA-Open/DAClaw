@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Awaitable, Callable
 from decimal import Decimal
 
 from .analysis_evidence import AnalysisEvidence, AnalysisEvidenceError, NumberReference, QueryTable, decimal
@@ -117,11 +118,18 @@ def _has_spelled_out_quantity(text: str) -> bool:
     return False
 
 
-async def verify_numbers(evidence: AnalysisEvidence, text: str) -> list[str]:
+def _line_period(_: int, text: str, start: int) -> tuple[str, int] | None:
+    return _period_near(text, start)
+
+
+async def verify_numbers(
+    evidence: AnalysisEvidence, text: str, *,
+    period_at: Callable[[int, str, int], tuple[str, int] | None] = _line_period,
+) -> list[str]:
     """Verify cell citations and require one candidate cell for each uncited value."""
     used: list[str] = []
     tables: list[QueryTable] | None = None
-    for line in text.splitlines():
+    for index, line in enumerate(text.splitlines()):
         visible = _COMMENT.sub(lambda m: " " * len(m[0]), line)
         if _has_spelled_out_quantity(visible):
             raise AnalysisEvidenceError(
@@ -131,7 +139,7 @@ async def verify_numbers(evidence: AnalysisEvidence, text: str) -> list[str]:
         for citation in _CITATION.finditer(line):
             ref = NumberReference.model_validate_json(citation["ref"])
             table = await evidence.table(ref.query_ref)
-            if not _matches_period(_period_near(visible, citation.start()), ref.period):
+            if not _matches_period(period_at(index, visible, citation.start()), ref.period):
                 raise AnalysisEvidenceError("the stated period does not match the number reference")
             if decimal(citation["value"]) != decimal(table.number(ref)):
                 raise AnalysisEvidenceError("a displayed number does not match its referenced query cell")
@@ -144,7 +152,7 @@ async def verify_numbers(evidence: AnalysisEvidence, text: str) -> list[str]:
         for literal in _NUMBER.finditer(remaining):
             if tables is None:
                 tables = await evidence.valid_query_tables()
-            matching = _fallback_evidence(literal[0], _period_near(visible, literal.start()), tables)
+            matching = _fallback_evidence(literal[0], period_at(index, visible, literal.start()), tables)
             if matching is None:
                 raise AnalysisEvidenceError(
                     "a number needs exactly one matching same-period evidence cell. "
@@ -154,7 +162,10 @@ async def verify_numbers(evidence: AnalysisEvidence, text: str) -> list[str]:
     return list(dict.fromkeys(used))
 
 
-async def fill_numbers(evidence: AnalysisEvidence, text: str, references: list[NumberReference]) -> tuple[str, list[str]]:
+async def fill_numbers(
+    evidence: AnalysisEvidence, text: str, references: list[NumberReference], *,
+    check: Callable[[AnalysisEvidence, str], Awaitable[list[str]]] = verify_numbers,
+) -> tuple[str, list[str]]:
     by_label = {reference.label: reference for reference in references}
     labels = set(_PLACEHOLDER.findall(text))
     if len(by_label) != len(references) or labels != by_label.keys():
@@ -163,5 +174,5 @@ async def fill_numbers(evidence: AnalysisEvidence, text: str, references: list[N
     annotated = _PLACEHOLDER.sub(
         lambda match: values[match[1]] + "<!-- da-ref: " + by_label[match[1]].model_dump_json() + " -->", text,
     )
-    used = await verify_numbers(evidence, annotated)
+    used = await check(evidence, annotated)
     return _PLACEHOLDER.sub(lambda match: values[match[1]], text), used
