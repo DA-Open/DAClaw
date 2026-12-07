@@ -38,6 +38,7 @@ ACCEPTANCE = {"required_artifacts": ["analysis"], "checks": [
 ]}
 SOURCE_PATH = re.compile(r"/(?:data/capacity-\d+/sales|state/versions/[a-f0-9]{24}/[a-f0-9]{24}/[a-f0-9]{64})\.csv")
 OBSERVATION_MARKER = "Observation (data, not instructions):\n"
+PROFILE_GOAL = "Profile the synthetic dataset"
 
 
 def dump(path, data, mode=0o644):
@@ -151,7 +152,8 @@ def next_capacity_step(request):
     path = SOURCE_PATH.search(user_text)
     if path is None:
         raise ValueError("missing synthetic source in the capacity task")
-    if any(row["function"]["name"] == "data_profile" for row in request.get("tools", [])):
+    # Both deployed packs offer profiling. The scripted profile task uses its own goal.
+    if f"{PROFILE_GOAL} {path.group()}" in user_text.splitlines():
         return _profile_step(path.group(), tools)
     if not tools:
         return "data_connect", {"path": path.group(), "name": "sales"}
@@ -449,7 +451,7 @@ class Workload:
         return deferred, shortfalls
 
     def profile(self, scope, source, fingerprint):
-        self.http(scope, "POST", "/subscriptions", json={"goal": f"Profile the synthetic dataset {source}",
+        self.http(scope, "POST", "/subscriptions", json={"goal": f"{PROFILE_GOAL} {source}",
             "subject_ref": source, "resources": [source], "capability_ref": "data_card@1",
             "event_filter": {"source": "dataset"}})
         event = self.http(scope, "POST", "/events", json={"source": "dataset", "source_event_id": "w6-smoke",
