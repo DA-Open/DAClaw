@@ -365,32 +365,66 @@ class ProactiveController:
         if self.versions is None:
             return None
         versions = await self.repos.subscriptions.current_versions(scope_id, list(paths))
-        for logical, event in versions.items():
+        selected = None
+        for logical, event in sorted(versions.items()):
             lineage = event.payload.get("lineage")
-            if not lineage or logical in visited:
+            if not lineage:
                 continue
-            try:
-                sub = await self.repos.subscriptions.get(scope_id, chain_identity(scope_id, logical))
-            except NotFound:
-                sub = None
-            if not await self.versions.derived_allowed(scope_id, event, AgentRole.PROACTIVE):
-                return {"reason": "forbidden", "logical_path": logical}
-            # With no registration the user expressly requested a one-time snapshot.
-            if sub is None:
+            state = await self._transform_state(scope_id, logical, event, lineage, visited)
+            if state is None:
                 continue
-            inputs = await self.repos.subscriptions.current_versions(scope_id, sub.resources)
-            expected = lineage_for(scope_id, logical, sub.watch["pipeline_version"], version_vector(inputs), sub.id)
-            failure = await self.repos.subscriptions.transform_failure(scope_id, logical, expected["run_key"])
-            nested = await self._transform_status(scope_id, sub.resources, visited | {logical})
-            if nested or event.payload["lineage"]["run_key"] != expected["run_key"]:
-                state = {"reason": "upstream_transform_pending", "logical_path": logical,
-                         "input_revisions": {p: row.seq for p, row in inputs.items()}, "output_revision": event.seq,
-                         "chain_id": sub.id, "run_key": expected["run_key"]}
-                if failure is not None:
-                    state.update(reason="upstream_transform_failed", task_id=failure.task_id,
-                                 failure_event_id=failure.id, error_code=failure.payload["error_code"])
+            if state["reason"] == "forbidden":
                 return state
-        return None
+            if selected is None or (selected["reason"] == "upstream_transform_pending"
+                                    and state["reason"] == "upstream_transform_failed"):
+                selected = state
+        return selected
+
+    async def _transform_state(self, scope_id, logical, event, lineage, visited):
+        if logical in visited or not await self._transform_source_allowed(scope_id, event):
+            return {"reason": "forbidden"}
+        try:
+            sub = await self.repos.subscriptions.get(scope_id, chain_identity(scope_id, logical))
+        except NotFound:
+            return None  # An unregistered output is a fixed snapshot.
+
+        inputs = await self.repos.subscriptions.current_versions(scope_id, sub.resources)
+        for version in inputs.values():
+            if not await self._transform_source_allowed(scope_id, version):
+                return {"reason": "forbidden"}
+        nested = await self._transform_status(scope_id, sub.resources, visited | {logical})
+        if nested and nested["reason"] == "forbidden":
+            return nested
+        expected = lineage_for(scope_id, logical, sub.watch["pipeline_version"], version_vector(inputs), sub.id)
+        if nested is None and lineage["run_key"] == expected["run_key"]:
+            return None
+
+        state = {
+            "reason": "upstream_transform_pending", "logical_path": logical, "chain_id": sub.id,
+            "run_key": expected["run_key"], "output_revision": event.seq,
+            "input_revisions": {p: row.seq for p, row in inputs.items()},
+        }
+        if nested and nested["reason"] == "upstream_transform_failed":
+            return state | {
+                "reason": "upstream_transform_failed", "task_id": nested["task_id"],
+                "failure_event_id": nested["failure_event_id"], "error_code": nested["error_code"],
+                "failure_chain_id": nested.get("failure_chain_id", nested["chain_id"]),
+                "failure_logical_path": nested.get("failure_logical_path", nested["logical_path"]),
+            }
+
+        failure = await self.repos.subscriptions.transform_failure(scope_id, logical, expected["run_key"])
+        if failure is not None:
+            state.update(reason="upstream_transform_failed", task_id=failure.task_id,
+                         failure_event_id=failure.id, error_code=failure.payload["error_code"])
+        return state
+
+    async def _transform_source_allowed(self, scope_id, event):
+        physical = Path(event.payload["version_path"])
+        for role in (AgentRole.MAIN, AgentRole.PROACTIVE):
+            if (not self.versions.allowed(scope_id, physical, role)
+                    or not await self.versions.derived_allowed(scope_id, event, role)):
+                return False
+        return True
 
     async def watch_commit(self, task):
         sub = await self.repos.subscriptions.get(task.scope_id, task.subscription_id)
