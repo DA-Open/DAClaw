@@ -438,10 +438,15 @@ def test_main_profile_registry():
     assert main_role_whitelist() == {
         "main_tools@1": {
             "files.read", "artifacts.read", "artifacts.write", "background_results.read", "background_results.mention",
-            "data.list", "data.connect", "data.query", "feishu.send_message", "charts.render", "reports.render",
+            "data.list", "data.connect", "data.query", "data.profile", "de.run_pipeline",
+            "feishu.send_message", "charts.render", "reports.render",
         },
         "proactive_tools@1": {"data.profile", "data.connect", "data.query", "artifacts.read", "artifacts.write",
-                              "memory.search", "memory.read"},
+                              "memory.search", "memory.read", "de.run_pipeline"},
+    }
+    tools_by_pack = CapabilityRegistry.builtin().tool_map()
+    assert {ref for ref, tools in tools_by_pack.items() if "de.run_pipeline" in tools} == {
+        "data_transform@1", "data_transform_rerun@1",
     }
 
 
