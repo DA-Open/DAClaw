@@ -17,7 +17,19 @@
 
 默认 Compose 在 `59b142f6` 的 4 vCPU / 8 GiB 环境中未通过冻结的五人负载，未放行该负载灰度。前台排队 P95 为 42.83 秒，门槛为 5 秒。后台排队 P95 为 88.72 秒，门槛为 30 秒。结论适用于该默认拓扑和实测负载，复测条件见 [部署 README 的五人实测](../../docker/harness/README.md#五人灰度实测)。
 
+W7 的 `6ead145e` 在同一 4 vCPU / 8 GiB 冻结负载上实测三档，均未达到五人灰度门槛。使用 3 个前台 Worker、2 个后台 Worker 和 3 个解析槽的 C 档完成 120/120 后台检查，前后台排队 P95 为 10.75 秒和 32.95 秒，3 个前台任务因全局模型并发额度失败。五人灰度仍需按原负载独立达标。[W7 三档实测](../../docker/harness/README.md#w7-冻结负载复测)
+
 版本上传后，无定时订阅可立即进入复算准入。定时订阅在 cron 到期时只检查已登记并发生内容变化的版本，整个源组合都已登记时才能冻结复算输入。同一订阅的同一版本在重复巡检或重启后沿用原准入记录。已登记的源通过 `PUT /datasets/versions` 发布变更。直接修改逻辑路径的文件不会影响复算。源集合尚无版本登记时，继续使用 C7 的原路径摘要检查。
+
+## 转换、下游分析与手动检查
+
+先通过 `PUT /datasets/versions` 登记源的原始字节，再用 `POST /tasks` 提交 `data_transform@1`。在 `input_refs` 中用 `file:` 指定登记过的逻辑路径。转换任务锁定创建时的输入 revision。成功任务的转换清单给出已发布的派生逻辑名、Parquet 版本和来源。后续 `data_analysis@4`、`data_analysis@5` 或 Watch 使用该逻辑名。
+
+用 `POST /data-transforms/{task_id}/register` 将当前成功的结果登记为自动转换链。登记后，上传任一输入会按锁定的 SQL、参数和源映射重跑整个输入组合。单次任务的结果可以作为固定快照保存。恢复后的 Parquet 即使字节相同，也会登记覆盖本轮输入的 revision 和血缘。
+
+`POST /subscriptions/{subscription_id}/check` 检查一个已授权的 `analysis_watch@1`。上游处理中或已失败时返回 `upstream_transform_pending` 或 `upstream_transform_failed`，并给出当前输入和最近成功版。多级转换会指向实际失败的上游任务。定时检查使用同样的版本约束，当前授权不足时停止显示上游详情。
+
+转换失败摘要关联真实失败任务，同一转换链和输入版本组合只有一条当前摘要。可通过 Inbox 列表、快照或增量读取。现有 `GET /inbox/{id}/result` 和 `POST /inbox/{id}/ack` 支持查看、已读、处理、忽略和评价。授权撤销或覆盖当前输入的新版本发布后，增量发出只含 ID 和版本的移除。
 
 ## 给 FACT 绑定项目数据源
 
