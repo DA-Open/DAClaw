@@ -38,7 +38,9 @@ def test_manifest_freezes_fifteen_distinct_targets_at_the_merge_base():
     assert {case.case_id for case in ops} == {"inbox-incremental-cursor", "container-default-parsing"}
     assert all(case.gate_stage == "pre_gray" for case in ops)
     transform, = [case for case in active_now if case.owner_card == "DE-1"]
-    assert transform.case_id == "transform-publication-and-current-watch" and transform.gate_stage == "pre_gray"
+    assert transform.case_id == "de-sandbox-etl-and-lineage" and transform.gate_stage == "pre_gray"
+    capacity, = [case for case in active_now if case.owner_card == "CAP-2"]
+    assert capacity.case_id == "capacity-concurrency-isolation" and capacity.gate_stage == "pre_gray"
 
 
 def test_pass_count_excludes_pending_targets_even_if_reported_as_passing():
