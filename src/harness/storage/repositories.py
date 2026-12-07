@@ -441,6 +441,10 @@ class DeliveryRepository(Protocol):
     async def reserve_silent_digest(self, scope_id: str, dedup_key: str, item_ids: list[str]) -> list[str]:
         """Reserve a weekly batch once and return the persisted IDs on every read."""
 
+    async def failure_status(self, scope_id: str, item_id: str) -> str: ...
+
+    async def ack_failure(self, scope_id, item_id, status, label, label_source, now, read_failure, **edit): ...
+
     async def ack(self, scope_id: str, item_id: str, status: str | None, label: FeedbackLabel | None,
                   label_source: str | None, now: datetime, *, feedback_reason: FeedbackReason | None = None,
                   clear_feedback: bool = False, expected_feedback_version: int | None = None,

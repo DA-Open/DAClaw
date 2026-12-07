@@ -147,8 +147,29 @@ async def test_watch_reports_transform_failure_without_using_last_good_data(repo
         assert (await response_json(api.get("/inbox?snapshot=true")))["items"] == [failure]
         assert not await response_json(api.get("/inbox?delivery_history=true"))
         pointer = f"/inbox/{failure['id']}/result"
-        assert (await response_json(api.get(pointer)))["summary"] == failure["summary"]
+        opened = await response_json(api.get(pointer))
+        assert opened["status"] == "pending" and opened["summary"] == failure["summary"]
+        ack = f"/inbox/{failure['id']}/ack"
+        read = await response_json(api.post(ack, json={"status": "read"}))
+        repeated = await response_json(api.post(ack, json={"status": "read"}))
+        assert read == repeated and read["status"] == "read"
+        (update,) = (await response_json(api.get("/inbox", params={"after": page["cursor"]})))["changes"]
+        assert update["type"] == "upsert" and update["item"]["status"] == "read"
+        assert (await response_json(api.get(pointer)))["status"] == "read"
+        assert opened["decision"]["rationale"] == failure["summary"] and failure["created_at"]
+        terminal = "handled" if finish == "recover-same-content" else "ignored"
+        marked = await response_json(api.post(ack, json={"status": terminal}))
+        assert marked["status"] == terminal
+        assert marked["backfill_label"] == ("useful" if terminal == "handled" else "not_useful")
+        explicit = await response_json(api.post(ack, json={"label": "harmful", "expected_feedback_version": 0}))
+        assert explicit["status"] == terminal and explicit["feedback_version"] == 1
+        assert explicit["backfill_label"] == "harmful"
+        restarted = setup(tmp_path, repos, ScriptedModelAdapter(), clock=clock)
+        async with api_client(restarted) as reopened:
+            page = await response_json(reopened.get("/inbox?snapshot=true"))
+            assert page["items"][0]["status"] == terminal
         assert (await api.get(pointer, headers={"Authorization": "Bearer other"})).status_code == 404
+        assert (await api.post(ack, headers={"Authorization": "Bearer other"}, json={"status": terminal})).status_code == 404
 
         clock.advance(300)
         await system.scheduler.tick()
@@ -181,3 +202,4 @@ async def test_watch_reports_transform_failure_without_using_last_good_data(repo
         gone, = [row for row in changes if row["id"] == failure["id"]]
         assert gone["type"] == "remove" and "item" not in gone
         assert (await api.get(pointer)).status_code == 404
+        assert (await api.post(ack, json={"status": terminal})).status_code == 404

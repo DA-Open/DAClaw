@@ -7,11 +7,11 @@ INBOX_SOURCE = "harness:inbox"
 INBOX_MUTATION_SOURCE = "harness:inbox-mutation"
 
 
-def inbox_mutation(item, now, change):
+def inbox_mutation(scope_id, item_id, now, change):
     # The repository writes this marker with the input mutation. The public
     # projection additionally requires current authority at the read boundary.
-    return Event(scope_id=item.scope_id, type=EventType.INBOX_CHANGED, source=INBOX_MUTATION_SOURCE,
-                 payload={"id": item.id, "type": change}, occurred_at=now, received_at=now)
+    return Event(scope_id=scope_id, type=EventType.INBOX_CHANGED, source=INBOX_MUTATION_SOURCE,
+                 payload={"id": item_id, "type": change}, occurred_at=now, received_at=now)
 
 
 def projection_changes(scope_id, views, latest, now):

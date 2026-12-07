@@ -114,6 +114,36 @@ class PgDeliveryRepository:
                 ))).scalar_one()
             return body["item_ids"]
 
+    async def failure_status(self, scope_id, item_id):
+        counters = s.delivery_counters
+        async with self._db.read() as conn:
+            status = (await conn.execute(select(counters.c.body["status"].astext).where(
+                counters.c.scope_id == scope_id, counters.c.dedup_key == f"failure-ack:{item_id}",
+            ))).scalar_one_or_none()
+        return status or "pending"
+
+    async def ack_failure(self, scope_id, item_id, status, label, label_source, now, read_failure, **edit):
+        async with self._db.engine.begin() as conn:
+            await lock_scope(conn, scope_id)
+            reader = self._db.inbox_connection.set(conn)
+            try:
+                row = await read_failure(now)
+            finally:
+                self._db.inbox_connection.reset(reader)
+            advance, label = ack_transition(row["status"], status, label, label_source)
+            subscriptions = PgSubscriptionRepository(self._db)
+            record = await subscriptions._update_feedback(
+                conn, scope_id, row["subscription_id"], row["task_id"], label, label_source, now, **edit,
+            )
+            if advance:
+                row["status"] = status
+                counters = s.delivery_counters
+                body = {"status": status}
+                await conn.execute(insert(counters).values(scope_id=scope_id, dedup_key=f"failure-ack:{item_id}", body=body)
+                    .on_conflict_do_update(index_elements=["scope_id", "dedup_key"], set_={"body": body}))
+                await self._db.append_event(conn, inbox_mutation(scope_id, item_id, now, "ack"))
+            return row | record.feedback()
+
     async def ack(self, scope_id, item_id, status, label, label_source, now, *, authorize=None, **edit):
         async with self._db.engine.begin() as conn:
             await lock_scope(conn, scope_id)
@@ -135,7 +165,7 @@ class PgDeliveryRepository:
                 await conn.execute(insert(s.delivery_counters).values(scope_id=scope_id, dedup_key=item.dedup_key,
                     body=_dump(notice)).on_conflict_do_update(index_elements=["scope_id", "dedup_key"], set_={"body": _dump(notice)}))
                 if item.mode != "silent":
-                    await self._db.append_event(conn, inbox_mutation(item, now, "ack"))
+                    await self._db.append_event(conn, inbox_mutation(scope_id, item.id, now, "ack"))
             return acknowledged_item(item, record)
 
 
@@ -156,7 +186,7 @@ async def publish(db, conn, item, now):
         "mode": item.mode, "score": item.score, "policy_version": "proactive-delivery@1",
         "valid_until": item.valid_until.isoformat()}, occurred_at=now, received_at=now))
     if item.mode != "silent":
-        await db.append_event(conn, inbox_mutation(item, now, "publish"))
+        await db.append_event(conn, inbox_mutation(item.scope_id, item.id, now, "publish"))
 
 
 async def _is_current(db, conn, item):

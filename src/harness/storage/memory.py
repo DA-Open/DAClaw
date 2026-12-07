@@ -758,7 +758,7 @@ class InMemoryTaskRepository:
                     if item.status == "pending":
                         item.status = "cancelled"
                     if item.mode != "silent":
-                        self._s.append_event(inbox_mutation(item, now, "invalidate"))
+                        self._s.append_event(inbox_mutation(scope_id, item.id, now, "invalidate"))
             return _copy(sub)
 
 class InMemoryEventRepository:

@@ -73,7 +73,6 @@ from ..delivery.inbox import inbox_mutation
 from ..personal.memory_lookup import memory_coordinates, verified_memory_refs
 from ..personal.analysis_types import VERSION_SOURCE
 from ..personal.transform_types import FAILURE_SOURCE, PREPARE_SOURCE, chain_identity, version_matches, watch_covered
-from ..proactive_types import InboxItem
 from . import schema as s
 from .repositories import ActionRegistration, CreateResult, Repositories, new_resume_inputs, recovery_status, round_attempts
 from .postgres_memory import PgMemoryStore
@@ -1077,7 +1076,7 @@ class PgTaskRepository:
             bodies = (await conn.execute(select(inbox.c.body).where(inbox.c.subscription_id == sub.id,
                         inbox.c.scope_id == scope_id, inbox.c.body["mode"].astext != "silent"))).scalars()
             for body in bodies:
-                await self._db.append_event(conn, inbox_mutation(InboxItem.model_validate(body), now, "invalidate"))
+                await self._db.append_event(conn, inbox_mutation(scope_id, body["id"], now, "invalidate"))
             return sub
 
 class PgEventRepository:

@@ -79,6 +79,25 @@ class InMemoryDeliveryRepository:
             batch = self._s.notices.setdefault((scope_id, dedup_key), {"item_ids": list(item_ids)})
             return list(batch["item_ids"])
 
+    async def failure_status(self, scope_id, item_id):
+        async with self._s.read():
+            return self._s.notices.get((scope_id, f"failure-ack:{item_id}"), {}).get("status", "pending")
+
+    async def ack_failure(self, scope_id, item_id, status, label, label_source, now, read_failure, **edit):
+        async with self._s.lock:
+            self._s.inbox_reader = asyncio.current_task()
+            try:
+                row = await read_failure(now)
+            finally:
+                self._s.inbox_reader = None
+            advance, label = ack_transition(row["status"], status, label, label_source)
+            record = update_feedback(self._s, row["subscription_id"], row["task_id"], label, label_source, now, **edit)
+            if advance:
+                row["status"] = status
+                self._s.notices[scope_id, f"failure-ack:{item_id}"] = {"status": status}
+                self._s.append_event(inbox_mutation(scope_id, item_id, now, "ack"))
+            return row | record.feedback()
+
     async def ack(self, scope_id, item_id, status, label, label_source, now, *, authorize=None, **edit):
         async with self._s.lock:
             item = self._s.inbox.get(item_id)
@@ -95,7 +114,7 @@ class InMemoryDeliveryRepository:
                     dedup_key=item.dedup_key, task_id=item.task_id, channel="inbox",
                     severity=item.score, valid_until=item.valid_until)
                 if item.mode != "silent":
-                    self._s.append_event(inbox_mutation(item, now, "ack"))
+                    self._s.append_event(inbox_mutation(scope_id, item.id, now, "ack"))
             return acknowledged_item(item, record)
 
 
@@ -113,7 +132,7 @@ def publish(store, item, now):
         "mode": item.mode, "score": item.score, "policy_version": "proactive-delivery@1",
         "valid_until": item.valid_until.isoformat()}, occurred_at=now, received_at=now))
     if item.mode != "silent":
-        store.append_event(inbox_mutation(item, now, "publish"))
+        store.append_event(inbox_mutation(item.scope_id, item.id, now, "publish"))
 
 
 def _is_current(store, item):

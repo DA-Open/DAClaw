@@ -346,9 +346,9 @@ def routes(system):
         else:
             label, source = {"read": (None, None), "handled": ("useful", "behavior"),
                              "ignored": ("not_useful", "behavior")}[payload.status]
-        return await system.repos.delivery.ack(
-            request.state.actor.scope_id, item_id, payload.status, label, label_source=source, now=system.delivery.clock(),
-            authorize=system.delivery.item_permitted, **payload.model_dump(exclude={"status", "label"}),
+        return await system.delivery.acknowledge(
+            request.state.actor.scope_id, item_id, payload.status, label, label_source=source,
+            **payload.model_dump(exclude={"status", "label"}),
         )
 
     return router

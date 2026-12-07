@@ -310,10 +310,12 @@ class DeliveryService:
             latest = state["output_revision"]
             summary = "当前输入转换失败。"
             summary += f"最近成功的清洗版本为 {latest}。" if latest is not None else "尚无成功的清洗版本。"
+            item_id = _TRANSFORM_FAILURE + state["run_key"]
             rows.append({
-                "id": _TRANSFORM_FAILURE + state["run_key"], "kind": "transform_failure",
+                "id": item_id, "kind": "transform_failure",
                 "task_id": task.id, "subscription_id": chain.id, "subject_ref": chain.subject_ref,
-                "topic": "数据转换失败", "summary": summary, "status": "pending", "mode": "digest",
+                "topic": "数据转换失败", "summary": summary, "created_at": failure.occurred_at.isoformat(),
+                "status": await self.repos.delivery.failure_status(scope_id, item_id), "mode": "digest",
                 "upstream_transform": state,
             })
         return rows
@@ -408,13 +410,28 @@ class DeliveryService:
                 return InjectedMaterial(source_task_id=previous.id, count=1,
                     topic=f"订阅建议：{baseline.question[:30]}", importance="low", ref_ids=[match.id])
 
+    async def _transform_failure(self, scope_id, item_id, now):
+        rows = await self._transform_failures(scope_id, now)
+        failure = next((row for row in rows if row["id"] == item_id), None)
+        if failure is None:
+            raise NotFound("transform failure is unavailable")
+        return failure
+
+    async def acknowledge(self, scope_id, item_id, status, label, *, label_source, **edit):
+        now = self.clock()
+        if item_id.startswith(_TRANSFORM_FAILURE):
+            return await self.repos.delivery.ack_failure(
+                scope_id, item_id, status, label, label_source, now,
+                lambda at: self._transform_failure(scope_id, item_id, at), **edit,
+            )
+        return await self.repos.delivery.ack(
+            scope_id, item_id, status, label, label_source, now, authorize=self.item_permitted, **edit,
+        )
+
     async def read(self, scope_id, item_id, *, explicit=False):
         if explicit and item_id.startswith(_TRANSFORM_FAILURE):
-            rows = await self._transform_failures(scope_id, self.clock())
-            failure = next((row for row in rows if row["id"] == item_id), None)
-            if failure is None:
-                raise NotFound("transform failure is unavailable")
-            return {"notice": "requested", **failure}
+            failure = await self._transform_failure(scope_id, item_id, self.clock())
+            return {"notice": "requested", "decision": {"rationale": failure["summary"]}, **failure}
         item = await self.repos.delivery.get(scope_id, item_id)
         if not await self.accessible(scope_id, item, explicit=explicit):
             raise NotFound("background result is unavailable, expired or superseded")
