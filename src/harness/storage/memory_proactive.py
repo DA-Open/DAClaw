@@ -87,7 +87,7 @@ class InMemorySubscriptionRepository:
             return _copy(updated)
 
     async def list_for_scope(self, scope_id, *, status=None):
-        async with self._s.lock:
+        async with self._s.read():
             return [_copy(s) for s in self._s.subscriptions.values()
                     if s.scope_id == scope_id and (status is None or s.status == status)]
 

@@ -88,7 +88,7 @@ class PgSubscriptionRepository:
         query = select(s.subscriptions.c.body).where(s.subscriptions.c.scope_id == scope_id)
         if status is not None:
             query = query.where(s.subscriptions.c.status == str(status))
-        async with self._db.engine.connect() as conn:
+        async with self._db.read() as conn:
             return [_subscription(b) for b in (await conn.execute(query)).scalars()]
 
     async def list_all(self):
