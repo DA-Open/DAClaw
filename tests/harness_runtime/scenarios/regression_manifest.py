@@ -163,6 +163,7 @@ REGRESSION_MANIFEST = (
         f"{SCENARIOS}/test_w7_data_transform.py::test_prepared_output_stays_hidden_and_recovery_reaps_only_abandoned_bytes",
         f"{SCENARIOS}/test_w7_transform_watch.py::test_watch_reports_transform_failure_without_using_last_good_data",
         f"{SCENARIOS}/test_w7_watch_check.py::test_manual_watch_check_uses_the_registered_revision_once",
+        f"{SCENARIOS}/test_w7_cascading_transform.py::test_watch_identifies_nested_failure_before_any_pending_sibling",
     )),
     RegressionCase("main-display-preferences-whitelist", "memory", "active_now", "S4a", "feature_enable", (
         f"{S4A}::test_display_whitelist_resolves_slots_and_temporary_overrides",
