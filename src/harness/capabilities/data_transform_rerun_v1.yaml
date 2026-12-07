@@ -1,0 +1,13 @@
+id: data_transform_rerun
+version: "1"
+description: Run the registered dataset transformation against a selected revision vector.
+tools:
+  - de.run_pipeline
+result_schema: schemas/data_transform_result.json
+result_artifact: transform_manifest
+verifiers:
+  - artifact_readable
+  - transform_lineage
+required_checks:
+  - transform_lineage
+default_mode: analysis

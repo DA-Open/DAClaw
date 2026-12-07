@@ -1,4 +1,4 @@
-"""Daemon-side parser for the three fixed operations used by the Worker."""
+"""Daemon-side parser for the fixed operations used by the Worker."""
 from __future__ import annotations
 
 import argparse
@@ -24,6 +24,11 @@ from ..app import main_role_whitelist, load_policy_file, user_grants
 from ..config import HarnessConfig
 from ..contracts import Actor, ActionStatus, AgentRole, HarnessError, TaskStatus, utcnow
 from ..personal.analysis_types import BaselineBody
+from ..personal.dataset_versions import DatasetVersions
+from ..personal.transform import TransformService
+from ..personal.transform_types import TransformArguments
+from ..tasks.proactive_controller import ProactiveController
+from .transform_transfer import send_output
 from ..results.artifacts import FileArtifactStore
 from ..tasks.proactive_controller import active, resources_allowed
 from ..storage.postgres import PgRepositories
@@ -78,11 +83,22 @@ class Profile(_Input):
     path: str
 
 
-_PAYLOADS = {"connect": Connect, "query": Query, "profile": Profile}
+class TransformSource(_Input):
+    path: str
+    sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    revision: int = Field(ge=1)
+
+
+class Transform(_Input):
+    pipeline: TransformArguments
+    inputs: dict[str, TransformSource] = Field(min_length=1, max_length=12)
+
+
+_PAYLOADS = {"connect": Connect, "query": Query, "profile": Profile, "transform": Transform}
 
 
 class Request(_Input):
-    operation: Literal["connect", "query", "profile"]
+    operation: Literal["connect", "query", "profile", "transform"]
     scope_id: str = Field(min_length=1, max_length=256)
     task_id: str = Field(min_length=1, max_length=256)
     attempt_id: str = Field(min_length=1, max_length=256)
@@ -95,6 +111,8 @@ def _paths(operation, request):
         return [request["path"]]
     if operation == "connect":
         return [request["path"], *(item["path"] for item in request["catalog"])]
+    if operation == "transform":
+        return [item["path"] for item in request["inputs"].values()]
     return [item["path"] for item in request["sources"]]
 
 
@@ -222,6 +240,8 @@ class _StagedRequest:
     bindings: list[tuple[str, str]]
     digests: dict[str, str]
     retained: bool = False
+    output_directory: Path | None = None
+    output_binding: str | None = None
 
     def release(self):
         self.retained = False
@@ -254,7 +274,17 @@ def staged(operation, request, authorized, roots, scratch, daemon_scratch):
             target = f"/inputs/{index}/{relative.name}"
             remap[raw], digests[raw] = target, digest
             bindings.append((str(daemon_scratch / local.relative_to(scratch)), target))
-        if operation == "profile":
+        output_directory = output_binding = None
+        if operation == "transform":
+            output_directory = folder / "output"
+            output_directory.mkdir(mode=0o700)
+            os.chown(output_directory, UID, UID)
+            output_binding = str(daemon_scratch / output_directory.relative_to(scratch))
+            prepared = request | {
+                "isolate_network": True, "output_path": "/output/result.parquet",
+                "inputs": {name: item | {"path": remap[item["path"]]} for name, item in request["inputs"].items()},
+            }
+        elif operation == "profile":
             prepared = request | {"path": remap[request["path"]]}
         elif operation == "connect":
             prepared = request | {"path": remap[request["path"]], "isolate_network": True,
@@ -263,7 +293,8 @@ def staged(operation, request, authorized, roots, scratch, daemon_scratch):
             prepared = request | {"isolate_network": True,
                                   "sources": [entry | {"path": remap[entry["path"]]} for entry in request["sources"]],
                                   "digests": {remap[raw]: digests[raw] for raw in paths}}
-        work = _StagedRequest(owner, prepared, bindings, digests)
+        work = _StagedRequest(owner, prepared, bindings, digests, output_directory=output_directory,
+                              output_binding=output_binding)
         yield work
     finally:
         if work is None or not work.retained:
@@ -335,6 +366,18 @@ class Parser:
         spec = load_policy_file(self.config.policy_file)
         policy = WhitelistPolicy(roles=main_role_whitelist(), users=user_grants(spec),
                                  disabled_tools=spec.get("disabled_tools") or ())
+        versions = DatasetVersions(Path("/state/versions"), self.repos.subscriptions, policy)
+        controller = ProactiveController(self.repos, None, policy, versions=versions)
+        versions.transform_status = controller.transform_status
+        if request.operation == "transform":
+            transform = TransformService(self.repos, self.artifacts, versions)
+            canonical_task, args = await transform.authorized_action(
+                request.scope_id, request.task_id, request.attempt_id, request.action_id,
+            )
+            expected, _, _ = await transform.plan(canonical_task, args)
+            if expected != request.payload:
+                raise ValueError("parser transformation differs from the registered pipeline or inputs")
+            return {item["path"]: item["sha256"] for item in expected["inputs"].values()}
         actions = await self.repos.actions.list_for_task(task.id)
         if request.action_id:
             action = next((row for row in actions if row.id == request.action_id), None)
@@ -383,8 +426,7 @@ class Parser:
                 supplied = pinned or supplied
             if Path(raw).is_relative_to("/state/versions"):
                 version = await self.repos.subscriptions.version_registration(task.scope_id, raw)
-                if version is None or not policy.check_path(Path(version.subject_ref), scope_id=task.scope_id,
-                                                            role=task.agent_role).allowed:
+                if version is None or not await versions.derived_allowed(task.scope_id, version, task.agent_role):
                     raise ValueError("parser dataset version is not authorized")
                 expected = version.payload["sha256"]
                 if supplied and supplied != expected:
@@ -411,7 +453,12 @@ class Parser:
                 except asyncio.CancelledError:
                     await asyncio.shield(asyncio.gather(preparing, return_exceptions=True))
                     raise
+                latest_authorized = await self.authorize(request)
+                if latest_authorized != authorized:
+                    raise ValueError("parser source authority changed while staging")
                 mounts = [arg for source, target in work.bindings for arg in ("--mount", _mount(source, target))]
+                if work.output_binding:
+                    mounts.extend(("--mount", _mount(work.output_binding, "/output", readonly=False)))
                 # Docker runs independently of this process. Keep its files
                 # until removal is confirmed, including on failed cleanup.
                 work.retained = True
@@ -420,6 +467,9 @@ class Parser:
                     owner=work.owner, on_removed=work.release,
                     timeout=30 if request.operation == "profile" else _SQL_TIMEOUT,
                 )
+                if request.operation == "transform" and "result" in result:
+                    await self.authorize(request)
+                    result["receipt"] = await send_output(request, result.pop("result"), work.output_directory)
             print("parser-metrics " + json.dumps({"operation": request.operation,
                   "memory_peak_bytes": result.pop("_memory_peak_bytes", None)}), flush=True)
             if request.operation == "connect" and "result" in result:

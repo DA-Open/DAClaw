@@ -14,7 +14,7 @@ from ..contracts import AgentProfile, AgentRole, RunLane
 MAIN_TOOLS = frozenset(
     {
         "files.read", "artifacts.read", "artifacts.write", "background_results.read", "background_results.mention",
-        "data.list", "data.connect", "data.query", "charts.render", "reports.render", "feishu.send_message",
+        "data.list", "data.connect", "data.query", "data.profile", "de.run_pipeline", "charts.render", "reports.render", "feishu.send_message",
     }
 )
 

@@ -147,6 +147,13 @@ REGRESSION_MANIFEST = (
         f"{PARSER}::test_worker_image_cannot_control_daemon_socket",
         f"{PARSER}::test_profile_keeps_parser_failure_codes",
     )),
+    RegressionCase("transform-publication-and-current-watch", "storage", "active_now", "DE-1", "pre_gray", (
+        f"{SCENARIOS}/test_w7_data_transform.py::test_transform_corrects_within_the_parent_budget",
+        f"{SCENARIOS}/test_w7_data_transform.py::test_registered_pipeline_recovers_same_content_revision",
+        f"{SCENARIOS}/test_w7_data_transform.py::test_task_keeps_its_revision_when_identical_bytes_are_registered_again",
+        f"{SCENARIOS}/test_w7_data_transform.py::test_two_sources_lock_parameters_and_all_revisions",
+        f"{SCENARIOS}/test_w7_data_transform.py::test_prepared_output_stays_hidden_and_recovery_reaps_only_abandoned_bytes",
+    )),
     RegressionCase("main-display-preferences-whitelist", "memory", "active_now", "S4a", "feature_enable", (
         f"{S4A}::test_display_whitelist_resolves_slots_and_temporary_overrides",
         f"{S4A}::test_display_invalid_preference_keeps_actual_sql_and_result",

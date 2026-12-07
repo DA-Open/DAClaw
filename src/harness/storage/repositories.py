@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Iterable, Protocol
 
+from ..personal.transform_types import TransformCommit, WatchCommit
 from ..contracts import (
     Approval,
     Action,
@@ -201,7 +202,8 @@ class TaskRepository(Protocol):
         """Raise ``NotFound`` when absent or the task is in another scope."""
 
     async def commit(
-        self, lease: AttemptLease, outcome: TaskOutcome, now: datetime, *, inbox: InboxItem | None = None
+        self, lease: AttemptLease, outcome: TaskOutcome, now: datetime, *, inbox: InboxItem | None = None,
+        transform: TransformCommit | None = None, watch: WatchCommit | None = None,
     ) -> Task:
         """End the attempt and move the task to ``outcome.status``.
 
@@ -254,6 +256,8 @@ class TaskRepository(Protocol):
 
 
 class EventRepository(Protocol):
+    async def prepared_path_in_use(self, path: str) -> bool: ...
+
     async def unsettled_notices(self, sources: tuple[str, ...]) -> list[Event]: ...
 
     async def latest_notice_events(
@@ -277,6 +281,7 @@ class EventRepository(Protocol):
         task_id: str | None = None,
         after_seq: int = 0,
         limit: int = 100,
+        *, source: str | None = None,
     ) -> list[Event]:
         """Events with ``seq > after_seq`` in ascending order."""
 
@@ -368,13 +373,17 @@ class UsageRepository(Protocol):
 class ProactiveSubscriptionRepository(Protocol):
     """Subscription reads and admission that records a decision and task together."""
 
-    async def current_versions(self, scope_id: str, paths: list[str]) -> dict[str, Event]: ...
+    async def current_versions(self, scope_id: str, paths: list[str] | None) -> dict[str, Event]: ...
 
     async def version_subject(self, scope_id: str, version_path: str) -> str | None: ...
 
     async def version_registration(self, scope_id: str, version_path: str) -> Event | None: ...
 
     async def register_version(self, event: Event) -> Event: ...
+
+    async def transform_failure(self, scope_id: str, logical: str, run_key: str) -> Event | None: ...
+
+    async def register_transform_chain(self, subscription: Subscription) -> Subscription: ...
 
     async def preferences(self, scope_id: str, subscription_id: str, changes: dict, now: datetime,
                           *, expected_version: int | None = None) -> Subscription: ...

@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["summary", "artifact_refs"],
+  "properties": {
+    "summary": {"type": "string", "minLength": 1},
+    "artifact_refs": {
+      "type": "object",
+      "required": ["transform_manifest"],
+      "properties": {"transform_manifest": {"type": "string", "minLength": 1}}
+    }
+  }
+}

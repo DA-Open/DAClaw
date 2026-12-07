@@ -49,6 +49,7 @@ from ..contracts import (
 )
 from ..interfaces import AgentRunner, ContextBuilder
 from ..tools.local_process import LocalTaskCancelled
+from ..personal.transform_types import RERUN_CAPABILITY
 from .service import TaskService
 
 log = logging.getLogger(__name__)
@@ -113,6 +114,7 @@ class Worker:
         self._grant_refs = grant_refs or (lambda task: [])
         self._release_attempt = release_attempt
         self._clock = clock
+        self.transform = None
 
     async def run_once(self) -> AttemptReport | None:
         """Claim one task and run one attempt. ``None`` when nothing is queued."""
@@ -199,6 +201,8 @@ class Worker:
             grant_refs=self._grant_refs(task),
         )
         try:
+            if self.transform is not None and task.capability_ref == RERUN_CAPABILITY:
+                return await self.transform.execute_rerun(task, execution)
             context = await self.builder.build(task, profile, lease)
         except StaleLease:
             raise

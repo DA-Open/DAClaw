@@ -53,9 +53,15 @@ class Recomputer:
         self._policy = policy
         self._clock = clock
         self._system_clock = system_clock or clock
+        self.watch_commit = None
 
     async def ensure(self, task: Task) -> str | None:
         """Make sure this task has its recompute artifact; return its id or None."""
+        guard = await self.watch_commit(task) if self.watch_commit else None
+        if guard is not None and not guard.allowed:
+            return await self._store(task, RecomputeResult(
+                new_sha256="", error="derived source revision is pending, superseded or unavailable",
+            ), [])
         existing = await self._existing(task)
         if existing is not None:
             return existing

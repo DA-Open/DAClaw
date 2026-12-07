@@ -2,10 +2,12 @@
 import asyncio
 import hashlib
 import os
+import re
+import stat
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from ..contracts import AgentRole, Event, EventType, IdempotencyConflict, utcnow
+from ..contracts import AgentRole, Event, EventType, IdempotencyConflict, NotFound, utcnow
 from ..tools.connectors.data import MAX_SOURCE_BYTES, _SUFFIXES
 from .analysis_types import SourceChangedEvent, VERSION_SOURCE
 
@@ -16,11 +18,135 @@ class DatasetVersions:
         self.subscriptions = subscriptions
         self.policy = policy
         self.clock = clock
+        self.transform_status = None
 
     def _authorize(self, scope_id, path):
         if not all(self.policy.check_path(path, scope_id=scope_id, role=role).allowed
                    for role in (AgentRole.MAIN, AgentRole.PROACTIVE)):
             raise PermissionError("dataset is outside the Main or Proactive grant")
+
+    def allowed(self, scope_id, path, role):
+        return self.policy.check_path(path, scope_id=scope_id, role=role).allowed
+
+    async def derived_allowed(self, scope_id, event, role, *, visited=frozenset()):
+        from ..tasks.proactive_controller import active, resources_allowed
+
+        logical = event.subject_ref
+        if not self.allowed(scope_id, Path(logical), role) or logical in visited:
+            return False
+        lineage = event.payload.get("lineage")
+        if not lineage:
+            return True
+        if lineage.get("chain_id"):
+            try:
+                sub = await self.subscriptions.get(scope_id, lineage["chain_id"])
+            except NotFound:
+                return False
+            if not active(sub, self.clock()) or not resources_allowed(sub, self.policy):
+                return False
+        # A chain can be registered after the first (foreground) version.
+        from .transform_types import RERUN_CAPABILITY, chain_identity
+        try:
+            owner = await self.subscriptions.get(scope_id, chain_identity(scope_id, logical))
+        except NotFound:
+            owner = None
+        if owner and owner.capability_ref == RERUN_CAPABILITY and not active(owner, self.clock()):
+            return False
+        for source, pin in lineage["input_versions"].items():
+            physical = Path(pin["path"])
+            if not self.allowed(scope_id, physical, role) or not self.allowed(scope_id, Path(source), role):
+                return False
+            upstream = await self.subscriptions.version_registration(scope_id, str(physical))
+            if upstream is None or upstream.subject_ref != source:
+                return False
+            if not await self.derived_allowed(scope_id, upstream, role, visited=visited | {logical}):
+                return False
+        return True
+
+    async def resolve_read(self, scope_id, value, role):
+        path = Path(value).expanduser().resolve()
+        if not self.allowed(scope_id, path, role):
+            raise PermissionError("dataset is outside the caller's grant")
+        if path.is_relative_to(self.root):
+            version = await self.subscriptions.version_registration(scope_id, str(path))
+            if version is None or not await self.derived_allowed(scope_id, version, role):
+                raise PermissionError("dataset version is unavailable")
+            return path
+        versions = await self.subscriptions.current_versions(scope_id, [str(path)])
+        version = versions.get(str(path))
+        if not version or not version.payload.get("lineage"):
+            return path
+        if (not await self.derived_allowed(scope_id, version, role)
+                or (self.transform_status and await self.transform_status(scope_id, [str(path)]))):
+            raise PermissionError("derived dataset is unavailable")
+        physical = Path(version.payload["version_path"])
+        if not self.allowed(scope_id, physical, role):
+            raise PermissionError("dataset version is unavailable")
+        return physical
+
+    async def derived_list(self, scope_id, role):
+        rows = []
+        for logical, event in (await self.subscriptions.current_versions(scope_id, None)).items():
+            if not event.payload.get("lineage"):
+                continue
+            try:
+                await self.resolve_read(scope_id, logical, role)
+            except PermissionError:
+                continue
+            rows.append((Path(logical), event.payload["size_bytes"], event.received_at.strftime("%Y-%m-%d %H:%M")))
+        return rows
+
+    def output_path(self, scope_id, logical, sha):
+        if not re.fullmatch(r"[a-f0-9]{64}", sha) or Path(logical).suffix.lower() != ".parquet":
+            raise ValueError("invalid derived Parquet identity")
+        return self._destination(scope_id, Path(logical), f"de-{sha}")
+
+    async def prepare_output(self, scope_id, logical, sha, expected_size, chunks):
+        final = self.output_path(scope_id, logical, sha)
+        final.parent.mkdir(parents=True, exist_ok=True)
+        if not 0 < expected_size <= MAX_SOURCE_BYTES:
+            raise ValueError("invalid derived Parquet size")
+        digest, size = hashlib.sha256(), 0
+        with NamedTemporaryFile(dir=final.parent, prefix=".de-transfer-", delete=False) as file:
+            path = Path(file.name)
+            try:
+                async for chunk in chunks:
+                    size += len(chunk)
+                    if size > expected_size:
+                        raise ValueError("derived Parquet transfer exceeded its stated size")
+                    digest.update(chunk)
+                    file.write(chunk)
+                if size != expected_size or digest.hexdigest() != sha:
+                    raise ValueError("derived Parquet transfer differs from its receipt")
+                _finish_file(file, final)
+            finally:
+                file.close()
+                path.unlink(missing_ok=True)
+        return final
+
+    async def collect_prepared(self, path_in_use, before):
+        """Reap aged API-owned preparations whose active attempt and publication are gone."""
+        if not self.root.is_dir():
+            return []
+        removed = []
+        for scope_dir in self.root.iterdir():
+            if not _own_directory(scope_dir):
+                continue
+            for dataset_dir in scope_dir.iterdir():
+                if not _own_directory(dataset_dir):
+                    continue
+                for path in dataset_dir.iterdir():
+                    candidate = (path.name.startswith(".de-transfer-")
+                                 or re.fullmatch(r"de-[a-f0-9]{64}\.parquet", path.name))
+                    if not candidate:
+                        continue
+                    info = path.lstat()
+                    if not stat.S_ISREG(info.st_mode) or info.st_mtime > before:
+                        continue
+                    if not await path_in_use(str(path)):
+                        path.unlink(missing_ok=True)
+                        removed.append(path)
+        return removed
 
     def source(self, scope_id, source_path):
         path = Path(source_path).expanduser().resolve()
@@ -73,6 +199,10 @@ class DatasetVersions:
 
     async def upload(self, scope_id, source_path, request_key, chunks):
         source = self.source(scope_id, source_path)
+        if source.name.startswith("derived_") and source.suffix.lower() == ".parquet":
+            current = await self.subscriptions.current_versions(scope_id, [str(source)])
+            if current and current[str(source)].payload.get("lineage"):
+                raise ValueError("derived datasets can only be published by a verified transformation")
         folder = self._destination(scope_id, source, "staging").parent
         folder.mkdir(parents=True, exist_ok=True)
         digest, size = hashlib.sha256(), 0
@@ -110,6 +240,11 @@ class DatasetVersions:
         if not initial and stored.payload != payload.model_dump():
             raise IdempotencyConflict("Idempotency-Key already registered different dataset bytes")
         return stored
+
+
+def _own_directory(path):
+    return (bool(re.fullmatch(r"[a-f0-9]{24}", path.name))
+            and stat.S_ISDIR(path.lstat().st_mode))
 
 
 def _finish_file(file, final):

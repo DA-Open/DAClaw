@@ -30,9 +30,11 @@ from ..config import HarnessConfig
 from ..contracts import (
     HarnessError,
     Actor,
+    AgentRole,
     ArtifactInput,
     AttemptLease,
     Checkpoint,
+    CheckSpec,
     ErrorCode,
     FeatureFlags,
     InvalidRequest,
@@ -51,6 +53,7 @@ from ..contracts import (
 from ..interfaces import ArtifactStore
 from ..personal.memory_lookup import ANALYSIS_V5, MainMemoryLookup, analysis_pack, effective_acceptance, verified_memory_refs
 from ..storage.repositories import TaskRepository
+from ..personal.transform_types import RERUN_CAPABILITY, TRANSFORM_CAPABILITIES, TRANSFORM_CAPABILITY
 
 log = logging.getLogger(__name__)
 
@@ -94,16 +97,31 @@ class TaskService:
         self._features = features or {}
         self._main_memories = main_memories
         self._after_commit = list(after_commit)
+        self.transform = None
+        self.watch_commit = None
 
     # -- create --------------------------------------------------------------
 
     async def create(self, request: TaskRequest, actor: Actor, origin: TaskOrigin) -> Task:
-        result = await self._tasks.create(self.prepare(request, actor, origin))
+        task = self.prepare(request, actor, origin)
+        if task.capability_ref == TRANSFORM_CAPABILITY:
+            if self.transform is None:
+                raise InvalidRequest("transformation is unavailable")
+            task = await self.transform.freeze_task(task)
+        result = await self._tasks.create(task)
         return result.task
 
     def prepare(self, request: TaskRequest, actor: Actor, origin: TaskOrigin) -> Task:
         """Validate a task without IO; admission inserts it with its decision."""
         self._config.caps.check(request.limits)
+        if request.capability_ref in TRANSFORM_CAPABILITIES:
+            if request.capability_ref == RERUN_CAPABILITY and origin.agent_role is not AgentRole.PROACTIVE:
+                raise InvalidRequest("transformation reruns require a registered chain")
+            acceptance = request.acceptance
+            checks = list(acceptance.checks)
+            if not any(check.id == "transform_lineage" for check in checks):
+                checks.append(CheckSpec(id="transform_lineage"))
+            request = request.model_copy(update={"acceptance": acceptance.model_copy(update={"checks": checks})})
         self._check_capability(request, actor, origin)
         self._check_profile(origin)
         pilot = self._config.pilot_clock
@@ -167,15 +185,25 @@ class TaskService:
         await self._tasks.checkpoint(lease, ref.id, self._clock())
 
     async def commit(self, lease: AttemptLease, outcome: TaskOutcome) -> Task:
-        if self._delivery is not None:
+        options = {}
+        if self._delivery is not None or self.transform is not None:
             task = await self._tasks.get(lease.scope_id, lease.task_id)
             outcome = await self._recheck_memory(task, outcome)
-            inbox = await self._delivery.prepare(task, outcome)
-            if inbox is not None:
-                committed = await self._tasks.commit(lease, outcome, self._clock(), inbox=inbox)
-                await self._after_commit_hooks(committed, outcome)
-                return committed
-        committed = await self._tasks.commit(lease, outcome, self._clock())
+            if task.capability_ref in TRANSFORM_CAPABILITIES and self.transform is not None:
+                try:
+                    options["transform"] = await self.transform.commit_mutation(task, outcome)
+                except (HarnessError, OSError, ValueError):
+                    outcome = outcome.model_copy(update={
+                        "status": TaskStatus.FAILED, "result_ref": None,
+                        "error": TaskError(code=ErrorCode.VERIFICATION_FAILED, message="verified transformation is unavailable"),
+                    })
+            elif self._delivery is not None:
+                inbox = await self._delivery.prepare(task, outcome)
+                if inbox is not None:
+                    options["inbox"] = inbox
+                if self.watch_commit and task.capability_ref == "analysis_watch@1" and outcome.status == TaskStatus.SUCCEEDED:
+                    options["watch"] = await self.watch_commit(task)
+        committed = await self._tasks.commit(lease, outcome, self._clock(), **options)
         if committed.capability_ref != ANALYSIS_V5 or committed.status == outcome.status:
             await self._after_commit_hooks(committed, outcome)
         return committed
@@ -207,6 +235,8 @@ class TaskService:
         return await self._tasks.request_cancel(scope_id, task_id, reason, self._clock())
 
     async def resume(self, scope_id: str, task_id: str, *, expected_version: int, input_refs: list[str]) -> Task:
+        if input_refs and (await self._tasks.get(scope_id, task_id)).capability_ref in TRANSFORM_CAPABILITIES:
+            raise InvalidRequest("transformation input versions are fixed at task creation")
         return await self._tasks.resume(
             scope_id, task_id, expected_version=expected_version, input_refs=input_refs, now=self._clock()
         )

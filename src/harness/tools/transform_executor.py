@@ -1,0 +1,147 @@
+"""Run a validated pipeline and stream one bounded Parquet file."""
+
+from __future__ import annotations
+
+import io
+from pathlib import Path
+import sys
+
+import duckdb
+import pyarrow
+from pyarrow.parquet import ParquetWriter
+
+from ..personal.transform_types import TransformArguments
+from .connectors.data import MAX_SOURCE_BYTES, _literal, _quoted, _restricted_connection, _SUFFIXES, file_digest
+from .connectors.data_sql import disable_network, limit_address_space, REPLY
+from .local_process import read_local_request
+from .transform_sql import compile_pipeline
+
+_OUTPUT_ROWS_PER_BATCH = 4096
+_PLACEHOLDERS = ("unknown", "other", "others", "n/a", "na", "none", "null", "", "未知", "其他")
+_NUMBERS = ("INT", "DOUBLE", "FLOAT", "DECIMAL", "REAL")
+_READERS = {"csv": "read_csv_auto", "tsv": "read_csv_auto", "parquet": "read_parquet"}
+
+
+class LimitingWriter(io.RawIOBase):
+    def __init__(self, stream):
+        self.stream = stream
+        self.size = 0
+
+    def writable(self):
+        return True
+
+    def write(self, data):
+        if self.size + len(data) > MAX_SOURCE_BYTES:
+            raise ValueError("derived Parquet exceeds the 500 MiB output limit")
+        written = self.stream.write(data)
+        self.size += written
+        return written
+
+    def tell(self):
+        return self.size
+
+
+def _check_model(con, table, name):
+    columns = con.execute(f"DESCRIBE {table}").fetchall()
+    if not 1 <= len(columns) <= 128:
+        raise ValueError(f"model {name} must produce between 1 and 128 columns")
+    counts = ["count(*)"]
+    for col, kind, *_ in columns:
+        ident = _quoted(col)
+        if kind == "VARCHAR":
+            values = ", ".join(map(_literal, _PLACEHOLDERS))
+            usable = f"lower(trim({ident})) NOT IN ({values})"
+        else:
+            usable = f"{ident} IS NOT NULL"
+        zero = f"{ident} = 0" if kind.startswith(_NUMBERS) or kind.startswith("U") and "INT" in kind else "false"
+        counts.extend((f"count({ident})", f"count_if({usable})", f"count_if({zero})"))
+    rows, *checks = con.execute(f"SELECT {', '.join(counts)} FROM {table}").fetchone()
+    warnings = []
+    for (col, *_), (nonnull, usable, zero) in zip(columns, zip(checks[::3], checks[1::3], checks[2::3])):
+        if rows and not usable:
+            problem = "all placeholder or NULL" if nonnull else "all NULL"
+            raise ValueError(f"quality error in model {name}: column {col!r} is {problem}")
+        if rows and zero == rows:
+            warnings.append(f"column {col!r} is zero in every row")
+    return {"name": name, "status": "ok", "row_count": rows, "warnings": warnings}
+
+
+def _bind_sources(con, inputs):
+    for index, (name, source) in enumerate(sorted(inputs.items())):
+        path = Path(source["path"])
+        kind = _SUFFIXES.get(path.suffix.lower())
+        view = _quoted(f"_de_src_{name}")
+        if kind == "duckdb":
+            database = _quoted(f"_de_db_{index}")
+            con.execute(f"ATTACH {_literal(path)} AS {database} (READ_ONLY)")
+            tables = con.execute(
+                "SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = ?",
+                [f"_de_db_{index}"],
+            ).fetchall()
+            if len(tables) != 1:
+                raise ValueError(f"source {name} must be a single-table DuckDB database")
+            schema, table = map(_quoted, tables[0])
+            relation = f"{database}.{schema}.{table}"
+        elif kind in _READERS:
+            options = ", delim='\t'" if kind == "tsv" else ""
+            relation = f"{_READERS[kind]}({_literal(path)}{options})"
+        else:
+            raise ValueError(f"unsupported registered source type: {kind}")
+        con.execute(f"CREATE TEMP VIEW {view} AS SELECT * FROM {relation}")
+
+
+def run_transform(request):
+    spec = TransformArguments.model_validate(request["pipeline"])
+    inputs = request["inputs"]
+    if set(inputs) != set(spec.sources):
+        raise ValueError("the admitted input binding does not match the source map")
+    if (duckdb.__version__, pyarrow.__version__) != ("1.5.6", "23.0.1"):
+        raise ValueError("transformations require DuckDB 1.5.6 and PyArrow 23.0.1")
+    paths = [Path(item["path"]) for item in inputs.values()]
+    if any(file_digest(Path(item["path"])) != item["sha256"] for item in inputs.values()):
+        raise ValueError("a source differs from its admitted version")
+    with _restricted_connection(paths, threads=1) as con:
+        compiled = compile_pipeline(con, spec)
+        _bind_sources(con, inputs)
+        models = []
+        for model in compiled.models:
+            name = model.definition.name
+            table = _quoted(f"_de_model_{name}")
+            try:
+                con.execute(f"CREATE TEMP TABLE {table} AS ({model.query})", model.definition.parameters)
+                models.append(_check_model(con, table, name))
+            except duckdb.OutOfMemoryException:
+                raise
+            except duckdb.Error as exc:
+                raise ValueError(f"SQL error in model {name}: {exc}") from exc
+        output = Path(request["output_path"])
+        table = _quoted(f"_de_model_{spec.output_model}")
+        with con.execute(f"SELECT * FROM {table} ORDER BY ALL").to_arrow_reader(_OUTPUT_ROWS_PER_BATCH) as batches:
+            with output.open("xb") as file, LimitingWriter(file) as bounded:
+                with ParquetWriter(bounded, batches.schema, compression="snappy") as writer:
+                    for batch in batches:
+                        writer.write_batch(batch)
+    if any(file_digest(Path(item["path"])) != item["sha256"] for item in inputs.values()):
+        raise ValueError("a source changed during its transformation")
+    return {"pipeline_version": compiled.version, "models": models,
+            "sha256": file_digest(output), "size_bytes": output.stat().st_size}
+
+
+def execute(request):
+    try:
+        return {"result": run_transform(request)}
+    except (duckdb.OutOfMemoryException, MemoryError):
+        return {"memory_limit": "transformation exhausted its engine memory allowance"}
+    except (duckdb.Error, OSError, ValueError) as exc:
+        return {"invalid": str(exc)[:2500]}
+
+
+if __name__ == "__main__":
+    request = read_local_request()
+    # Arrow initially maps its native libraries before the address-space and socket limits.
+    pyarrow.set_cpu_count(1)
+    pyarrow.set_io_thread_count(1)
+    limit_address_space()
+    if request["isolate_network"]:
+        disable_network()
+    sys.stdout.buffer.write(REPLY.dump_json(execute(request)))

@@ -7,6 +7,7 @@ MODULES = {
     "connect": "harness.tools.connectors.data_sql",
     "query": "harness.tools.connectors.data_sql",
     "profile": "harness.tools.profile_process",
+    "transform": "harness.tools.transform_executor",
 }
 
 

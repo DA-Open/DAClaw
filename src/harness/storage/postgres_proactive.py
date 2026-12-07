@@ -8,6 +8,7 @@ from ..contracts import (
 )
 from ..delivery.rules import change_feedback
 from ..personal.analysis_types import VERSION_SOURCE
+from ..personal.transform_types import FAILURE_SOURCE, RERUN_CAPABILITY, dependency_paths, with_registered_chain
 from ..tasks.proactive_controller import active
 from . import schema as s
 from .memory_proactive import INTERNAL_SOURCES
@@ -46,6 +47,23 @@ class PgSubscriptionRepository:
             await conn.execute(s.subscriptions.insert().values(id=subscription.id, scope_id=subscription.scope_id,
                                status=subscription.status.value, body=_dump(subscription)))
         return subscription.model_copy(deep=True)
+
+    async def register_transform_chain(self, subscription):
+        async with self._db.engine.begin() as conn:
+            await lock_scope(conn, subscription.scope_id)
+            try:
+                return await self._get(conn, subscription.scope_id, subscription.id)
+            except NotFound:
+                pass
+            versions = await self._current_versions(conn, subscription.scope_id, [subscription.subject_ref])
+            event = versions.get(subscription.subject_ref)
+            if not event or event.payload.get("lineage", {}).get("run_key") != subscription.watch["initial_run_key"]:
+                raise ValueError("only the current transformation can be registered")
+            await conn.execute(insert(s.subscriptions).values(
+                id=subscription.id, scope_id=subscription.scope_id, status=subscription.status.value,
+                body=_dump(subscription),
+            ).on_conflict_do_nothing(index_elements=[s.subscriptions.c.id]))
+            return await self._get(conn, subscription.scope_id, subscription.id)
 
     async def _get(self, conn, scope_id, subscription_id):
         body = (await conn.execute(select(s.subscriptions.c.body).where(
@@ -114,8 +132,16 @@ class PgSubscriptionRepository:
                 raise NotFound("background result is unavailable")
             return await self._update_feedback(conn, scope_id, subscription_id, task_id, label, "explicit", now, **edit)
 
+    async def transform_failure(self, scope_id, logical, run_key):
+        async with self._db.read() as conn:
+            row = (await conn.execute(select(s.events).where(
+                s.events.c.scope_id == scope_id, s.events.c.source == FAILURE_SOURCE,
+                s.events.c.subject_ref == logical, s.events.c.payload["run_key"].astext == run_key,
+            ).order_by(s.events.c.seq.desc()).limit(1))).mappings().first()
+            return _event(row) if row else None
+
     async def event(self, scope_id, event_id):
-        async with self._db.engine.connect() as conn:
+        async with self._db.read() as conn:
             row = (await conn.execute(select(s.events).where(s.events.c.id == event_id,
                    s.events.c.scope_id == scope_id))).mappings().first()
             if row is None:
@@ -139,11 +165,12 @@ class PgSubscriptionRepository:
             return [_event(r) for r in rows]
 
     async def _current_versions(self, conn, scope_id, paths):
-        if not paths:
+        if paths is not None and not paths:
             return {}
-        latest_seqs = _latest_event_seqs(
-            s.events.c.scope_id == scope_id, s.events.c.source == VERSION_SOURCE, s.events.c.subject_ref.in_(paths),
-        )
+        filters = [s.events.c.scope_id == scope_id, s.events.c.source == VERSION_SOURCE]
+        if paths is not None:
+            filters.append(s.events.c.subject_ref.in_(paths))
+        latest_seqs = _latest_event_seqs(*filters)
         rows = (await conn.execute(select(s.events).where(s.events.c.seq.in_(latest_seqs))
                                     .order_by(s.events.c.subject_ref))).mappings()
         return {row["subject_ref"]: _event(row) for row in rows}
@@ -172,6 +199,24 @@ class PgSubscriptionRepository:
                 if previous:
                     return previous[event.subject_ref]
             return await self._db.append_event(conn, event)
+
+    async def _covered_versions(self, conn, scope_id, paths):
+        versions = await self._current_versions(conn, scope_id, paths)
+        if not any(event.payload.get("lineage") for event in versions.values()):
+            return versions
+        chains = set((await conn.execute(select(s.subscriptions.c.id).where(
+            s.subscriptions.c.scope_id == scope_id,
+            s.subscriptions.c.body["capability_ref"].astext == RERUN_CAPABILITY,
+        ))).scalars())
+        while True:
+            versions = {path: with_registered_chain(event, chains) for path, event in versions.items()}
+            needed = dependency_paths(versions) - versions.keys()
+            if not needed:
+                return versions
+            found = await self._current_versions(conn, scope_id, needed)
+            if not found:
+                return versions
+            versions.update(found)
 
     async def pending_events(self):
         async with self._db.engine.connect() as conn:
@@ -207,7 +252,9 @@ class PgSubscriptionRepository:
                 usage += Usage.model_validate(body)
             args = (sub, tasks, records, usage)
             if with_runtime_state:
-                versions = await self._current_versions(conn, event.scope_id, sub.resources) if sub.capability_ref == "analysis_watch@1" else {}
+                versions = await self._covered_versions(conn, event.scope_id, sub.resources) if sub.capability_ref in {
+                    "analysis_watch@1", RERUN_CAPABILITY,
+                } else {}
                 paused = bool((await self._db.pauses(conn)).intersection(pause_keys(sub.scope_id, sub.id)))
                 args += (versions, paused)
             record, task = evaluate(*args)
