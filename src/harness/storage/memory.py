@@ -533,7 +533,13 @@ class InMemoryTaskRepository:
                 (updated.status is TaskStatus.SUCCEEDED and transform.event.source == VERSION_SOURCE)
                 or (updated.status is TaskStatus.FAILED and transform.event.source == FAILURE_SOURCE)
             ):
-                self._s.append_event(transform.event)
+                event = transform.event
+                if event.source == VERSION_SOURCE:
+                    from .memory_proactive import current_versions
+
+                    if not current_versions(self._s, task.scope_id, {event.subject_ref}):
+                        event = event.model_copy(update={"payload": event.payload | {"initial": True}})
+                self._s.append_event(event)
             if inbox is not None and updated.status == TaskStatus.SUCCEEDED:
                 from .memory_delivery import publish
                 publish(self._s, inbox, now)
@@ -542,7 +548,7 @@ class InMemoryTaskRepository:
             return _copy(updated)
 
     def _allowed_publication(self, task, now, transform, watch):
-        from .memory_proactive import covered_versions
+        from .memory_proactive import covered_versions, current_versions
         from ..tasks.proactive_controller import active
 
         def active_chain(logical, required_id=None):
@@ -565,8 +571,11 @@ class InMemoryTaskRepository:
                     return False
             elif chain_identity(task.scope_id, event.subject_ref) in self._s.subscriptions:
                 return False
+            latest = current_versions(self._s, task.scope_id, {event.subject_ref}).get(event.subject_ref)
+            if latest is not None and not latest.payload.get("lineage"):
+                return False
             previous = self._s.event_keys.get((task.scope_id, VERSION_SOURCE, event.source_event_id))
-            if previous is not None and previous.payload != event.payload:
+            if previous is not None and previous.payload != (event.payload | {"initial": previous.payload["initial"]}):
                 return False
         else:
             if not watch.allowed or not active_chain(task.subject_ref, task.subscription_id):

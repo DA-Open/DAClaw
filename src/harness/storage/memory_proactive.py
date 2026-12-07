@@ -10,7 +10,7 @@ from .memory import _copy, _replace
 from .runtime_controls import pause_keys
 from ..personal.analysis_types import VERSION_SOURCE
 from ..personal.transform_types import (
-    FAILURE_SOURCE, INPUT_SOURCE, PREPARE_SOURCE, RERUN_CAPABILITY, dependency_paths, with_registered_chain,
+    FAILURE_SOURCE, PREPARE_SOURCE, RERUN_CAPABILITY, dependency_paths, with_registered_chain,
 )
 
 
@@ -43,7 +43,7 @@ def covered_versions(store, scope_id, paths):
 
 # Bookkeeping rows in the events table. They are never business events, so the
 # scheduler must not replay them, and their own retry is driven by the scheduler.
-INTERNAL_SOURCES = frozenset({"scheduler-digest", FAILURE_SOURCE, INPUT_SOURCE, PREPARE_SOURCE})
+INTERNAL_SOURCES = frozenset({"scheduler-digest", FAILURE_SOURCE, PREPARE_SOURCE})
 
 
 class InMemorySubscriptionRepository:
@@ -153,10 +153,12 @@ class InMemorySubscriptionRepository:
 
     async def register_version(self, event):
         async with self._s.lock:
-            if event.payload["initial"]:
-                previous = self._current_versions(event.scope_id, {event.subject_ref}).get(event.subject_ref)
-                if previous is not None:
+            previous = self._current_versions(event.scope_id, {event.subject_ref}).get(event.subject_ref)
+            if previous is not None:
+                if event.payload["initial"]:
                     return previous
+                if previous.payload.get("lineage"):
+                    raise ValueError("derived datasets can only be published by a verified transformation")
             return _copy(self._s.append_event(event))
 
     def _covered_versions(self, scope_id, paths):

@@ -37,17 +37,17 @@ def pipeline(path, *, bad=False):
 
 
 def submit(context):
-    manifest = re.search(r"transform_manifest: (art_[a-zA-Z0-9]+)", "\n".join(tool_texts(context)))
-    assert manifest, tool_texts(context)
-    return result_step("Converted the registered arrivals.", {"transform_manifest": manifest[1]})
+    manifests = re.findall(r"transform_manifest: (art_[a-zA-Z0-9]+)", "\n".join(tool_texts(context)))
+    assert manifests, tool_texts(context)
+    return result_step("Converted the registered arrivals.", {"transform_manifest": manifests[-1]})
 
 
-async def start(api, path, *, tool_calls=8, key="transform"):
+async def start(api, path, *, tool_calls=8, key="transform", max_tokens=10000):
     response = await api.post("/tasks", headers={"Idempotency-Key": key}, json={
         "goal": "Prepare a cleaned capacity table.",
         "capability_ref": "data_transform@1",
         "input_refs": [f"file:{path}"],
-        "limits": {"max_tool_calls": tool_calls, "max_model_calls": 10, "max_total_tokens": 10000},
+        "limits": {"max_tool_calls": tool_calls, "max_model_calls": 10, "max_total_tokens": max_tokens},
     })
     assert response.status_code == 202, response.text
     return response.json()["task_id"]
@@ -218,22 +218,23 @@ async def test_prepared_output_stays_hidden_and_recovery_reaps_only_abandoned_by
     staged = asyncio.Event()
     wait = asyncio.Event()
 
-    class PausedModel(ScriptedModelAdapter):
-        async def next_step(self, context, *, max_output_tokens):
-            step = await super().next_step(context, max_output_tokens=max_output_tokens)
-            if step.candidate is not None:
-                staged.set()
-                await wait.wait()
-            return step
-
     path = tmp_path / "arrivals.csv"
     path.touch()
     clock = Clock(utcnow())
-    model = PausedModel([tool_step(("de.run_pipeline", pipeline(path))), submit])
+    model = ScriptedModelAdapter([tool_step(("de.run_pipeline", pipeline(path))), submit])
     system = setup(tmp_path, repos, model, clock=clock)
+    commit = system.tasks.commit
+
+    async def interrupted(lease, outcome):
+        assert outcome.status is TaskStatus.SUCCEEDED
+        staged.set()
+        await wait.wait()
+        return await commit(lease, outcome)
+
+    system.tasks.commit = interrupted
     async with system.lifespan(), api_client(system) as api:
         await upload(api, path, "one", b"seats\n2\n7\n")
-        task_id = await start(api, path)
+        task_id = await start(api, path, max_tokens=30_000)
         attempt = asyncio.create_task(system.worker().run_once())
         try:
             async with asyncio.timeout(20):
@@ -259,9 +260,19 @@ async def test_prepared_output_stays_hidden_and_recovery_reaps_only_abandoned_by
         finally:
             attempt.cancel()
             await asyncio.gather(attempt, return_exceptions=True)
-        clock.advance(3600)
+        clock.advance(system.config.lease_ttl_sec + 1)
         assert await repos.tasks.reclaim_expired(clock(), system.config.max_attempts) == 1
-        rebooted = setup(tmp_path, repos, ScriptedModelAdapter(), clock=clock)
+        def resume(context):
+            assert "earlier attempt's prepared output cannot be submitted" in context.messages[0]["content"]
+            return tool_step(("de.run_pipeline", pipeline(path)))
+
+        resumed_model = ScriptedModelAdapter([resume, submit])
+        rebooted = setup(tmp_path, repos, resumed_model, clock=clock)
         assert await rebooted.transform.collect_prepared(grace_seconds=0) == [physical]
         assert not physical.exists()
         assert not await repos.subscriptions.current_versions(ACTOR.scope_id, [receipt.subject_ref])
+        resumed = await rebooted.worker().run_once()
+        assert resumed.task_id == task_id and resumed.status is TaskStatus.SUCCEEDED, resumed.error
+        versions = await repos.subscriptions.current_versions(ACTOR.scope_id, [receipt.subject_ref])
+        assert versions[receipt.subject_ref].payload["sha256"] == receipt.payload["output"]["sha256"]
+        assert versions[receipt.subject_ref].payload["initial"]

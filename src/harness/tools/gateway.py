@@ -67,7 +67,7 @@ from ..contracts import (
     utcnow,
 )
 from ..interfaces import ArtifactStore, Connector
-from ..personal.transform_types import TRANSFORM_CAPABILITY
+from ..personal.transform_types import TRANSFORM_CAPABILITY, TRANSFORM_TOOL
 from ..personal.memory_lookup import ANALYSIS_V5, MAIN_MEMORY_TOOLS, MainMemoryLookup
 from .connectors.memory import MemoryReadConnector, MemorySearchConnector
 from ..storage.repositories import EventRepository, Repositories
@@ -179,6 +179,9 @@ class ToolGateway:
         if not call.logical_key:
             raise ValueError("ToolGateway needs call.logical_key; the Runner sets it from the step ID")
         lease = execution.lease
+        if call.tool == TRANSFORM_TOOL:
+            # A prepared receipt is bound to the attempt that wrote its output.
+            call = call.model_copy(update={"logical_key": f"{call.logical_key}@{lease.attempt_id}"})
         task = await self._repos.tasks.get(lease.scope_id, lease.task_id)
         pause_scope = pause_keys(task.scope_id, task.subscription_id)
         if (await self._repos.events.pauses()).intersection(pause_scope):

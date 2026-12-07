@@ -8,7 +8,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..contracts import Event, EventType, canonical_json, utcnow
+from ..contracts import Event, EventType, canonical_json
 from .analysis_types import VERSION_SOURCE
 
 TRANSFORM_CAPABILITY = "data_transform@1"
@@ -16,9 +16,7 @@ RERUN_CAPABILITY = "data_transform_rerun@1"
 TRANSFORM_CAPABILITIES = frozenset((TRANSFORM_CAPABILITY, RERUN_CAPABILITY))
 TRANSFORM_TOOL = "de.run_pipeline"
 FAILURE_SOURCE = "harness:transform-failure"
-INPUT_SOURCE = "harness:transform-inputs"
 PREPARE_SOURCE = "harness:transform-prepare"
-CHAIN_TRIGGER = "transform_source_changed"
 NAME = r"^[a-z][a-z0-9_]{0,47}$"
 ENGINE = "duckdb-1.5.6/pyarrow-23.0.1"
 

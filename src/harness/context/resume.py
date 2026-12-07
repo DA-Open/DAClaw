@@ -8,6 +8,7 @@ from pydantic import BaseModel, ValidationError
 from ..contracts import Actor, AgentProfile, AttemptLease, Checkpoint, ContextBundle, HarnessError, NotFound, Task
 from ..interfaces import ArtifactStore, ContextBuilder
 from ..personal.memory_lookup import ANALYSIS_V5, MAIN_MEMORY_TOOLS, MainMemoryLookup
+from ..personal.transform_types import TRANSFORM_CAPABILITY
 from ..runtime import messages as msg
 
 
@@ -70,6 +71,11 @@ class ResumingContextBuilder:
             if new_refs:
                 messages.append(msg.user("Additional inputs provided on resume:\n" + "\n".join(f"- {r}" for r in new_refs)))
         checkpoint = saved.checkpoint
+        if task.capability_ref == TRANSFORM_CAPABILITY:
+            messages[0] = messages[0] | {
+                "content": messages[0]["content"] + "\nAn earlier attempt's prepared output cannot be submitted. "
+                "Use a transform_manifest from a successful pipeline in this attempt.",
+            }
         if self._main_memories and task.capability_ref == ANALYSIS_V5:
             messages, stale = await _refresh_memory_history(self._main_memories, task, messages)
             if stale:

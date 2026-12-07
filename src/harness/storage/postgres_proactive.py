@@ -194,10 +194,12 @@ class PgSubscriptionRepository:
     async def register_version(self, event):
         async with self._db.engine.begin() as conn:
             await lock_scope(conn, event.scope_id)
-            if event.payload["initial"]:
-                previous = await self._current_versions(conn, event.scope_id, [event.subject_ref])
-                if previous:
-                    return previous[event.subject_ref]
+            previous = (await self._current_versions(conn, event.scope_id, [event.subject_ref])).get(event.subject_ref)
+            if previous is not None:
+                if event.payload["initial"]:
+                    return previous
+                if previous.payload.get("lineage"):
+                    raise ValueError("derived datasets can only be published by a verified transformation")
             return await self._db.append_event(conn, event)
 
     async def _covered_versions(self, conn, scope_id, paths):

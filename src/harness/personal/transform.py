@@ -15,7 +15,8 @@ from ..contracts import (
     ToolCall, ToolResult, ToolSpec, ToolStatus, VerificationStatus, utcnow,
 )
 from ..results.checkers import _result, successful_tool_results
-from ..tools.connectors.data import file_digest, MAX_SOURCE_BYTES, SQL_TIMEOUT_SECONDS
+from ..tools.connectors.data import file_digest, SQL_TIMEOUT_SECONDS
+from ..storage.runtime_controls import pause_keys
 from ..tools.local_process import LocalProcessTerminated, LocalTaskCancelled, run_local_module, run_while_active
 from ..tools.parse_client import ParserContainerOOM, parser_image, run_parser
 from .analysis_types import VERSION_SOURCE
@@ -177,8 +178,14 @@ class TransformService:
         if (action is None or action.tool != TRANSFORM_TOOL or action.status is not ActionStatus.RUNNING
                 or action.attempt_id != attempt_id or not action.args_ref):
             raise PermissionError("transformation action is not active")
-        if TRANSFORM_TOOL in self.versions.policy.disabled_tools:
-            raise PermissionError("transformation was disabled")
+        permission = self.versions.policy.check_tool(
+            TRANSFORM_TOOL, scope_id=scope, role=task.agent_role,
+            tool_policy_ref=f"{task.agent_role}_tools@1", capability_ref=task.capability_ref,
+        )
+        if not permission.allowed:
+            raise PermissionError("transformation tool is no longer authorized")
+        if (await self.repos.events.pauses()).intersection(pause_keys(scope, task.subscription_id)):
+            raise PermissionError("transformation execution is paused")
         return task, await self._json(scope, task.actor_id, action.args_ref)
 
     async def collect_prepared(self, *, grace_seconds=300):
@@ -200,7 +207,8 @@ class TransformService:
                 or any(model["status"] != "ok" for model in models)):
             raise ValueError("prepared output does not match the admitted pipeline")
         path = await self.versions.prepare_output(scope, logical, result["sha256"], result["size_bytes"], chunks)
-        await self.authorized_action(scope, task_id, attempt_id, action_id)
+        latest, latest_arguments = await self.authorized_action(scope, task_id, attempt_id, action_id)
+        await self.plan(latest, latest_arguments)
         now = self.runtime_clock()
         receipt = await self.repos.events.append(Event(
             scope_id=scope, task_id=task_id, attempt_id=attempt_id, source=PREPARE_SOURCE, type=EventType.EXTERNAL,
@@ -255,7 +263,7 @@ class TransformService:
 
     async def _sandbox(self, request, call):
         if parser_image():
-            return await run_parser("transform", request, call, timeout=SQL_TIMEOUT_SECONDS)
+            return await run_parser("transform", request, call, timeout=2 * SQL_TIMEOUT_SECONDS)
         with TemporaryDirectory(prefix="harness-transform-") as directory:
             output = Path(directory, "result.parquet")
             reply = await run_local_module(
@@ -340,7 +348,7 @@ class TransformService:
             manifest = await self._json(task.scope_id, task.actor_id, sub.baseline_ref)
             # Same authority, budget and action records as the model-facing tool.
             result = await self.gateway.invoke(execution, ToolCall(
-                tool=TRANSFORM_TOOL, args=manifest["pipeline"], logical_key=f"transform-{execution.lease.attempt_id}",
+                tool=TRANSFORM_TOOL, args=manifest["pipeline"], logical_key="transform",
             ))
         except (HarnessError, OSError, ValueError, KeyError) as exc:
             result = ToolOutcome(status=ToolStatus.FAILED, error=TaskError(code=ErrorCode.INVALID_REQUEST, message=str(exc)))

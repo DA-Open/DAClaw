@@ -774,7 +774,16 @@ class PgTaskRepository:
                 (updated.status is TaskStatus.SUCCEEDED and transform.event.source == VERSION_SOURCE)
                 or (updated.status is TaskStatus.FAILED and transform.event.source == FAILURE_SOURCE)
             ):
-                await self._db.append_event(conn, transform.event)
+                event = transform.event
+                if event.source == VERSION_SOURCE:
+                    from .postgres_proactive import PgSubscriptionRepository
+
+                    latest = (await PgSubscriptionRepository(self._db)._current_versions(
+                        conn, task.scope_id, [event.subject_ref],
+                    )).get(event.subject_ref)
+                    if latest is None:
+                        event = event.model_copy(update={"payload": event.payload | {"initial": True}})
+                await self._db.append_event(conn, event)
             if inbox is not None and updated.status == TaskStatus.SUCCEEDED:
                 from .postgres_delivery import publish
                 await publish(self._db, conn, inbox, now)
@@ -816,11 +825,14 @@ class PgTaskRepository:
                     pass
                 else:
                     return False
+            latest = (await subs._current_versions(conn, task.scope_id, [event.subject_ref])).get(event.subject_ref)
+            if latest is not None and not latest.payload.get("lineage"):
+                return False
             previous = (await conn.execute(select(s.events.c.payload).where(
                 s.events.c.scope_id == task.scope_id, s.events.c.source == VERSION_SOURCE,
                 s.events.c.source_event_id == event.source_event_id,
             ))).scalar_one_or_none()
-            if previous is not None and previous != event.payload:
+            if previous is not None and previous != (event.payload | {"initial": previous["initial"]}):
                 return False
         else:
             if not watch.allowed or not await active_chain(task.subject_ref, task.subscription_id):
