@@ -56,11 +56,13 @@ docker compose -p daraos-pilot -f docker-compose.harness.yml run --rm -T --no-de
 
 ## W6 解析执行器
 
-Compose 默认启用 `parser`。前后台 Worker 通过专用 Unix socket 请求 `connect`、`query` 或 `profile`，包括核验时的 profile 重放。Worker 启动时验证 socket 可用、执行器已解析镜像 ID，镜像或通道缺失会报错退出。没有配置 `DARAOS_HARNESS_SQL_CONTAINER_IMAGE` 的本机运行保留原子进程路径。
+Compose 默认启用解析控制器 `parser`。前后台 Worker 通过专用 Unix socket 请求 `connect`、`query` 或 `profile`，包括核验时的 profile 重放。socket 为 `root:10000`、`0660`，执行请求通过 `SO_PEERCRED` 校验对端 UID 为 10000。`ready` 探针仅返回配置的镜像名，Worker 启动时核对该名称和通道可用性。未配置 `DARAOS_HARNESS_SQL_CONTAINER_IMAGE` 的本机运行走子进程路径。
 
-只有专用执行器服务挂载 Docker socket。执行器以配置的同一运行镜像创建临时解析容器，并固定为 Docker 网络禁用、只读根、UID/GID 10000、无新增权限、无 capabilities、1 CPU、1792 MiB 内存及等额 memory+swap 上限、最多 64 PID 和 640 MiB 私有 `/tmp`。镜像默认由运行阶段构建，启动后始终使用解析得到的不可变镜像 ID。执行器串行运行临时容器。连接、查询、复算与 profile 核验使用已授权的任务和工具记录。短期解析容器挂载本次请求对应的单文件副本，副本验证授权版本的 SHA-256。
+只有控制器挂载 Docker socket。控制器启动时将配置的镜像引用解析为本机镜像 ID，本进程始终按该 ID 串行创建临时作业。下一次启动时，可变 tag 可能解析到不同的 ID。Worker 的握手保证限于配置名称匹配，发布 digest 由部署方核验。正式部署可将经核验的发布镜像预先拉到该 daemon，以 `仓库@sha256:摘要` 设置 `HARNESS_RUNTIME_IMAGE`，并使用 `--no-build` 启动。
 
-`HARNESS_PILOT_DATA` 映射为 `/data`，`HARNESS_PILOT_STATE/versions` 映射为 `/state/versions`。这两处均向执行器只读挂载。使用 Docker daemon 能直接访问的 Linux 绝对目录。执行器把已登记文件复制到独立的 `HARNESS_PILOT_STATE/parse-staging`，从同一物理目录向临时容器挂载单个只读文件。将 DuckDB 文件登记前先保存已 checkpoint 的快照。可执行进程只读取对应请求的文件，临时副本随请求清理。修改部署路径要同时维持这组 Compose 映射。
+控制器核对请求的 scope、task、当前 attempt 及实时策略。普通解析以该任务登记的 action 和来源记录为依据，Watch 复算以入队冻结的来源、已核验的基线及仍有效的订阅为依据。`HARNESS_PILOT_DATA` 和 `HARNESS_PILOT_STATE/versions` 分别只读挂载至控制器的 `/data` 和 `/state/versions`。控制器从这两处批准的根开始逐级打开规范路径，拒绝符号链接，只复制常规文件。复制时计算 SHA-256，有登记版本或回执等提供预期摘要时再与之比对。登记 DuckDB 文件前先保存已 checkpoint 的快照。
+
+控制器将核准的单文件副本写入独立的 `HARNESS_PILOT_STATE/parse-staging`，把请求路径改映射到 `/inputs/...`，并向临时作业逐文件只读挂载。作业因此只获得本次请求的输入副本，与 Worker 和控制器使用的目录挂载分开。临时作业以 UID/GID 10000 运行，禁用 Docker 网络，根文件系统只读，禁止新增权限和 capabilities，限制为 1 CPU、1792 MiB 内存及等额 memory+swap 上限、最多 64 PID 和 640 MiB 私有 `/tmp`。部署使用 Docker daemon 能直接访问的 Linux 绝对目录，调整路径时须同时维持副本所在的物理目录映射。
 
 每个部署使用自己的 staging 目录和 socket。启动时执行器先独占锁定 staging，再核对有所有权标记的目录、Docker 作业及实际挂载。已确认无作业使用的副本在监听前清理。仍使用副本的本部署旧作业最多有 120 秒完成，期满后执行器重新核对容器身份、所有权和挂载，再终止该作业并回收副本。新解析请求等候回收，维持单槽位运行。无法确认归属的目录和升级前无标记的旧目录由运维在维护窗口核对后处理。
 

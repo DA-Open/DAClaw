@@ -5,8 +5,10 @@ from dataclasses import replace
 from datetime import datetime
 
 import pytest
+from sqlalchemy import event as sql_event, text
 
 from harness.contracts import RunLane
+from harness.storage import postgres_proactive
 from harness.storage.postgres import PgRepositories
 
 from .test_proactive import system
@@ -276,3 +278,86 @@ async def test_inbox_http_two_acks_cannot_commit_out_of_order(pg_dsn, tmp_path, 
             assert all(change["item"]["status"] == "read" and change["version"] == 2 for change in changes)
     finally:
         await store.close()
+
+
+@pytest.mark.integration
+async def test_inbox_http_revoke_during_delta_read(pg_dsn, tmp_path, monkeypatch):
+    from ..pg import clean
+
+    reader, writer = PgRepositories.from_dsn(pg_dsn), PgRepositories.from_dsn(pg_dsn)
+    try:
+        await clean(reader.engine)
+        case = await calendar_case(tmp_path, reader, focus=["日程更新"])
+        revoker = system(tmp_path, writer, clock=case.clock)
+        async with api_client(case.system) as read_api, api_client(revoker) as write_api:
+            start = await get(read_api, "/inbox?snapshot=true")
+            assert start["items"] == []
+            task = await case.run()
+            assert task.status == "succeeded", task.error
+
+            loop = asyncio.get_running_loop()
+            view_built, revoke_started = loop.create_future(), loop.create_future()
+            release_view, scope_acquired = asyncio.Event(), asyncio.Event()
+            read_view = case.system.delivery.inbox_view
+            lock_scope = postgres_proactive.lock_scope
+            backend_pid = text("SELECT pg_backend_pid()")
+            blockers = text("SELECT pg_blocking_pids(:pid)")
+
+            async def hold_view(scope_id, **kwargs):
+                conn = reader.delivery._db.inbox_connection.get()
+                assert conn is not None and conn.in_transaction()
+                used = []
+
+                def remember_connection(connection, *_):
+                    used.append(connection)
+
+                sql_event.listen(reader.engine.sync_engine, "before_cursor_execute", remember_connection)
+                try:
+                    views = await read_view(scope_id, **kwargs)
+                finally:
+                    sql_event.remove(reader.engine.sync_engine, "before_cursor_execute", remember_connection)
+                assert used and all(connection is conn.sync_connection for connection in used)
+                assert len(views) == 1 and views[0]["task_id"] == task.id
+                view_built.set_result(await conn.scalar(backend_pid))
+                await release_view.wait()
+                return views
+
+            async def observe_revoke(conn, scope_id):
+                assert conn.in_transaction()
+                revoke_started.set_result(await conn.scalar(backend_pid))
+                await lock_scope(conn, scope_id)
+                scope_acquired.set()
+
+            params = {"after": start["cursor"]}
+            with monkeypatch.context() as patches:
+                patches.setattr(case.system.delivery, "inbox_view", hold_view)
+                patches.setattr(postgres_proactive, "lock_scope", observe_revoke)
+                async with asyncio.timeout(10), asyncio.TaskGroup() as requests:
+                    reading = requests.create_task(get(read_api, "/inbox", params=params))
+                    read_pid = await view_built
+                    revoking = requests.create_task(write_api.delete(f"/subscriptions/{case.sub.id}"))
+                    write_pid = await revoke_started
+                    assert read_pid != write_pid
+                    # Wait for PostgreSQL to confirm the actual lock wait before releasing the view.
+                    async with writer.engine.connect() as observer:
+                        while read_pid not in await observer.scalar(blockers, {"pid": write_pid}):
+                            assert not revoking.done(), "subscription revoked before the reader released its lock"
+                    assert not scope_acquired.is_set()
+                    release_view.set()
+
+            upsert_page, revoked = reading.result(), revoking.result()
+            assert revoked.status_code == 200 and revoked.json()["status"] == "revoked", revoked.text
+            upsert, = upsert_page["changes"]
+            assert upsert["type"] == "upsert" and upsert["item"]["task_id"] == task.id
+            assert upsert["item"]["result_ref"] == task.result_ref
+            assert upsert_page["cursor"] != start["cursor"]
+
+            retry = await get(read_api, "/inbox", params=params)
+            assert retry["changes"] == [{"id": upsert["id"], "type": "remove", "version": upsert["version"] + 1}]
+            assert retry["cursor"] != upsert_page["cursor"] and not retry["has_more"]
+            assert await get(read_api, "/inbox", params={"after": upsert_page["cursor"]}) == retry
+            consumed = await get(read_api, "/inbox", params={"after": retry["cursor"]})
+            assert consumed == {"changes": [], "cursor": retry["cursor"], "has_more": False}
+    finally:
+        await reader.close()
+        await writer.close()

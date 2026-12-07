@@ -1,5 +1,5 @@
 """Atomic inbox publication and cross-channel notice reservations."""
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert
 
 from ..contracts import Event, EventType, NoticeReservation, NotFound
@@ -43,7 +43,10 @@ class PgDeliveryRepository:
             feed = select(s.events).where(events.scope_id == scope_id, events.source == INBOX_SOURCE,
                                           events.type == EventType.INBOX_CHANGED.value)
             identity = events.payload["id"].astext
-            rows = (await conn.execute(feed.distinct(identity).order_by(identity, events.seq.desc()))).mappings()
+            rank = func.row_number().over(partition_by=identity, order_by=events.seq.desc())
+            ranked = feed.add_columns(rank.label("inbox_rank")).subquery()
+            newest = select(*(ranked.c[column.name] for column in events)).where(ranked.c.inbox_rank == 1)
+            rows = (await conn.execute(newest)).mappings()
             latest = {row["payload"]["id"]: _event(row) for row in rows}
             for event in projection_changes(scope_id, views, latest, now):
                 latest[event.payload["id"]] = await self._db.append_event(conn, event)
