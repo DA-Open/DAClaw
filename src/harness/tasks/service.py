@@ -202,7 +202,9 @@ class TaskService:
                 if inbox is not None:
                     options["inbox"] = inbox
                 if self.watch_commit and task.capability_ref == "analysis_watch@1" and outcome.status == TaskStatus.SUCCEEDED:
-                    options["watch"] = await self.watch_commit(task)
+                    watch = await self.watch_commit(task)
+                    if watch is not None:
+                        options["watch"] = watch
         committed = await self._tasks.commit(lease, outcome, self._clock(), **options)
         if committed.capability_ref != ANALYSIS_V5 or committed.status == outcome.status:
             await self._after_commit_hooks(committed, outcome)
