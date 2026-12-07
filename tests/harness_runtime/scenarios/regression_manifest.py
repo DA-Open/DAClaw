@@ -147,6 +147,14 @@ REGRESSION_MANIFEST = (
         f"{PARSER}::test_worker_image_cannot_control_daemon_socket",
         f"{PARSER}::test_profile_keeps_parser_failure_codes",
     )),
+    RegressionCase("capacity-concurrency-isolation", "storage", "active_now", "CAP-2", "pre_gray", (
+        "tests/harness_runtime/unit/test_w7_parser_capacity.py::test_parser_reserves_foreground_while_background_waiters_cancel",
+        "tests/harness_runtime/unit/test_w7_parser_capacity.py::test_default_slot_accepts_background_after_recovery",
+        "tests/harness_runtime/unit/test_w7_parser_capacity.py::test_queued_parser_request_rechecks_liveness_and_grant",
+        "tests/harness_runtime/unit/test_w7_parser_capacity.py::test_parser_rechecks_authorization_between_copy_and_launch",
+        "tests/harness_runtime/unit/test_w7_parser_capacity.py::test_cleanup_retry_keeps_its_slot_and_preserves_other_inputs",
+        "tests/harness_runtime/unit/test_w7_capacity_sampler.py::test_capacity_sample_contains_all_replicas",
+    )),
     RegressionCase("main-display-preferences-whitelist", "memory", "active_now", "S4a", "feature_enable", (
         f"{S4A}::test_display_whitelist_resolves_slots_and_temporary_overrides",
         f"{S4A}::test_display_invalid_preference_keeps_actual_sql_and_result",
