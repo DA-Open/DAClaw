@@ -209,7 +209,7 @@ class Compose:
         return [json.loads(line) for line in self.psql(query).splitlines()]
 
     def replicas(self):
-        lines = self.run("ps", "--status", "running", "--format", "json").strip()
+        lines = self.run("ps", "--status", "running", "--no-trunc", "--format", "json").strip()
         rows = json.loads(lines) if lines.startswith("[") else [json.loads(line) for line in lines.splitlines()]
         return {row["ID"]: row["Service"] for row in rows}
 
@@ -678,7 +678,8 @@ def exercise(args):
     observed_load_s = (load_end - load_start).total_seconds() if load_start and load_end else None
     protocol = {"scopes": len(scopes), "rows": settings["rows"], "seconds": args.seconds, "interval": args.interval,
                 "drain": args.drain, "watch_per_scope": args.subscriptions, "rounds": rounds,
-                "uploads": len(work.uploads), "foreground": foreground, "background": FROZEN["background"]}
+                "uploads": len(work.uploads), "foreground": foreground,
+                "background": sum(row["expected"] for row in work.uploads.values())}
     uploads = {(row["scope"], row["revision"]) for row in work.uploads.values()}
     frozen_uploads = {(scope, revision) for scope in scopes for revision in range(2, 14)}
     report_delays = task_delays(tasks)

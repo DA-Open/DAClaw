@@ -32,6 +32,18 @@ def test_capacity_sample_contains_all_replicas(w7_compose, monkeypatch):
     assert samples.records[0]["pg"] == {"regular_max": 97, "used": 8}
 
 
+def test_compose_inventory_matches_full_docker_inspect_ids(tmp_path, monkeypatch):
+    compose = w6_capacity.Compose(tmp_path, "test-capacity")
+    full = "a" * 64
+
+    def listing(*args):
+        id_ = full if "--no-trunc" in args else full[:12]
+        return json.dumps({"ID": id_, "Service": "foreground"})
+
+    monkeypatch.setattr(compose, "run", listing)
+    assert compose.replicas() == {full: "foreground"}
+
+
 @pytest.fixture
 def w7_compose():
     class ScaledProject:

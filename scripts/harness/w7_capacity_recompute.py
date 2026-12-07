@@ -94,6 +94,7 @@ def compute(report_path):
               workload["concurrent_scopes"], len(uploads), by_lane["foreground"]) == (
                   50000, 12, 720, 60, 180, 2, 5, 60, 65)
     frozen = (frozen and (report["observed_load_seconds"] or 0) >= 720
+              and sum(row["expected"] for row in uploads.values()) == 120
               and {(row["scope"], row["revision"]) for row in uploads.values()}
               == {(scope, n) for scope in workload["scopes"] for n in range(2, 14)})
     gates = {
