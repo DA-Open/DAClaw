@@ -9,6 +9,9 @@ from ..tasks.proactive_controller import active
 from .memory import _copy, _replace
 from .runtime_controls import pause_keys
 from ..personal.analysis_types import VERSION_SOURCE
+from ..personal.transform_types import (
+    FAILURE_SOURCE, INPUT_SOURCE, PREPARE_SOURCE, RERUN_CAPABILITY, dependency_paths, with_registered_chain,
+)
 
 
 def update_feedback(store, subscription_id, task_id, label, label_source, now, **edit):
@@ -23,11 +26,24 @@ def update_feedback(store, subscription_id, task_id, label, label_source, now, *
 
 def current_versions(store, scope_id, paths):
     return {e.subject_ref: _copy(e) for e in store.events if e.scope_id == scope_id
-            and e.source == VERSION_SOURCE and e.subject_ref in paths}
+            and e.source == VERSION_SOURCE and (paths is None or e.subject_ref in paths)}
+
+def covered_versions(store, scope_id, paths):
+    versions = current_versions(store, scope_id, paths)
+    while True:
+        versions = {path: with_registered_chain(event, store.subscriptions) for path, event in versions.items()}
+        needed = dependency_paths(versions) - versions.keys()
+        if not needed:
+            return versions
+        found = current_versions(store, scope_id, needed)
+        if not found:
+            return versions
+        versions.update(found)
+
 
 # Bookkeeping rows in the events table. They are never business events, so the
 # scheduler must not replay them, and their own retry is driven by the scheduler.
-INTERNAL_SOURCES = frozenset({"scheduler-digest"})
+INTERNAL_SOURCES = frozenset({"scheduler-digest", FAILURE_SOURCE, INPUT_SOURCE, PREPARE_SOURCE})
 
 
 class InMemorySubscriptionRepository:
@@ -42,6 +58,16 @@ class InMemorySubscriptionRepository:
                 raise ValueError("subscription ID already exists")
             self._s.subscriptions[subscription.id] = _copy(subscription)
             return _copy(subscription)
+
+    async def register_transform_chain(self, subscription):
+        async with self._s.lock:
+            existing = self._s.subscriptions.get(subscription.id)
+            if existing is None:
+                event = self._current_versions(subscription.scope_id, {subscription.subject_ref}).get(subscription.subject_ref)
+                if not event or event.payload.get("lineage", {}).get("run_key") != subscription.watch["initial_run_key"]:
+                    raise ValueError("only the current transformation can be registered")
+                self._s.subscriptions[subscription.id] = _copy(subscription)
+            return _copy(existing or subscription)
 
     def _get(self, scope_id, subscription_id):
         sub = self._s.subscriptions.get(subscription_id)
@@ -61,7 +87,7 @@ class InMemorySubscriptionRepository:
             return _copy(updated)
 
     async def list_for_scope(self, scope_id, *, status=None):
-        async with self._s.lock:
+        async with self._s.read():
             return [_copy(s) for s in self._s.subscriptions.values()
                     if s.scope_id == scope_id and (status is None or s.status == status)]
 
@@ -82,8 +108,15 @@ class InMemorySubscriptionRepository:
                 raise NotFound("background result is unavailable")
             return _copy(update_feedback(self._s, subscription_id, task_id, label, "explicit", now, **edit))
 
+    async def transform_failure(self, scope_id, logical, run_key):
+        async with self._s.read():
+            event = next((row for row in reversed(self._s.events) if row.scope_id == scope_id
+                          and row.source == FAILURE_SOURCE and row.subject_ref == logical
+                          and row.payload["run_key"] == run_key), None)
+            return _copy(event) if event else None
+
     async def event(self, scope_id, event_id):
-        async with self._s.lock:
+        async with self._s.read():
             for event in self._s.events:
                 if event.id == event_id and event.scope_id == scope_id:
                     return _copy(event)
@@ -106,7 +139,7 @@ class InMemorySubscriptionRepository:
 
     async def current_versions(self, scope_id, paths):
         async with self._s.read():
-            return self._current_versions(scope_id, set(paths))
+            return self._current_versions(scope_id, None if paths is None else set(paths))
 
     async def version_subject(self, scope_id, version_path):
         event = await self.version_registration(scope_id, version_path)
@@ -125,6 +158,9 @@ class InMemorySubscriptionRepository:
                 if previous is not None:
                     return previous
             return _copy(self._s.append_event(event))
+
+    def _covered_versions(self, scope_id, paths):
+        return covered_versions(self._s, scope_id, paths)
 
     async def pending_events(self):
         async with self._s.lock:
@@ -162,7 +198,9 @@ class InMemorySubscriptionRepository:
                     usage += r.settled
             args = (_copy(sub), [_copy(t) for t in tasks], [_copy(r) for r in records], usage)
             if with_runtime_state:
-                versions = self._current_versions(event.scope_id, set(sub.resources)) if sub.capability_ref == "analysis_watch@1" else {}
+                versions = self._covered_versions(event.scope_id, set(sub.resources)) if sub.capability_ref in {
+                    "analysis_watch@1", RERUN_CAPABILITY,
+                } else {}
                 paused = bool(self._s.pauses().intersection(pause_keys(sub.scope_id, sub.id)))
                 args += (versions, paused)
             record, task = evaluate(*args)

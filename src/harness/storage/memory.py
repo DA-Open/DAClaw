@@ -54,6 +54,8 @@ from ..contracts import (
 from ..delivery.inbox import inbox_mutation
 from .repositories import ActionRegistration, CreateResult, Repositories, new_resume_inputs, recovery_status, round_attempts
 from ..personal.memory_lookup import memory_coordinates, verified_memory_refs
+from ..personal.analysis_types import VERSION_SOURCE
+from ..personal.transform_types import FAILURE_SOURCE, PREPARE_SOURCE, chain_identity, version_matches, watch_covered
 from .memory_store import InMemoryMemoryStore, is_current
 
 M = TypeVar("M", bound=BaseModel)
@@ -454,7 +456,8 @@ class InMemoryTaskRepository:
                 raise NotFound(f"attempt {attempt_id} not found")
             return _copy(attempt)
 
-    async def commit(self, lease: AttemptLease, outcome: TaskOutcome, now: datetime, *, inbox=None) -> Task:
+    async def commit(self, lease: AttemptLease, outcome: TaskOutcome, now: datetime, *, inbox=None,
+                     transform=None, watch=None) -> Task:
         async with self._s.lock:
             task, attempt = self._s.check_lease(lease, now)
             # Cancellation and completion race for this same lock. A cancel
@@ -492,6 +495,13 @@ class InMemoryTaskRepository:
                                                message="referenced memory was changed before publication"),
                         })
                         break
+            if outcome.status is TaskStatus.SUCCEEDED and (transform is not None or watch is not None):
+                if not self._allowed_publication(task, now, transform, watch):
+                    outcome = outcome.model_copy(update={
+                        "status": TaskStatus.FAILED, "result_ref": None,
+                        "error": TaskError(code=ErrorCode.VERIFICATION_FAILED,
+                                           message="input revisions or permissions changed before publication"),
+                    })
             old = task.status
             updated = _replace(
                 task,
@@ -519,12 +529,54 @@ class InMemoryTaskRepository:
             if outcome.artifact_refs:
                 extra["artifact_refs"] = list(outcome.artifact_refs)
             self._record_transition(updated, old, now, attempt_id=attempt.id, **extra)
+            if transform is not None and transform.event.task_id == updated.id and (
+                (updated.status is TaskStatus.SUCCEEDED and transform.event.source == VERSION_SOURCE)
+                or (updated.status is TaskStatus.FAILED and transform.event.source == FAILURE_SOURCE)
+            ):
+                self._s.append_event(transform.event)
             if inbox is not None and updated.status == TaskStatus.SUCCEEDED:
                 from .memory_delivery import publish
                 publish(self._s, inbox, now)
                 updated = _replace(updated, result_expires_at=inbox.valid_until)
                 self._s.tasks[task.id] = updated
             return _copy(updated)
+
+    def _allowed_publication(self, task, now, transform, watch):
+        from .memory_proactive import covered_versions
+        from ..tasks.proactive_controller import active
+
+        def active_chain(logical, required_id=None):
+            sub = self._s.subscriptions.get(required_id or chain_identity(task.scope_id, logical))
+            return (required_id is None if sub is None else sub.scope_id == task.scope_id and active(sub, now))
+
+        if task.deadline and now >= task.deadline:
+            return False
+        if transform is not None:
+            if not transform.allowed:
+                return False
+            event = transform.event
+            lineage = event.payload["lineage"]
+            expected = lineage["input_versions"]
+            current = covered_versions(self._s, task.scope_id, list(expected))
+            if not version_matches(expected, {p: current[p] for p in expected if p in current}):
+                return False
+            if lineage["chain_id"]:
+                if not active_chain(event.subject_ref, lineage["chain_id"]):
+                    return False
+            elif chain_identity(task.scope_id, event.subject_ref) in self._s.subscriptions:
+                return False
+            previous = self._s.event_keys.get((task.scope_id, VERSION_SOURCE, event.source_event_id))
+            if previous is not None and previous.payload != event.payload:
+                return False
+        else:
+            if not watch.allowed or not active_chain(task.subject_ref, task.subscription_id):
+                return False
+            current = covered_versions(self._s, task.scope_id, watch.paths)
+            if not watch.input_revisions or any(p not in current or current[p].seq != rev
+                                               for p, rev in watch.input_revisions.items()):
+                return False
+        return watch_covered(current) and all(active_chain(logical) for logical, event in current.items()
+                                              if event.payload.get("lineage"))
 
     def _invalidate_pending_approvals(self, task_id: str, now: datetime) -> list[str]:
         voided = []
@@ -733,6 +785,17 @@ class InMemoryEventRepository:
         async with self._s.lock:
             return self._s.pauses()
 
+    async def prepared_path_in_use(self, path):
+        async with self._s.read():
+            for event in self._s.events:
+                if event.source == VERSION_SOURCE and event.payload["version_path"] == path:
+                    return True
+                if event.source == PREPARE_SOURCE and event.payload["output"]["path"] == path:
+                    task = self._s.tasks.get(event.task_id)
+                    if task and task.current_attempt_id == event.attempt_id and task.status in _LEASED:
+                        return True
+            return False
+
     async def set_pause(self, key, paused, now):
         async with self._s.lock:
             self._s.append_event(pause_event(key, paused, now))
@@ -747,6 +810,7 @@ class InMemoryEventRepository:
         task_id: str | None = None,
         after_seq: int = 0,
         limit: int = 100,
+        *, source: str | None = None,
     ) -> list[Event]:
         async with self._s.read():
             found = [
@@ -755,6 +819,7 @@ class InMemoryEventRepository:
                 if e.scope_id == scope_id
                 and e.seq > after_seq
                 and (task_id is None or e.task_id == task_id)
+                and (source is None or e.source == source)
             ]
             return [_copy(e) for e in found[:limit]]
 

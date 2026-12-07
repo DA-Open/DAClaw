@@ -6,6 +6,7 @@ tools:
   - files.read
   - data.list
   - data.connect
+  - data.profile
   - data.query
   - artifacts.read
   - artifacts.write

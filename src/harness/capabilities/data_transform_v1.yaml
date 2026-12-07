@@ -1,0 +1,21 @@
+id: data_transform
+version: "1"
+description: Prepare and verify a reusable dataset from registered source versions.
+instructions_ref: ../prompts/data_transform_v1.md
+tools:
+  - files.read
+  - data.list
+  - data.connect
+  - data.profile
+  - data.query
+  - artifacts.read
+  - artifacts.write
+  - de.run_pipeline
+result_schema: schemas/data_transform_result.json
+result_artifact: transform_manifest
+verifiers:
+  - artifact_readable
+  - transform_lineage
+required_checks:
+  - transform_lineage
+default_mode: analysis

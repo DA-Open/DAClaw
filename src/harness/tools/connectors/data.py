@@ -46,6 +46,7 @@ import duckdb
 
 from ...contracts import (
     ActionRef,
+    AgentRole,
     ArtifactInput,
     ArtifactRef,
     AuthorizedCall,
@@ -61,6 +62,7 @@ from ...contracts import (
 )
 from ...interfaces import ArtifactStore
 from ...personal.memory_lookup import VERSIONED_ANALYSIS
+from ...personal.transform_types import TRANSFORM_CAPABILITY
 from ...storage.repositories import TaskRepository
 from ..local_process import LocalProcessTerminated, run_local_module
 from ..parse_client import ParserContainerOOM, parser_image, run_parser
@@ -152,6 +154,7 @@ class DataRegistration:
     path: Path
     table: str
     tables: dict[str, str] | None = None
+    logical_source: str | None = None
 
 
 @dataclass(frozen=True)
@@ -198,13 +201,13 @@ def open_readonly(sources: list[ReadonlySource]) -> duckdb.DuckDBPyConnection:
     return con
 
 
-def _restricted_connection(paths: list[Path]):
+def _restricted_connection(paths: list[Path], *, threads=2):
     for path in paths:
         if path.stat().st_size > MAX_SOURCE_BYTES:
             raise ValueError(f"file is larger than {MAX_SOURCE_BYTES} bytes")
     allowed = [str(path) for path in paths]
     allowed.extend(f"{path}.wal" for path in paths if path.suffix.lower() in (".duckdb", ".ddb"))
-    con = duckdb.connect(":memory:", config={"threads": "2", "memory_limit": "512MB",
+    con = duckdb.connect(":memory:", config={"threads": str(threads), "memory_limit": "512MB",
                                              "max_temp_directory_size": "1024MB",
                                              "allow_persistent_secrets": "false"})
     try:
@@ -413,9 +416,10 @@ class DataConnector(_Base):
 
     spec = DATA_CONNECT
 
-    def __init__(self, artifacts: ArtifactStore, *, tasks: TaskRepository | None = None) -> None:
+    def __init__(self, artifacts: ArtifactStore, *, tasks: TaskRepository | None = None, versions=None) -> None:
         self._artifacts = artifacts
         self._tasks = tasks
+        self._versions = versions
         self._sessions: dict[tuple[str, str, str], _Session] = {}
 
     # -- session -----------------------------------------------------------
@@ -430,7 +434,8 @@ class DataConnector(_Base):
         restored = False
         try:
             for source in sources:
-                result = await self._connect(call.model_copy(update={"args": {"path": str(source.path)}}), source)
+                args = {"path": str(source.path), "logical_source": source.logical_source}
+                result = await self._connect(call.model_copy(update={"args": args}), source)
                 if result.status is not ToolStatus.SUCCEEDED:
                     return result
             restored = True
@@ -487,6 +492,8 @@ class DataConnector(_Base):
             return _failed(ErrorCode.TOOL_ERROR, str(exc))
         except (duckdb.Error, OSError, ValueError) as exc:
             return _failed(ErrorCode.INVALID_REQUEST, _short(f"cannot connect {path.name}: {exc}"))
+        if call.args.get("logical_source"):
+            meta["logical_source"] = call.args["logical_source"]
         name = meta["primary"]
         self._sessions[key] = _Session({**sources, name: meta})
         return _connected(name, meta, reused=False)
@@ -503,8 +510,20 @@ class DataConnector(_Base):
         if session is None or not session.views:
             return _failed(ErrorCode.INVALID_REQUEST, "connect a table with data.connect before querying")
         versions = {}
-        if self._tasks:
-            task = await self._tasks.get(call.scope_id, call.task_id)
+        task = await self._tasks.get(call.scope_id, call.task_id) if self._tasks else None
+        if self._versions:
+            role = call.agent_role or AgentRole.MAIN
+            for meta in session.views.values():
+                physical = Path(meta["path"])
+                logical = meta.get("logical_source", physical)
+                if task and task.capability_ref == TRANSFORM_CAPABILITY:
+                    logical = physical
+                try:
+                    if await self._versions.resolve_read(call.scope_id, logical, role) != physical:
+                        raise PermissionError("a connected dataset advanced to a different revision")
+                except PermissionError as exc:
+                    return _failed(ErrorCode.FORBIDDEN, str(exc))
+        if task:
             if task.capability_ref in VERSIONED_ANALYSIS:
                 versions = {source["path"]: source["sha256"] for source in session.views.values()}
         try:
@@ -524,6 +543,8 @@ class DataConnector(_Base):
             return _failed(ErrorCode.TOOL_ERROR, _short(f"query failed: {exc}"))
         columns, total, capped = result["columns"], result["row_count"], result["capped"]
         query_id = new_id("q")
+        source_refs = [f"file:{m['path']}" for m in session.views.values()
+                       if self._versions and Path(m["path"]).is_relative_to(self._versions.root)]
         csv_ref = await self._artifacts.put(
             ArtifactInput(
                 scope_id=call.scope_id,
@@ -531,7 +552,7 @@ class DataConnector(_Base):
                 name=f"query/{query_id}.csv",
                 media_type="text/csv",
                 content=result["csv"].encode("utf-8"),
-                source_refs=[f"sql:{query_id}"],
+                source_refs=[f"sql:{query_id}", *source_refs],
             )
         )
         evidence = {
@@ -583,6 +604,7 @@ class DataQueryConnector(DataConnector):
         self._sessions = connect._sessions
         self._artifacts = connect._artifacts
         self._tasks = connect._tasks
+        self._versions = connect._versions
 
 
 class DataListConnector(DataConnector):
@@ -593,6 +615,7 @@ class DataListConnector(DataConnector):
     def __init__(self, connect: DataConnector) -> None:
         self._sessions = connect._sessions
         self._artifacts = connect._artifacts
+        self._versions = connect._versions
 
     async def execute(self, call: AuthorizedCall) -> ToolResult:
         try:
@@ -610,7 +633,14 @@ class DataListConnector(DataConnector):
                 ),
                 data={"files": [], "roots": [], "truncated": False},
             )
-        found, truncated = _scan(roots, pattern, limit)
+        excluded = self._versions.root if self._versions else None
+        found, truncated = _scan(roots, pattern, limit, exclude=excluded)
+        if self._versions:
+            derived = await self._versions.derived_list(call.scope_id, call.agent_role or AgentRole.MAIN)
+            found.extend(row for row in derived if not pattern or pattern in str(row[0]).lower())
+            found.sort(key=lambda row: str(row[0]))
+            truncated = truncated or len(found) > limit
+            found = found[:limit]
         if not found:
             where = ", ".join(str(root) for root in roots)
             suffix = f" matching {pattern!r}" if pattern else ""
@@ -637,9 +667,9 @@ class DataListConnector(DataConnector):
         )
 
 
-def data_connectors(artifacts: ArtifactStore, *, tasks: TaskRepository | None = None) -> list:
+def data_connectors(artifacts: ArtifactStore, *, tasks: TaskRepository | None = None, versions=None) -> list:
     """The data tools, sharing one session registry."""
-    connect = DataConnector(artifacts, tasks=tasks)
+    connect = DataConnector(artifacts, tasks=tasks, versions=versions)
     return [connect, DataQueryConnector(connect), DataListConnector(connect)]
 
 
@@ -766,11 +796,13 @@ def _connected(name: str, meta: dict[str, Any], *, reused: bool) -> ToolResult:
     )
 
 
-def _scan(roots: list[Path], pattern: str, limit: int) -> tuple[list[tuple[Path, int, str]], bool]:
+def _scan(roots: list[Path], pattern: str, limit: int, *, exclude=None) -> tuple[list[tuple[Path, int, str]], bool]:
     """Data files under `roots`, sorted by path, at most `limit` of them."""
     found: list[tuple[Path, int, str]] = []
     scanned = 0
     for root in roots:
+        if exclude and root.is_relative_to(exclude):
+            continue
         candidates: list[Path] = []
         if root.is_file():
             candidates = [root] if root.suffix.lower() in _SUFFIXES else []
@@ -780,7 +812,7 @@ def _scan(roots: list[Path], pattern: str, limit: int) -> tuple[list[tuple[Path,
                 while stack and scanned < LIST_MAX_SCAN:
                     current, depth = stack.pop()
                     for entry in sorted(current.iterdir(), key=lambda e: e.name):
-                        if entry.name.startswith(".") or entry.is_symlink():
+                        if entry.name.startswith(".") or entry.is_symlink() or (exclude and entry == exclude):
                             continue
                         scanned += 1
                         if entry.is_dir():

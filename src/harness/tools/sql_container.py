@@ -17,10 +17,12 @@ def _container_name(owner):
     return f"daraos-sql-{owner}"
 
 
-def _mount(source, destination):
+def _mount(source, destination, *, readonly=True):
     text = io.StringIO()
-    csv.writer(text, lineterminator="").writerow(
-        ("type=bind", f"source={source}", f"target={destination}", "readonly"))
+    fields = ["type=bind", f"source={source}", f"target={destination}"]
+    if readonly:
+        fields.append("readonly")
+    csv.writer(text, lineterminator="").writerow(fields)
     return text.getvalue()
 
 

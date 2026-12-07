@@ -4,6 +4,7 @@ import asyncio
 from ..contracts import Event, EventType, NoticeReservation, NotFound
 from ..delivery.inbox import INBOX_SOURCE, delta, inbox_mutation, projection_changes, snapshot
 from ..delivery.rules import acknowledged_item, ack_transition, auto_delivery_allowed, suppress_duplicate, versions_are_current
+from ..personal.transform_types import watch_covered
 from ..proactive_types import NoticeRecord
 from .memory import _copy, _replace
 from .memory_proactive import update_feedback
@@ -116,7 +117,7 @@ def publish(store, item, now):
 
 
 def _is_current(store, item):
-    from .memory_proactive import current_versions
+    from .memory_proactive import covered_versions
 
-    current = current_versions(store, item.scope_id, set(item.source_versions))
-    return versions_are_current(item, current)
+    current = covered_versions(store, item.scope_id, set(item.source_versions))
+    return versions_are_current(item, current) and watch_covered(current)

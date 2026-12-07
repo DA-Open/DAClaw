@@ -155,6 +155,15 @@ REGRESSION_MANIFEST = (
         "tests/harness_runtime/unit/test_w7_parser_capacity.py::test_cleanup_retry_keeps_its_slot_and_preserves_other_inputs",
         "tests/harness_runtime/unit/test_w7_capacity_sampler.py::test_capacity_sample_contains_all_replicas",
     )),
+    RegressionCase("de-sandbox-etl-and-lineage", "storage", "active_now", "DE-1", "pre_gray", (
+        f"{SCENARIOS}/test_w7_data_transform.py::test_transform_corrects_within_the_parent_budget",
+        f"{SCENARIOS}/test_w7_data_transform.py::test_registered_pipeline_recovers_same_content_revision",
+        f"{SCENARIOS}/test_w7_data_transform.py::test_task_keeps_its_revision_when_identical_bytes_are_registered_again",
+        f"{SCENARIOS}/test_w7_data_transform.py::test_two_sources_lock_parameters_and_all_revisions",
+        f"{SCENARIOS}/test_w7_data_transform.py::test_prepared_output_stays_hidden_and_recovery_reaps_only_abandoned_bytes",
+        f"{SCENARIOS}/test_w7_transform_watch.py::test_watch_reports_transform_failure_without_using_last_good_data",
+        f"{SCENARIOS}/test_w7_watch_check.py::test_manual_watch_check_uses_the_registered_revision_once",
+    )),
     RegressionCase("main-display-preferences-whitelist", "memory", "active_now", "S4a", "feature_enable", (
         f"{S4A}::test_display_whitelist_resolves_slots_and_temporary_overrides",
         f"{S4A}::test_display_invalid_preference_keeps_actual_sql_and_result",

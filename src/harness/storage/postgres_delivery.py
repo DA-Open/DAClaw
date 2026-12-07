@@ -5,6 +5,7 @@ from sqlalchemy.dialects.postgresql import insert
 from ..contracts import Event, EventType, NoticeReservation, NotFound
 from ..delivery.inbox import INBOX_SOURCE, delta, inbox_mutation, projection_changes, snapshot
 from ..delivery.rules import acknowledged_item, ack_transition, auto_delivery_allowed, suppress_duplicate, versions_are_current
+from ..personal.transform_types import watch_covered
 from ..proactive_types import InboxItem, NoticeRecord
 from . import schema as s
 from .postgres import _dump, _event
@@ -159,5 +160,5 @@ async def publish(db, conn, item, now):
 
 
 async def _is_current(db, conn, item):
-    current = await PgSubscriptionRepository(db)._current_versions(conn, item.scope_id, list(item.source_versions))
-    return versions_are_current(item, current)
+    current = await PgSubscriptionRepository(db)._covered_versions(conn, item.scope_id, list(item.source_versions))
+    return versions_are_current(item, current) and watch_covered(current)

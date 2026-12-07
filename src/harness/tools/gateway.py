@@ -67,6 +67,7 @@ from ..contracts import (
     utcnow,
 )
 from ..interfaces import ArtifactStore, Connector
+from ..personal.transform_types import TRANSFORM_CAPABILITY
 from ..personal.memory_lookup import ANALYSIS_V5, MAIN_MEMORY_TOOLS, MainMemoryLookup
 from .connectors.memory import MemoryReadConnector, MemorySearchConnector
 from ..storage.repositories import EventRepository, Repositories
@@ -168,6 +169,7 @@ class ToolGateway:
         self._data_sessions = data_sessions
         self._suggestions = suggestions
         self._main_memories = main_memories
+        self.versions = self.transform = None
 
     @property
     def specs(self) -> list[ToolSpec]:
@@ -238,6 +240,18 @@ class ToolGateway:
                 if artifact.task_id not in {task.id, task.source_task_id} or artifact.task_id is None:
                     return _refused(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "proactive cannot read Main or unrelated artifacts")
 
+        source_path = resolved_path = None
+        path_arg = PATH_ARGS.get(call.tool)
+        if path_arg is not None and self.versions is not None and isinstance(call.args.get(path_arg), str):
+            try:
+                source_path = Path(call.args[path_arg]).expanduser().resolve()
+                resolved_path = await self.versions.resolve_read(task.scope_id, source_path, task.agent_role)
+                if self.transform and task.capability_ref == TRANSFORM_CAPABILITY:
+                    frozen = await self.transform.frozen_versions(task)
+                    if pin := frozen.get(str(source_path)):
+                        resolved_path = Path(pin.payload["version_path"])
+            except (PermissionError, NotFound):
+                return _refused(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "dataset is no longer authorized")
         # -- step 1: same key seen before? --------------------------------
         request_hash = call.request_hash()
         earlier = await self._repos.actions.get(task.id, call.logical_key)
@@ -282,9 +296,8 @@ class ToolGateway:
         if problem is not None:
             return _refused(ToolStatus.FAILED, ErrorCode.INVALID_REQUEST, problem)
         args = dict(call.args)
-        path_arg = PATH_ARGS.get(call.tool)
         if path_arg is not None:
-            resolved = Path(str(args.get(path_arg, ""))).expanduser().resolve()
+            resolved = resolved_path or Path(str(args.get(path_arg, ""))).expanduser().resolve()
             # Files named in input_refs get no exemption: input_refs come from
             # whoever created the task, so they are checked against the same
             # user whitelist (review of #16: "file:/etc/passwd" was readable).
@@ -296,6 +309,10 @@ class ToolGateway:
             if not path_decision.allowed:
                 return _refused(ToolStatus.DENIED, ErrorCode.FORBIDDEN, path_decision.reason)
             args[path_arg] = str(resolved)
+            if call.tool == "data.connect" and resolved_path != source_path:
+                args["logical_source"] = str(source_path)
+                if not args.get("name"):
+                    args["name"] = source_path.stem
             decision = path_decision if path_decision.grant_ref else decision
         if call.tool in RECIPIENT_ARGS:
             type_arg, id_arg = RECIPIENT_ARGS[call.tool]
@@ -598,7 +615,16 @@ class ToolGateway:
                 return ToolResult(status=ToolStatus.FAILED, error=TaskError(
                     code=ErrorCode.FORBIDDEN, message="a previously connected source is no longer authorized",
                 ))
-            registrations.append(DataRegistration(path, name, tables))
+            if self.versions is not None:
+                try:
+                    fresh = await self.versions.resolve_read(task.scope_id, args.get("logical_source", path), task.agent_role)
+                    if fresh != path and task.capability_ref != TRANSFORM_CAPABILITY:
+                        raise PermissionError("connected dataset changed")
+                except PermissionError:
+                    return ToolResult(status=ToolStatus.FAILED, error=TaskError(
+                        code=ErrorCode.FORBIDDEN, message="a connected dataset is no longer current or authorized",
+                    ))
+            registrations.append(DataRegistration(path, name, tables, args.get("logical_source")))
 
         if not registrations:
             return None

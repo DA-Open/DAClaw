@@ -88,6 +88,7 @@ class AnalysisEvidence:
         self._receipts: dict[str, dict[str, tuple[Action, ToolResult]]] = {}
         self._tables: dict[str, QueryTable] = {}
         self._locks: dict[str, set[str]] | None = None
+        self._source_aliases: dict[str, set[str]] = defaultdict(set)
 
     @classmethod
     async def for_archive(cls, repos: Repositories, artifacts: ArtifactStore, record: MemoryRecord) -> AnalysisEvidence:
@@ -118,7 +119,12 @@ class AnalysisEvidence:
                 args = await self.tool_args(action)
                 sha = (result.data or {}).get("sha256")
                 if isinstance(sha, str):
-                    locks[args["path"]].add(sha)
+                    path = args["path"]
+                    locks[path].add(sha)
+                    logical = args.get("logical_source")
+                    if isinstance(logical, str):
+                        # Registered by ToolGateway after resolving a scope-owned version.
+                        self._source_aliases[path].add(logical)
             self._locks = dict(locks)
         return self._locks
 
@@ -168,7 +174,8 @@ class AnalysisEvidence:
                     for path in self.task.input_refs if path.startswith("file:")}
         locks = await self._connection_locks()
         if (not record.source_versions
-                or (declared and not declared.issuperset(record.source_versions))
+                or (declared and any(path not in declared and not declared.intersection(self._source_aliases[path])
+                                     for path in record.source_versions))
                 or any(locks.get(path) != {sha} for path, sha in record.source_versions.items())):
             raise AnalysisEvidenceError("query dataset version does not match this task's locked inputs")
 

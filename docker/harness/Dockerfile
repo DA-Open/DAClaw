@@ -2,7 +2,8 @@ FROM ghcr.io/astral-sh/uv:0.11.6-python3.13-trixie@sha256:b3c543b6c4f23a5f2df228
 FROM python:3.11-slim AS runtime
 COPY --from=uv_source /usr/local/bin/uv /usr/local/bin/uv
 RUN apt-get update && apt-get install -y --no-install-recommends libodbc2 libseccomp2 && rm -rf /var/lib/apt/lists/*
-RUN useradd --create-home --uid 10000 harness
+RUN useradd --create-home --uid 10000 harness \
+    && install -d -m 0700 -o harness -g harness /run/harness-transform
 WORKDIR /opt/harness
 COPY pyproject.toml uv.lock README.md ./
 RUN uv sync --locked --extra harness --extra data --no-install-project

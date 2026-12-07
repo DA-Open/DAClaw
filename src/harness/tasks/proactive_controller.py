@@ -8,6 +8,10 @@ from croniter import croniter
 
 from ..personal.analysis_types import AnalysisWatch, BaselineBody, SourceChangedEvent, VERSION_SOURCE, watch_candidates
 from ..personal.analysis_admission import decide_analysis
+from ..personal.transform_admission import decide_rerun
+from ..personal.transform_types import (
+    RERUN_CAPABILITY, TRANSFORM_CAPABILITY, WatchCommit, chain_identity, lineage_for, version_vector, watch_covered,
+)
 from ..personal.memory import is_current
 from ..contracts import (
     Acceptance, Actor, AdmissionDecision, AgentRole, CheckSpec, Event,
@@ -27,6 +31,8 @@ def active(sub: Subscription, now: datetime) -> bool:
 
 
 def matches(sub: Subscription, event: Event) -> bool:
+    if sub.capability_ref == RERUN_CAPABILITY:
+        return event.source == VERSION_SOURCE and event.subject_ref in sub.resources
     if event.payload.get("kind") == "source_changed" and sub.capability_ref != "analysis_watch@1":
         return False
     if event.source == VERSION_SOURCE and sub.schedule:
@@ -211,6 +217,12 @@ class ProactiveController:
         return body
 
     def _request(self, sub, event_id):
+        if sub.capability_ref == RERUN_CAPABILITY:
+            return TaskRequest(
+                request_key=f"proactive:{sub.id}:{event_id}", goal=sub.goal, input_refs=list(sub.resources),
+                subject_ref=sub.subject_ref, capability_ref=sub.capability_ref, limits=sub.limits,
+                acceptance=Acceptance(required_artifacts=["transform_manifest"], checks=[CheckSpec(id="transform_lineage")]),
+            )
         if sub.capability_ref == "analysis_watch@1":
             return TaskRequest(
                 request_key=f"proactive:{sub.id}:{event_id}", goal=sub.goal,
@@ -239,7 +251,7 @@ class ProactiveController:
                           run_lane=RunLane.BACKGROUND, trigger_type=TriggerType.EVENT,
                           trigger_ref=event_id, subscription_id=sub.id)
 
-    async def on_event(self, event: Event) -> list[TaskRef]:
+    async def on_event(self, event: Event, *, subscription_id: str | None = None) -> list[TaskRef]:
         if event.type != EventType.EXTERNAL:
             raise ValueError("ProactiveController only accepts external data events")
         if event.payload.get("kind") == "personal_window":
@@ -253,7 +265,7 @@ class ProactiveController:
         event = await self.repos.events.append(event)
         out = []
         for sub in await self.repos.subscriptions.list_for_scope(event.scope_id):
-            if not matches(sub, event):
+            if (subscription_id and sub.id != subscription_id) or not matches(sub, event):
                 continue
             now = self.clock()
             if sub.capability_ref == "personal_watch@1":
@@ -276,8 +288,15 @@ class ProactiveController:
                                                scope_id=current.scope_id, role=role).allowed
                         for v in versions.values() for role in (AgentRole.MAIN, AgentRole.PROACTIVE)
                     )
+                    base_versions = {p: versions[p] for p in current.resources if p in versions}
                     record = decide_analysis(current, event, baseline_body, tasks, records, usage, now,
-                                             self.scope_limit, allowed, versions=versions)
+                                             self.scope_limit, allowed, versions=base_versions)
+                    if record.decision == "admit" and not watch_covered(versions):
+                        record = record.model_copy(update={"decision": "defer", "reason": "upstream_transform_pending",
+                                                          "kind": None})
+                elif current.capability_ref == RERUN_CAPABILITY:
+                    record = decide_rerun(current, event, tasks, records, usage, versions, paused, now,
+                                         self.scope_limit, self.policy)
                 elif current.capability_ref == "personal_watch@1":
                     record = decide_personal(current, event, window, changes, tasks, usage, now, self.scope_limit,
                                              resources_allowed(current, self.policy))
@@ -302,8 +321,89 @@ class ProactiveController:
             record = await self.repos.subscriptions.admit(event, sub.id, evaluate, now, with_runtime_state=True)
             if record.task_id:
                 out.append(TaskRef.of(await self.repos.tasks.get(event.scope_id, record.task_id)))
-        await self.repos.subscriptions.mark_processed(event.scope_id, event.id, self.clock())
+        if subscription_id is None:
+            await self.repos.subscriptions.mark_processed(event.scope_id, event.id, self.clock())
         return out
+
+    async def register_transform(self, actor, task_id):
+        task = await self.tasks.get(actor.scope_id, task_id)
+        if task.actor_id != actor.actor_id or task.capability_ref != TRANSFORM_CAPABILITY:
+            raise NotFound("verified transformation not found")
+        if task.status is not TaskStatus.SUCCEEDED or not task.result_ref:
+            raise ValueError("only a successful transformation can be registered")
+        receipt = await self.tasks.transform._verified_receipt(task, task.result_ref, active_attempt=False)
+        logical = receipt.subject_ref
+        lineage = receipt.payload["lineage"]
+        versions = await self.repos.subscriptions.current_versions(actor.scope_id, [logical])
+        event = versions.get(logical)
+        if not event or event.payload.get("lineage", {}).get("run_key") != lineage["run_key"]:
+            raise ValueError("register the current published transformation")
+        if not await self.versions.derived_allowed(actor.scope_id, event, AgentRole.MAIN):
+            raise PermissionError("the transformation is no longer authorized")
+        now = self.clock()
+        sub = Subscription(
+            id=chain_identity(actor.scope_id, logical), scope_id=actor.scope_id, owner_id=actor.actor_id,
+            subject_ref=logical, goal=f"Refresh {Path(logical).name} when a registered input changes",
+            capability_ref=RERUN_CAPABILITY, event_filter={"source": VERSION_SOURCE}, delivery_mode="silent",
+            resources=sorted(lineage["input_versions"]), limits=self.tasks._config.default_limits,
+            daily_budget=default_daily_budget(), baseline_ref=task.result_ref, created_at=now, updated_at=now,
+            watch={"pipeline_version": lineage["pipeline_version"], "initial_run_key": lineage["run_key"]},
+        )
+        stored = await self.repos.subscriptions.register_transform_chain(sub)
+        if stored.baseline_ref != sub.baseline_ref or not active(stored, now):
+            raise ValueError("a different or inactive transformation already owns this name")
+        latest = await self.repos.subscriptions.current_versions(actor.scope_id, stored.resources)
+        if latest:
+            latest_event = max(latest.values(), key=lambda row: row.seq)
+            await self.on_event(latest_event, subscription_id=stored.id)
+        return stored
+
+    async def transform_status(self, scope_id, paths):
+        return await self._transform_status(scope_id, paths, frozenset())
+
+    async def _transform_status(self, scope_id, paths, visited):
+        if self.versions is None:
+            return None
+        versions = await self.repos.subscriptions.current_versions(scope_id, list(paths))
+        for logical, event in versions.items():
+            lineage = event.payload.get("lineage")
+            if not lineage or logical in visited:
+                continue
+            try:
+                sub = await self.repos.subscriptions.get(scope_id, chain_identity(scope_id, logical))
+            except NotFound:
+                sub = None
+            if not await self.versions.derived_allowed(scope_id, event, AgentRole.PROACTIVE):
+                return {"reason": "forbidden", "logical_path": logical}
+            # With no registration the user expressly requested a one-time snapshot.
+            if sub is None:
+                continue
+            inputs = await self.repos.subscriptions.current_versions(scope_id, sub.resources)
+            expected = lineage_for(scope_id, logical, sub.watch["pipeline_version"], version_vector(inputs), sub.id)
+            failure = await self.repos.subscriptions.transform_failure(scope_id, logical, expected["run_key"])
+            nested = await self._transform_status(scope_id, sub.resources, visited | {logical})
+            if nested or event.payload["lineage"]["run_key"] != expected["run_key"]:
+                state = {"reason": "upstream_transform_pending", "logical_path": logical,
+                         "input_revisions": {p: row.seq for p, row in inputs.items()}, "output_revision": event.seq,
+                         "chain_id": sub.id, "run_key": expected["run_key"]}
+                if failure is not None:
+                    state.update(reason="upstream_transform_failed", task_id=failure.task_id,
+                                 failure_event_id=failure.id, error_code=failure.payload["error_code"])
+                return state
+        return None
+
+    async def watch_commit(self, task):
+        sub = await self.repos.subscriptions.get(task.scope_id, task.subscription_id)
+        current = await self.repos.subscriptions.current_versions(task.scope_id, sub.resources)
+        if not any(event.payload.get("lineage") for event in current.values()):
+            return None
+        rows = await self.repos.subscriptions.decisions(task.scope_id, sub.id)
+        row = next((row for row in rows if row.task_id == task.id), None)
+        expected = (row.input_snapshot.get("source_versions") if row else None) or {}
+        allowed = (active(sub, self.clock()) and resources_allowed(sub, self.policy)
+                   and all(p in current and current[p].seq == v["revision"] for p, v in expected.items())
+                   and not await self.transform_status(task.scope_id, sub.resources))
+        return WatchCommit(tuple(sub.resources), {p: v["revision"] for p, v in expected.items()}, allowed)
 
     async def revoke(self, scope_id, subscription_id):
         return await self.tasks.revoke_subscription(scope_id, subscription_id)

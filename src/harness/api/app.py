@@ -67,6 +67,7 @@ from .ranges import byte_range
 from .approvals import approval_router
 from .reconcile import reconciliation_router
 from .memory import routes as memory_routes
+from .transform import router as transform_router
 
 MAIN_PROFILE = "main@1"
 # Statuses after which the task does nothing until someone acts.
@@ -476,6 +477,7 @@ def create_app(
     from .suggestions import routes as suggestion_routes
     app.include_router(routes(system))
     app.include_router(memory_routes(system))
+    app.include_router(transform_router(system))
     app.include_router(suggestion_routes(system))
     return app
 
