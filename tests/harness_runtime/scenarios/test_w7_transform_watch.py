@@ -67,7 +67,10 @@ async def test_watch_reports_transform_failure_without_using_last_good_data(repo
     async with system.lifespan(), api_client(system) as api:
         await upload(api, path, "v1", b"seats\n2\n7\n")
         original = await initial(api, system, model, path)
-        chain = await response_json(api.post(f"/data-transforms/{original.id}/register"))
+        assert original.status is TaskStatus.SUCCEEDED, original.error
+        registration = await api.post(f"/data-transforms/{original.id}/register")
+        assert registration.status_code == 201, registration.text
+        chain = registration.json()
         logical = chain["subject_ref"]
         model._script.extend([
             tool_step(("data.connect", {"path": logical, "name": "capacity"})),

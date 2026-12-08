@@ -59,7 +59,8 @@ async def initial(api, system, model, path, *, tool_calls=8):
         return tool_step(("de.run_pipeline", pipeline(path)))
 
     model._script.extend([tool_step(("de.run_pipeline", pipeline(path, bad=True))), revise, submit])
-    task_id = await start(api, path, tool_calls=tool_calls)
+    # Leave token headroom for absolute paths in the three scripted model calls.
+    task_id = await start(api, path, tool_calls=tool_calls, max_tokens=20_000)
     finished = await system.worker().run_once()
     assert finished.task_id == task_id
     return await system.tasks.get(ACTOR.scope_id, task_id)
@@ -79,6 +80,8 @@ async def test_transform_corrects_within_the_parent_budget(repos, tmp_path, tool
         versions = await repos.subscriptions.current_versions(ACTOR.scope_id, [logical])
         if outcome is TaskStatus.FAILED:
             assert task.error.code == "budget_exhausted"
+            assert task.error.message == "tool budget exhausted before a transformation passed"
+            assert task.usage.tool_calls == task.usage.model_calls == 1
             assert not versions
         else:
             import pyarrow.parquet as parquet
