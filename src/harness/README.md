@@ -340,6 +340,49 @@ stored query record in this scope with a SQL text that only reads, and a result
 that cites nothing fails. It cannot prove the prose used the number; it proves
 the evidence exists and is a read, which is the part a machine can check.
 
+## Versioned data transformations
+
+`data_transform@1` freezes registered inputs at creation. The model can use
+`de.run_pipeline` to run a read-only DAG over those inputs. Each model is one
+read-only query over a named `source()` or a prior `ref()`. The engine
+version, source mapping, SQL and bound parameters identify the pipeline.
+SQL functions are checked against a deterministic allowlist. Bind explicit
+values for time or other inputs that vary between runs.
+
+The sandbox streams bounded Parquet with DuckDB 1.5.6 and PyArrow 23.0.1.
+The `harness` extra pins both engines for reproducible Parquet bytes. The
+versions also identify the engine recorded in pipeline lineage. Install or
+resync the environment from the repository root:
+
+```bash
+uv sync --locked --extra harness
+```
+
+Use `uv run --locked --extra harness` for Harness commands, or activate
+the resulting virtual environment. In a pip-managed virtual environment,
+run `python -m pip install -e '.[harness]'` to install or restore the pins.
+
+The Linux parser container and native Linux transforms enforce OS-level
+network isolation. Native development on other platforms retains the SQL
+and input restrictions. Set `DARAOS_HARNESS_SQL_NETWORK_ISOLATION=1` to
+require OS-level isolation explicitly. A native transform on a non-Linux
+host then returns an error before launching the job. Run it in the Linux
+Harness Compose deployment or on a Linux worker.
+
+The API stages the file from the parser's private socket. The commit verifies
+the task attempt, input vector, current authorization and transfer receipt
+before publishing the version and successful outcome together. The stable
+publication key includes scope, logical output, pipeline version and the full
+input vector.
+
+A successful transform can be registered explicitly for automatic execution.
+`data_transform_rerun@1` uses the registered pipeline with the current vector
+and consumes zero model calls. Watch and manual checks use the current inputs
+as well as the output revision. Failures identify the actual failing task and
+remain visible to authorized users through the existing Inbox. The failure
+item uses the same persisted acknowledgement and feedback lifecycle as other
+Inbox results. See the [pilot API contract](../../docs/plans/harness-pilot-contract.md#转换下游分析与手动检查).
+
 ## Tasks and the worker
 
 `TaskService` (`tasks/service.py`) owns task submission and worker lifecycle. On

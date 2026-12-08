@@ -7,9 +7,11 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from ..contracts import Event, EventType, NotFound, utcnow
+from ..contracts import AdmissionDecision, Event, EventType, NotFound, utcnow
+from ..personal.analysis_admission import POLICY_VERSION
 from ..personal.analysis_types import BaselineBody
 from ..personal.calendar_source import MockCalendarSource
+from ..storage.runtime_controls import pause_keys
 from ..tools.connectors.data import file_digest
 from .proactive_controller import active, resources_allowed
 from .recovery import Recovery
@@ -82,14 +84,72 @@ class Scheduler:
             occurred_at=due, received_at=now))
         if marker.processed_at is not None:
             return
+        upstream = await self.controller.transform_status(sub.scope_id, sub.resources)
+        if upstream:
+            def skip_upstream(current, tasks, records, usage, versions, paused):
+                if not active(current, now):
+                    reason = "subscription_inactive"
+                elif upstream["reason"] == "forbidden" or not resources_allowed(current, self.controller.policy):
+                    reason = "resource_permission_revoked"
+                else:
+                    reason = "paused" if paused else upstream["reason"]
+                return AdmissionDecision(
+                    subscription_id=current.id, event_id=marker.id, decision="skip",
+                    reason=reason, policy_version=POLICY_VERSION, decided_at=now,
+                ), None
+
+            await self.repos.subscriptions.admit(marker, sub.id, skip_upstream, now, with_runtime_state=True)
+            await self.repos.subscriptions.mark_processed(sub.scope_id, marker.id, now)
+            return
         seen = await self._last_seen(sub)
         if not seen:
             return
         versions = await self.repos.subscriptions.current_versions(sub.scope_id, sub.resources)
         if versions:
-            await self._registered_digest(sub, due, now, versions, seen)
-            await self.repos.subscriptions.mark_processed(sub.scope_id, marker.id, now)
-            return
+            check = self._registered_check(sub, due, now, versions, seen)
+            if check:
+                await self.controller.on_event(check)
+        else:
+            for check in self._file_checks(sub, due, now, seen):
+                await self.controller.on_event(check)
+        await self.repos.subscriptions.mark_processed(sub.scope_id, marker.id, now)
+
+    async def check_analysis(self, sub):
+        """Immediately check one Watch subscription via the ordinary admission rules."""
+        now = self.clock()
+        if not active(sub, now):
+            return {"decision": "skip", "reason": "subscription_inactive", "tasks": []}
+        if not resources_allowed(sub, self.controller.policy):
+            raise PermissionError("subscription resources are unavailable")
+        if (await self.repos.events.pauses()).intersection(pause_keys(sub.scope_id, sub.id)):
+            return {"decision": "defer", "reason": "paused", "tasks": []}
+        upstream = await self.controller.transform_status(sub.scope_id, sub.resources)
+        if upstream:
+            if upstream["reason"] == "forbidden":
+                raise PermissionError("upstream transform resources are unavailable")
+            return {"decision": "skip", "reason": upstream["reason"], "upstream_transform": upstream, "tasks": []}
+        seen = await self._last_seen(sub)
+        if not seen:
+            return {"decision": "skip", "reason": "baseline_ended", "tasks": []}
+        versions = await self.repos.subscriptions.current_versions(sub.scope_id, sub.resources)
+        if versions:
+            candidate = self._registered_check(sub, now, now, versions, seen)
+            if candidate is not None and not sub.schedule:
+                # Upload-triggered Watches reuse the original registration event.
+                candidate = versions[candidate.payload["path"]]
+        else:
+            candidate = next(self._file_checks(sub, now, now, seen), None)
+        if candidate is None:
+            return {"decision": "skip", "reason": "unchanged_source", "tasks": []}
+        event = await self.repos.events.append(candidate)
+        tasks = await self.controller.on_event(event, subscription_id=sub.id)
+        records = await self.repos.subscriptions.decisions(sub.scope_id, sub.id)
+        decision = next((row for row in records if row.event_id == event.id), None)
+        if decision is None:
+            return {"decision": "skip", "reason": "subscription_no_longer_matches", "tasks": []}
+        return {"decision": decision.decision, "reason": decision.reason, "tasks": tasks}
+
+    def _file_checks(self, sub, due, now, seen):
         for path in sub.resources:
             file = Path(path).expanduser()
             sha256 = file_digest(file) if file.is_file() else None
@@ -99,15 +159,14 @@ class Scheduler:
             # instead of broadcasting to every other watcher of the same file.
             # Every changed file gets its event: stopping at the first one would
             # hide a later file whenever the first is reverted to a known version.
-            await self.controller.on_event(Event(
+            yield Event(
                 scope_id=sub.scope_id, type=EventType.EXTERNAL, source="scheduler",
                 source_event_id=f"{sub.id}:{due.isoformat()}:{path}", subject_ref=sub.subject_ref,
                 payload={"kind": "source_changed", "path": path, "sha256": sha256,
                          "size_bytes": file.stat().st_size, "subscription_id": sub.id},
-                occurred_at=due, received_at=now))
-        await self.repos.subscriptions.mark_processed(sub.scope_id, marker.id, now)
+                occurred_at=due, received_at=now)
 
-    async def _registered_digest(self, sub, due, now, versions, seen):
+    def _registered_check(self, sub, due, now, versions, seen):
         if any(version.received_at > due for version in versions.values()):
             return
         latest = max(
@@ -118,11 +177,11 @@ class Scheduler:
         if latest is None:
             return
         # One event per subscription and revision, even if a scan or admission is retried.
-        await self.controller.on_event(Event(
+        return Event(
             scope_id=sub.scope_id, type=EventType.EXTERNAL, source="scheduler",
             source_event_id=f"{sub.id}:version:{latest.id}", subject_ref=sub.subject_ref,
             payload={**latest.payload, "subscription_id": sub.id, "source_revision": latest.seq},
-            occurred_at=due, received_at=now))
+            occurred_at=due, received_at=now)
 
     async def _last_seen(self, sub) -> dict[str, str]:
         """The sha256 recorded per file: the baseline plus every admitted change."""

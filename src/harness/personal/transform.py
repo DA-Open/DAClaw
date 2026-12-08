@@ -1,0 +1,372 @@
+"""Bind, verify and publish sandbox transformations using the ordinary task lifecycle."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from datetime import timedelta
+
+from ..contracts import (
+    ActionStatus, Actor, AgentRole, ArtifactInput, CandidateResult, ErrorCode, Event, EventType,
+    HarnessError, InvalidRequest, NotFound, ReconcileResult, TaskError, TaskOutcome, TaskStatus,
+    ToolCall, ToolResult, ToolSpec, ToolStatus, VerificationStatus, utcnow,
+)
+from ..results.checkers import _result, successful_tool_results
+from ..tools.connectors.data import file_digest, SQL_TIMEOUT_SECONDS
+from ..storage.runtime_controls import pause_keys
+from ..tools.local_process import LocalProcessTerminated, LocalTaskCancelled, run_local_module, run_while_active
+from ..tools.parse_client import ParserContainerOOM, parser_image, run_parser
+from .analysis_types import VERSION_SOURCE
+from .transform_types import (
+    ENGINE, PREPARE_SOURCE, RERUN_CAPABILITY, TRANSFORM_CAPABILITIES, TRANSFORM_CAPABILITY, TRANSFORM_TOOL,
+    TransformArguments, TransformCommit, chain_identity, event_for, failed_event, key, lineage_for,
+    normalized_path, version_matches, version_vector,
+)
+
+TOOL = ToolSpec(
+    name=TRANSFORM_TOOL,
+    description=(
+        "Run a read-only SQL DAG over registered task datasets and prepare a derived Parquet. "
+        "sources maps aliases to files, models gives name, layer (stg/int/fct), SQL and optional named parameters. "
+        "Use source('alias') and ref('model') in SQL. Submit the returned transform_manifest artifact."
+    ),
+    input_schema=TransformArguments.model_json_schema(),
+    read_only=True, side_effects=False, idempotent=True,
+)
+
+
+def _failure(code, message):
+    return ToolResult(status=ToolStatus.FAILED, error=TaskError(code=code, message=message[:2500]))
+
+
+def _file_input(ref):
+    return ref.removeprefix("file:").removeprefix("//")
+
+
+class TransformService:
+    spec = TOOL
+
+    def __init__(self, repos, artifacts, versions, *, clock=utcnow, runtime_clock=utcnow):
+        self.repos, self.artifacts, self.versions = repos, artifacts, versions
+        self.clock, self.runtime_clock = clock, runtime_clock
+        self.gateway = self.verifier = None
+        self._prepare_write = asyncio.Lock()
+
+    async def freeze_task(self, task):
+        if self.versions is None:
+            raise InvalidRequest("dataset version storage is unavailable")
+        if not 1 <= len(task.input_refs) <= 12:
+            raise InvalidRequest("transformation needs one to twelve registered file inputs")
+        pinned = {}
+        try:
+            for ref in task.input_refs:
+                event = await self._registered(task.scope_id, _file_input(ref), task.agent_role)
+                if event.subject_ref in pinned:
+                    raise InvalidRequest("a transformation input must name each dataset once")
+                pinned[event.subject_ref] = event
+        except PermissionError as exc:
+            raise InvalidRequest(str(exc)) from exc
+        refs = [f"file:{event.payload['version_path']}" for event in pinned.values()]
+        refs.extend(f"dataset-version:{event.id}" for event in pinned.values())
+        return task.model_copy(update={"input_refs": refs})
+
+    async def frozen_versions(self, task):
+        events = [await self.repos.subscriptions.event(task.scope_id, ref.split(":", 1)[1])
+                  for ref in task.input_refs if ref.startswith("dataset-version:")]
+        if not events or any(event.source != VERSION_SOURCE for event in events):
+            raise InvalidRequest("transformation has no locked source versions")
+        for event in events:
+            await self._check_source(task.scope_id, event, task.agent_role)
+        return {event.subject_ref: event for event in events}
+
+    async def _check_source(self, scope, event, role):
+        if not await self.versions.derived_allowed(scope, event, role):
+            raise PermissionError("a transformation input is no longer authorized")
+        if not self.versions.allowed(scope, Path(event.payload["version_path"]), role):
+            raise PermissionError("a transformation input is no longer authorized")
+
+    async def _registered(self, scope, ref, role):
+        path = normalized_path(ref)
+        event = await self.versions.subscriptions.version_registration(scope, path)
+        if event is None:
+            event = (await self.versions.subscriptions.current_versions(scope, [path])).get(path)
+        if not event:
+            raise InvalidRequest("transformation inputs must be registered through dataset versioning")
+        await self._check_source(scope, event, role)
+        return event
+
+    async def _json(self, scope, actor_id, ref):
+        content = await self.artifacts.read(ref, Actor(scope_id=scope, actor_id=actor_id))
+        return json.loads(content.content)
+
+    async def rerun_snapshot(self, task):
+        from ..tasks.proactive_controller import active
+        sub = await self.repos.subscriptions.get(task.scope_id, task.subscription_id)
+        if sub.capability_ref != RERUN_CAPABILITY or not active(sub, self.clock()):
+            raise PermissionError("transformation subscription is inactive")
+        rows = await self.repos.subscriptions.decisions(task.scope_id, sub.id)
+        row = next((row for row in rows if row.task_id == task.id), None)
+        if row is None or row.decision != "admit":
+            raise PermissionError("the transformation has no admitted source vector")
+        return sub, row.input_snapshot
+
+    async def plan(self, task, arguments):
+        if self.versions is None or task.capability_ref not in TRANSFORM_CAPABILITIES:
+            raise PermissionError("transformation is not available for this task")
+        spec = TransformArguments.model_validate(arguments)
+        sub = None
+        if task.capability_ref == RERUN_CAPABILITY:
+            sub, snapshot = await self.rerun_snapshot(task)
+            pins = snapshot["input_versions"]
+            if set(pins) != set(sub.resources):
+                raise PermissionError("the registered transformation source map changed")
+            known = {path: await self._registered(task.scope_id, pin["path"], task.agent_role)
+                     for path, pin in pins.items()}
+        else:
+            known = await self.frozen_versions(task)
+            pins = version_vector(known)
+        aliases = {}
+        binding = {}
+        for alias, supplied in spec.sources.items():
+            path = normalized_path(supplied)
+            logical = path if path in pins else next((name for name, pin in pins.items() if pin["path"] == path), None)
+            if logical is None:
+                raise PermissionError("pipeline sources must match the task's registered inputs")
+            aliases[alias] = logical
+            binding[alias] = pins[logical]
+        if len(aliases) != len(pins) or set(aliases.values()) != set(pins):
+            raise ValueError("the pipeline must name every task input exactly once")
+        spec = spec.model_copy(update={"sources": aliases})
+        pipeline = spec.model_dump(mode="json")
+        logical = str(Path(aliases[min(aliases)]).parent / f"derived_{spec.output_model}.parquet")
+        if Path(logical).exists() or logical in pins:
+            raise ValueError("the derived name conflicts with a preconfigured input file")
+        self.versions._authorize(task.scope_id, Path(logical))
+        if sub and logical != sub.subject_ref:
+            raise PermissionError("registered output differs from the locked pipeline")
+        if not sub:
+            try:
+                await self.repos.subscriptions.get(task.scope_id, chain_identity(task.scope_id, logical))
+            except NotFound:
+                pass
+            else:
+                raise ValueError("a registered transformation already owns this derived name")
+        current = await self.repos.subscriptions.current_versions(task.scope_id, list(pins))
+        if not version_matches(pins, current):
+            raise ValueError("transformation source revision was superseded")
+        for event in known.values():
+            if event.payload.get("lineage") and self.versions.transform_status:
+                if await self.versions.transform_status(task.scope_id, [event.subject_ref]):
+                    raise ValueError("an upstream derived input is not current")
+        lineage = lineage_for(task.scope_id, logical, key([ENGINE, pipeline]), pins, sub.id if sub else None)
+        if sub and lineage != snapshot["lineage"]:
+            raise ValueError("registered transformation pipeline, parameters or input binding changed")
+        return {"pipeline": pipeline, "inputs": binding}, logical, lineage
+
+    async def authorized_action(self, scope, task_id, attempt_id, action_id):
+        task = await self.repos.tasks.get(scope, task_id)
+        now = self.runtime_clock()
+        if task.current_attempt_id != attempt_id or task.status is not TaskStatus.RUNNING or task.cancel_requested_at:
+            raise PermissionError("transformation attempt is no longer running")
+        attempt = await self.repos.tasks.get_attempt(scope, attempt_id)
+        if attempt.lease_expires_at <= now or (task.deadline and task.deadline <= now):
+            raise TimeoutError("transformation attempt has expired")
+        action = next((row for row in await self.repos.actions.list_for_task(task.id) if row.id == action_id), None)
+        if (action is None or action.tool != TRANSFORM_TOOL or action.status is not ActionStatus.RUNNING
+                or action.attempt_id != attempt_id or not action.args_ref):
+            raise PermissionError("transformation action is not active")
+        permission = self.versions.policy.check_tool(
+            TRANSFORM_TOOL, scope_id=scope, role=task.agent_role,
+            tool_policy_ref=f"{task.agent_role}_tools@1", capability_ref=task.capability_ref,
+        )
+        if not permission.allowed:
+            raise PermissionError("transformation tool is no longer authorized")
+        if (await self.repos.events.pauses()).intersection(pause_keys(scope, task.subscription_id)):
+            raise PermissionError("transformation execution is paused")
+        return task, await self._json(scope, task.actor_id, action.args_ref)
+
+    async def collect_prepared(self, *, grace_seconds=300):
+        async with self._prepare_write:
+            before = self.runtime_clock() - timedelta(seconds=grace_seconds)
+            return await self.versions.collect_prepared(self.repos.events.prepared_path_in_use, before.timestamp())
+
+    async def accept_output(self, scope, task_id, attempt_id, action_id, result, chunks):
+        async with self._prepare_write:
+            return await self._accept_output(scope, task_id, attempt_id, action_id, result, chunks)
+
+    async def _accept_output(self, scope, task_id, attempt_id, action_id, result, chunks):
+        task, args = await self.authorized_action(scope, task_id, attempt_id, action_id)
+        request, logical, lineage = await self.plan(task, args)
+        model_names = {model["name"] for model in request["pipeline"]["models"]}
+        models = result["models"]
+        if (result["pipeline_version"] != lineage["pipeline_version"] or len(models) != len(model_names)
+                or {model["name"] for model in models} != model_names
+                or any(model["status"] != "ok" for model in models)):
+            raise ValueError("prepared output does not match the admitted pipeline")
+        path = await self.versions.prepare_output(scope, logical, result["sha256"], result["size_bytes"], chunks)
+        latest, latest_arguments = await self.authorized_action(scope, task_id, attempt_id, action_id)
+        await self.plan(latest, latest_arguments)
+        now = self.runtime_clock()
+        receipt = await self.repos.events.append(Event(
+            scope_id=scope, task_id=task_id, attempt_id=attempt_id, source=PREPARE_SOURCE, type=EventType.EXTERNAL,
+            subject_ref=logical, source_event_id=action_id, occurred_at=now, received_at=now,
+            payload={"logical_path": logical, "lineage": lineage, "output": {"path": str(path), **result},
+                     "action_id": action_id},
+        ))
+        if receipt.payload["output"]["sha256"] != result["sha256"]:
+            raise ValueError("the same action prepared different bytes")
+        return receipt.id
+
+    async def execute(self, call):
+        try:
+            task, args = await self.authorized_action(call.scope_id, call.task_id, call.attempt_id, call.action_id)
+            request, logical, lineage = await self.plan(task, args)
+            reply = await run_while_active(self._sandbox(request, call), self.repos, task, self.runtime_clock)
+            if "memory_limit" in reply:
+                return _failure(ErrorCode.LIMITS_EXCEEDED, reply["memory_limit"])
+            if "invalid" in reply:
+                return _failure(ErrorCode.INVALID_REQUEST, reply["invalid"])
+            receipt = await self.repos.subscriptions.event(task.scope_id, reply["receipt"])
+            result = receipt.payload
+            if result["logical_path"] != logical or result["lineage"] != lineage:
+                raise ValueError("the output receipt differs from this run")
+            manifest = await self.artifacts.put(ArtifactInput(
+                scope_id=task.scope_id, task_id=task.id, name="transform_manifest.json", media_type="application/json",
+                source_refs=[f"file:{logical}", *(f"file:{p}" for p in lineage["input_versions"])],
+                content=json.dumps({
+                    **result, "receipt": receipt.id, "pipeline": request["pipeline"],
+                    "files": {"dbt_project.yml": "name: harness_transform\nversion: '1.0'\nmodel-paths: ['models']\n",
+                              "models": {f"models/{model['layer']}/{model['name']}.sql": model["sql"]
+                                         for model in request["pipeline"]["models"]}},
+                }, ensure_ascii=False).encode(),
+            ))
+        except TimeoutError:
+            return _failure(ErrorCode.DEADLINE_EXCEEDED, "transformation exceeded its execution deadline")
+        except ParserContainerOOM as exc:
+            return _failure(ErrorCode.PARSER_OOM, str(exc))
+        except LocalTaskCancelled:
+            return _failure(ErrorCode.CANCELLED, "transformation was cancelled")
+        except PermissionError as exc:
+            return _failure(ErrorCode.FORBIDDEN, str(exc))
+        except LocalProcessTerminated as exc:
+            return _failure(ErrorCode.TOOL_ERROR, str(exc))
+        except (ValueError, OSError, HarnessError, KeyError) as exc:
+            return _failure(ErrorCode.INVALID_REQUEST, str(exc))
+        warnings = [f"{model['name']}: {warning}" for model in result["output"]["models"] for warning in model["warnings"]]
+        return ToolResult(
+            status=ToolStatus.SUCCEEDED, artifact_refs=[manifest.id], data={"manifest": manifest.id, "receipt": receipt.id},
+            summary=(f"transform_manifest: {manifest.id}\nDerived dataset: {logical}\n" + "\n".join(warnings))[:4000],
+        )
+
+    async def _sandbox(self, request, call):
+        if parser_image():
+            return await run_parser("transform", request, call, timeout=2 * SQL_TIMEOUT_SECONDS)
+        isolate_network = sys.platform == "linux"
+        if not isolate_network and os.environ.get("DARAOS_HARNESS_SQL_NETWORK_ISOLATION") == "1":
+            raise ValueError("Local SQL network isolation requires Linux. Use Harness Docker Compose or a Linux worker.")
+        with TemporaryDirectory(prefix="harness-transform-") as directory:
+            output = Path(directory, "result.parquet")
+            reply = await run_local_module(
+                "harness.tools.transform_executor",
+                request | {"output_path": str(output), "isolate_network": isolate_network},
+                timeout=SQL_TIMEOUT_SECONDS, prefix="harness-transform-sql-",
+            )
+            if "result" in reply:
+                async def chunks():
+                    with output.open("rb") as file:
+                        while chunk := await asyncio.to_thread(file.read, 1024 * 1024):
+                            yield chunk
+
+                reply["receipt"] = await self.accept_output(call.scope_id, call.task_id, call.attempt_id,
+                                                           call.action_id, reply["result"], chunks())
+            return reply
+
+    async def reconcile(self, action):
+        return ReconcileResult(status="unsupported", detail="temporary transformation prepares have no external side effect")
+
+    async def _verified_receipt(self, task, ref, *, active_attempt=True):
+        actor = Actor(scope_id=task.scope_id, actor_id=task.actor_id)
+        actions = await successful_tool_results(
+            await self.repos.actions.list_for_task(task.id), self.artifacts, actor, task.id, TRANSFORM_TOOL,
+        )
+        for action, tool in reversed(actions):
+            data = tool.data or {}
+            if data.get("manifest") != ref or ref not in tool.artifact_refs:
+                continue
+            receipt = await self.repos.subscriptions.event(task.scope_id, data["receipt"])
+            if (receipt.source == PREPARE_SOURCE and receipt.task_id == task.id and receipt.attempt_id == action.attempt_id
+                    and receipt.payload["action_id"] == action.id
+                    and (not active_attempt or action.attempt_id == task.current_attempt_id)):
+                return receipt
+        raise ValueError("submit the transform_manifest returned by a successful pipeline in this attempt")
+
+    async def _recheck(self, task, receipt):
+        out = receipt.payload["output"]
+        expected = self.versions.output_path(task.scope_id, receipt.subject_ref, out["sha256"])
+        if (str(expected) != out["path"] or expected.stat().st_size != out["size_bytes"]
+                or await asyncio.to_thread(file_digest, expected) != out["sha256"]):
+            raise ValueError("prepared output bytes differ from their verified receipt")
+        action_id = receipt.payload["action_id"]
+        action = next(row for row in await self.repos.actions.list_for_task(task.id) if row.id == action_id)
+        _, logical, lineage = await self.plan(task, await self._json(task.scope_id, task.actor_id, action.args_ref))
+        if logical != receipt.subject_ref or lineage != receipt.payload["lineage"]:
+            raise ValueError("prepared input revisions or pipeline do not match the task")
+
+    async def check(self, spec, ctx):
+        try:
+            ref = ctx.candidate.artifact_refs.get("transform_manifest")
+            receipt = await self._verified_receipt(ctx.task, ref)
+            await self._recheck(ctx.task, receipt)
+        except (HarnessError, OSError, ValueError, KeyError) as exc:
+            return _result(spec.id, VerificationStatus.FAILED, str(exc))
+        return _result(spec.id, VerificationStatus.PASSED, "pipeline and bounded Parquet verified", [receipt.id])
+
+    async def commit_mutation(self, task, outcome):
+        if outcome.status is TaskStatus.SUCCEEDED:
+            receipt = await self._verified_receipt(task, outcome.result_ref)
+            try:
+                await self._recheck(task, receipt)
+                allowed = True
+            except (HarnessError, OSError, ValueError):
+                allowed = False
+            data = receipt.payload
+            return TransformCommit(event_for(task.scope_id, data["logical_path"], data["output"],
+                                             data["lineage"], task.id, self.runtime_clock()), allowed)
+        if outcome.status is TaskStatus.FAILED and task.capability_ref == RERUN_CAPABILITY:
+            try:
+                chain, snapshot = await self.rerun_snapshot(task)
+            except (HarnessError, ValueError, PermissionError):
+                return None
+            return TransformCommit(failed_event(task.scope_id, chain.subject_ref, snapshot["lineage"],
+                                                task.id, outcome.error, self.runtime_clock()), True)
+        return None
+
+    async def execute_rerun(self, task, execution):
+        from ..contracts import ToolOutcome
+        try:
+            sub, _ = await self.rerun_snapshot(task)
+            manifest = await self._json(task.scope_id, task.actor_id, sub.baseline_ref)
+            # Same authority, budget and action records as the model-facing tool.
+            result = await self.gateway.invoke(execution, ToolCall(
+                tool=TRANSFORM_TOOL, args=manifest["pipeline"], logical_key="transform",
+            ))
+        except (HarnessError, OSError, ValueError, KeyError) as exc:
+            result = ToolOutcome(status=ToolStatus.FAILED, error=TaskError(code=ErrorCode.INVALID_REQUEST, message=str(exc)))
+        if result.status is not ToolStatus.SUCCEEDED:
+            return TaskOutcome(status=TaskStatus.FAILED, error=result.error or TaskError(
+                code=ErrorCode.TOOL_ERROR, message="registered transformation did not complete",
+            ))
+        verdict = await self.verifier.verify(CandidateResult(
+            summary="Recomputed the registered transformation.",
+            artifact_refs={"transform_manifest": result.artifact_refs[0]},
+        ), task)
+        if verdict.status is not VerificationStatus.PASSED:
+            return TaskOutcome(status=TaskStatus.FAILED, verification_ref=verdict.id, error=TaskError(
+                code=ErrorCode.VERIFICATION_FAILED, message="registered transformation could not be verified",
+            ))
+        return TaskOutcome(status=TaskStatus.SUCCEEDED, result_ref=verdict.result_ref, verification_ref=verdict.id,
+                           artifact_refs=[verdict.result_ref])

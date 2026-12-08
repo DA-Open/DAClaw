@@ -17,10 +17,12 @@ def _container_name(owner):
     return f"daraos-sql-{owner}"
 
 
-def _mount(source, destination):
+def _mount(source, destination, *, readonly=True):
     text = io.StringIO()
-    csv.writer(text, lineterminator="").writerow(
-        ("type=bind", f"source={source}", f"target={destination}", "readonly"))
+    fields = ["type=bind", f"source={source}", f"target={destination}"]
+    if readonly:
+        fields.append("readonly")
+    csv.writer(text, lineterminator="").writerow(fields)
     return text.getvalue()
 
 
@@ -110,8 +112,11 @@ async def recover_parser_job(owner, stage, *, expired=False) -> bool | None:
     return rc == 0 or not await _inspect(container, owner)
 
 
+PARSER_MEMORY_MIB = 1792
+
+
 async def run_prepared_container(image, request, mounts, *, timeout, user="10000:10000", operation="",
-                                 owner=None, on_removed=None):
+                                 owner=None, on_removed=None, memory_mib=PARSER_MEMORY_MIB):
     """Run a parser prepared by the trusted daemon-side service."""
     if sys.platform != "linux":
         raise ValueError("the Docker parser backend requires a Linux host")
@@ -123,7 +128,7 @@ async def run_prepared_container(image, request, mounts, *, timeout, user="10000
         rc, container, error = await _control(
             "create", "-i", "--pull=never", "--name", name, "--label", f"{OWNER_LABEL}={owner}",
             "--network", "none", "--read-only", "--pids-limit", "64", "--cpus", "1",
-            "--memory", "1792m", "--memory-swap", "1792m", "--user", user,
+            "--memory", f"{memory_mib}m", "--memory-swap", f"{memory_mib}m", "--user", user,
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
             "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=640m,mode=1777", "--workdir", "/tmp",
             "-e", "OPENBLAS_NUM_THREADS=1", "-e", "OMP_NUM_THREADS=1", "-e", "MKL_NUM_THREADS=1",
@@ -149,10 +154,12 @@ async def run_prepared_container(image, request, mounts, *, timeout, user="10000
             raise LocalProcessTerminated(f"isolated parser exited ({exit_code}): {reason}".rstrip(": "))
         reply = json.loads(stdout)
         if operation:
-            prefix = "parser-memory-peak-bytes="
-            peak = next((line[len(prefix):] for line in stderr.decode(errors="replace").splitlines()
-                         if line.startswith(prefix)), "")
-            reply["_memory_peak_bytes"] = int(peak) if peak.isdecimal() else None
+            for label, key in (("parser-memory-peak-bytes", "_memory_peak_bytes"),
+                               ("parser-cpu-usage-usec", "_cpu_usage_usec")):
+                prefix = f"{label}="
+                value = next((line[len(prefix):] for line in stderr.decode(errors="replace").splitlines()
+                              if line.startswith(prefix)), "")
+                reply[key] = int(value) if value.isdecimal() else None
         return reply
     finally:
         try:

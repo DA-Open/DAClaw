@@ -38,6 +38,7 @@ from typing import Any
 from ..config import BudgetReminderConfig
 from ..contracts import (
     ActionConflict,
+    ActionStatus,
     AgentProfile,
     ArtifactInput,
     AssistantStep,
@@ -77,6 +78,7 @@ from ..storage.repositories import Repositories
 from . import context_sizes
 from ..personal.memory_lookup import ANALYSIS_V5, analysis_pack
 from . import messages as msg
+from ..personal.transform_types import TRANSFORM_CAPABILITY, TRANSFORM_TOOL
 from .budget import MIN_OUTPUT_TOKENS, BudgetReminders, ModelBudget, ModelReservation, ReminderState
 from ..storage.runtime_controls import pause_keys
 from .models.base import ModelAdapter, ModelError
@@ -202,6 +204,12 @@ class AgentRunner:
             remaining = RemainingBudget.for_task(task, self._clock())
             if remaining.model_calls <= 0 or remaining.total_tokens <= 0:
                 return self._exhausted(run, remaining)
+            if task.capability_ref == TRANSFORM_CAPABILITY and remaining.tool_calls <= 0:
+                actions = await self._repos.actions.list_for_task(task.id)
+                if not any(action.tool == TRANSFORM_TOOL and action.attempt_id == task.current_attempt_id
+                           and action.status is ActionStatus.SUCCEEDED for action in actions):
+                    return self._failed(run, ErrorCode.BUDGET_EXHAUSTED,
+                                        "tool budget exhausted before a transformation passed")
             await self._remind(task, run, remaining)
             wrap_up = self._reminders.is_wrap_up(remaining)
             step = await self._call_model(task, run, remaining, wrap_up)

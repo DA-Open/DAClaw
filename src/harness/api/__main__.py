@@ -28,6 +28,8 @@ from ..contracts import RunLane
 from .app import create_app
 from .auth import TokenAuth
 
+from ..tools.transform_transfer import serve_private
+
 log = logging.getLogger("harness.api")
 
 
@@ -59,7 +61,7 @@ def main(argv: list[str] | None = None) -> int:
 
     @contextlib.asynccontextmanager
     async def lifespan(_app):
-        async with system.lifespan():
+        async with system.lifespan(), serve_private(system.transform):
             if not args.with_worker:
                 yield
                 return

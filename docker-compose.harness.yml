@@ -41,7 +41,7 @@ x-worker: &worker
   depends_on:
     migrate: { condition: service_completed_successfully }
     parser: { condition: service_healthy }
-  mem_limit: 2g
+  mem_limit: ${HARNESS_WORKER_MEMORY:-2g}
   pids_limit: 128
   tmpfs: ["/tmp:size=1200m,mode=1777"]
 
@@ -68,11 +68,15 @@ services:
   api:
     <<: *runtime
     command: ["harness.api", "--host", "0.0.0.0", "--port", "8090"]
+    environment:
+      <<: *settings
+      DARAOS_HARNESS_TRANSFORM_SOCKET: /run/harness-transform/stage.sock
     volumes:
       - ${HARNESS_PILOT_CONFIG:?Set a config directory}:/etc/harness:ro
       - ${HARNESS_PILOT_DATA:?Set the dataset directory}:/data:ro
       - ${HARNESS_PILOT_STATE:?Set a separate state directory}/artifacts:/state/artifacts
       - ${HARNESS_PILOT_STATE:?Set a separate state directory}/versions:/state/versions
+      - transform_socket:/run/harness-transform
   parser:
     image: ${HARNESS_PARSER_CONTROL_IMAGE:-daraos-harness-parser-control:local}
     build:
@@ -83,7 +87,11 @@ services:
       <<: *settings
       DARAOS_HARNESS_SQL_CONTAINER_IMAGE: ${HARNESS_RUNTIME_IMAGE:-daraos-harness:local}
       DARAOS_HARNESS_PARSER_SOCKET: /run/harness-parser/parse.sock
+      DARAOS_HARNESS_TRANSFORM_SOCKET: /run/harness-transform/stage.sock
       DARAOS_HARNESS_PARSER_HOST_STAGE: ${HARNESS_PILOT_STATE:?Set a separate state directory}/parse-staging
+      DARAOS_HARNESS_PARSER_MAX_CONCURRENT: ${HARNESS_PARSER_MAX_CONCURRENT:-1}
+      DARAOS_HARNESS_PARSER_MAX_BACKGROUND: ${HARNESS_PARSER_MAX_BACKGROUND:-}
+      DARAOS_HARNESS_PARSER_JOB_MEMORY_MIB: ${HARNESS_PARSER_JOB_MEMORY_MIB:-1792}
       GOMAXPROCS: "2"
       OPENBLAS_NUM_THREADS: "1"
       OMP_NUM_THREADS: "1"
@@ -97,8 +105,9 @@ services:
       - ${HARNESS_PILOT_STATE:?Set a separate state directory}/parse-staging:/state/parse-staging
       - parser_socket:/run/harness-parser
       - /var/run/docker.sock:/var/run/docker.sock
-    mem_limit: 256m
-    pids_limit: 64
+      - transform_socket:/run/harness-transform
+    mem_limit: ${HARNESS_PARSER_MEMORY:-256m}
+    pids_limit: ${HARNESS_PARSER_PIDS:-64}
     restart: unless-stopped
     depends_on:
       migrate: { condition: service_completed_successfully }
@@ -128,3 +137,4 @@ services:
 volumes:
   postgres_data:
   parser_socket:
+  transform_socket:

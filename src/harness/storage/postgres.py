@@ -71,7 +71,8 @@ from ..contracts import (
 )
 from ..delivery.inbox import inbox_mutation
 from ..personal.memory_lookup import memory_coordinates, verified_memory_refs
-from ..proactive_types import InboxItem
+from ..personal.analysis_types import VERSION_SOURCE
+from ..personal.transform_types import FAILURE_SOURCE, PREPARE_SOURCE, chain_identity, version_matches, watch_covered
 from . import schema as s
 from .repositories import ActionRegistration, CreateResult, Repositories, new_resume_inputs, recovery_status, round_attempts
 from .postgres_memory import PgMemoryStore
@@ -679,9 +680,10 @@ class PgTaskRepository:
             raise NotFound(f"attempt {attempt_id} not found")
         return _attempt(row)
 
-    async def commit(self, lease: AttemptLease, outcome: TaskOutcome, now: datetime, *, inbox=None) -> Task:
+    async def commit(self, lease: AttemptLease, outcome: TaskOutcome, now: datetime, *, inbox=None,
+                     transform=None, watch=None) -> Task:
         async with self._db.engine.begin() as conn:
-            if inbox is not None:
+            if inbox is not None or transform is not None or watch is not None:
                 from .postgres_proactive import lock_scope
                 await lock_scope(conn, lease.scope_id)
             task, attempt = await self._db.check_lease(conn, lease, now)
@@ -725,6 +727,13 @@ class PgTaskRepository:
                                                message="referenced memory was changed before publication"),
                         })
                         break
+            if outcome.status is TaskStatus.SUCCEEDED and (transform is not None or watch is not None):
+                if not await self._allowed_publication(conn, task, now, transform, watch):
+                    outcome = outcome.model_copy(update={
+                        "status": TaskStatus.FAILED, "result_ref": None,
+                        "error": TaskError(code=ErrorCode.VERIFICATION_FAILED,
+                                           message="input revisions or permissions changed before publication"),
+                    })
             old = task.status
             row = (
                 await conn.execute(
@@ -760,12 +769,83 @@ class PgTaskRepository:
             if outcome.artifact_refs:
                 extra["artifact_refs"] = list(outcome.artifact_refs)
             await self._record_transition(conn, updated, old, now, attempt_id=attempt.id, **extra)
+            if transform is not None and transform.event.task_id == updated.id and (
+                (updated.status is TaskStatus.SUCCEEDED and transform.event.source == VERSION_SOURCE)
+                or (updated.status is TaskStatus.FAILED and transform.event.source == FAILURE_SOURCE)
+            ):
+                event = transform.event
+                if event.source == VERSION_SOURCE:
+                    from .postgres_proactive import PgSubscriptionRepository
+
+                    latest = (await PgSubscriptionRepository(self._db)._current_versions(
+                        conn, task.scope_id, [event.subject_ref],
+                    )).get(event.subject_ref)
+                    if latest is None:
+                        event = event.model_copy(update={"payload": event.payload | {"initial": True}})
+                await self._db.append_event(conn, event)
             if inbox is not None and updated.status == TaskStatus.SUCCEEDED:
                 from .postgres_delivery import publish
                 await publish(self._db, conn, inbox, now)
                 await conn.execute(update(s.tasks).where(s.tasks.c.id == updated.id).values(result_expires_at=inbox.valid_until))
                 updated = updated.model_copy(update={"result_expires_at": inbox.valid_until})
             return updated
+
+    async def _allowed_publication(self, conn, task, now, transform, watch):
+        from .postgres_proactive import PgSubscriptionRepository
+        from ..tasks.proactive_controller import active
+
+        subs = PgSubscriptionRepository(self._db)
+
+        async def active_chain(logical, required_id=None):
+            try:
+                sub = await subs._get(conn, task.scope_id, required_id or chain_identity(task.scope_id, logical))
+            except NotFound:
+                return required_id is None
+            return active(sub, now)
+
+        if task.deadline and now >= task.deadline:
+            return False
+        if transform is not None:
+            if not transform.allowed:
+                return False
+            event = transform.event
+            lineage = event.payload["lineage"]
+            expected = lineage["input_versions"]
+            current = await subs._covered_versions(conn, task.scope_id, list(expected))
+            if not version_matches(expected, {p: current[p] for p in expected if p in current}):
+                return False
+            if lineage["chain_id"]:
+                if not await active_chain(event.subject_ref, lineage["chain_id"]):
+                    return False
+            else:
+                try:
+                    await subs._get(conn, task.scope_id, chain_identity(task.scope_id, event.subject_ref))
+                except NotFound:
+                    pass
+                else:
+                    return False
+            latest = (await subs._current_versions(conn, task.scope_id, [event.subject_ref])).get(event.subject_ref)
+            if latest is not None and not latest.payload.get("lineage"):
+                return False
+            previous = (await conn.execute(select(s.events.c.payload).where(
+                s.events.c.scope_id == task.scope_id, s.events.c.source == VERSION_SOURCE,
+                s.events.c.source_event_id == event.source_event_id,
+            ))).scalar_one_or_none()
+            if previous is not None and previous != (event.payload | {"initial": previous["initial"]}):
+                return False
+        else:
+            if not watch.allowed or not await active_chain(task.subject_ref, task.subscription_id):
+                return False
+            current = await subs._covered_versions(conn, task.scope_id, watch.paths)
+            if not watch.input_revisions or any(p not in current or current[p].seq != rev
+                                               for p, rev in watch.input_revisions.items()):
+                return False
+        if not watch_covered(current):
+            return False
+        for logical, event in current.items():
+            if event.payload.get("lineage") and not await active_chain(logical):
+                return False
+        return True
 
     async def _invalidate_pending_approvals(self, conn: AsyncConnection, task_id: str, now: datetime) -> list[str]:
         ids = await conn.scalars(update(s.actions).where(
@@ -996,7 +1076,7 @@ class PgTaskRepository:
             bodies = (await conn.execute(select(inbox.c.body).where(inbox.c.subscription_id == sub.id,
                         inbox.c.scope_id == scope_id, inbox.c.body["mode"].astext != "silent"))).scalars()
             for body in bodies:
-                await self._db.append_event(conn, inbox_mutation(InboxItem.model_validate(body), now, "invalidate"))
+                await self._db.append_event(conn, inbox_mutation(scope_id, body["id"], now, "invalidate"))
             return sub
 
 class PgEventRepository:
@@ -1038,6 +1118,18 @@ class PgEventRepository:
         async with self._db.engine.connect() as conn:
             return await self._db.pauses(conn)
 
+    async def prepared_path_in_use(self, path):
+        registered = (s.events.c.source == VERSION_SOURCE) & (s.events.c.payload["version_path"].astext == path)
+        preparing = (
+            (s.events.c.source == PREPARE_SOURCE) & (s.events.c.payload["output"]["path"].astext == path)
+            & (s.events.c.attempt_id == s.tasks.c.current_attempt_id) & s.tasks.c.status.in_(_LEASED)
+        )
+        joined = s.events.outerjoin(s.tasks, s.tasks.c.id == s.events.c.task_id)
+        async with self._db.read() as conn:
+            return (await conn.execute(select(s.events.c.id).select_from(joined).where(
+                registered | preparing,
+            ).limit(1))).scalar_one_or_none() is not None
+
     async def set_pause(self, key, paused, now):
         async with self._db.engine.begin() as conn:
             await self._db.lock_model_calls(conn)
@@ -1053,8 +1145,11 @@ class PgEventRepository:
         task_id: str | None = None,
         after_seq: int = 0,
         limit: int = 100,
+        *, source: str | None = None,
     ) -> list[Event]:
         query = select(s.events).where(s.events.c.scope_id == scope_id, s.events.c.seq > after_seq)
+        if source is not None:
+            query = query.where(s.events.c.source == source)
         if task_id is not None:
             query = query.where(s.events.c.task_id == task_id)
         async with self._db.read() as conn:

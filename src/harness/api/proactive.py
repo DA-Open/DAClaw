@@ -14,8 +14,10 @@ from ..contracts import (
 )
 from ..personal.analysis_types import SourceChangedEvent, VERSION_SOURCE, watch_candidates
 from ..personal.silent_digest import check_feedback_target, silent_digest
+from ..personal.transform_types import RERUN_CAPABILITY
 from ..proactive_types import DataEvent, default_daily_budget
 from ..storage.runtime_controls import pause_keys
+from ..tasks.proactive_controller import active
 from ..tasks.scheduler import HEARTBEAT_FILE, next_scheduled_check
 from .errors import ApiError
 from .inbox_cursor import InboxCursor
@@ -165,6 +167,16 @@ def routes(system):
         await system.repos.events.set_pause(f"subscription:{subscription_id}", payload.paused, system.clock())
         return payload
 
+    @router.post("/subscriptions/{subscription_id}/check")
+    async def check_subscription(subscription_id: str, request: Request):
+        sub = await system.repos.subscriptions.get(request.state.actor.scope_id, subscription_id)
+        if sub.capability_ref != "analysis_watch@1":
+            raise ApiError(400, ErrorCode.INVALID_REQUEST, "manual check requires an analysis Watch")
+        try:
+            return await system.scheduler.check_analysis(sub)
+        except PermissionError as exc:
+            raise ApiError(403, ErrorCode.FORBIDDEN, str(exc)) from exc
+
     @router.get("/runtime/status")
     async def runtime_status(request: Request):
         actor = request.state.actor
@@ -224,11 +236,24 @@ def routes(system):
                 next_at = next_scheduled_check(sub, now)
                 if sub.expires_at is not None and sub.expires_at <= next_at:
                     next_at, next_reason = None, "expires_before_next_check"
-            runtime.append({"id": sub.id, "state": state, "reason": reason, "recent": recent,
-                            "checking_task_id": pending[0].id if state == "checking" and pending else None,
-                            "next_check_at": next_at, "next_check_reason": next_reason,
-                            "last_check": last.decided_at if last else None,
-                            "paused": f"subscription:{sub.id}" in paused})
+            view = {"id": sub.id, "state": state, "reason": reason, "recent": recent,
+                    "checking_task_id": pending[0].id if state == "checking" and pending else None,
+                    "next_check_at": next_at, "next_check_reason": next_reason,
+                    "last_check": last.decided_at if last else None,
+                    "paused": f"subscription:{sub.id}" in paused}
+            if (sub.capability_ref in {"analysis_watch@1", RERUN_CAPABILITY} and active(sub, now)
+                    and system.delivery.subscription_permitted(sub)):
+                paths = [sub.subject_ref] if sub.capability_ref == RERUN_CAPABILITY else sub.resources
+                upstream = await system.proactive.transform_status(actor.scope_id, paths)
+                if upstream and upstream["reason"] != "forbidden":
+                    view["upstream_transform"] = upstream
+                    if state != "paused":
+                        failed = upstream["reason"] == "upstream_transform_failed"
+                        view.update(state="failed" if failed else "checking", reason=upstream["reason"],
+                                    checking_task_id=None if failed else upstream.get("task_id"))
+                elif upstream is None and reason in {"upstream_transform_pending", "upstream_transform_failed"}:
+                    view.update(state="not_due", reason=None)
+            runtime.append(view)
         return {"scope_id": actor.scope_id, "actor_id": actor.actor_id, "global_paused": "global" in paused,
                 "scope_paused": f"scope:{actor.scope_id}" in paused, "scheduler": scheduler,
                 "disk_free_bytes": disk_free, "subscriptions": runtime}
@@ -268,7 +293,7 @@ def routes(system):
 
     @router.post("/events", status_code=202)
     async def event(payload: CreateEvent, request: Request):
-        if payload.source == "scheduler" or payload.data.kind == "schedule":
+        if payload.source in {"scheduler", "scheduler-digest"} or payload.data.kind == "schedule":
             raise ApiError(400, ErrorCode.INVALID_REQUEST, "schedule events are created by Scheduler")
         if payload.source == VERSION_SOURCE or payload.source.startswith("harness:") or (isinstance(payload.data, SourceChangedEvent)
                                                 and (payload.data.version_path is not None or payload.data.initial)):
@@ -321,9 +346,9 @@ def routes(system):
         else:
             label, source = {"read": (None, None), "handled": ("useful", "behavior"),
                              "ignored": ("not_useful", "behavior")}[payload.status]
-        return await system.repos.delivery.ack(
-            request.state.actor.scope_id, item_id, payload.status, label, label_source=source, now=system.delivery.clock(),
-            authorize=system.delivery.item_permitted, **payload.model_dump(exclude={"status", "label"}),
+        return await system.delivery.acknowledge(
+            request.state.actor.scope_id, item_id, payload.status, label, label_source=source,
+            **payload.model_dump(exclude={"status", "label"}),
         )
 
     return router

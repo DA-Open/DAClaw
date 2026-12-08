@@ -65,6 +65,7 @@ from .tasks.recovery import Recovery
 from .tasks.scheduler import Scheduler
 from .personal.baseline import BaselineWriter
 from .personal.dataset_versions import DatasetVersions
+from .personal.transform import TransformService
 from .personal.decision import WatchChecks
 from .personal.habits import HabitDetector
 from .personal.memory import MemoryService
@@ -197,6 +198,7 @@ class HarnessSystem:
     suggestions: SuggestionService
     habits: HabitDetector
     _data: DataConnector
+    transform: TransformService
     _features: dict[str, FeatureFlags] = field(default_factory=dict, repr=False)
     _owned_pg: PgRepositories | None = field(default=None, repr=False)
     clock: Callable[[], datetime] = utcnow
@@ -225,7 +227,7 @@ class HarnessSystem:
                 await self._owned_pg.close()
 
     def worker(self, *, lanes=(RunLane.FOREGROUND,), worker_id: str | None = None) -> Worker:
-        return Worker(
+        worker = Worker(
             self.tasks,
             self.builder,
             self.runner,
@@ -240,6 +242,8 @@ class HarnessSystem:
                 if g is not None and g.ref
             ],
         )
+        worker.transform = self.transform
+        return worker
 
 
 def build_system(
@@ -287,7 +291,9 @@ def build_system(
     delivery = DeliveryService(repos, artifacts, policy, memory=memory, suggestions=suggestions, clock=clock)
     main_memories = MainMemoryLookup(memory, delivery, features)
     feishu = FeishuSendConnector(config, artifacts, runtime_clock)
-    connect, *other_data = data_connectors(artifacts, tasks=repos.tasks)
+    versions = DatasetVersions(config.data_version_root, repos.subscriptions, policy, clock=clock) if config.data_version_root else None
+    transform = TransformService(repos, artifacts, versions, clock=clock, runtime_clock=runtime_clock)
+    connect, *other_data = data_connectors(artifacts, tasks=repos.tasks, versions=versions)
     profile = DataProfileConnector(artifacts)
     connectors = [
         *(connector for connector in p0_connectors(artifacts) if connector.spec.name != "artifacts.read"),
@@ -296,6 +302,7 @@ def build_system(
         connect,
         *other_data,
         profile,
+        transform,
         ChartsRenderConnector(artifacts, repos),
         ReportsRenderConnector(artifacts, repos, main_memories),
         BackgroundResultsConnector(delivery, suggestions, repos.tasks),
@@ -316,12 +323,15 @@ def build_system(
         suggestions=suggestions,
         main_memories=main_memories,
     )
+    gateway.versions = versions
+    gateway.transform = transform
     data_checks = DataCardChecks(repos, policy, clock, profile)
     watch_checks = WatchChecks(repos, artifacts, repos.memories, clock=runtime_clock, policy=policy)
     analysis_time = AnalysisTimeChecks(main_memories)
     verifier = CapabilityVerifier(repos, artifacts, capabilities, clock=runtime_clock, features=features, checkers={
         **DEFAULT_CHECKERS,
         "analysis_time_evidence": analysis_time.evidence,
+        "transform_lineage": transform.check,
         "report_numbers": analysis_time.numbers,
         "data_card_schema": data_checks.schema,
         "stats_replay": data_checks.replay,
@@ -330,6 +340,7 @@ def build_system(
         "decision_evidence": watch_checks.decision_evidence,
         "recompute_replay": watch_checks.recompute_replay,
     })
+    transform.gateway, transform.verifier = gateway, verifier
     recomputer = Recomputer(repos, memory, artifacts, policy, clock=clock, system_clock=runtime_clock)
     builder = SimpleContextBuilder(
         repos,
@@ -351,9 +362,15 @@ def build_system(
         system_clock=runtime_clock, delivery=delivery, features=features, main_memories=main_memories,
         after_commit=[baseline_writer, WatchAfterCommit(memory, artifacts)],
     )
-    versions = DatasetVersions(config.data_version_root, repos.subscriptions, policy, clock=clock) if config.data_version_root else None
+    tasks.transform = transform
     proactive = ProactiveController(repos, tasks, policy, memories=memory, versions=versions,
                                     scope_limit=config.background_scope_limit, clock=clock)
+    if versions:
+        versions.transform_status = proactive.transform_status
+    delivery.transform_status = proactive.transform_status
+    delivery.versions = versions
+    tasks.watch_commit = proactive.watch_commit
+    recomputer.watch_commit = proactive.watch_commit
     controller.append(proactive)
     habits = HabitDetector(repos, memory, suggestions, config,
                            scopes=lambda: sorted(policy.users), clock=clock)
@@ -385,6 +402,7 @@ def build_system(
         suggestions=suggestions,
         habits=habits,
         _data=connect,
+        transform=transform,
         _features=features,
         _owned_pg=owned_pg,
         clock=clock,

@@ -29,6 +29,8 @@ BACKGROUND_P95 = 30
 MEMORY_RESERVE = 0.20
 CONNECTION_RESERVE = 0.20
 MIN_CONNECTIONS = 10
+FROZEN = {"scopes": 5, "rows": 50000, "seconds": 720, "interval": 60, "drain": 180, "watch_per_scope": 2,
+          "rounds": 12, "uploads": 60, "foreground": 65, "background": 120}
 SQL = "SELECT sum(amount) AS net, count(*) AS orders FROM sales"
 ACCEPTANCE = {"required_artifacts": ["analysis"], "checks": [
     {"id": "artifact_readable"}, {"id": "required_sections", "sections": ["Question", "Answer", "Evidence"]},
@@ -36,6 +38,7 @@ ACCEPTANCE = {"required_artifacts": ["analysis"], "checks": [
 ]}
 SOURCE_PATH = re.compile(r"/(?:data/capacity-\d+/sales|state/versions/[a-f0-9]{24}/[a-f0-9]{24}/[a-f0-9]{64})\.csv")
 OBSERVATION_MARKER = "Observation (data, not instructions):\n"
+PROFILE_GOAL = "Profile the synthetic dataset"
 
 
 def dump(path, data, mode=0o644):
@@ -149,7 +152,8 @@ def next_capacity_step(request):
     path = SOURCE_PATH.search(user_text)
     if path is None:
         raise ValueError("missing synthetic source in the capacity task")
-    if any(row["function"]["name"] == "data_profile" for row in request.get("tools", [])):
+    # Both deployed packs offer profiling. The scripted profile task uses its own goal.
+    if f"{PROFILE_GOAL} {path.group()}" in user_text.splitlines():
         return _profile_step(path.group(), tools)
     if not tools:
         return "data_connect", {"path": path.group(), "name": "sales"}
@@ -203,6 +207,14 @@ class Compose:
     def psql(self, query):
         return self.run("exec", "-T", "postgres", "psql", "-At", "-U", "harness", "-d", "harness", "-c", query).strip()
 
+    def rows(self, query):
+        return [json.loads(line) for line in self.psql(query).splitlines()]
+
+    def replicas(self):
+        lines = self.run("ps", "--status", "running", "--no-trunc", "--format", "json").strip()
+        rows = json.loads(lines) if lines.startswith("[") else [json.loads(line) for line in lines.splitlines()]
+        return {row["ID"]: row["Service"] for row in rows}
+
     def disk(self):
         return {"pg_volume_bytes": int(self.run("exec", "-T", "postgres", "du", "-sb",
                                                "/var/lib/postgresql/data").split()[0]),
@@ -217,6 +229,14 @@ def meminfo():
     stat = {key: int(value.split()[0]) for key, value in
             (line.split(":", 1) for line in Path("/proc/meminfo").read_text().splitlines())}
     return stat["MemTotal"] * 1024, stat["MemAvailable"] * 1024
+
+
+def guest_cpu_ticks():
+    # The first eight fields exclude guest and guest_nice, already included
+    # in user and nice. Keep the two idle fields for offline recomputation.
+    _, *ticks = Path("/proc/stat").read_text().splitlines()[0].split()
+    ticks = list(map(int, ticks[:8]))
+    return {"total": sum(ticks), "idle": ticks[3] + ticks[4]}
 
 
 def kernel_oom():
@@ -235,32 +255,41 @@ class Samples:
     def __init__(self, compose):
         self.compose = compose
         self.stop = Event()
-        self.used_pg = []
-        self.available = []
-        self.max_memory = defaultdict(int)
+        self.records = []
         self.errors = []
         self.thread = Thread(target=self.collect, daemon=True)
 
     def collect(self):
-        services = {}
-        for service in self.compose.run("ps", "--services", "--status", "running").splitlines():
-            container = self.compose.run("ps", "-q", service).strip()
-            services[container[:12]] = service
         statement = """SELECT current_setting('max_connections')::int -
                          current_setting('superuser_reserved_connections')::int -
                          current_setting('reserved_connections')::int,
                          (SELECT count(*) - 1 FROM pg_stat_activity WHERE backend_type='client backend')"""
         while not self.stop.is_set():
+            sample = {"at": datetime.now(UTC).isoformat(), "containers": []}
             try:
-                self.available.append(meminfo()[1])
-                self.used_pg.append(tuple(map(int, self.compose.psql(statement).split("|"))))
-                for line in shell("docker", "stats", "--no-stream", "--format", "{{json .}}", *services).splitlines():
-                    sample = json.loads(line)
-                    service = services[sample["ID"][:12]]
-                    used = unit_bytes(sample["MemUsage"].split("/")[0])
-                    self.max_memory[service] = max(self.max_memory[service], used)
+                total, available = meminfo()
+                sample["guest"] = {"total_bytes": total, "available_bytes": available, **guest_cpu_ticks()}
+                regular_max, used = map(int, self.compose.psql(statement).split("|"))
+                sample["pg"] = {"regular_max": regular_max, "used": used}
+                replicas = self.compose.replicas()
+                if not replicas:
+                    raise ValueError("no running capacity services")
+                by_short = {id_[:12]: id_ for id_ in replicas}
+                if len(by_short) != len(replicas):
+                    raise ValueError("duplicate short Docker container IDs")
+                stats = shell("docker", "stats", "--no-stream", "--format", "{{json .}}", *replicas)
+                for line in stats.splitlines():
+                    row = json.loads(line)
+                    id_ = by_short[row["ID"][:12]]
+                    used, limit = row["MemUsage"].split("/")
+                    sample["containers"].append({"id": id_, "service": replicas[id_],
+                        "memory_bytes": unit_bytes(used), "memory_limit_bytes": unit_bytes(limit),
+                        "cpu_percent": float(row["CPUPerc"].strip().removesuffix("%")), "pids": int(row["PIDs"])})
+                if Counter(row["id"] for row in sample["containers"]) != Counter(replicas.keys()):
+                    raise ValueError("Docker stats did not return one sample for each running replica")
             except (OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
-                self.errors.append(str(exc))
+                self.errors.append(f"{sample['at']} {exc}")
+            self.records.append(sample)
             self.stop.wait(0.3)
 
 
@@ -269,26 +298,72 @@ def _summary(series):
             for lane, values in series.items()}
 
 
-def queues(compose, expected, deferred):
-    rows = compose.psql("""SELECT t.id, EXTRACT(EPOCH FROM (min(a.started_at) - q.occurred_at)),
-                                EXTRACT(EPOCH FROM (q.occurred_at - trigger.received_at))
-                         FROM tasks t
-                         JOIN events q ON q.task_id=t.id AND q.type='task_created' AND q.payload->>'status'='queued'
-                         LEFT JOIN attempts a ON a.task_id=t.id
-                         LEFT JOIN events trigger ON trigger.id=t.trigger_ref AND trigger.scope_id=t.scope_id
-                         WHERE t.scope_id LIKE 'capacity-%'
-                         GROUP BY t.id, q.occurred_at, trigger.received_at""")
-    series, trigger_to_queue = defaultdict(list), defaultdict(list)
-    for line in rows.splitlines():
-        id_, seconds, admission = line.split("|")
-        if id_ not in expected:
-            continue
-        if seconds:
-            series[expected[id_][1]].append(float(seconds))
-        if admission:
-            group = "deferred_until_scheduler" if id_ in deferred else "admitted_in_request"
-            trigger_to_queue[group].append(float(admission))
-    return _summary(series), _summary(trigger_to_queue)
+def task_timelines(compose, work, deferred, parser_metrics):
+    rows = compose.rows("""
+        SELECT row_to_json(observed) FROM (
+            SELECT t.id, t.scope_id, t.run_lane AS lane, t.trigger_ref, t.status,
+                   q.occurred_at AS queued_at, started.started_at, started.worker_id AS first_worker,
+                   terminal.finished_at, trigger.received_at AS trigger_received_at
+            FROM tasks t
+            LEFT JOIN events q ON q.task_id=t.id AND q.type='task_created' AND q.payload->>'status'='queued'
+            LEFT JOIN LATERAL (
+                SELECT started_at, worker_id FROM attempts a
+                WHERE a.task_id=t.id ORDER BY a.lease_epoch LIMIT 1
+            ) started ON true
+            LEFT JOIN LATERAL (
+                SELECT max(e.occurred_at) AS finished_at FROM events e
+                WHERE e.task_id=t.id AND e.type='task_status_changed'
+                AND e.payload->>'to' IN ('succeeded','failed','cancelled')
+            ) terminal ON true
+            LEFT JOIN events trigger ON trigger.id=t.trigger_ref AND trigger.scope_id=t.scope_id
+            WHERE t.scope_id LIKE 'capacity-%' ORDER BY t.id
+        ) observed""")
+    by_id = {row["id"]: row for row in rows}
+    parses = defaultdict(list)
+    for metric in parser_metrics:
+        parses[metric["task_id"]].append(metric)
+    tasks = []
+    for id_, (scope, lane) in sorted(work.expected.items()):
+        row = by_id.get(id_) or {"id": id_, "scope_id": scope, "lane": lane, "status": "missing"}
+        row["admission"] = ("deferred_until_scheduler" if id_ in deferred else "admitted_in_request")
+        row["parser_wait_s"] = sum(item["queue_seconds"] for item in parses[id_])
+        row["parser_calls"] = len(parses[id_])
+        tasks.append(row)
+    return tasks
+
+
+TIMELINE_COLUMNS = (
+    "id", "scope_id", "lane", "trigger_ref", "status", "queued_at", "started_at", "first_worker", "finished_at",
+    "trigger_received_at", "admission", "parser_wait_s", "parser_calls",
+)
+
+
+def duration(row, start, end):
+    if not row.get(start) or not row.get(end):
+        return None
+    return (datetime.fromisoformat(row[end]) - datetime.fromisoformat(row[start])).total_seconds()
+
+
+def task_delays(tasks):
+    queued, running, elapsed, internal, admission = (defaultdict(list) for _ in range(5))
+    for row in tasks:
+        lane = row["lane"]
+        queued_s = duration(row, "queued_at", "started_at")
+        if queued_s is not None:
+            queued[lane].append(queued_s)
+            internal[lane].append(queued_s + row["parser_wait_s"])
+        for series, start in ((running, "started_at"), (elapsed, "queued_at")):
+            value = duration(row, start, "finished_at")
+            if value is not None:
+                series[lane].append(value)
+        value = duration(row, "trigger_received_at", "queued_at")
+        if value is not None:
+            admission[row["admission"]].append(value)
+    return {
+        "queue_delays_seconds": _summary(queued), "processing_seconds": _summary(running),
+        "end_to_end_seconds": _summary(elapsed), "queue_plus_parser_wait_seconds": _summary(internal),
+        "trigger_received_to_queue_seconds": _summary(admission),
+    }
 
 
 def percentile(values, threshold):
@@ -304,9 +379,15 @@ class Workload:
         self.expected = {}
         self.finished = {}
         self.uploads = {}
+        self.submissions = {}
 
     def http(self, scope, method, path, **kwargs):
-        response = self.clients[scope].request(method, path, **kwargs)
+        import httpx
+
+        try:
+            response = self.clients[scope].request(method, path, **kwargs)
+        except httpx.RequestError as exc:
+            raise RuntimeError(f"{scope} {method} {path}: {exc}") from exc
         if not response.is_success:
             raise RuntimeError(f"{scope} {method} {path}: {response.status_code} {response.text[:600]}")
         return response.json()
@@ -322,9 +403,12 @@ class Workload:
 
     def submit(self, scope, source=None):
         source = source or self.source(scope)
-        return self.admit(scope, self.http(scope, "POST", "/tasks", headers={"Idempotency-Key": uuid4().hex},
+        requested = datetime.now(UTC).isoformat()
+        id_ = self.admit(scope, self.http(scope, "POST", "/tasks", headers={"Idempotency-Key": uuid4().hex},
             json={"capability_ref": "data_analysis@4", "input_refs": [f"file:{source}"], "acceptance": ACCEPTANCE,
                   "goal": f"Review sales totals for the synthetic dataset {source}"}), "foreground")
+        self.submissions[id_] = {"requested_at": requested, "acknowledged_at": datetime.now(UTC).isoformat()}
+        return id_
 
     def subscribe(self, scope, task, copies):
         baseline = next(row for row in self.http(scope, "GET", "/memories", params={"kind": "analysis"})["items"]
@@ -339,11 +423,15 @@ class Workload:
             })
 
     def upload(self, scope, revision, content, copies):
+        requested = datetime.now(UTC).isoformat()
         result = self.http(scope, "PUT", "/datasets/versions", headers={"Idempotency-Key": uuid4().hex},
                            params={"source_path": self.source(scope)}, content=content)
         for task in result["tasks"]:
             self.admit(scope, task, "background")
-        self.uploads[result["event_id"]] = (scope, revision, copies)
+        self.uploads[result["event_id"]] = {
+            "scope": scope, "revision": revision, "expected": copies, "sha256": result["sha256"],
+            "requested_at": requested, "acknowledged_at": datetime.now(UTC).isoformat(),
+        }
         return result["version_path"], result["sha256"]
 
     def reconcile_admission(self, compose):
@@ -355,15 +443,15 @@ class Workload:
             if trigger in self.uploads:
                 counted[trigger] += 1
                 if task not in self.expected:
-                    self.admit(self.uploads[trigger][0], {"task_id": task}, "background")
+                    self.admit(self.uploads[trigger]["scope"], {"task_id": task}, "background")
                     deferred.add(task)
-        shortfalls = [{"scope": scope, "revision": revision, "event_id": trigger, "expected": copies,
-                       "admitted": counted[trigger]} for trigger, (scope, revision, copies) in self.uploads.items()
-                      if counted[trigger] != copies]
+        shortfalls = [{"scope": row["scope"], "revision": row["revision"], "event_id": trigger, "expected": row["expected"],
+                       "admitted": counted[trigger]} for trigger, row in self.uploads.items()
+                      if counted[trigger] != row["expected"]]
         return deferred, shortfalls
 
     def profile(self, scope, source, fingerprint):
-        self.http(scope, "POST", "/subscriptions", json={"goal": f"Profile the synthetic dataset {source}",
+        self.http(scope, "POST", "/subscriptions", json={"goal": f"{PROFILE_GOAL} {source}",
             "subject_ref": source, "resources": [source], "capability_ref": "data_card@1",
             "event_filter": {"source": "dataset"}})
         event = self.http(scope, "POST", "/events", json={"source": "dataset", "source_event_id": "w6-smoke",
@@ -391,6 +479,104 @@ def _oom_events(since, until):
                                             "--filter", "event=oom", "--format", "{{json .}}").splitlines()]
 
 
+_CAPACITY_SETTINGS = {
+    "DB_POOL_SIZE", "DB_MAX_OVERFLOW", "MODEL_MAX_CONCURRENT_CALLS", "SCOPE_DAILY_MODEL_TOKENS",
+    "GLOBAL_DAILY_MODEL_TOKENS", "PARSER_MAX_CONCURRENT", "PARSER_MAX_BACKGROUND", "PARSER_JOB_MEMORY_MIB",
+}
+
+
+def deployment(compose):
+    replicas = compose.replicas()
+    result = {}
+    for item in json.loads(shell("docker", "inspect", *replicas)):
+        host, container, state = item["HostConfig"], item["Config"], item["State"]
+        env = dict(value.split("=", 1) for value in container["Env"] or [] if "=" in value)
+        result[item["Id"]] = {
+            "service": replicas[item["Id"]], "name": item["Name"].lstrip("/"),
+            "image_id": item["Image"], "image_ref": container["Image"],
+            "source_revision": (container["Labels"] or {}).get("org.opencontainers.image.revision"),
+            "memory_limit_bytes": host["Memory"], "memory_swap_limit_bytes": host["MemorySwap"],
+            "pid_limit": host["PidsLimit"], "cpu_quota": host["CpuQuota"], "cpu_period": host["CpuPeriod"],
+            "nano_cpus": host["NanoCpus"], "restart_count": item["RestartCount"], "oom_killed": state["OOMKilled"],
+            "harness": {option: env["DARAOS_HARNESS_" + option] for option in sorted(_CAPACITY_SETTINGS)
+                        if "DARAOS_HARNESS_" + option in env},
+        }
+    return result
+
+
+def resources(samples):
+    min_pg, min_pg_fraction, min_memory = math.inf, 1.0, 1.0
+    peak_pg, replica_peaks, service_peaks = 0, {}, defaultdict(int)
+    host_cpu, previous_guest = [], None
+    for sample in samples:
+        if guest := sample.get("guest"):
+            min_memory = min(min_memory, guest["available_bytes"] / guest["total_bytes"])
+            if previous_guest and guest["total"] > previous_guest["total"]:
+                idle_delta = guest["idle"] - previous_guest["idle"]
+                host_cpu.append(100 * (1 - idle_delta / (guest["total"] - previous_guest["total"])))
+            previous_guest = guest
+        if pg := sample.get("pg"):
+            free = pg["regular_max"] - pg["used"]
+            min_pg = min(min_pg, free)
+            min_pg_fraction = min(min_pg_fraction, free / pg["regular_max"])
+            peak_pg = max(peak_pg, pg["used"])
+        simultaneous = Counter()
+        for row in sample["containers"]:
+            id_, service, memory, cpu = row["id"], row["service"], row["memory_bytes"], row["cpu_percent"]
+            peak = replica_peaks.setdefault(id_, {"service": service, "samples": 0, "memory_bytes": 0,
+                                                  "cpu_percent": 0.0, "pids": 0})
+            peak["samples"] += 1
+            peak["memory_bytes"] = max(peak["memory_bytes"], memory)
+            peak["cpu_percent"] = max(peak["cpu_percent"], cpu)
+            peak["pids"] = max(peak["pids"], row["pids"])
+            simultaneous[service] += memory
+        for service, used in simultaneous.items():
+            service_peaks[service] = max(service_peaks[service], used)
+    return {"min_regular_pg_connection_reserve": min_pg if math.isfinite(min_pg) else 0,
+            "min_pg_reserve_fraction": min_pg_fraction if math.isfinite(min_pg) else 0,
+            "min_guest_available_fraction": min_memory if any("guest" in row for row in samples) else 0,
+            "peak_pg_connections": peak_pg, "peak_memory_bytes": dict(service_peaks), "replica_peaks": replica_peaks,
+            "guest_cpu_percent": {"samples": len(host_cpu), "p50": percentile(host_cpu, 0.50),
+                                  "p95": percentile(host_cpu, 0.95), "peak": max(host_cpu)} if host_cpu else {}}
+
+
+def admission_evidence(compose, work):
+    rows = compose.rows("""
+        SELECT row_to_json(observed) FROM (
+            SELECT event_id, subscription_id, scope_id, decision, task_id, body->>'reason' AS reason,
+                   body->>'decided_at' AS decided_at
+            FROM subscription_events WHERE scope_id LIKE 'capacity-%' ORDER BY scope_id, event_id, subscription_id
+        ) observed""")
+    return [row for row in rows if row["event_id"] in work.uploads]
+
+
+def model_evidence(compose):
+    return compose.rows("""
+        SELECT row_to_json(observed) FROM (
+            SELECT r.call_id, r.task_id, r.attempt_id, r.granted, r.exceeded, r.created_at, r.settled_at
+            FROM usage_reservations r JOIN tasks t ON t.id=r.task_id
+            WHERE r.kind='model' AND t.scope_id LIKE 'capacity-%' ORDER BY r.created_at, r.call_id
+        ) observed""")
+
+
+def same_topology(start, finish, samples, workers):
+    expected = {"postgres": 1, "api": 1, "scheduler": 1, "parser": 1, "ingress": 1, "capacity-model": 1,
+                "foreground": workers[0], "background": workers[1]}
+    return (Counter(row["service"] for row in start.values()) == expected and start == finish
+            and all({row["id"] for row in sample["containers"]} == start.keys() for sample in samples))
+
+
+def valid_timelines(tasks, completed):
+    for row in tasks:
+        queue = duration(row, "queued_at", "started_at")
+        run = duration(row, "started_at", "finished_at")
+        if (not row.get("queued_at") or (queue is not None and queue < 0)
+                or (run is not None and run < 0)
+                or (completed.get(row["id"]) == "succeeded" and (queue is None or run is None))):
+            return False
+    return True
+
+
 def exercise(args):
     folder = args.root.resolve()
     compose = Compose(folder, args.project)
@@ -401,14 +587,31 @@ def exercise(args):
     scopes = list(tokens)
     total, _ = meminfo()
     docker_cpu, docker_mem = map(int, shell("docker", "info", "--format", "{{.NCPU}} {{.MemTotal}}").split())
-    joint_guest = os.cpu_count() == docker_cpu == 4 and abs(total - docker_mem) <= 8 * 2**20 and 7.5 * 2**30 <= total <= 8 * 2**30
+    swap = int(next(line.split()[1] for line in Path("/proc/meminfo").read_text().splitlines()
+                    if line.startswith("SwapTotal:"))) * 1024
+    guest_cpus = os.cpu_count()
+    affinity_cpus = len(os.sched_getaffinity(0))
+    joint_guest = (guest_cpus == affinity_cpus == docker_cpu == 4 and abs(total - docker_mem) <= 8 * 2**20
+                   and 7.5 * 2**30 <= total <= 8 * 2**30 and swap == 0)
+    revision = args.revision or shell("git", "-C", str(ROOT), "rev-parse", "HEAD").strip()
+    if not re.fullmatch(r"[a-f0-9]{40}", revision):
+        raise ValueError("capacity runs require a full Git SHA")
+    if (ROOT / ".git").exists() and (shell("git", "-C", str(ROOT), "rev-parse", "HEAD").strip() != revision
+                                    or shell("git", "-C", str(ROOT), "status", "--porcelain", "-uno").strip()):
+        raise ValueError("capacity runs require sources matching the clean named checkout")
+    paths = {key: args.output.with_name(f"{args.output.stem}-{key}.{suffix}") for key, suffix in
+             (("tasks", "csv"), ("samples", "json"), ("parser", "json"), ("admission", "json"), ("model", "json"))}
+    if any(path.exists() for path in [args.output, *paths.values()]):
+        raise FileExistsError("use fresh capacity evidence paths for each run")
+    starting_deployment = deployment(compose)
     oom_start, start = kernel_oom(), math.floor(time.time())
     disk_before = compose.disk()
     sample = Samples(compose)
     sample.thread.start()
-    revision = args.revision or shell("git", "-C", str(ROOT), "rev-parse", "HEAD").strip()
     failure = None
     rounds = 0
+    load_start = load_end = None
+    bad_initial = []
     profile = None
     deferred, admission_shortfalls = set(), []
     connected = None
@@ -417,12 +620,14 @@ def exercise(args):
         with ThreadPoolExecutor(max_workers=len(scopes)) as pool:
             initial = list(pool.map(work.submit, scopes))
             work.wait(initial, args.drain)
-            if any(work.finished.get(id_, {}).get("status") != "succeeded" for id_ in initial):
-                raise RuntimeError("initial analysis did not complete successfully in all scopes")
             for scope, task in zip(scopes, initial):
-                work.subscribe(scope, task, args.subscriptions)
-            deadline = time.monotonic() + args.seconds
+                if work.finished.get(task, {}).get("status") == "succeeded":
+                    work.subscribe(scope, task, args.subscriptions)
+                else:
+                    bad_initial.append(scope)
+            load_start = datetime.now(UTC)
             next_upload = time.monotonic()
+            deadline = next_upload + args.seconds
             while time.monotonic() < deadline:
                 dataset_revision = rounds + 2
                 body = sample_csv(settings["rows"], dataset_revision)
@@ -435,6 +640,7 @@ def exercise(args):
                 rounds += 1
                 next_upload += args.interval
                 time.sleep(max(0, min(deadline, next_upload) - time.monotonic()))
+            load_end = datetime.now(UTC)
             drain_until = time.monotonic() + args.drain
             while True:
                 new_deferred, admission_shortfalls = work.reconcile_admission(compose)
@@ -449,52 +655,106 @@ def exercise(args):
     except (RuntimeError, OSError, StopIteration) as exc:
         failure = str(exc)
     finally:
+        cutoff = datetime.now(UTC)
         sample.stop.set()
         sample.thread.join(timeout=60)
-    end, oom_total = math.ceil(time.time()), kernel_oom() - oom_start
+    end, oom_end = math.ceil(cutoff.timestamp()), kernel_oom()
+    oom_total = oom_end - oom_start
     oom_docker = _oom_events(start, end)
-    delays, admission_lags = queues(compose, work.expected, deferred)
     disk_after = compose.disk()
-    successes = Counter(task["status"] for task in work.finished.values())
-    errors = {key: value.get("error", value.get("status")) for key, value in work.finished.items()
-              if value["status"] != "succeeded"}
-    pending = sorted(set(work.expected) - work.finished.keys())
-    free_pg = min((max_conn - used for max_conn, used in sample.used_pg), default=0)
-    share_pg = min(((max_conn - used) / max_conn for max_conn, used in sample.used_pg), default=0)
-    pg_peak = max((used for _, used in sample.used_pg), default=0)
-    free_memory = min(sample.available, default=0) / total
+    new_deferred, admission_shortfalls = work.reconcile_admission(compose)
+    deferred.update(new_deferred)
+    finishing_deployment = deployment(compose)
     parser_metrics = [json.loads(line.partition("parser-metrics ")[2]) for line in
-                      compose.run("logs", "--no-color", "parser").splitlines() if "parser-metrics " in line]
+                      compose.run("logs", "--since", str(start), "--no-color", "parser").splitlines()
+                      if "parser-metrics " in line]
+    tasks = task_timelines(compose, work, deferred, parser_metrics)
+    completed = {row["id"]: row["status"] for row in tasks if row.get("finished_at")
+                 and datetime.fromisoformat(row["finished_at"]) <= cutoff}
+    successes = Counter(completed.values())
+    errors = {id_: work.finished.get(id_, {}).get("error") or status for id_, status in completed.items()
+              if status != "succeeded"}
+    pending = sorted(set(work.expected) - completed.keys())
+    foreground = sum(row["lane"] == "foreground" for row in tasks)
+    background = sum(row["lane"] == "background" for row in tasks)
+    observed_load_s = (load_end - load_start).total_seconds() if load_start and load_end else None
+    protocol = {"scopes": len(scopes), "rows": settings["rows"], "seconds": args.seconds, "interval": args.interval,
+                "drain": args.drain, "watch_per_scope": args.subscriptions, "rounds": rounds,
+                "uploads": len(work.uploads), "foreground": foreground,
+                "background": sum(row["expected"] for row in work.uploads.values())}
+    uploads = {(row["scope"], row["revision"]) for row in work.uploads.values()}
+    frozen_uploads = {(scope, revision) for scope in scopes for revision in range(2, 14)}
+    report_delays = task_delays(tasks)
+    delays = report_delays["queue_delays_seconds"]
+    measured = resources(sample.records)
     parser_max = max((row["memory_peak_bytes"] or 0 for row in parser_metrics), default=0)
+    measured["peak_memory_bytes"]["ephemeral_parser"] = parser_max
+    decisions, model = admission_evidence(compose, work), model_evidence(compose)
+    model_denied = Counter(reason for call in model if not call["granted"] for reason in call["exceeded"])
+    topology = same_topology(starting_deployment, finishing_deployment, sample.records, args.expect_replicas)
     failures = {
-        "environment": not joint_guest or len(scopes) != 5,
+        "environment": not joint_guest,
+        "frozen_load": protocol != FROZEN or uploads != frozen_uploads or observed_load_s is None
+        or observed_load_s < FROZEN["seconds"],
         "foreground_queue": delays.get("foreground", {}).get("p95_s", math.inf) > FOREGROUND_P95,
         "background_queue": delays.get("background", {}).get("p95_s", math.inf) > BACKGROUND_P95,
-        "guest_memory": free_memory < MEMORY_RESERVE,
-        "postgres_connections": free_pg < MIN_CONNECTIONS or share_pg < CONNECTION_RESERVE,
-        "oom": bool(oom_total or oom_docker),
-        "tasks": bool(failure or pending or errors or admission_shortfalls),
-        "sampling": bool(sample.errors or not parser_max),
+        "guest_memory": measured["min_guest_available_fraction"] < MEMORY_RESERVE,
+        "postgres_connections": measured["min_regular_pg_connection_reserve"] < MIN_CONNECTIONS
+        or measured["min_pg_reserve_fraction"] < CONNECTION_RESERVE,
+        "oom": bool(oom_total or oom_docker or any(row["oom"] for row in parser_metrics)),
+        "tasks": bool(failure or bad_initial or pending or errors or admission_shortfalls),
+        "task_timelines": not valid_timelines(tasks, completed),
+        "sampling": bool(sample.errors or not sample.records or sample.thread.is_alive() or not parser_max or not topology),
     }
+    pg_app_max = sum(int(row["harness"]["DB_POOL_SIZE"]) + int(row["harness"]["DB_MAX_OVERFLOW"])
+                     for row in starting_deployment.values() if row["service"] in
+                     {"foreground", "background", "api", "scheduler"}) + 2
+    with paths["tasks"].open("x", encoding="utf-8", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=TIMELINE_COLUMNS)
+        writer.writeheader()
+        writer.writerows(tasks)
+    dump(paths["samples"], sample.records)
+    dump(paths["parser"], parser_metrics)
+    dump(paths["admission"], {"uploads": work.uploads, "decisions": decisions, "submissions": work.submissions})
+    dump(paths["model"], model)
     report = {
         "acceptance": "smoke" if args.smoke else ("failed" if any(failures.values()) else "passed"),
         "gate_failures": failures, "git_sha": revision,
+        "source_sha256": {path: sha256((ROOT / path).read_bytes()).hexdigest() for path in
+                          ("docker-compose.harness.yml", "scripts/harness/w6_capacity.py",
+                           "src/harness/tools/parse_executor.py", "src/harness/tools/sql_container.py")},
+        "project": args.project, "expected_worker_replicas": args.expect_replicas,
         "start": datetime.fromtimestamp(start, UTC).isoformat(),
+        "finish": cutoff.isoformat(), "load_started_at": load_start.isoformat() if load_start else None,
+        "load_finished_at": load_end.isoformat() if load_end else None, "observed_load_seconds": observed_load_s,
         "workload": settings | {"rounds": rounds, "concurrent_scopes": len(scopes), "seconds": args.seconds,
                                 "upload_interval_s": args.interval, "subscriptions_per_scope": args.subscriptions,
+                                "drain_seconds": args.drain, "uploads_acknowledged": len(work.uploads),
                                 "bytes_per_dataset_v1": len(sample_csv(settings["rows"], 1))},
-        "environment": {"guest_cpu": os.cpu_count(), "guest_mem_bytes": total, "daemon_cpu": docker_cpu,
+        "environment": {"guest_cpu": guest_cpus, "affinity_cpu": affinity_cpus, "guest_mem_bytes": total,
+                        "guest_swap_bytes": swap, "daemon_cpu": docker_cpu,
                         "daemon_mem_bytes": docker_mem, "joint_4c8g": joint_guest},
-        "queue_delays_seconds": delays, "jobs_admitted": len(work.expected), "status_counts": dict(successes),
+        "deployment": starting_deployment, "deployment_at_finish": finishing_deployment,
+        "postgres_application_pool_limit": pg_app_max,
+        **report_delays, "jobs_admitted": len(work.expected), "status_counts": dict(successes),
+        "capacity_ledger": {"foreground_expected": FROZEN["foreground"] if not args.smoke else len(work.submissions),
+                            "foreground_admitted": foreground,
+                            "background_expected": FROZEN["background"] if not args.smoke else
+                            sum(row["expected"] for row in work.uploads.values()) + bool(profile),
+                            "background_admitted": background, "completed": len(completed)},
         "unfinished": pending, "failed_jobs": errors, "admission_shortfalls": admission_shortfalls,
-        "trigger_received_to_queue_seconds": admission_lags, "scheduler_discovered_tasks": len(deferred),
+        "watch_decisions": dict(Counter(f"{row['decision']}:{row['reason']}" for row in decisions)),
+        "scheduler_discovered_tasks": len(deferred), "initial_unsuccessful_scopes": bad_initial,
         "scheduler_cron_probes": 0,
-        "harness_error": failure, "samples": len(sample.available),
-        "peak_memory_bytes": dict(sample.max_memory) | {"ephemeral_parser": parser_max},
+        "harness_error": failure, "samples": len(sample.records),
+        **measured,
+        "evidence_files": {key: path.name for key, path in paths.items()},
         "parser_invocations": dict(Counter(row["operation"] for row in parser_metrics)),
-        "peak_pg_connections": pg_peak, "min_regular_pg_connection_reserve": free_pg, "min_pg_reserve_fraction": share_pg,
-        "min_guest_available_fraction": free_memory, "kernel_oom_increment": oom_total,
-        "docker_oom_events": oom_docker, "sampling_errors": sample.errors,
+        "model_ledger": {"reservations": len(model), "denied": sum(not call["granted"] for call in model),
+                         "denied_by_reason": dict(model_denied)},
+        "kernel_oom_counts": {"start": oom_start, "finish": oom_end},
+        "kernel_oom_increment": oom_total,
+        "docker_oom_events": oom_docker, "sampling_errors": sample.errors, "sampling_thread_stopped": not sample.thread.is_alive(),
         "disk_growth_bytes": {key: disk_after[key] - before for key, before in disk_before.items()},
     }
     if profile:
@@ -504,7 +764,7 @@ def exercise(args):
         report["uploaded_sha256"] = uploaded_sha256
     dump(args.output, report)
     print(f"{report['acceptance']}: {len(work.expected)} admitted, {len(pending)} unfinished, evidence {args.output}")
-    return 1 if any(failures.values()) and (not args.smoke or failures["tasks"] or failures["oom"]) else 0
+    return int(any(failures.values()) and (not args.smoke or failures["tasks"] or failures["oom"] or failures["sampling"]))
 
 
 def main():
@@ -521,6 +781,7 @@ def main():
     run.add_argument("root", type=Path)
     run.add_argument("--revision", help="input commit, for a checkout whose git metadata is unavailable")
     run.add_argument("--project", required=True)
+    run.add_argument("--expect-replicas", nargs=2, metavar=("FOREGROUND", "BACKGROUND"), type=int, default=(1, 1))
     run.add_argument("--output", required=True, type=Path)
     run.add_argument("--seconds", default=720, type=float)
     run.add_argument("--interval", default=60, type=float)
@@ -536,8 +797,8 @@ def main():
         with ThreadingHTTPServer(("0.0.0.0", 8081), CapacityModel) as server:
             server.serve_forever()
         return 0
-    if min(args.seconds, args.interval, args.drain) <= 0:
-        cli.error("duration, interval and drain must be positive")
+    if min(args.seconds, args.interval, args.drain, *args.expect_replicas) <= 0:
+        cli.error("durations and replica counts must be positive")
     return exercise(args)
 
 

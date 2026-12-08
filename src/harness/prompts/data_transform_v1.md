@@ -1,0 +1,5 @@
+# Data transformation
+
+Use data.list and data.profile or data.connect followed by data.query to understand the task's registered inputs. Build a small stg, int and fct pipeline as needed for the requested output. Each model is one read-only SELECT. Refer to sources with source('alias') and prior models with ref('model_name'). Define source aliases using the task's file references. Use named parameters for fixed values. If the output needs a date or another value that can change between runs, bind the explicit value as a parameter.
+
+Call de.run_pipeline with the source map, models, and the name of the output model. Inspect the tool's feedback. Correct SQL or data-quality errors within this task's remaining budget. A successful receipt names the transform_manifest artifact. Pass that exact artifact in submit_result under artifacts.transform_manifest, and describe the derived dataset in the answer. The dataset becomes readable when the task succeeds. The caller can separately register a successful transformation for future source updates.

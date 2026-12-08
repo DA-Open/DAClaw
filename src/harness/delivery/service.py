@@ -12,6 +12,7 @@ from ..personal.decision import read_decision, read_recompute
 from ..personal.habits import query_fingerprint
 from ..personal.memory import MemoryService
 from ..personal.observation import WATCH_CAPABILITIES, watch_keywords
+from ..personal.transform_types import FAILURE_SOURCE, RERUN_CAPABILITY
 from ..personal.watch_delivery import watch_item
 from ..tasks.proactive_controller import active, resources_allowed
 from ..storage.runtime_controls import pause_keys
@@ -19,6 +20,7 @@ from .rules import ATTEMPT_SOURCE, RESULT_SOURCE, ROUTING_SOURCE, auto_delivery_
 from ..tools.connectors.files import ArtifactsReadConnector, _failed
 
 _TASK_ARTIFACT = re.compile(r"^task_[0-9a-f]{32}/")
+_TRANSFORM_FAILURE = "transform_failure_"
 
 
 def source_task_id(source_ref: str) -> str:
@@ -79,11 +81,16 @@ class DeliveryService:
         self.repos, self.artifacts, self.policy, self.clock = repos, artifacts, policy, clock
         self.memory = memory
         self.suggestions = suggestions
+        self.versions = None
+        self.transform_status = None
 
     async def prepare(self, task, outcome):
         if not task.subscription_id or outcome.status != TaskStatus.SUCCEEDED:
             return None
         sub = await self.repos.subscriptions.get(task.scope_id, task.subscription_id)
+        if (task.capability_ref == "analysis_watch@1" and self.transform_status
+                and await self.transform_status(task.scope_id, sub.resources)):
+            return None
         records = await self.repos.subscriptions.decisions(task.scope_id, sub.id)
         record = next(r for r in records if r.task_id == task.id)
         if task.capability_ref in WATCH_CAPABILITIES:
@@ -112,6 +119,24 @@ class DeliveryService:
         return (self._subject_permitted(sub, item.subject_ref, now)
                 and paths_allowed(self.policy, item.scope_id, (v.path for v in item.source_versions.values())))
 
+    async def _registered_paths_permitted(self, scope_id, paths, role):
+        if self.versions is None:
+            return True
+        for value in paths:
+            path = Path(value).expanduser().resolve()
+            if path.suffix.lower() != ".parquet":
+                continue
+            if path.is_relative_to(self.versions.root):
+                event = await self.versions.subscriptions.version_registration(scope_id, str(path))
+                if event is None:
+                    return False
+            else:
+                versions = await self.versions.subscriptions.current_versions(scope_id, [str(path)])
+                event = versions.get(str(path))
+            if event and not await self.versions.derived_allowed(scope_id, event, role):
+                return False
+        return True
+
     async def task_permitted(self, task):
         """Recheck grants for a task or artifact, including frozen Watch inputs."""
         if task.subscription_id:
@@ -120,7 +145,8 @@ class DeliveryService:
             except NotFound:
                 return False
             return (self._subject_permitted(sub, task.subject_ref, self.clock())
-                    and await result_sources_allowed(self.repos, self.policy, task))
+                    and await result_sources_allowed(self.repos, self.policy, task)
+                    and await self._registered_paths_permitted(task.scope_id, sub.resources, task.agent_role))
         paths = {ref.removeprefix("file:").removeprefix("//")
                  for ref in task.input_refs if ref.startswith("file:")}
         actor = Actor(scope_id=task.scope_id, actor_id=task.actor_id)
@@ -132,8 +158,9 @@ class DeliveryService:
                 except NotFound:
                     return False
                 paths.add(json.loads(arguments.content)["path"])
-        return all(self.policy.check_path(Path(path).expanduser().resolve(), scope_id=task.scope_id,
+        return (all(self.policy.check_path(Path(path).expanduser().resolve(), scope_id=task.scope_id,
                                           role=task.agent_role).allowed for path in paths)
+                and await self._registered_paths_permitted(task.scope_id, paths, task.agent_role))
 
     async def task_id_permitted(self, scope_id, task_id):
         try:
@@ -146,7 +173,20 @@ class DeliveryService:
         for task_id in artifact_tasks(artifact):
             if not await self.task_id_permitted(artifact.scope_id, task_id):
                 return False
-        return True
+        source_refs = artifact.source_refs
+        if (self.versions is not None and artifact.task_id and artifact.media_type == "application/json"
+                and artifact.name and artifact.name.startswith("query/") and len(source_refs) == 1):
+            try:
+                table = await self.repos.artifacts.get(artifact.scope_id, source_refs[0])
+            except NotFound:
+                return False
+            if table.task_id != artifact.task_id or table.media_type != "text/csv":
+                return False
+            source_refs = table.source_refs
+        return await self._registered_paths_permitted(
+            artifact.scope_id, (ref.removeprefix("file:") for ref in source_refs if ref.startswith("file:")),
+            AgentRole.MAIN,
+        )
 
     async def memory_permitted(self, record):
         if not record.source_ref.startswith("task:"):
@@ -189,12 +229,17 @@ class DeliveryService:
         sub = await self.repos.subscriptions.get(scope_id, item.subscription_id)
         if not self.item_permitted(sub, item, now):
             return False
+        if not await self._registered_paths_permitted(scope_id, sub.resources, AgentRole.MAIN):
+            return False
         task = await self.repos.tasks.get(scope_id, item.task_id)
         verdict = await verified_result(self.repos, task, item.result_ref)
         if verdict is None:
             return False
         if explicit:
             return True
+        if (task.capability_ref == "analysis_watch@1" and self.transform_status
+                and await self.transform_status(scope_id, sub.resources)):
+            return False
         if item.valid_until <= now or task.result_expires_at is None or task.result_expires_at <= now:
             return False
         if item.source_versions:
@@ -243,13 +288,43 @@ class DeliveryService:
     async def inbox(self, scope_id):
         return [item for item in await self._inbox_items(scope_id) if await self.accessible(scope_id, item)]
 
+    async def _transform_failures(self, scope_id, now):
+        if self.transform_status is None:
+            return []
+        rows = []
+        for chain in await self.repos.subscriptions.list_for_scope(scope_id):
+            if chain.capability_ref != RERUN_CAPABILITY or not self._subject_permitted(chain, chain.subject_ref, now):
+                continue
+            if not paths_allowed(self.policy, scope_id, chain.resources):
+                continue
+            state = await self.transform_status(scope_id, [chain.subject_ref])
+            if not state or state["reason"] != "upstream_transform_failed" or state["chain_id"] != chain.id:
+                continue
+            failure = await self.repos.subscriptions.event(scope_id, state["failure_event_id"])
+            if (failure.source != FAILURE_SOURCE or failure.subject_ref != chain.subject_ref
+                    or failure.payload["run_key"] != state["run_key"] or failure.task_id != state["task_id"]):
+                continue
+            task = await self.repos.tasks.get(scope_id, state["task_id"])
+            if task.status != TaskStatus.FAILED or task.subscription_id != chain.id:
+                continue
+            latest = state["output_revision"]
+            summary = "当前输入转换失败。"
+            summary += f"最近成功的清洗版本为 {latest}。" if latest is not None else "尚无成功的清洗版本。"
+            item_id = _TRANSFORM_FAILURE + state["run_key"]
+            rows.append({
+                "id": item_id, "kind": "transform_failure",
+                "task_id": task.id, "subscription_id": chain.id, "subject_ref": chain.subject_ref,
+                "topic": "数据转换失败", "summary": summary, "created_at": failure.occurred_at.isoformat(),
+                "status": await self.repos.delivery.failure_status(scope_id, item_id), "mode": "digest",
+                "upstream_transform": state,
+            })
+        return rows
+
     async def inbox_view(self, scope_id, *, delivery_history=False, now=None):
         items = await self._inbox_items(scope_id)
-        if not items:
-            return []
         events = await self.repos.events.latest_notice_events(
             scope_id, {item.id for item in items}, (ATTEMPT_SOURCE, RESULT_SOURCE, ROUTING_SOURCE),
-        )
+        ) if items else {}
         rows = []
         for item in items:
             event = events.get(item.id)
@@ -269,6 +344,8 @@ class DeliveryService:
                     delivery["reason"] = reason
                 view["delivery"] = delivery
             rows.append(view)
+        if not delivery_history:
+            rows.extend(await self._transform_failures(scope_id, self.clock() if now is None else now))
         return rows
 
     async def reserve_notice(self, request, *, initial_attempt: Event | None = None):
@@ -333,7 +410,28 @@ class DeliveryService:
                 return InjectedMaterial(source_task_id=previous.id, count=1,
                     topic=f"订阅建议：{baseline.question[:30]}", importance="low", ref_ids=[match.id])
 
+    async def _transform_failure(self, scope_id, item_id, now):
+        rows = await self._transform_failures(scope_id, now)
+        failure = next((row for row in rows if row["id"] == item_id), None)
+        if failure is None:
+            raise NotFound("transform failure is unavailable")
+        return failure
+
+    async def acknowledge(self, scope_id, item_id, status, label, *, label_source, **edit):
+        now = self.clock()
+        if item_id.startswith(_TRANSFORM_FAILURE):
+            return await self.repos.delivery.ack_failure(
+                scope_id, item_id, status, label, label_source, now,
+                lambda at: self._transform_failure(scope_id, item_id, at), **edit,
+            )
+        return await self.repos.delivery.ack(
+            scope_id, item_id, status, label, label_source, now, authorize=self.item_permitted, **edit,
+        )
+
     async def read(self, scope_id, item_id, *, explicit=False):
+        if explicit and item_id.startswith(_TRANSFORM_FAILURE):
+            failure = await self._transform_failure(scope_id, item_id, self.clock())
+            return {"notice": "requested", "decision": {"rationale": failure["summary"]}, **failure}
         item = await self.repos.delivery.get(scope_id, item_id)
         if not await self.accessible(scope_id, item, explicit=explicit):
             raise NotFound("background result is unavailable, expired or superseded")
