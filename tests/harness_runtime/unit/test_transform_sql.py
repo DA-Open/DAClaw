@@ -1,14 +1,64 @@
 """DE pipeline and private transfer boundary checks on synthetic local data."""
 
 import hashlib
+from importlib.metadata import requires
+import sys
+from unittest.mock import AsyncMock
 
 import duckdb
+from packaging.requirements import Requirement
 import pytest
 
-from harness.personal.transform_types import TransformArguments
+from harness.personal import transform
+from harness.personal.transform_types import ENGINE, TransformArguments
 from harness.tools.connectors.data import MAX_SOURCE_BYTES
 from harness.tools.transform_sql import compile_pipeline
 from harness.tools.transform_transfer import StageResult, _checked_file
+
+
+def test_transform_engine_matches_the_installed_harness_extra():
+    import pyarrow
+
+    pins = {
+        f"{requirement.name}{requirement.specifier}"
+        for requirement in map(Requirement, requires("daclaw-agent") or ())
+        if requirement.name in {"duckdb", "pyarrow"}
+        and requirement.marker is not None
+        and requirement.marker.evaluate({"extra": "harness"})
+        and not requirement.marker.evaluate({"extra": ""})
+    }
+    assert pins == {f"duckdb=={duckdb.__version__}", f"pyarrow=={pyarrow.__version__}"}
+    assert ENGINE == f"duckdb-{duckdb.__version__}/pyarrow-{pyarrow.__version__}"
+
+
+@pytest.fixture
+def local_transform(monkeypatch):
+    executor = AsyncMock(return_value={})
+    monkeypatch.setattr(transform, "parser_image", lambda: None)
+    monkeypatch.setattr(transform, "run_local_module", executor)
+    monkeypatch.delenv("DARAOS_HARNESS_SQL_NETWORK_ISOLATION", raising=False)
+    return transform.TransformService(None, None, None), executor
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("platform", "isolate"), [("linux", True), ("darwin", False)])
+async def test_local_transform_uses_available_network_isolation(local_transform, monkeypatch, platform, isolate):
+    service, executor = local_transform
+    with monkeypatch.context() as host:
+        host.setattr(sys, "platform", platform)
+        await service._sandbox({}, None)
+    assert executor.await_args.args[1]["isolate_network"] is isolate
+
+
+@pytest.mark.asyncio
+async def test_non_linux_transform_rejects_required_network_isolation(local_transform, monkeypatch):
+    service, executor = local_transform
+    monkeypatch.setenv("DARAOS_HARNESS_SQL_NETWORK_ISOLATION", "1")
+    with monkeypatch.context() as host:
+        host.setattr(sys, "platform", "darwin")
+        with pytest.raises(ValueError, match="Linux.*Compose"):
+            await service._sandbox({}, None)
+    executor.assert_not_awaited()
 
 
 @pytest.mark.parametrize(

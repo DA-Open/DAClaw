@@ -18,7 +18,9 @@ TRANSFORM_TOOL = "de.run_pipeline"
 FAILURE_SOURCE = "harness:transform-failure"
 PREPARE_SOURCE = "harness:transform-prepare"
 NAME = r"^[a-z][a-z0-9_]{0,47}$"
-ENGINE = "duckdb-1.5.6/pyarrow-23.0.1"
+DUCKDB_VERSION = "1.5.6"
+PYARROW_VERSION = "23.0.1"
+ENGINE = f"duckdb-{DUCKDB_VERSION}/pyarrow-{PYARROW_VERSION}"
 
 
 class TransformArguments(BaseModel):

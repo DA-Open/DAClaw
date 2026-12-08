@@ -10,7 +10,7 @@ import duckdb
 import pyarrow
 from pyarrow.parquet import ParquetWriter
 
-from ..personal.transform_types import TransformArguments
+from ..personal.transform_types import DUCKDB_VERSION, PYARROW_VERSION, TransformArguments
 from .connectors.data import MAX_SOURCE_BYTES, _literal, _quoted, _restricted_connection, _SUFFIXES, file_digest
 from .connectors.data_sql import disable_network, limit_address_space, REPLY
 from .local_process import read_local_request
@@ -95,8 +95,8 @@ def run_transform(request):
     inputs = request["inputs"]
     if set(inputs) != set(spec.sources):
         raise ValueError("the admitted input binding does not match the source map")
-    if (duckdb.__version__, pyarrow.__version__) != ("1.5.6", "23.0.1"):
-        raise ValueError("transformations require DuckDB 1.5.6 and PyArrow 23.0.1")
+    if (duckdb.__version__, pyarrow.__version__) != (DUCKDB_VERSION, PYARROW_VERSION):
+        raise ValueError(f"transformations require DuckDB {DUCKDB_VERSION} and PyArrow {PYARROW_VERSION}")
     paths = [Path(item["path"]) for item in inputs.values()]
     if any(file_digest(Path(item["path"])) != item["sha256"] for item in inputs.values()):
         raise ValueError("a source differs from its admitted version")

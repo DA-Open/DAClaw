@@ -350,6 +350,25 @@ SQL functions are checked against a deterministic allowlist. Bind explicit
 values for time or other inputs that vary between runs.
 
 The sandbox streams bounded Parquet with DuckDB 1.5.6 and PyArrow 23.0.1.
+The `harness` extra pins both engines for reproducible Parquet bytes. The
+versions also identify the engine recorded in pipeline lineage. Install or
+resync the environment from the repository root:
+
+```bash
+uv sync --locked --extra harness
+```
+
+Use `uv run --locked --extra harness` for Harness commands, or activate
+the resulting virtual environment. In a pip-managed virtual environment,
+run `python -m pip install -e '.[harness]'` to install or restore the pins.
+
+The Linux parser container and native Linux transforms enforce OS-level
+network isolation. Native development on other platforms retains the SQL
+and input restrictions. Set `DARAOS_HARNESS_SQL_NETWORK_ISOLATION=1` to
+require OS-level isolation explicitly. A native transform on a non-Linux
+host then returns an error before launching the job. Run it in the Linux
+Harness Compose deployment or on a Linux worker.
+
 The API stages the file from the parser's private socket. The commit verifies
 the task attempt, input vector, current authorization and transfer receipt
 before publishing the version and successful outcome together. The stable

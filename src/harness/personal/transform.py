@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from datetime import timedelta
@@ -264,11 +265,14 @@ class TransformService:
     async def _sandbox(self, request, call):
         if parser_image():
             return await run_parser("transform", request, call, timeout=2 * SQL_TIMEOUT_SECONDS)
+        isolate_network = sys.platform == "linux"
+        if not isolate_network and os.environ.get("DARAOS_HARNESS_SQL_NETWORK_ISOLATION") == "1":
+            raise ValueError("Local SQL network isolation requires Linux. Use Harness Docker Compose or a Linux worker.")
         with TemporaryDirectory(prefix="harness-transform-") as directory:
             output = Path(directory, "result.parquet")
             reply = await run_local_module(
                 "harness.tools.transform_executor",
-                request | {"output_path": str(output), "isolate_network": os.name == "posix"},
+                request | {"output_path": str(output), "isolate_network": isolate_network},
                 timeout=SQL_TIMEOUT_SECONDS, prefix="harness-transform-sql-",
             )
             if "result" in reply:
