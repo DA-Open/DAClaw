@@ -1,0 +1,11 @@
+id: dialogue_text
+version: "1"
+description: Reply in ordinary text, with no data or external action tools.
+instructions_ref: ../prompts/dialogue_text.md
+tools: []
+result_artifact: reply
+verifiers:
+  - artifact_readable
+required_checks:
+  - artifact_readable
+default_mode: draft_only

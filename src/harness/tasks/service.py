@@ -99,17 +99,22 @@ class TaskService:
         self._after_commit = list(after_commit)
         self.transform = None
         self.watch_commit = None
+        self.dialogue = None
 
     # -- create --------------------------------------------------------------
 
     async def create(self, request: TaskRequest, actor: Actor, origin: TaskOrigin) -> Task:
+        task = await self.prepare_for_storage(request, actor, origin)
+        result = await self._tasks.create(task)
+        return result.task
+
+    async def prepare_for_storage(self, request: TaskRequest, actor: Actor, origin: TaskOrigin) -> Task:
         task = self.prepare(request, actor, origin)
         if task.capability_ref == TRANSFORM_CAPABILITY:
             if self.transform is None:
                 raise InvalidRequest("transformation is unavailable")
             task = await self.transform.freeze_task(task)
-        result = await self._tasks.create(task)
-        return result.task
+        return task
 
     def prepare(self, request: TaskRequest, actor: Actor, origin: TaskOrigin) -> Task:
         """Validate a task without IO; admission inserts it with its decision."""
@@ -189,6 +194,12 @@ class TaskService:
         if self._delivery is not None or self.transform is not None:
             task = await self._tasks.get(lease.scope_id, lease.task_id)
             outcome = await self._recheck_memory(task, outcome)
+            if self.dialogue and outcome.status is TaskStatus.SUCCEEDED:
+                try:
+                    await self.dialogue.task_guard(task)
+                except NotFound:
+                    from ..dialogue import revoked_outcome
+                    outcome = revoked_outcome()
             if task.capability_ref in TRANSFORM_CAPABILITIES and self.transform is not None:
                 try:
                     options["transform"] = await self.transform.commit_mutation(task, outcome)

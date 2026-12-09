@@ -98,7 +98,7 @@ class MainMemoryLookup:
                 return False
         elif not record.source_ref.startswith("task:"):
             return False
-        if not await self.delivery.memory_permitted(record):
+        if not await self.delivery.memory_permitted(record, actor=Actor(scope_id=task.scope_id, actor_id=task.actor_id)):
             return False
         if record.kind != MemoryKind.ANALYSIS:
             return True

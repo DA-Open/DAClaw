@@ -76,12 +76,24 @@ class PgSubscriptionRepository:
         async with self._db.read() as conn:
             return await self._get(conn, scope_id, subscription_id)
 
-    async def preferences(self, scope_id, subscription_id, changes, now, *, expected_version=None):
+    async def preferences(self, scope_id, subscription_id, changes, now, *, expected_version=None, confirmation_id=None):
+        from .runtime_controls import PREFERENCE_CONFIRMATION_SOURCE, preference_confirmation
+
         async with self._db.engine.begin() as conn:
             await lock_scope(conn, scope_id)
             sub = await self._get(conn, scope_id, subscription_id)
+            if confirmation_id:
+                events = s.events.c
+                existing = (await conn.execute(select(events.payload).where(
+                    events.scope_id == scope_id, events.subject_ref == subscription_id,
+                    events.source == PREFERENCE_CONFIRMATION_SOURCE,
+                    events.source_event_id == confirmation_id))).scalar_one_or_none()
+                if existing:
+                    return _subscription(existing["subscription"])
             updated = sub.revised(changes, now, expected_version=expected_version)
             await conn.execute(update(s.subscriptions).where(s.subscriptions.c.id == sub.id).values(body=_dump(updated)))
+            if confirmation_id:
+                await self._db.append_event(conn, preference_confirmation(updated, confirmation_id, now))
             return updated
 
     async def list_for_scope(self, scope_id, *, status=None):
@@ -133,11 +145,12 @@ class PgSubscriptionRepository:
             return await self._update_feedback(conn, scope_id, subscription_id, task_id, label, "explicit", now, **edit)
 
     async def transform_failure(self, scope_id, logical, run_key):
+        query = select(s.events).where(s.events.c.scope_id == scope_id, s.events.c.source == FAILURE_SOURCE,
+                                       s.events.c.payload["run_key"].astext == run_key)
+        if logical is not None:
+            query = query.where(s.events.c.subject_ref == logical)
         async with self._db.read() as conn:
-            row = (await conn.execute(select(s.events).where(
-                s.events.c.scope_id == scope_id, s.events.c.source == FAILURE_SOURCE,
-                s.events.c.subject_ref == logical, s.events.c.payload["run_key"].astext == run_key,
-            ).order_by(s.events.c.seq.desc()).limit(1))).mappings().first()
+            row = (await conn.execute(query.order_by(s.events.c.seq.desc()).limit(1))).mappings().first()
             return _event(row) if row else None
 
     async def event(self, scope_id, event_id):

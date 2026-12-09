@@ -74,7 +74,7 @@ def _replace(model: M, **updates: Any) -> M:
     return type(model).model_validate(data)
 
 
-from .runtime_controls import CONTROL_SCOPE, GLOBAL, PAUSE_SOURCE, day_start, model_exceeded, pause_event, pause_keys
+from .runtime_controls import CONTROL_SCOPE, GLOBAL, PAUSE_SOURCE, day_start, execution_pause_keys, model_exceeded, pause_event, pause_keys
 
 
 class _Store:
@@ -200,7 +200,8 @@ class _Store:
         projected = task.usage + self.open_usage(task_id) + amount
         exceeded = projected.exceeded(task.limits)
         if kind == UsageKind.MODEL:
-            if self.pauses().intersection(pause_keys(task.scope_id, task.subscription_id)):
+            keys = execution_pause_keys(task)
+            if self.pauses().intersection(keys):
                 exceeded.append("paused")
             if model_limits and any((model_limits.max_concurrent_calls, model_limits.scope_daily_tokens,
                                      model_limits.global_daily_tokens)):
@@ -253,36 +254,39 @@ class InMemoryTaskRepository:
 
     async def create(self, task: Task) -> CreateResult:
         async with self._s.lock:
-            key = (task.scope_id, task.request_key)
-            existing_id = self._s.task_keys.get(key)
-            if existing_id is not None:
-                existing = self._s.tasks[existing_id]
-                if existing.request_hash != task.request_hash:
-                    raise IdempotencyConflict(
-                        "request_key already used with different content",
-                        task_id=existing.id,
-                    )
-                return CreateResult(task=_copy(existing), created=False)
-            if task.id in self._s.tasks:
-                raise HarnessError(f"task id {task.id} already exists")
-            stored = _copy(task)
-            self._s.tasks[stored.id] = stored
-            self._s.task_keys[key] = stored.id
-            self._s.append_event(
-                Event(
-                    scope_id=stored.scope_id,
-                    task_id=stored.id,
-                    type=EventType.TASK_CREATED,
-                    payload={
-                        "agent_role": str(stored.agent_role),
-                        "run_lane": str(stored.run_lane),
-                        "status": str(stored.status),
-                    },
-                    occurred_at=stored.updated_at,
-                    received_at=stored.updated_at,
+            return self._create(task)
+
+    def _create(self, task):
+        key = (task.scope_id, task.request_key)
+        existing_id = self._s.task_keys.get(key)
+        if existing_id is not None:
+            existing = self._s.tasks[existing_id]
+            if existing.request_hash != task.request_hash:
+                raise IdempotencyConflict(
+                    "request_key already used with different content",
+                    task_id=existing.id,
                 )
+            return CreateResult(task=_copy(existing), created=False)
+        if task.id in self._s.tasks:
+            raise HarnessError(f"task id {task.id} already exists")
+        stored = _copy(task)
+        self._s.tasks[stored.id] = stored
+        self._s.task_keys[key] = stored.id
+        self._s.append_event(
+            Event(
+                scope_id=stored.scope_id,
+                task_id=stored.id,
+                type=EventType.TASK_CREATED,
+                payload={
+                    "agent_role": str(stored.agent_role),
+                    "run_lane": str(stored.run_lane),
+                    "status": str(stored.status),
+                },
+                occurred_at=stored.updated_at,
+                received_at=stored.updated_at,
             )
-            return CreateResult(task=_copy(stored), created=True)
+        )
+        return CreateResult(task=_copy(stored), created=True)
 
     async def recent_subscription_tasks(self, scope_id, subscription_id, *, terminal, limit):
         async with self._s.read():
@@ -313,7 +317,8 @@ class InMemoryTaskRepository:
                 t
                 for t in self._s.tasks.values()
                 if t.status is TaskStatus.QUEUED and t.run_lane in lanes
-                and not pauses.intersection(pause_keys(t.scope_id, t.subscription_id))
+                and (t.request_key.startswith("dialogue:") or not pauses.intersection(pause_keys(t.scope_id, t.subscription_id)))
+                and self._s.dialogue.ordered(t, t.conversation_id)
                 and (t.agent_role != "proactive" or sum(
                     running.agent_role == "proactive" and running.scope_id == t.scope_id
                     and running.status in _LEASED for running in self._s.tasks.values()) < background_scope_limit)
@@ -472,6 +477,10 @@ class InMemoryTaskRepository:
                     wait_condition=None,
                     error=TaskError(code=ErrorCode.CANCELLED, message=task.cancel_reason or "cancel requested"),
                 )
+            if (outcome.status is TaskStatus.SUCCEEDED and task.request_key.startswith("dialogue:")
+                    and not self._s.dialogue.publishable(task)):
+                from ..dialogue import revoked_outcome
+                outcome, transform = revoked_outcome(), None
             assert_transition(task.status, outcome.status)
             if outcome.status is TaskStatus.SUCCEEDED:
                 verification = self._s.verifications.get(outcome.verification_ref or "")
@@ -805,9 +814,30 @@ class InMemoryEventRepository:
                         return True
             return False
 
-    async def set_pause(self, key, paused, now):
+    def _pause_revision(self, key):
+        return next((event.seq for event in reversed(self._s.events)
+                     if event.scope_id == CONTROL_SCOPE and event.source == PAUSE_SOURCE and event.subject_ref == key), 0)
+
+    async def pause_revision(self, key):
         async with self._s.lock:
-            self._s.append_event(pause_event(key, paused, now))
+            return self._pause_revision(key)
+
+    async def set_pause(self, key, paused, now, *, expected_revision=None, action_id=None,
+                        owner=None, subscription_version=None):
+        async with self._s.lock:
+            if owner is not None:
+                subscription = self._s.subscriptions.get(key.removeprefix("subscription:"))
+                if (not subscription or subscription.scope_id != owner.scope_id
+                        or subscription.owner_id != owner.actor_id or subscription.status == "revoked"):
+                    raise NotFound("subscription not found")
+                if subscription.version != subscription_version:
+                    raise InvalidTransition("subscription version changed")
+            if action_id and (CONTROL_SCOPE, PAUSE_SOURCE, action_id) in self._s.event_keys:
+                return
+            if expected_revision is not None and expected_revision != self._pause_revision(key):
+                raise InvalidTransition("pause version changed")
+            event = pause_event(key, paused, now).model_copy(update={"source_event_id": action_id})
+            self._s.append_event(event)
 
     async def append(self, event: Event) -> Event:
         async with self._s.lock:
@@ -1070,8 +1100,12 @@ class InMemoryRepositories(Repositories):
         from .memory_proactive import InMemorySubscriptionRepository
         from .memory_delivery import InMemoryDeliveryRepository
         from .suggestions_store import InMemorySuggestionRepository
+        from .dialogue import DialogueRepository
+        from .dialogue_sessions import MemoryDialogue
+        task_repo = InMemoryTaskRepository(store)
+        store.dialogue = MemoryDialogue(store, task_repo)
         super().__init__(
-            tasks=InMemoryTaskRepository(store),
+            tasks=task_repo, dialogue=DialogueRepository(store.dialogue),
             events=InMemoryEventRepository(store),
             actions=InMemoryActionRepository(store),
             artifacts=InMemoryArtifactRepository(store),

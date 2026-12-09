@@ -71,7 +71,7 @@ from ..personal.transform_types import TRANSFORM_CAPABILITY, TRANSFORM_TOOL
 from ..personal.memory_lookup import ANALYSIS_V5, MAIN_MEMORY_TOOLS, MainMemoryLookup
 from .connectors.memory import MemoryReadConnector, MemorySearchConnector
 from ..storage.repositories import EventRepository, Repositories
-from ..storage.runtime_controls import pause_keys
+from ..storage.runtime_controls import execution_pause_keys
 from .local_process import LocalTaskCancelled, run_while_active
 from .policy import WhitelistPolicy
 
@@ -183,7 +183,7 @@ class ToolGateway:
             # A prepared receipt is bound to the attempt that wrote its output.
             call = call.model_copy(update={"logical_key": f"{call.logical_key}@{lease.attempt_id}"})
         task = await self._repos.tasks.get(lease.scope_id, lease.task_id)
-        pause_scope = pause_keys(task.scope_id, task.subscription_id)
+        pause_scope = execution_pause_keys(task)
         if (await self._repos.events.pauses()).intersection(pause_scope):
             return _refused(ToolStatus.DENIED, ErrorCode.BUDGET_EXHAUSTED, "tool execution is paused")
         connector = self._connectors.get(call.tool)
@@ -210,6 +210,19 @@ class ToolGateway:
                         return _refused(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "background result is no longer accessible")
             except NotFound:
                 return _refused(ToolStatus.FAILED, ErrorCode.NOT_FOUND, "result or artifact not found")
+        dialogue = getattr(self, "dialogue", None)
+        pinned = None
+        if dialogue is not None:
+            path_arg = PATH_ARGS.get(call.tool)
+            path = call.args.get(path_arg) if path_arg else None
+            actor = Actor(scope_id=task.scope_id, actor_id=task.actor_id)
+            try:
+                if artifact is not None:
+                    await dialogue.artifact_owner(actor, artifact)
+                pinned = await dialogue.tool_source(task, call.tool,
+                    str(Path(path).expanduser().resolve()) if isinstance(path, str) else None, artifact)
+            except (NotFound, ValueError):
+                return _refused(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "resource is outside the dialogue turn")
         if artifact is not None and task.agent_role == AgentRole.MAIN:
             if artifact.task_id is None:
                 return _refused(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "internal artifact is unavailable to Main")
@@ -248,7 +261,7 @@ class ToolGateway:
         if path_arg is not None and self.versions is not None and isinstance(call.args.get(path_arg), str):
             try:
                 source_path = Path(call.args[path_arg]).expanduser().resolve()
-                resolved_path = await self.versions.resolve_read(task.scope_id, source_path, task.agent_role)
+                resolved_path = pinned or await self.versions.resolve_read(task.scope_id, source_path, task.agent_role)
                 if self.transform and task.capability_ref == TRANSFORM_CAPABILITY:
                     frozen = await self.transform.frozen_versions(task)
                     if pin := frozen.get(str(source_path)):
@@ -444,6 +457,7 @@ class ToolGateway:
             task_id=task.id,
             attempt_id=lease.attempt_id,
             scope_id=task.scope_id,
+            actor_id=task.actor_id,
             agent_role=task.agent_role,
             tool=call.tool,
             args=args,

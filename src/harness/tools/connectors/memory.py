@@ -3,7 +3,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from ...contracts import AgentRole, ErrorCode, MemoryKind, NotFound, ToolResult, ToolSpec, ToolStatus, canonical_json
+from ...contracts import Actor, AgentRole, ErrorCode, MemoryKind, NotFound, ToolResult, ToolSpec, ToolStatus, canonical_json
 from ...personal.analysis_types import BaselineBody
 from ...personal.memory import ALL_RECORDS
 from ...personal.memory_lookup import ANALYSIS_V5, MAIN_MEMORY_KINDS, MainMemoryLookup
@@ -72,7 +72,7 @@ class MemorySearchConnector(_Base):
             return _failed(ErrorCode.INVALID_REQUEST, str(exc))
         items = []
         for record in records:
-            if await self.delivery.memory_permitted(record):
+            if await self.delivery.memory_permitted(record, actor=Actor(scope_id=call.scope_id, actor_id=call.actor_id) if call.actor_id else None):
                 items.append({**_view(record), "updated_at": record.updated_at.isoformat()})
                 if len(items) == args.limit:
                     break
@@ -120,7 +120,7 @@ class MemoryReadConnector(_Base):
             memory_id, version = args.ref.removeprefix("memory:").split("@")
             record = await self.memory.memories.get(call.scope_id, memory_id)
             if (not is_current(record, self.memory.clock()) or record.version != int(version)
-                    or not await self.delivery.memory_permitted(record)):
+                    or not await self.delivery.memory_permitted(record, actor=Actor(scope_id=call.scope_id, actor_id=call.actor_id) if call.actor_id else None)):
                 raise NotFound("memory is not current or visible")
             _, text = await self.memory.read(call.scope_id, "harness", memory_id,
                                              include_episode=call.agent_role == AgentRole.PROACTIVE)

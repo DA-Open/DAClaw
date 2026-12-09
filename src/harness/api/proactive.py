@@ -107,14 +107,48 @@ class Preferences(BaseModel):
     result_ttl_seconds: int | None = Field(None, gt=0)
 
 
+def preference_changes(payload):
+    changes = payload.model_dump(exclude_unset=True, exclude={"expected_version"})
+    for key in ("proactivity", "delivery_mode", "quiet_hours"):
+        if changes.get(key) is None:
+            changes.pop(key, None)
+    return changes
+
+
 def routes(system):
     router = APIRouter()
+    dialogue = getattr(system, "dialogue", None)
+
+    async def own_subscription(actor, subscription_id):
+        if dialogue:
+            sub = await system.repos.subscriptions.get(actor.scope_id, subscription_id)
+            await dialogue.check_legacy_subscription_owner(actor, sub)
+
+    async def own_inbox(actor, item_id, row=None, *, removed=False):
+        if dialogue:
+            sub = await dialogue.inbox_subscription(actor, item_id, row, removed=removed)
+            await dialogue.check_legacy_subscription_owner(actor, sub)
+
+    async def visible_inbox(actor, rows):
+        if not dialogue:
+            return rows
+        visible = []
+        for row in rows:
+            try:
+                await own_inbox(actor, row["id"], row=row)
+            except NotFound:
+                continue
+            visible.append(row)
+        return visible
+
     inbox_cursor = InboxCursor(system.config.artifact_root)
 
     @router.post("/subscriptions", status_code=201)
     async def create_subscription(payload: CreateSubscription, request: Request):
         actor = request.state.actor
         try:
+            if dialogue:
+                await dialogue.baseline_owner(actor, payload.baseline_ref)
             sub = Subscription(
                 scope_id=actor.scope_id, owner_id=actor.actor_id, daily_budget=payload.daily_budget,
                 **payload.model_dump(exclude={"daily_budget"}),
@@ -127,13 +161,25 @@ def routes(system):
 
     @router.get("/subscriptions")
     async def subscriptions(request: Request):
-        return await system.repos.subscriptions.list_for_scope(request.state.actor.scope_id)
+        actor = request.state.actor
+        rows = await system.repos.subscriptions.list_for_scope(actor.scope_id)
+        visible = []
+        for row in rows:
+            try:
+                if dialogue:
+                    await dialogue.check_legacy_subscription_owner(actor, row)
+            except NotFound:
+                continue
+            visible.append(row)
+        return visible
 
     @router.get("/subscriptions/watch-candidates")
     async def analysis_watch_candidates(baseline_ref: str, request: Request):
         scope_id = request.state.actor.scope_id
         memory_id = baseline_ref.removeprefix("memory:").partition("@")[0]
         record = await system.repos.memories.get(scope_id, memory_id)
+        if dialogue:
+            await dialogue.memory_owner(request.state.actor, record)
         if not await system.delivery.memory_permitted(record):
             raise NotFound("analysis baseline is unavailable")
         try:
@@ -144,10 +190,8 @@ def routes(system):
 
     @router.patch("/subscriptions/{subscription_id}")
     async def update_preferences(subscription_id: str, payload: Preferences, request: Request):
-        changes = payload.model_dump(exclude_unset=True, exclude={"expected_version"})
-        for key in ("proactivity", "delivery_mode", "quiet_hours"):
-            if changes.get(key) is None:
-                changes.pop(key, None)
+        await own_subscription(request.state.actor, subscription_id)
+        changes = preference_changes(payload)
         try:
             return await system.proactive.update_preferences(request.state.actor.scope_id, subscription_id, changes,
                                                              expected_version=payload.expected_version)
@@ -163,12 +207,14 @@ def routes(system):
 
     @router.put("/subscriptions/{subscription_id}/pause")
     async def pause_subscription(subscription_id: str, payload: Pause, request: Request):
+        await own_subscription(request.state.actor, subscription_id)
         await system.repos.subscriptions.get(request.state.actor.scope_id, subscription_id)
         await system.repos.events.set_pause(f"subscription:{subscription_id}", payload.paused, system.clock())
         return payload
 
     @router.post("/subscriptions/{subscription_id}/check")
     async def check_subscription(subscription_id: str, request: Request):
+        await own_subscription(request.state.actor, subscription_id)
         sub = await system.repos.subscriptions.get(request.state.actor.scope_id, subscription_id)
         if sub.capability_ref != "analysis_watch@1":
             raise ApiError(400, ErrorCode.INVALID_REQUEST, "manual check requires an analysis Watch")
@@ -191,6 +237,11 @@ def routes(system):
         now = system.delivery.clock()
         runtime = []
         for sub in await system.repos.subscriptions.list_for_scope(actor.scope_id):
+            try:
+                if dialogue:
+                    await dialogue.check_legacy_subscription_owner(actor, sub)
+            except NotFound:
+                continue
             records = await system.repos.subscriptions.decisions(actor.scope_id, sub.id)
             last = records[-1] if records else None
             task = await system.tasks.get(actor.scope_id, last.task_id) if last and last.task_id else None
@@ -260,11 +311,13 @@ def routes(system):
 
     @router.delete("/subscriptions/{subscription_id}")
     async def revoke(subscription_id: str, request: Request):
+        await own_subscription(request.state.actor, subscription_id)
         return await system.proactive.revoke(request.state.actor.scope_id, subscription_id)
 
     @router.get("/subscriptions/{subscription_id}/decisions")
     async def decisions(subscription_id: str, request: Request):
         scope_id = request.state.actor.scope_id
+        await own_subscription(request.state.actor, subscription_id)
         sub = await system.repos.subscriptions.get(scope_id, subscription_id)
         rows = await system.repos.subscriptions.decisions(scope_id, subscription_id)
         audit = [
@@ -277,11 +330,13 @@ def routes(system):
 
     @router.get("/subscriptions/{subscription_id}/silent-digest")
     async def read_silent_digest(subscription_id: str, request: Request):
+        await own_subscription(request.state.actor, subscription_id)
         return await silent_digest(system, request.state.actor.scope_id, subscription_id)
 
     @router.post("/subscriptions/{subscription_id}/decisions/{task_id}/label")
     async def label_decision(subscription_id: str, task_id: str, payload: DecisionLabel, request: Request):
         scope_id = request.state.actor.scope_id
+        await own_subscription(request.state.actor, subscription_id)
         try:
             await check_feedback_target(system.delivery, scope_id, subscription_id, task_id, payload.feedback_reason)
         except ValueError as exc:
@@ -323,9 +378,10 @@ def routes(system):
     @router.get("/inbox")
     async def inbox(request: Request, delivery_history: bool = False, snapshot: bool = False,
                     after: str | None = Query(None, max_length=128), limit: int = Query(100, ge=1, le=100)):
-        scope_id = request.state.actor.scope_id
+        actor = request.state.actor
+        scope_id = actor.scope_id
         if not snapshot and after is None:
-            return await system.delivery.inbox_view(scope_id, delivery_history=delivery_history)
+            return await visible_inbox(actor, await system.delivery.inbox_view(scope_id, delivery_history=delivery_history))
         if delivery_history or (snapshot and after is not None):
             raise ApiError(400, ErrorCode.INVALID_REQUEST, "choose a snapshot or a current inbox cursor")
         checkpoint = inbox_cursor.decode(scope_id, after) if after is not None else None
@@ -333,14 +389,28 @@ def routes(system):
             scope_id, system.delivery.clock, lambda now: system.delivery.inbox_view(scope_id, now=now),
             after=checkpoint, limit=limit,
         )
+        if dialogue:
+            if snapshot:
+                page["items"] = await visible_inbox(actor, page["items"])
+            else:
+                permitted = []
+                for change in page["changes"]:
+                    try:
+                        await own_inbox(actor, change["id"], row=change.get("item"), removed=change["type"] == "remove")
+                    except NotFound:
+                        continue
+                    permitted.append(change)
+                page["changes"] = permitted
         return page | {"cursor": inbox_cursor.encode(scope_id, sequence)}
 
     @router.get("/inbox/{item_id}/result")
     async def inbox_result(item_id: str, request: Request):
+        await own_inbox(request.state.actor, item_id)
         return await system.delivery.read(request.state.actor.scope_id, item_id, explicit=True)
 
     @router.post("/inbox/{item_id}/ack")
     async def ack(item_id: str, payload: Ack, request: Request):
+        await own_inbox(request.state.actor, item_id)
         if payload.label is not None or payload.clear_feedback:
             label, source = payload.label, "explicit"
         else:

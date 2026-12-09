@@ -53,6 +53,7 @@ from ..contracts import (
     ExecutionContext,
     FeatureFlags,
     HarnessError,
+    NotFound,
     ModelCallRecord,
     RemainingBudget,
     ReservationResult,
@@ -80,7 +81,7 @@ from ..personal.memory_lookup import ANALYSIS_V5, analysis_pack
 from . import messages as msg
 from ..personal.transform_types import TRANSFORM_CAPABILITY, TRANSFORM_TOOL
 from .budget import MIN_OUTPUT_TOKENS, BudgetReminders, ModelBudget, ModelReservation, ReminderState
-from ..storage.runtime_controls import pause_keys
+from ..storage.runtime_controls import execution_pause_keys
 from .models.base import ModelAdapter, ModelError
 
 log = logging.getLogger(__name__)
@@ -280,6 +281,12 @@ class AgentRunner:
     async def _call_model(
         self, task: Task, run: _Run, remaining: RemainingBudget, wrap_up: bool
     ) -> AssistantStep | TaskOutcome | None:
+        dialogue = getattr(self, "dialogue", None)
+        if dialogue is not None:
+            try:
+                await dialogue.task_guard(task)
+            except NotFound:
+                return self._failed(run, ErrorCode.FORBIDDEN, "dialogue source is no longer available")
         effective = analysis_pack(task.capability_ref, task.agent_role, self._features.get(task.scope_id, FeatureFlags()))
         submission = msg.ANALYSIS_SUBMIT_RESULT_SPEC if effective == ANALYSIS_V5 else msg.SUBMIT_RESULT_SPEC
         tools = [submission] if wrap_up else [*run.tools, submission]
@@ -320,7 +327,7 @@ class AgentRunner:
             "model_input",
             {"step_id": step_id, "model": self._model.model, "wrap_up": wrap_up, "context": context},
         )
-        if (await self._repos.events.pauses()).intersection(pause_keys(task.scope_id, task.subscription_id)):
+        if (await self._repos.events.pauses()).intersection(execution_pause_keys(task)):
             await self._budget.release(reservation.call_id, self._clock())
             return self._failed(run, ErrorCode.BUDGET_EXHAUSTED, "model calls are paused")
         started = time.monotonic()
@@ -496,6 +503,12 @@ class AgentRunner:
 
     async def _finish(self, task: Task, run: _Run, candidate: CandidateResult | None) -> TaskOutcome:
         assert candidate is not None
+        if task.capability_ref == "dialogue_text@1":
+            if not candidate.summary.strip() or len(candidate.summary.encode()) > 16384:
+                return self._failed(run, ErrorCode.VERIFICATION_FAILED, "dialogue reply is empty or too large")
+            ref = await self._artifacts.put(ArtifactInput(scope_id=task.scope_id, task_id=task.id, name="reply",
+                media_type="text/plain", content=candidate.summary.encode()))
+            candidate = candidate.model_copy(update={"artifact_refs": {"reply": ref.id}})
         run.add_artifacts(list(candidate.artifact_refs.values()))
         verification: VerificationResult = await self._verifier.verify(candidate, task)
         if verification.status is VerificationStatus.PASSED:

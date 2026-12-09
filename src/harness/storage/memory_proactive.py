@@ -79,10 +79,18 @@ class InMemorySubscriptionRepository:
         async with self._s.read():
             return _copy(self._get(scope_id, subscription_id))
 
-    async def preferences(self, scope_id, subscription_id, changes, now, *, expected_version=None):
+    async def preferences(self, scope_id, subscription_id, changes, now, *, expected_version=None, confirmation_id=None):
+        from .runtime_controls import PREFERENCE_CONFIRMATION_SOURCE, preference_confirmation
+
         async with self._s.lock:
             sub = self._get(scope_id, subscription_id)
+            if confirmation_id:
+                existing = self._s.event_keys.get((scope_id, PREFERENCE_CONFIRMATION_SOURCE, confirmation_id))
+                if existing and existing.subject_ref == subscription_id:
+                    return type(sub).model_validate(existing.payload["subscription"])
             updated = sub.revised(changes, now, expected_version=expected_version)
+            if confirmation_id:
+                self._s.append_event(preference_confirmation(updated, confirmation_id, now))
             self._s.subscriptions[sub.id] = updated
             return _copy(updated)
 
@@ -111,7 +119,7 @@ class InMemorySubscriptionRepository:
     async def transform_failure(self, scope_id, logical, run_key):
         async with self._s.read():
             event = next((row for row in reversed(self._s.events) if row.scope_id == scope_id
-                          and row.source == FAILURE_SOURCE and row.subject_ref == logical
+                          and row.source == FAILURE_SOURCE and (logical is None or row.subject_ref == logical)
                           and row.payload["run_key"] == run_key), None)
             return _copy(event) if event else None
 
