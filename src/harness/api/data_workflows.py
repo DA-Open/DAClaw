@@ -94,7 +94,8 @@ def routes(system):
             result["nodes"].append({"id": "model:" + model["name"], "name": model["name"], "kind": model["layer"],
                                     "sql": model["sql"], "row_count": node["row_count"], "sample": node.get("sample"),
                                     "upstream": node.get("upstream"), "output": model["name"] == manifest["pipeline"]["output_model"]})
-        # Repeat authorization after retrieving the manifest and its samples.
+        # Both the derived table and its upstream inputs must still be visible.
+        await dialogue.check_task(actor, task)
         fresh = await source_pin()
         if fresh["event"] != pin["event"]:
             raise InvalidTransition("source changed while reading lineage")
