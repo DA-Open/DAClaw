@@ -235,10 +235,17 @@ class DeliveryService:
                            and calendar_ids.intersection(row.tags))
         return visible, sources
 
-    async def accessible(self, scope_id, item, *, explicit=False, now=None):
+    async def _actor_can_use_result(self, sub, actor_id):
+        if sub.owner_id != actor_id:
+            return False
+        return not (await self.repos.events.pauses()).intersection(pause_keys(sub.scope_id, sub.id, actor_id=actor_id))
+
+    async def accessible(self, scope_id, item, *, explicit=False, now=None, actor_id=None):
         if now is None:
             now = self.clock()
         sub = await self.repos.subscriptions.get(scope_id, item.subscription_id)
+        if actor_id is not None and not await self._actor_can_use_result(sub, actor_id):
+            return False
         dialogue = getattr(self, "dialogue", None)
         if dialogue is not None:
             try:
@@ -379,18 +386,20 @@ class DeliveryService:
     async def materials(self, task):
         out = []
         pauses = await self.repos.events.pauses()
-        if pauses.intersection(pause_keys(task.scope_id)):
+        if pauses.intersection(pause_keys(task.scope_id, actor_id=task.actor_id)):
             return out
         recent = await self.repos.tasks.recent_conversation(task.scope_id, task.conversation_id) if task.conversation_id else []
+        recent = [entry for entry in recent if entry.actor_id == task.actor_id]
         sources = {ref for t in [task, *recent] for ref in [t.subject_ref, *t.input_refs] if ref}
         text = "\n".join(t.goal for t in [task, *recent]).casefold()
         for item in await self.repos.delivery.list(task.scope_id):
             if f"subscription:{item.subscription_id}" in pauses:
                 continue
-            if item.status != "pending" or item.notice_reserved or not await self.accessible(task.scope_id, item):
+            if item.status != "pending" or item.notice_reserved:
                 continue
             sub = await self.repos.subscriptions.get(task.scope_id, item.subscription_id)
-            if not auto_delivery_allowed(item, sub, self.clock()):
+            if (sub.owner_id != task.actor_id or not auto_delivery_allowed(item, sub, self.clock())
+                    or not await self.accessible(task.scope_id, item)):
                 continue
             words = item.keywords
             if sub.capability_ref not in WATCH_CAPABILITIES:
@@ -446,12 +455,16 @@ class DeliveryService:
             scope_id, item_id, status, label, label_source, now, authorize=self.item_permitted, **edit,
         )
 
-    async def read(self, scope_id, item_id, *, explicit=False):
+    async def read(self, scope_id, item_id, *, explicit=False, actor_id=None):
         if explicit and item_id.startswith(_TRANSFORM_FAILURE):
             failure = await self._transform_failure(scope_id, item_id, self.clock())
+            if actor_id is not None:
+                sub = await self.repos.subscriptions.get(scope_id, failure["subscription_id"])
+                if not await self._actor_can_use_result(sub, actor_id):
+                    raise NotFound("background result is unavailable")
             return {"notice": "requested", "decision": {"rationale": failure["summary"]}, **failure}
         item = await self.repos.delivery.get(scope_id, item_id)
-        if not await self.accessible(scope_id, item, explicit=explicit):
+        if not await self.accessible(scope_id, item, explicit=explicit, actor_id=actor_id):
             raise NotFound("background result is unavailable, expired or superseded")
         task = await self.repos.tasks.get(scope_id, item.task_id)
         content = await self.artifacts.read(item.result_ref, Actor(scope_id=scope_id, actor_id=task.actor_id))
@@ -461,9 +474,9 @@ class DeliveryService:
             return {**result, "decision": body}
         return {**result, "data_version": item.data_version, "card": body}
 
-    async def mention(self, scope_id, item_id):
+    async def mention(self, scope_id, item_id, *, actor_id=None):
         item = await self.repos.delivery.get(scope_id, item_id)
-        if not await self.accessible(scope_id, item):
+        if not await self.accessible(scope_id, item, actor_id=actor_id):
             raise NotFound("background result is unavailable, expired or superseded")
         notice = await self.repos.delivery.reserve_notice(item, "main", self.clock())
         return {"notice": notice.outcome, "valid_until": item.valid_until.isoformat()}

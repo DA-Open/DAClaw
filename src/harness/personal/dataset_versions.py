@@ -20,6 +20,22 @@ class DatasetVersions:
         self.clock = clock
         self.transform_status = None
 
+    def scope_root(self, scope_id):
+        return self.root / hashlib.sha256(scope_id.encode()).hexdigest()[:24]
+
+    def private_parts(self, path):
+        """Return the scope, actor and upload identity under either private layout."""
+        try:
+            parts = Path(path).resolve().relative_to(self.root).parts
+        except ValueError:
+            return ()
+        if len(parts) >= 2 and parts[1] == "private-uploads":
+            return (parts[0], *parts[2:])
+        if parts and parts[0] == "private-uploads":
+            # Versions from the first local v4 candidate stay private.
+            return parts[1:] or ("",)
+        return ()
+
     def _authorize(self, scope_id, path):
         if not all(self.policy.check_path(path, scope_id=scope_id, role=role).allowed
                    for role in (AgentRole.MAIN, AgentRole.PROACTIVE)):
@@ -67,6 +83,15 @@ class DatasetVersions:
         path = Path(value).expanduser().resolve()
         if not self.allowed(scope_id, path, role):
             raise PermissionError("dataset is outside the caller's grant")
+        if self.private_parts(path):
+            event = (await self.subscriptions.current_versions(scope_id, [str(path)])).get(str(path))
+            if event is not None:
+                physical = Path(event.payload["version_path"])
+                if not self.allowed(scope_id, physical, role) or not await self.derived_allowed(scope_id, event, role):
+                    raise PermissionError("private dataset is unavailable")
+                if event.payload.get("lineage") and self.transform_status and await self.transform_status(scope_id, [str(path)]):
+                    raise PermissionError("derived dataset is unavailable")
+                return physical
         if path.is_relative_to(self.root):
             version = await self.subscriptions.version_registration(scope_id, str(path))
             if version is None or not await self.derived_allowed(scope_id, version, role):
@@ -87,7 +112,7 @@ class DatasetVersions:
     async def derived_list(self, scope_id, role):
         rows = []
         for logical, event in (await self.subscriptions.current_versions(scope_id, None)).items():
-            if not event.payload.get("lineage"):
+            if not event.payload.get("lineage") or self.private_parts(logical):
                 continue
             try:
                 await self.resolve_read(scope_id, logical, role)
@@ -99,7 +124,14 @@ class DatasetVersions:
     def output_path(self, scope_id, logical, sha):
         if not re.fullmatch(r"[a-f0-9]{64}", sha) or Path(logical).suffix.lower() != ".parquet":
             raise ValueError("invalid derived Parquet identity")
-        return self._destination(scope_id, Path(logical), f"de-{sha}")
+        source = Path(logical)
+        if self.private_parts(source):
+            target = source.parent / "derived" / hashlib.sha256(str(source).encode()).hexdigest() / f"de-{sha}.parquet"
+            if target.resolve() != target:
+                raise PermissionError("derived storage must not resolve through a symlink")
+            self._authorize(scope_id, target)
+            return target
+        return self._destination(scope_id, source, f"de-{sha}")
 
     async def prepare_output(self, scope_id, logical, sha, expected_size, chunks):
         final = self.output_path(scope_id, logical, sha)
@@ -129,36 +161,51 @@ class DatasetVersions:
         if not self.root.is_dir():
             return []
         removed = []
+        for dataset_dir in self._prepared_dirs():
+            for path in dataset_dir.iterdir():
+                candidate = (path.name.startswith(".de-transfer-")
+                             or re.fullmatch(r"de-[a-f0-9]{64}\.parquet", path.name))
+                if not candidate:
+                    continue
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_mtime > before:
+                    continue
+                if not await path_in_use(str(path)):
+                    path.unlink(missing_ok=True)
+                    removed.append(path)
+        return removed
+
+    def _prepared_dirs(self):
         for scope_dir in self.root.iterdir():
             if not _own_directory(scope_dir):
                 continue
             for dataset_dir in scope_dir.iterdir():
-                if not _own_directory(dataset_dir):
-                    continue
-                for path in dataset_dir.iterdir():
-                    candidate = (path.name.startswith(".de-transfer-")
-                                 or re.fullmatch(r"de-[a-f0-9]{64}\.parquet", path.name))
-                    if not candidate:
-                        continue
-                    info = path.lstat()
-                    if not stat.S_ISREG(info.st_mode) or info.st_mtime > before:
-                        continue
-                    if not await path_in_use(str(path)):
-                        path.unlink(missing_ok=True)
-                        removed.append(path)
-        return removed
+                if _own_directory(dataset_dir):
+                    yield dataset_dir
+            for folder in (scope_dir / "private-uploads").glob("*/att_*/derived/*"):
+                if self._private_preparation(folder):
+                    yield folder
+        for folder in (self.root / "private-uploads").glob("*/*/att_*/derived/*"):
+            if self._private_preparation(folder):
+                yield folder
+
+    def _private_preparation(self, folder):
+        parts = self.private_parts(folder)
+        return (len(parts) == 5 and folder.resolve() == folder and folder.is_dir()
+                and re.fullmatch(r"(?:[a-f0-9]{24}|[a-f0-9]{64})", parts[0])
+                and all(re.fullmatch(r"[a-f0-9]{64}", parts[i]) for i in (1, 4))
+                and re.fullmatch(r"att_[a-f0-9]{64}", parts[2]))
 
     def source(self, scope_id, source_path):
         path = Path(source_path).expanduser().resolve()
         self._authorize(scope_id, path)
         if path.is_relative_to(self.root) or path.suffix.lower() not in _SUFFIXES or not path.is_file():
-            raise ValueError("source_path must name a preconfigured CSV, TSV, Parquet or DuckDB dataset")
+            raise ValueError("source_path must name a preconfigured CSV, TSV, XLSX, Parquet or DuckDB dataset")
         return path
 
     def _destination(self, scope_id, source, name):
-        scope = hashlib.sha256(scope_id.encode()).hexdigest()[:24]
         identity = hashlib.sha256(str(source).encode()).hexdigest()[:24]
-        folder = self.root / scope / identity
+        folder = self.scope_root(scope_id) / identity
         path = folder / f"{name}{source.suffix.lower()}"
         if path.resolve() != path:
             raise PermissionError("version storage must not resolve through a symlink")

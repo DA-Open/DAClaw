@@ -15,7 +15,7 @@
 | `HARNESS_MODEL_ENV` | Worker 凭据文件的绝对路径，字段名由 `model.yaml` 的 `api_key_env` 指定 |
 | `HARNESS_INGRESS_PORT` | 回环入口端口，默认 `8088` |
 
-`policy.yaml` 的 `tokens` 为每个身份配置令牌 SHA-256、`scope_id` 与 `actor_id`。用户在浏览器输入自己的原始令牌。为同一用户的 Main 和 Proactive 分别授予 `/data/<该用户的目录>` 与 `/state/versions/<scope 的 SHA-256 前 24 个小写十六进制字符>` 的读取权限。
+`policy.yaml` 的 `tokens` 为每个身份配置令牌 SHA-256、`scope_id` 与 `actor_id`。用户在浏览器输入自己的原始令牌。为同一用户的 Main 和 Proactive 分别授予 `/data/<该用户的目录>` 与 `/state/versions/<scope 的 SHA-256 前 24 个小写十六进制字符>` 的读取权限。私有附件及其派生表都保存在该 scope 版本目录内的 `private-uploads/<actor 散列>/` 下。
 
 ```sh
 docker compose -p daraos-pilot -f docker-compose.harness.yml up -d --build
@@ -163,3 +163,9 @@ python scripts/harness/w7_capacity_recompute.py "$trial_root/report.json"
 ```
 
 保留 JSON 报告、逐任务时间、准入记录、逐副本和整机资源采样。即使测量未达标，也使用原始记录复算缺口、排队分位数、OOM 和资源余量。
+
+### Dara 提醒与飞书收件人
+
+通过 Compose 的部署环境或受限权限的环境文件向 Scheduler 提供 `DARAOS_HARNESS_FEISHU_APP_ID` 和 `DARAOS_HARNESS_FEISHU_APP_SECRET`。在同一份配置中设置 `DARAOS_HARNESS_FEISHU_AUTO_DISPATCH=1` 以及 `DARAOS_HARNESS_FEISHU_ALLOWED_RECIPIENTS`。沿用已有的飞书应用机器人单聊配置。开启自动派发后，Scheduler 将符合投递策略的 Watch 提醒交给飞书应用机器人。Dara 时间线与飞书投递记录共享 Inbox 条目 ID。网页通过 `GET /conversations/dara` 和 `GET /conversations/{id}/messages` 拉取提醒，并按消息 ID 与版本更新状态。已有投递事件时，提醒的 `notice.delivery` 提供渠道、状态和可选原因；`succeeded` 表示飞书返回了消息回执。普通聊天回复、静默检查、轮询和刷新页面均不会发起飞书投递。浏览时间线和追问保留飞书派发资格；用户若先打开提醒详情并推进已读状态，或先处理、忽略该条，沿用跨渠道去重，飞书不会为这次已确认的提醒再补发。若发送请求已经发出，系统保留实际回执；上次回执未知且用户已确认时，恢复流程停止重发并保留待核实状态。
+
+同一 scope 有多个使用者时，在部署权限文件的各自 token 条目中配置 `feishu_recipient: "open_id:<该使用者已核实的飞书 ID>"`。同一身份的多个有效令牌共享同一绑定。绑定同时受该 scope 的 proactive 收件人权限和部署级出站收件人清单约束。缺少个人绑定的用户仍能在 Dara 查看自己的提醒；若 scope 有可用收件人但无法确定本人，时间线显示 `not_sent`。已有单用户 scope 的唯一单聊收件人配置可继续使用。个人提醒只发给本人。群聊仅接受经授权并获审批的独立发消息任务。更换部署配置后按现有流程重启应用和调度服务。共享 scope 的上线核验应使用两个不同身份，分别核对各自的时间线和飞书收件人。

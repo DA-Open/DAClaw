@@ -35,6 +35,7 @@ _TABLES = frozenset({"BASE_TABLE", "TABLE_FUNCTION", "JOIN", "SUBQUERY", "EXPRES
 class CompiledModel:
     definition: TransformModel
     query: str
+    upstream: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -56,6 +57,8 @@ def compile_pipeline(con, spec: TransformArguments) -> CompiledPipeline:
     queries, refs, direct_sources = {}, {}, {}
     for model in spec.models:
         queries[model.name], refs[model.name], direct_sources[model.name] = _compile(con, model, spec.sources, models)
+    parents = {name: tuple([f"source:{s}" for s in sorted(direct_sources[name])]
+                           + [f"model:{r}" for r in sorted(refs[name])]) for name in models}
     pending = {name: len(deps) for name, deps in refs.items()}
     ready = deque(name for name in models if pending[name] == 0)
     order = []
@@ -82,7 +85,7 @@ def compile_pipeline(con, spec: TransformArguments) -> CompiledPipeline:
     if len(upstream[output]) != len(models) - 1 or direct_sources[output] != set(spec.sources):
         raise ValueError("output_model must use all supplied models and sources")
     version = key([ENGINE, spec.model_dump(mode="json")])
-    return CompiledPipeline(version, [CompiledModel(models[name], queries[name]) for name in order])
+    return CompiledPipeline(version, [CompiledModel(models[name], queries[name], parents[name]) for name in order])
 
 
 def _compile(con, model, sources, models):

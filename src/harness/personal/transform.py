@@ -17,7 +17,7 @@ from ..contracts import (
 )
 from ..results.checkers import _result, successful_tool_results
 from ..tools.connectors.data import file_digest, SQL_TIMEOUT_SECONDS
-from ..storage.runtime_controls import pause_keys
+from ..storage.runtime_controls import execution_pause_keys
 from ..tools.local_process import LocalProcessTerminated, LocalTaskCancelled, run_local_module, run_while_active
 from ..tools.parse_client import ParserContainerOOM, parser_image, run_parser
 from .analysis_types import VERSION_SOURCE
@@ -61,6 +61,11 @@ class TransformService:
             raise InvalidRequest("dataset version storage is unavailable")
         if not 1 <= len(task.input_refs) <= 12:
             raise InvalidRequest("transformation needs one to twelve registered file inputs")
+        from ..dialogue_attachments import private_ref_parts
+        if not task.request_key.startswith("dialogue:") and any(
+            private_ref_parts(self.versions, ref) for ref in [task.subject_ref, *task.input_refs]
+        ):
+            raise InvalidRequest("use the conversation endpoint for private uploads")
         pinned = {}
         try:
             for ref in task.input_refs:
@@ -114,6 +119,25 @@ class TransformService:
             raise PermissionError("the transformation has no admitted source vector")
         return sub, row.input_snapshot
 
+    async def _output_directory(self, aliases):
+        # A mixed transform inherits the narrowest input visibility. Project
+        # catalog/bind resolves this directory back to its owning upload.
+        private = {}
+        for path in aliases.values():
+            parts = self.versions.private_parts(path)
+            if parts:
+                private[Path(path).parent] = parts[2]
+        if len(private) <= 1:
+            return next(iter(private), Path(aliases[min(aliases)]).parent)
+        conversation_dirs = []
+        for directory, aid in private.items():
+            upload = await self.repos.dialogue.lookup("attachments", aid)
+            if not upload or not upload["ready"]:
+                raise PermissionError("private input owner is unavailable")
+            if upload["target"] == "conversations":
+                conversation_dirs.append(directory)
+        return min(conversation_dirs or private)
+
     async def plan(self, task, arguments):
         if self.versions is None or task.capability_ref not in TRANSFORM_CAPABILITIES:
             raise PermissionError("transformation is not available for this task")
@@ -142,7 +166,8 @@ class TransformService:
             raise ValueError("the pipeline must name every task input exactly once")
         spec = spec.model_copy(update={"sources": aliases})
         pipeline = spec.model_dump(mode="json")
-        logical = str(Path(aliases[min(aliases)]).parent / f"derived_{spec.output_model}.parquet")
+        source_dir = await self._output_directory(aliases)
+        logical = str(source_dir / f"derived_{spec.output_model}.parquet")
         if Path(logical).exists() or logical in pins:
             raise ValueError("the derived name conflicts with a preconfigured input file")
         self.versions._authorize(task.scope_id, Path(logical))
@@ -185,7 +210,7 @@ class TransformService:
         )
         if not permission.allowed:
             raise PermissionError("transformation tool is no longer authorized")
-        if (await self.repos.events.pauses()).intersection(pause_keys(scope, task.subscription_id)):
+        if (await self.repos.events.pauses()).intersection(execution_pause_keys(task)):
             raise PermissionError("transformation execution is paused")
         return task, await self._json(scope, task.actor_id, action.args_ref)
 

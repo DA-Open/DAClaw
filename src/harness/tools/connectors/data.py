@@ -4,7 +4,7 @@ Three tools:
 
 * `data.list` finds tabular files within a user grant.
 
-* `data.connect` registers one CSV / TSV / Parquet / DuckDB file as a view in
+* `data.connect` registers one CSV / TSV / XLSX / Parquet / DuckDB file as a view in
   this task's DuckDB session and reports its columns.
 * `data.query` runs one SELECT (or WITH ... SELECT) over those views, returns a
   bounded preview, and stores the full result plus the SQL as artifacts so a
@@ -78,7 +78,7 @@ LIST_DEPTH = 3
 LIST_LIMIT = 50
 LIST_MAX_SCAN = 5000
 
-_SUFFIXES = {".csv": "csv", ".tsv": "tsv", ".parquet": "parquet", ".duckdb": "duckdb", ".ddb": "duckdb"}
+_SUFFIXES = {".csv": "csv", ".tsv": "tsv", ".xlsx": "xlsx", ".parquet": "parquet", ".duckdb": "duckdb", ".ddb": "duckdb"}
 # Keywords that parse as SELECT in DuckDB but are not reads (PRAGMA can change
 # settings such as enable_external_access). Refused before the query runs.
 _NOT_A_READ = re.compile(
@@ -220,6 +220,10 @@ def _restricted_connection(paths: list[Path], *, threads=2):
 
 
 def _create_source_views(con: duckdb.DuckDBPyConnection, source: ReadonlySource, index: int) -> None:
+    if source.kind == "xlsx":
+        from ..workbook import excel_table
+        con.register(source.primary, excel_table(source.path))
+        return
     if source.kind == "duckdb":
         alias = f"source_db_{index}"
         con.execute(f"ATTACH {_literal(source.path)} AS {alias} (READ_ONLY)")
@@ -359,7 +363,7 @@ DATA_LIST = ToolSpec(
 DATA_CONNECT = ToolSpec(
     name="data.connect",
     description=(
-        "Register a local CSV, TSV, Parquet or DuckDB file as a table this task can query. "
+        "Register a local CSV, TSV, XLSX, Parquet or DuckDB file as a table this task can query. "
         "Returns the table name and columns; use data.query to read rows."
     ),
     input_schema={
@@ -465,7 +469,7 @@ class DataConnector(_Base):
         if kind is None:
             return _failed(
                 ErrorCode.INVALID_REQUEST,
-                f"unsupported file type {path.suffix!r}; connect CSV, TSV, Parquet or DuckDB",
+                f"unsupported file type {path.suffix!r}; connect CSV, TSV, XLSX, Parquet or DuckDB",
             )
         if path.stat().st_size > MAX_SOURCE_BYTES:
             return _failed(ErrorCode.INVALID_REQUEST, f"file is larger than {MAX_SOURCE_BYTES} bytes")
@@ -646,7 +650,7 @@ class DataListConnector(DataConnector):
             suffix = f" matching {pattern!r}" if pattern else ""
             return ToolResult(
                 status=ToolStatus.SUCCEEDED,
-                summary=f"No CSV, TSV, Parquet or DuckDB files{suffix} under: {where}",
+                summary=f"No CSV, TSV, XLSX, Parquet or DuckDB files{suffix} under: {where}",
                 data={"files": [], "roots": [str(r) for r in roots], "truncated": False},
             )
         lines = [f"{len(found)} data file(s)" + (" (list truncated; raise limit or add pattern)" if truncated else "") + ":", ""]

@@ -74,10 +74,12 @@ class PgDeliveryRepository:
             sub = await PgSubscriptionRepository(self._db)._get(conn, item.scope_id, item.subscription_id)
             if not active(sub, now) or item.valid_until <= now or item.status == "cancelled":
                 return NoticeReservation(outcome="suppressed", dedup_key=item.dedup_key, reason="inactive or expired")
+            if channel == "feishu" and item.status != "pending":
+                return NoticeReservation(outcome="suppressed", dedup_key=item.dedup_key, reason="notice acknowledged")
             if not auto_delivery_allowed(item, sub, now):
                 return NoticeReservation(outcome="suppressed", dedup_key=item.dedup_key, reason="automatic delivery disabled")
             await self._db.lock_model_calls(conn)
-            if (await self._db.pauses(conn)).intersection(pause_keys(item.scope_id, item.subscription_id)):
+            if (await self._db.pauses(conn)).intersection(pause_keys(item.scope_id, item.subscription_id, actor_id=sub.owner_id)):
                 return NoticeReservation(outcome="suppressed", dedup_key=item.dedup_key, reason="delivery is paused")
             if item.source_versions and not await _is_current(self._db, conn, item):
                 return NoticeReservation(outcome="suppressed", dedup_key=item.dedup_key, reason="dataset version superseded")

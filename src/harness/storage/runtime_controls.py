@@ -1,7 +1,8 @@
 """Shared pause state and model-call limits over the existing event and usage tables."""
 from datetime import timezone
+from json import loads
 
-from ..contracts import Event, EventType, ReservationStatus, Usage
+from ..contracts import Event, EventType, ReservationStatus, Usage, canonical_json
 
 CONTROL_SCOPE = "harness:operations"
 PAUSE_SOURCE = "harness:pause"
@@ -15,10 +16,20 @@ def preference_confirmation(updated, action_id, now):
                  payload={"subscription": updated.model_dump(mode="json")}, occurred_at=now, received_at=now)
 
 
-def pause_keys(scope_id, subscription_id=None):
+def actor_pause_key(scope_id, actor_id):
+    return "actor:" + canonical_json([scope_id, actor_id])
+
+
+def paused_actors(pauses):
+    return [tuple(loads(key[6:])) for key in pauses if key.startswith("actor:")]
+
+
+def pause_keys(scope_id, subscription_id=None, *, actor_id=None):
     keys = [GLOBAL, f"scope:{scope_id}"]
     if subscription_id:
         keys.append(f"subscription:{subscription_id}")
+    if actor_id is not None:
+        keys.append(actor_pause_key(scope_id, actor_id))
     return keys
 
 
@@ -26,7 +37,8 @@ def execution_pause_keys(task):
     # Scope pause controls proactive work. Interactive managed turns still run.
     if task.request_key.startswith("dialogue:"):
         return {GLOBAL}
-    return pause_keys(task.scope_id, task.subscription_id)
+    return pause_keys(task.scope_id, task.subscription_id,
+                      actor_id=task.actor_id if task.agent_role == "proactive" else None)
 
 
 def pause_event(key, paused, now):

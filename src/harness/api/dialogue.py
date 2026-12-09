@@ -10,10 +10,12 @@ from typing import Literal
 from fastapi import APIRouter, Header, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from ..contracts import InvalidRequest, InvalidTransition, NotFound, canonical_json
-from ..dialogue import message_ids
+from ..contracts import FeedbackState, InvalidRequest, InvalidTransition, NotFound, canonical_json
+from ..dialogue import MODES, message_ids
+from ..dialogue_skills import Skill, catalog
 from .inbox_cursor import InboxCursor
 from .proactive import Ack, Preferences, preference_changes
+from ..personal.dialogue_profile import watches
 
 
 class _Input(BaseModel):
@@ -41,6 +43,8 @@ class MessageIn(_Input):
     text: str = Field(min_length=1, max_length=8000)
     reply_to: str | None = Field(default=None, max_length=80)
     mode: Literal["text", "analysis", "transform"] = "text"
+    skills: list[Skill] | None = Field(default=None, max_length=4)
+    attachment_ids: list[str] = Field(default_factory=list, max_length=4)
     source_ids: list[str] = Field(default_factory=list, max_length=12)
 
     @field_validator("text")
@@ -68,7 +72,7 @@ class ConfirmationIn(_Input):
 
 class ProposalIn(_Input):
     subscription_id: str = Field(max_length=80)
-    operation: Literal["pause", "resume", "preferences"]
+    operation: Literal["pause", "resume", "preferences", "revoke"]
     preferences: Preferences | None = None
 
 
@@ -83,18 +87,26 @@ def _actor(request):
 
 
 def _conversation(row):
-    return {key: value for key, value in row.items() if key not in {"scope_id", "actor_id", "sequence", "seen", "cleared", "summary_through", "summary"}}
+    hidden = {"scope_id", "actor_id", "sequence", "seen", "cleared", "summary_through", "summary", "deleted_at"}
+    return {key: value for key, value in row.items() if key not in hidden}
 
 
 def _list_cursor(cursor):
     if cursor is None:
         return None
-    stamp, _, key = cursor.partition("~")
+    parts = cursor.split("~")
+    if len(parts) == 2:
+        pinned, (stamp, key) = None, parts
+    elif len(parts) == 3 and parts[0] in {"0", "1"}:
+        flag, stamp, key = parts
+        pinned = flag == "1"
+    else:
+        raise InvalidRequest("invalid list cursor")
     try:
         when = datetime.fromisoformat(stamp)
         if not key or when.tzinfo is None:
             raise ValueError
-        return when, key
+        return pinned, when, key
     except ValueError:
         raise InvalidRequest("invalid list cursor") from None
 
@@ -102,7 +114,8 @@ def _list_cursor(cursor):
 def _list_view(rows, limit):
     last = rows[limit-1] if len(rows) > limit else None
     return {"items": [_conversation(row) for row in rows[:limit]],
-            "before": (last.get("activity_at", last["created_at"]).isoformat() + "~" + last["id"]) if last else None}
+            "before": ("~".join((str(int(last["pinned"])), last.get("activity_at", last["created_at"]).isoformat(),
+                                 last["id"]))) if last else None}
 
 
 def _submission(entry):
@@ -114,6 +127,8 @@ def _submission(entry):
 def routes(system):
     router = APIRouter()
     dialogue, store = system.dialogue, system.dialogue.store
+    from . import dialogue_attachments
+    router.include_router(dialogue_attachments.routes(system))
     cursor = InboxCursor(system.config.artifact_root)
 
     def namespace(actor, identity, direction):
@@ -146,6 +161,8 @@ def routes(system):
             raise NotFound("subscription is outside this project")
         if sub.status == "revoked":
             raise NotFound("subscription not found")
+        if payload.operation == "revoke" and sub.capability_ref != "analysis_watch@1":
+            raise InvalidRequest("only metric watches can be unfollowed here")
         changes = None
         if payload.operation == "preferences":
             if payload.preferences is None:
@@ -162,9 +179,13 @@ def routes(system):
             raise InvalidRequest("preferences require the preferences operation")
         data = {"subscription_id": sub.id, "operation": payload.operation, "changes": changes,
                 "expected_version": sub.version, "expires_at": (system.clock() + timedelta(minutes=10)).timestamp()}
-        if payload.operation != "preferences":
+        if payload.operation in {"pause", "resume"}:
             data["expected_pause_revision"] = await system.repos.events.pause_revision(f"subscription:{sub.id}")
         return data | {"status": "confirmation_required", "confirmation_token": sign(actor, cid, data)}
+
+    @router.get("/dialogue/skills")
+    async def skills_catalog(request: Request):
+        return {"items": catalog(system.policy, _actor(request), MODES, vision_available=dialogue.vision_enabled)}
 
     @router.post("/projects", status_code=201)
     async def project(payload: ProjectIn, request: Request):
@@ -210,7 +231,11 @@ def routes(system):
         elif not dialogue.may_import(actor, Path(path)):
             raise NotFound("source is outside the import catalog")
         try:
-            event = await system.proactive.versions.upload(actor.scope_id, path, key, request.stream())
+            from ..dialogue_attachments import private_parts, replace_project_version
+            if private_parts(dialogue.transform.versions, path):
+                event = await replace_project_version(dialogue, actor, project_id, path, key, request.stream())
+            else:
+                event = await system.proactive.versions.upload(actor.scope_id, path, key, request.stream())
         except PermissionError:
             raise NotFound("project source is unavailable") from None
         except ValueError as exc:
@@ -226,6 +251,14 @@ def routes(system):
         if not path.is_absolute() or ".." in path.parts:
             raise InvalidRequest("a project source must use a registered logical path")
         normalized = str(path.resolve())
+        from ..dialogue_attachments import owner_matches, private_parts
+        parts = private_parts(dialogue.transform.versions, normalized)
+        if parts:
+            if not owner_matches(parts, actor):
+                raise NotFound("private source is outside this project")
+            file_row = await store.lookup("attachments", parts[2])
+            if not file_row or not file_row["ready"] or file_row["target"] != "projects" or file_row["target_id"] != project_id:
+                raise NotFound("private source is outside this project")
         existing = await system.repos.subscriptions.current_versions(actor.scope_id, [normalized])
         if existing:
             await dialogue.source_version(actor, normalized)
@@ -321,9 +354,23 @@ def routes(system):
                    key: str | None = Header(None, alias="Idempotency-Key")):
         actor = _actor(request)
         entry = await dialogue.submit(actor, cid, _idempotency(key), payload.text, payload.mode,
-                                      payload.source_ids, payload.reply_to)
+                                      payload.source_ids, payload.reply_to, skills=payload.skills,
+                                      attachment_ids=payload.attachment_ids)
         response = _submission(entry)
         phrase = payload.text.strip().rstrip("。！!").casefold()
+        unfollow = next((prefix for prefix in ("不再关注", "取消关注") if phrase.startswith(prefix)), None)
+        if unfollow:
+            conv = await store.get("conversations", cid, actor)
+            if conv["kind"] != "ordinary":
+                metric = phrase.removeprefix(unfollow).strip(" ：:「」“”")
+                choices = await watches(system, actor, metric, project_id=conv["project_id"])
+                response["watch_choices"] = choices
+                if metric and len(choices) == 1:
+                    try:
+                        response["proposal"] = await proposal(actor, cid, ProposalIn(
+                            subscription_id=choices[0]["id"], operation="revoke"))
+                    except NotFound:
+                        response["watch_choices"] = []
         if phrase in {"别推了", "暂停提醒", "pause this reminder"} and payload.reply_to:
             conv = await store.get("conversations", cid, actor)
             try:
@@ -383,7 +430,12 @@ def routes(system):
                 await system.delivery.acknowledge(actor.scope_id, item, "read", None, label_source=None)
             except InvalidTransition:
                 pass  # Another device acknowledged the same item.
-        return result
+        sub = await dialogue.inbox_subscription(actor, item)
+        task_id = (result["task_id"] if item.startswith("transform_failure_") else
+                   (await system.repos.delivery.get(actor.scope_id, item)).task_id)
+        decision = next((row for row in await system.repos.subscriptions.decisions(actor.scope_id, sub.id)
+                         if row.task_id == task_id), FeedbackState())
+        return result | {"feedback": decision.feedback()}
 
     @router.post("/conversations/{cid}/reminders/{mid}/feedback")
     async def feedback(cid: str, mid: str, payload: Ack, request: Request):
@@ -406,6 +458,12 @@ def routes(system):
         await store.get("conversations", cid, actor)
         action_id, data = confirmed(actor, cid, payload.token)
         sub = await dialogue.subscription_owner(actor, data["subscription_id"])
+        if data["operation"] == "revoke":
+            if sub.status != "revoked":
+                await dialogue.subscription_access(sub, actor)
+            revoked = await system.tasks.revoke_subscription(actor.scope_id, sub.id,
+                expected_version=data["expected_version"], owner_id=actor.actor_id)
+            return {"subscription_id": revoked.id, "status": revoked.status, "version": revoked.version}
         await dialogue.subscription_access(sub, actor)
         if sub.status == "revoked":
             raise NotFound("subscription not found")
@@ -421,6 +479,9 @@ def routes(system):
             owner=actor, subscription_version=data["expected_version"])
         return {"subscription_id": sub.id, "paused": pause}
 
+    from .dialogue_personal import routes as personal_routes
+
+    router.include_router(personal_routes(system))
     return router
 
 

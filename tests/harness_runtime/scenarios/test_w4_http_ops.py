@@ -91,7 +91,7 @@ class ApiPilot:
         system = build_system(self.config, self.model, repos=self.memory, policy_spec=self.policy,
                               clock=self.clock, system_clock=self.runtime_clock)
         self.system = system
-        auth = TokenAuth([{"sha256": token_digest(TOKEN), **ACTOR}])
+        auth = TokenAuth(self.policy.get("tokens", [{"sha256": token_digest(TOKEN), **ACTOR}]))
         server = Server(Config(create_app(system, auth), log_config=None, access_log=False, lifespan="off"))
         stop = asyncio.Event()
         with socket.socket() as listener:

@@ -30,13 +30,14 @@ def next_scheduled_check(sub, now):
 
 class Scheduler:
     def __init__(self, repos, controller, recovery: Recovery, calendar: MockCalendarSource, *,
-                 habits=None, clock=utcnow, heartbeat_root: Path | None = None,
+                 habits=None, data_workflows=None, clock=utcnow, heartbeat_root: Path | None = None,
                  system_clock: Callable[[], datetime] | None = None,
                  dispatch_pending: Callable[[], Awaitable[None]] | None = None):
         self.repos, self.controller, self.recovery, self.clock = repos, controller, recovery, clock
         self.system_clock = system_clock or clock
         self.calendar = calendar
         self.habits = habits
+        self.data_workflows = data_workflows
         self.heartbeat_root = heartbeat_root
         self.dispatch_pending = dispatch_pending
 
@@ -64,6 +65,8 @@ class Scheduler:
                 payload={**source.payload, "kind": "schedule", "subscription_id": sub.id}, occurred_at=due, received_at=now))
         for event in await self.repos.subscriptions.pending_events():
             await self.controller.on_event(event)
+        if self.data_workflows is not None:
+            await self.data_workflows.advance_ready()
         if self.habits is not None:
             await self.habits.maybe_run(now)
         if self.dispatch_pending is not None:
@@ -121,7 +124,7 @@ class Scheduler:
             return {"decision": "skip", "reason": "subscription_inactive", "tasks": []}
         if not resources_allowed(sub, self.controller.policy):
             raise PermissionError("subscription resources are unavailable")
-        if (await self.repos.events.pauses()).intersection(pause_keys(sub.scope_id, sub.id)):
+        if (await self.repos.events.pauses()).intersection(pause_keys(sub.scope_id, sub.id, actor_id=sub.owner_id)):
             return {"decision": "defer", "reason": "paused", "tasks": []}
         upstream = await self.controller.transform_status(sub.scope_id, sub.resources)
         if upstream:

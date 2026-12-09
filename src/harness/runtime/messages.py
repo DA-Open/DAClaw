@@ -90,7 +90,13 @@ class ToolCallPart(_Msg):
     raw_args: str | None = None
 
 
+class ImagePart(_Msg):
+    media: Literal["image/png", "image/jpeg", "image/webp"]
+    data: str
+
+
 class Message(_Msg):
+    images: list[ImagePart] = Field(default_factory=list)
     role: Role
     content: str = ""
     tool_calls: list[ToolCallPart] = Field(default_factory=list)

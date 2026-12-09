@@ -202,6 +202,9 @@ class Worker:
         )
         try:
             if self.transform is not None and task.capability_ref == RERUN_CAPABILITY:
+                dialogue = getattr(self.tasks, "dialogue", None)
+                if dialogue is not None:
+                    await dialogue.task_guard(task)
                 return await self.transform.execute_rerun(task, execution)
             context = await self.builder.build(task, profile, lease)
         except StaleLease:

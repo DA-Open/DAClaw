@@ -233,11 +233,15 @@ def create_app(
             raise ApiError(404, ErrorCode.NOT_FOUND, f"task {task_id} not found")
         return task
 
-    def check_inputs(who: Actor, refs: list[str]) -> None:
+    def check_inputs(who: Actor, refs: list[str], *, subject: str | None = None) -> None:
         """Files named in input_refs must sit in the caller's directories
         (the gateway refuses them at run time anyway; this answers 400 now)."""
         from pathlib import Path
 
+        from ..dialogue_attachments import private_ref_parts
+
+        if any(private_ref_parts(system.proactive.versions, ref) for ref in [subject, *refs]):
+            raise ApiError(400, ErrorCode.FORBIDDEN, "use the authenticated attachment or project source")
         for ref in refs:
             if not ref.startswith("file:"):
                 continue
@@ -267,10 +271,11 @@ def create_app(
         who = actor(request)
         if not idempotency_key or not idempotency_key.strip() or len(idempotency_key) > 200:
             raise ApiError(400, ErrorCode.INVALID_REQUEST, "Idempotency-Key header is required (1-200 characters)")
-        if (idempotency_key.strip().startswith("dialogue:") or payload.capability_ref == "dialogue_text@1"
+        if (idempotency_key.strip().startswith(("dialogue:", "project-preview:"))
+                or payload.capability_ref in {"dialogue_text@1", "table_preview@1"}
                 or (payload.conversation_id or "").startswith("conv_")):
             raise ApiError(400, ErrorCode.INVALID_REQUEST, "use the conversation message endpoint")
-        check_inputs(who, payload.input_refs)
+        check_inputs(who, payload.input_refs, subject=payload.subject_ref)
         try:
             task_request = TaskRequest(
                 request_key=idempotency_key.strip(),
@@ -503,6 +508,8 @@ def create_app(
     if dialogue:
         from .dialogue import routes as dialogue_routes
         app.include_router(dialogue_routes(system))
+        from .data_workflows import routes as flow_routes
+        app.include_router(flow_routes(system))
     return app
 
 

@@ -33,6 +33,7 @@ PROTOCOL = WireProtocol.OPENAI_RESPONSES
 
 
 class OpenAIResponsesAdapter:
+    supports_images = True
     protocol = PROTOCOL
 
     def __init__(
@@ -103,7 +104,11 @@ class OpenAIResponsesAdapter:
         items: list[dict[str, Any]] = []
         for m in messages:
             if m.role == "user":
-                items.append({"role": "user", "content": m.content})
+                content = m.content
+                if m.images:
+                    content = [{"type": "input_text", "text": m.content}, *[
+                        {"type": "input_image", "image_url": f"data:{i.media};base64,{i.data}"} for i in m.images]]
+                items.append({"role": "user", "content": content})
             elif m.role == "tool":
                 output = f"Error: {m.content}" if m.is_error else m.content
                 items.append({"type": "function_call_output", "call_id": m.tool_call_id, "output": output})

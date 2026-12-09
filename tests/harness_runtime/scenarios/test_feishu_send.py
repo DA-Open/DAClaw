@@ -32,6 +32,7 @@ from harness.tasks.recovery import needs_manual_confirmation
 from harness.tools import connectors
 from harness.trace import build_trace
 from tests.harness_runtime.fakes import ACTOR, Clock
+from tests.harness_runtime.unit.test_repositories import repos  # noqa: F401
 from tests.harness_runtime.scenarios.test_api import Api, assert_error
 from tests.harness_runtime.scenarios.test_worker import MAIN, written_id
 
@@ -130,9 +131,12 @@ def feishu(monkeypatch):
         thread.join()
 
 
-def setup(tmp_path, feishu, *, deployment=(TARGET,), grant=None, script=()):
+def setup(tmp_path, feishu, *, deployment=(TARGET,), grant=None, script=(), repos=None, tokens=None):
     policy_path = tmp_path / "policy.yaml"
-    policy_path.write_text(yaml.safe_dump({"users": {"s1": {"main": grant or {}}}}), encoding="utf-8")
+    policy = {"users": {"s1": {"main": grant or {}}}}
+    if tokens is not None:
+        policy["tokens"] = tokens
+    policy_path.write_text(yaml.safe_dump(policy), encoding="utf-8")
     config = replace(
         HarnessConfig(), artifact_root=tmp_path / "artifacts", policy_file=policy_path,
         feishu_base_url=feishu.url, feishu_app_id_env="R4_FIXTURE_APP_ID",
@@ -140,7 +144,7 @@ def setup(tmp_path, feishu, *, deployment=(TARGET,), grant=None, script=()):
         feishu_timeout_sec=0.25, reconcile_grace_sec=1,
     )
     model = ScriptedModelAdapter(script)
-    return build_system(config, model, clock=Clock()), model
+    return build_system(config, model, repos=repos, clock=Clock()), model
 
 
 def task_request(key, checks):
@@ -229,6 +233,42 @@ async def test_feishu_send_requires_approval(tmp_path, feishu):
     assert result.action_id == action.id and feishu.calls == []
     spec, = (s for s in system.gateway.specs if s.name == TOOL)
     assert not spec.read_only and spec.side_effects and spec.idempotent and spec.supports_reconcile
+
+
+@pytest.mark.asyncio
+async def test_personal_send_checks_binding_before_approval_and_replay(tmp_path, feishu, repos):
+    owner, peer = "open_id:owner-fixture", "open_id:peer-fixture"
+    scope = ACTOR.scope_id
+    tokens = [
+        {"scope_id": scope, "actor_id": ACTOR.actor_id, "sha256": "a" * 64, "feishu_recipient": owner},
+        {"scope_id": scope, "actor_id": "peer", "sha256": "b" * 64, "feishu_recipient": peer},
+    ]
+    system, _ = setup(tmp_path, feishu, deployment=(owner, peer), repos=repos, tokens=tokens)
+    task = await create(system)
+    first = await claim(system)
+
+    def call(recipient):
+        kind, value = recipient.split(":", 1)
+        return ToolCall(tool=TOOL, args={"receive_id_type": kind, "receive_id": value, "text": "fixture"},
+                        logical_key=value)
+
+    assert (await system.gateway.invoke(first, call(peer))).status is ToolStatus.DENIED
+    assert not await system.repos.actions.list_for_task(task.id)
+    assert (await system.gateway.invoke(first, call(owner))).status is ToolStatus.NEEDS_APPROVAL
+    await park(system, first, WaitCondition.APPROVAL)
+    action = await approve(system, task)
+    execution = await claim(system)
+    feishu.mode = "accept_timeout"
+    assert (await system.gateway.invoke(execution, call(owner))).status is ToolStatus.UNKNOWN
+    await park(system, execution, WaitCondition.RECONCILIATION)
+    routes = system.gateway._actor_bindings[scope]
+    routes[ACTOR.actor_id], routes["peer"] = peer, owner
+    calls = list(feishu.calls)
+    await system.gateway.reconcile(await system.tasks.get(scope, task.id), action, 1)
+    history = [e for e in await system.repos.events.list(scope, task_id=task.id)
+               if e.type is EventType.TOOL_RECONCILE]
+    assert history[-1].payload["reason"] == "recipient_revoked"
+    assert feishu.calls == calls
 
 
 @pytest.mark.asyncio

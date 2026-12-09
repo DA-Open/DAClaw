@@ -44,13 +44,22 @@ class PgSubscriptionRepository:
 
     async def create(self, subscription):
         async with self._db.engine.begin() as conn:
+            if subscription.baseline_ref and self._db.with_dialogue:
+                from .dialogue_sessions import pg_check_baseline_live
+
+                await lock_scope(conn, subscription.scope_id)
+                await pg_check_baseline_live(conn, subscription)
             await conn.execute(s.subscriptions.insert().values(id=subscription.id, scope_id=subscription.scope_id,
                                status=subscription.status.value, body=_dump(subscription)))
         return subscription.model_copy(deep=True)
 
     async def register_transform_chain(self, subscription):
         async with self._db.engine.begin() as conn:
+            from .dialogue_sessions import pg_check_baseline_live
+
             await lock_scope(conn, subscription.scope_id)
+            if self._db.with_dialogue:
+                await pg_check_baseline_live(conn, subscription)
             try:
                 return await self._get(conn, subscription.scope_id, subscription.id)
             except NotFound:
@@ -270,7 +279,7 @@ class PgSubscriptionRepository:
                 versions = await self._covered_versions(conn, event.scope_id, sub.resources) if sub.capability_ref in {
                     "analysis_watch@1", RERUN_CAPABILITY,
                 } else {}
-                paused = bool((await self._db.pauses(conn)).intersection(pause_keys(sub.scope_id, sub.id)))
+                paused = bool((await self._db.pauses(conn)).intersection(pause_keys(sub.scope_id, sub.id, actor_id=sub.owner_id)))
                 args += (versions, paused)
             record, task = evaluate(*args)
             from ..tasks.proactive_controller import retain_evaluations

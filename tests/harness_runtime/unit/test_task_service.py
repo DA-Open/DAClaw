@@ -186,6 +186,19 @@ def test_missing_policy_file_is_an_error(tmp_path):
         load_policy_file(tmp_path / "nope.yaml")
 
 
+def test_feishu_actor_binding_is_stable_during_token_rotation():
+    from harness.delivery.dispatcher import actor_recipient_bindings
+
+    owner = {"scope_id": "space", "actor_id": "owner", "feishu_recipient": "open_id:one"}
+    peer = {"scope_id": "space", "actor_id": "peer"}
+    assert actor_recipient_bindings([owner, {"scope_id": "space", "actor_id": "owner"}, peer]) == {
+        "space": {"owner": "open_id:one", "peer": None}}
+    for invalid in (peer | {"feishu_recipient": "open_id:one"}, owner | {"feishu_recipient": "open_id:two"},
+                    peer | {"feishu_recipient": "chat_id:a-group"}):
+        with pytest.raises(ValueError):
+            actor_recipient_bindings([owner, invalid])
+
+
 def test_token_file_validation(tmp_path):
     from harness.api import token_digest
 

@@ -9,8 +9,10 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from ..config import PilotClock
-from ..contracts import (Actor, HarnessError, InvalidTransition, NotFound, Subscription, new_id,
+from ..contracts import (Actor, HarnessError, InvalidTransition, MemoryKind, NotFound, Subscription, new_id,
                          utcnow)
+from ..storage.memory_store import is_current
+from ..storage.runtime_controls import pause_keys
 from .analysis_types import watch_candidates
 from .habits import Habit, unique_watch
 from .memory import MemoryRevision, MemoryService
@@ -44,6 +46,48 @@ class SuggestionService:
                  clock: Callable[[], datetime] = utcnow, pilot_clock: PilotClock | None = None):
         self.repos, self.memory, self._controller, self.clock = repos, memory, controller, clock
         self._pilot_clock = pilot_clock
+        self.delivery = None
+
+    async def baseline_allowed(self, actor, record):
+        from ..delivery.service import source_task_id
+
+        if record.kind != MemoryKind.ANALYSIS or not record.source_ref.startswith("task:"):
+            return False
+        try:
+            task = await self.repos.tasks.get(actor.scope_id, source_task_id(record.source_ref))
+        except NotFound:
+            return False
+        return task.actor_id == actor.actor_id and (
+            self.delivery is None or await self.delivery.memory_permitted(record, actor=actor))
+
+    async def visible(self, row, actor, *, pauses=None):
+        if actor.scope_id != row.scope_id or actor.actor_id != row.actor_id:
+            return False
+        if pauses is None:
+            pauses = await self.repos.events.pauses()
+        if pauses.intersection(pause_keys(row.scope_id, actor_id=row.actor_id)):
+            return False
+        ref = (row.body.get("draft") or {}).get("baseline_ref")
+        if not isinstance(ref, str) or not ref.startswith("memory:"):
+            return False
+        key, _, version = ref.removeprefix("memory:").partition("@")
+        try:
+            record = await self.repos.memories.get(row.scope_id, key)
+        except NotFound:
+            return False
+        if (str(record.version) != version or not is_current(record, self.clock())
+                or not await self.baseline_allowed(actor, record)):
+            return False
+        for evidence in row.body.get("evidence", []):
+            evidence_task = evidence.get("task_id")
+            if evidence_task and self.delivery is not None:
+                try:
+                    task = await self.repos.tasks.get(actor.scope_id, evidence_task)
+                except NotFound:
+                    return False
+                if task.actor_id != actor.actor_id or not await self.delivery.task_permitted(task):
+                    return False
+        return True
 
     @property
     def controller(self):
@@ -93,6 +137,8 @@ class SuggestionService:
         # ``accepting``: an earlier attempt may have been interrupted after the
         # subscription was stored, so look for it before creating another.
         try:
+            if not await self.visible(suggestion, actor):
+                raise NotFound("suggestion is unavailable")
             created = await self._subscription_for(subscription)
         except BaseException:
             # Includes CancelledError. Only an accept that stored nothing goes
@@ -145,6 +191,8 @@ class SuggestionService:
 
     async def dismiss(self, scope_id: str, actor: Actor, suggestion_id: str) -> Suggestion:
         suggestion = await self._owned(scope_id, suggestion_id, actor)
+        if not await self.visible(suggestion, actor):
+            raise NotFound("suggestion is unavailable")
         # Dismissed first: an accept that claimed the suggestion wins the race
         # and keeps its candidate memory confirmed.
         pilot = self._pilot_clock
@@ -179,11 +227,14 @@ class SuggestionService:
             suggestion = await self.repos.suggestions.get(scope_id, suggestion_id)
         except NotFound:
             return False
-        return suggestion.status in OPEN_STATUSES and (actor_id is None or suggestion.actor_id == actor_id)
+        actor = Actor(scope_id=scope_id, actor_id=actor_id if actor_id is not None else suggestion.actor_id)
+        return suggestion.status in OPEN_STATUSES and await self.visible(suggestion, actor)
 
     async def pending(self, scope_id: str, actor: Actor | None = None) -> list[Suggestion]:
         rows = await self.repos.suggestions.list(scope_id, statuses=list(OPEN_STATUSES))
-        return [row for row in rows if actor is None or row.actor_id == actor.actor_id]
+        pauses = await self.repos.events.pauses()
+        return [row for row in rows if await self.visible(
+            row, actor or Actor(scope_id=scope_id, actor_id=row.actor_id), pauses=pauses)]
 
     async def read(self, scope_id: str, suggestion_id: str, *, explicit: bool = False,
                    actor: Actor | None = None) -> dict[str, Any]:
@@ -215,6 +266,8 @@ class SuggestionService:
         suggestion = await self._owned(scope_id, suggestion_id, actor)
         if suggestion.status not in OPEN_STATUSES:
             raise InvalidTransition(f"suggestion {suggestion_id} is already {suggestion.status}")
+        if not await self.visible(suggestion, actor or Actor(scope_id=scope_id, actor_id=suggestion.actor_id)):
+            raise NotFound("suggestion is unavailable")
         return suggestion
 
     async def _owned(self, scope_id: str, suggestion_id: str, actor: Actor | None) -> Suggestion:

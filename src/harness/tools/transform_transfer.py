@@ -12,6 +12,7 @@ from pathlib import Path
 import socket
 import stat
 import struct
+from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -25,6 +26,17 @@ TRANSFER_SECONDS = 120
 log = logging.getLogger(__name__)
 
 
+class SampleColumn(BaseModel):
+    name: str = Field(max_length=128)
+    type: str = Field(max_length=96)
+
+
+class NodeSample(BaseModel):
+    column_count: int = Field(ge=1)
+    columns: list[SampleColumn] = Field(min_length=1, max_length=8)
+    rows: list[Annotated[list[Annotated[str, Field(max_length=64)] | None], Field(max_length=8)]] = Field(max_length=3)
+
+
 class StageModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -32,6 +44,8 @@ class StageModel(BaseModel):
     status: str = Field(pattern=r"^ok$")
     row_count: int = Field(ge=0)
     warnings: list[str] = Field(max_length=128)
+    sample: NodeSample | None = None
+    upstream: list[Annotated[str, Field(max_length=56)]] | None = Field(default=None, max_length=28)
 
 
 class StageResult(BaseModel):
@@ -41,6 +55,7 @@ class StageResult(BaseModel):
     sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     pipeline_version: str = Field(pattern=r"^[a-f0-9]{64}$")
     models: list[StageModel] = Field(min_length=1, max_length=16)
+    source_samples: dict[Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,47}$")], NodeSample] = Field(default_factory=dict, max_length=12)
 
 
 class Header(BaseModel):

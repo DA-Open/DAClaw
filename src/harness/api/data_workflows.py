@@ -1,0 +1,103 @@
+"""Project table versions, sandbox previews and durable two-stage runs."""
+from pathlib import Path
+
+from fastapi import APIRouter, Header, Request
+from pydantic import BaseModel, ConfigDict, Field
+
+from ..contracts import InvalidTransition, NotFound
+from ..dialogue_skills import Skill
+from ..project_preview import attachment_pin, start_preview
+from .dialogue import _idempotency
+
+
+class FlowIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    transform: str = Field(min_length=1, max_length=8000)
+    analysis: str = Field(min_length=1, max_length=8000)
+    source_ids: list[str] = Field(default_factory=list, max_length=12)
+    attachment_ids: list[str] = Field(default_factory=list, max_length=12)
+    transform_skills: list[Skill] | None = None
+    analysis_skills: list[Skill] | None = None
+
+
+def routes(system):
+    router = APIRouter()
+    dialogue = system.dialogue
+    flows = dialogue.workflows
+
+    @router.post("/conversations/{cid}/data-workflows", status_code=202)
+    async def start(cid: str, payload: FlowIn, request: Request, key: str | None = Header(None, alias="Idempotency-Key")):
+        return await flows.start(request.state.actor, cid, _idempotency(key), payload.source_ids, payload.transform,
+                                 payload.analysis, payload.transform_skills, payload.analysis_skills, payload.attachment_ids)
+
+    @router.get("/conversations/{cid}/data-workflows/{flow_id}")
+    async def status(cid: str, flow_id: str, request: Request):
+        return await flows.status(request.state.actor, cid, flow_id)
+
+    @router.post("/projects/{pid}/sources/{sid}/preview", status_code=202)
+    async def preview(pid: str, sid: str, request: Request, key: str | None = Header(None, alias="Idempotency-Key")):
+        return await start_preview(system, request.state.actor, pid, sid, _idempotency(key) if key is not None else None)
+
+    @router.post("/conversations/{cid}/attachments/{aid}/preview", status_code=202)
+    async def preview_attachment(cid: str, aid: str, request: Request, key: str | None = Header(None, alias="Idempotency-Key")):
+        return await start_preview(system, request.state.actor, None, aid, _idempotency(key) if key is not None else None, cid=cid)
+
+    @router.get("/projects/{pid}/sources/{sid}/lineage")
+    async def project_lineage(pid: str, sid: str, request: Request):
+        return await lineage(request.state.actor, pid, sid)
+
+    @router.get("/conversations/{cid}/attachments/{aid}/lineage")
+    async def attachment_lineage(cid: str, aid: str, request: Request):
+        return await lineage(request.state.actor, None, aid, cid=cid)
+
+    async def lineage(actor, pid, sid, *, cid=None):
+        async def source_pin():
+            if cid is not None:
+                return await attachment_pin(dialogue, actor, cid, sid)
+            await dialogue.store.get("projects", pid, actor)
+            selected, = await dialogue.source_pins(actor, {"project_id": pid}, [sid])
+            return selected
+
+        pin = await source_pin()
+        event = await dialogue.repos.subscriptions.event(actor.scope_id, pin["event"])
+        result = {"source_id": sid, "version_event": event.id, "revision": event.seq, "nodes": []}
+        if not event.payload.get("lineage"):
+            result["nodes"] = [{"id": "source", "name": Path(event.subject_ref).name, "kind": "source",
+                                "preview_url": (f"/conversations/{cid}/attachments/{sid}/preview" if cid else
+                                                f"/projects/{pid}/sources/{sid}/preview")}]
+            return result
+        task = await dialogue.tasks.get(actor.scope_id, event.task_id)
+        await dialogue.check_task(actor, task)
+        if not task.result_ref:
+            raise NotFound("transformation manifest not found")
+        manifest = await dialogue.transform._json(actor.scope_id, actor.actor_id, task.result_ref)
+        if pid:
+            known_inputs = {b["path"]: f"/projects/{pid}/sources/{b['id']}/preview"
+                            for b in await dialogue.store.sources(actor, pid)}
+        else:
+            entry = await dialogue.store.run_entry(task.id)
+            known_inputs = {b["logical"]: f"/conversations/{cid}/attachments/{b['id']}/preview"
+                            for b in entry["body"]["selected"] if b["id"].startswith("att_")} if entry else {}
+        for alias, path in manifest["pipeline"]["sources"].items():
+            version = manifest["lineage"]["input_versions"][path]
+            source = {"id": "source:" + alias, "kind": "source", "name": Path(path).name,
+                      "revision": version["revision"], "upstream": [],
+                      "sample": manifest["output"].get("source_samples", {}).get(alias)}
+            if path in known_inputs:
+                latest = await dialogue.source_version(actor, path)
+                if latest.seq == version["revision"]:
+                    source["preview_url"] = known_inputs[path]
+            result["nodes"].append(source)
+        stats = {node["name"]: node for node in manifest["output"]["models"]}
+        for model in manifest["pipeline"]["models"]:
+            node = stats[model["name"]]
+            result["nodes"].append({"id": "model:" + model["name"], "name": model["name"], "kind": model["layer"],
+                                    "sql": model["sql"], "row_count": node["row_count"], "sample": node.get("sample"),
+                                    "upstream": node.get("upstream"), "output": model["name"] == manifest["pipeline"]["output_model"]})
+        # Repeat authorization after retrieving the manifest and its samples.
+        fresh = await source_pin()
+        if fresh["event"] != pin["event"]:
+            raise InvalidTransition("source changed while reading lineage")
+        return result
+
+    return router

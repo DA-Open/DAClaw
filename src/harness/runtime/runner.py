@@ -171,6 +171,9 @@ class AgentRunner:
         )
         lease = execution.lease
         task = await self._repos.tasks.get(lease.scope_id, lease.task_id)
+        if task.capability_ref == "table_preview@1":
+            from ..project_preview import execute_preview
+            return await execute_preview(self.dialogue, self._gateway, self._verifier, task, execution)
         # Step numbers run over the whole task, so a later attempt never
         # reuses an earlier attempt's step IDs (and thus its action keys).
         run.steps = await self._steps_so_far(task)
@@ -282,9 +285,11 @@ class AgentRunner:
         self, task: Task, run: _Run, remaining: RemainingBudget, wrap_up: bool
     ) -> AssistantStep | TaskOutcome | None:
         dialogue = getattr(self, "dialogue", None)
+        images = []
         if dialogue is not None:
             try:
                 await dialogue.task_guard(task)
+                images = await dialogue.turn_images(task)
             except NotFound:
                 return self._failed(run, ErrorCode.FORBIDDEN, "dialogue source is no longer available")
         effective = analysis_pack(task.capability_ref, task.agent_role, self._features.get(task.scope_id, FeatureFlags()))
@@ -303,7 +308,8 @@ class AgentRunner:
             update={"messages": list(run.messages), "tool_specs": tools, "remaining_budget": remaining}
         )
         step_id = _step_id(task.id, run.steps + 1)
-        input_tokens = sizes.est_tokens
+        # Reserve an image allowance without serializing binary pixels into the audit trail.
+        input_tokens = sizes.est_tokens + 4096 * len(images)
         reservation = await self._budget.reserve(
             task,
             run.lease.attempt_id,
@@ -330,6 +336,10 @@ class AgentRunner:
         if (await self._repos.events.pauses()).intersection(execution_pause_keys(task)):
             await self._budget.release(reservation.call_id, self._clock())
             return self._failed(run, ErrorCode.BUDGET_EXHAUSTED, "model calls are paused")
+        if images:
+            wire_messages = list(context.messages)
+            wire_messages[1] = wire_messages[1] | {"images": images}
+            context = context.model_copy(update={"messages": wire_messages})
         started = time.monotonic()
         try:
             if self._pass_max_output:
