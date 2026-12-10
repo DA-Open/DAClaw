@@ -463,7 +463,12 @@ async def test_personal_chat_timeout_keeps_releasing_with_measurement(monkeypatc
             assert metrics["budget"]["status"] == "released"
             assert metrics["budget"]["settled"] is None
             assert metrics["native_usage"] == {"status": "unknown", "protocol": "openai_chat", "fields": {}}
-            assert metrics["transport"] == "unknown"
+            assert metrics["native_usage_attribution"] == "unknown"
+            transport = metrics["transport"]
+            assert transport["status"] == "observed" and transport["kind"] == "personal"
+            assert transport["dispatch_count_lower_bound"] == 1
+            assert transport["attempts"][0]["response_status"] is None
+            assert transport["attempts"][0]["stream_error"] == "timeout"
 
 
 async def test_measurement_gap_does_not_change_legacy_result_or_charge():

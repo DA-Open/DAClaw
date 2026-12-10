@@ -881,6 +881,27 @@ class ModelCallEstimate(_Model):
     adapter_estimate: Literal["unknown"] = "unknown"
 
 
+class ModelAttemptMeasurement(_Model):
+    attempt: int = Field(ge=1)
+    dispatched_at: AwareDatetime
+    response_status: int | None = Field(default=None, ge=100, le=599)
+    headers_latency_ms: int | None = Field(default=None, ge=0)
+    request_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    elapsed_ms: int | None = Field(default=None, ge=0)
+    stream_error: Literal["timeout", "http_error"] | None = None
+    native_usage: ModelNativeUsage | None = Field(default=None, exclude_if=lambda usage: usage is None)
+
+
+class ModelTransportMeasurement(_Model):
+    status: Literal["observed", "opaque", "unknown"]
+    kind: Literal["sdk", "personal"]
+    dispatch_count_lower_bound: int | None = Field(ge=0)
+    attempts: list[ModelAttemptMeasurement]
+    details_truncated: bool = False
+    route: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    auth_owner: str = Field(pattern=r"^[0-9a-f]{32}$")
+
+
 class ModelCallMeasurement(_Model):
     version: Literal[1] = 1
     coverage: Literal["runner_next_step"] = "runner_next_step"
@@ -888,7 +909,10 @@ class ModelCallMeasurement(_Model):
     budget: ModelBudgetMeasurement
     estimate: ModelCallEstimate
     native_usage: ModelNativeUsage
-    transport: Literal["unknown"] = "unknown"
+    transport: Literal["unknown"] | ModelTransportMeasurement = "unknown"
+    native_usage_attribution: Literal["terminal_attempt", "logical_final_unattributed", "unknown"] | None = Field(
+        default=None, exclude_if=lambda attribution: attribution is None
+    )
 
 
 class ModelCallMeasurementGap(_Model):

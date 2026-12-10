@@ -87,7 +87,7 @@ from ..personal.memory_lookup import ANALYSIS_V5, analysis_pack
 from . import messages as msg
 from ..personal.transform_types import TRANSFORM_CAPABILITY, TRANSFORM_TOOL
 from .budget import MIN_OUTPUT_TOKENS, BudgetReminders, ModelBudget, ModelReservation, ReminderState
-from .model_measurement import ModelCallStart
+from .model_measurement import CallObservation, ModelCallStart, observe_call
 from ..storage.runtime_controls import execution_pause_keys
 from .models.base import ModelAdapter, ModelError
 
@@ -368,13 +368,17 @@ class AgentRunner:
             wire_messages = list(context.messages)
             wire_messages[1] = wire_messages[1] | {"images": images}
             context = context.model_copy(update={"messages": wire_messages})
-        measurement = ModelCallStart(utcnow(), sizes.est_tokens, image_allowance) if self._measure_model_calls else None
+        measurement = (
+            ModelCallStart(utcnow(), sizes.est_tokens, image_allowance, CallObservation(task.scope_id, task.actor_id))
+            if self._measure_model_calls else None
+        )
         started = time.monotonic()
         try:
-            if "max_output_tokens" in inspect.signature(run.model.next_step).parameters:
-                step = await run.model.next_step(context, max_output_tokens=reservation.max_output_tokens)
-            else:
-                step = await run.model.next_step(context)
+            with observe_call(measurement.observation if measurement else None):
+                if "max_output_tokens" in inspect.signature(run.model.next_step).parameters:
+                    step = await run.model.next_step(context, max_output_tokens=reservation.max_output_tokens)
+                else:
+                    step = await run.model.next_step(context)
         except ModelError as exc:
             return await self._model_failed(task, run, reservation, input_ref, exc, started, measurement)
         except StaleLease:

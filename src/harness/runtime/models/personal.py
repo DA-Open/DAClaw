@@ -16,6 +16,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from openai.types.chat import ChatCompletion
 
 from ...contracts import InvalidRequest, InvalidTransition, NotFound, new_id
+from ..model_measurement import CallObservation, observe_personal
 from .base import ModelError, retryable_status
 from .config import ModelConfig
 from .openai_chat import OpenAIChatAdapter
@@ -109,24 +110,36 @@ async def public_dns_address(host: str) -> str:
 class _ModelTransport(httpx.AsyncHTTPTransport):
     """Connect to the checked IP while keeping original TLS and HTTP names."""
 
-    def __init__(self, endpoint: httpx.URL, test: bool, method: str = "POST"):
+    def __init__(
+        self, endpoint: httpx.URL, test: bool, method: str = "POST", *, observation: CallObservation | None = None,
+    ):
         super().__init__(trust_env=False)
         self.endpoint = endpoint
         self.test = test
         self.method = method
+        self.observation = observation
 
     async def handle_async_request(self, request):
         if request.method != self.method or request.url != self.endpoint:
             raise ModelError("模型请求目标与保存的地址不符。", retryable=False)
+        destination = request.url
         if not self.test:
             hostname = request.url.host
             address = await resolve_address(request.url)
             request.extensions["sni_hostname"] = hostname
-            request.url = request.url.copy_with(host=address)
-        return await super().handle_async_request(request)
+            destination = request.url.copy_with(host=address)
+        if self.observation is not None:
+            self.observation.dispatch(request)
+        request.url = destination
+        response = await super().handle_async_request(request)
+        if self.observation is not None:
+            self.observation.headers(request, response)
+        return response
 
 
-async def _provider_error(response: httpx.Response, *, listing: bool = False) -> ModelError:
+async def _provider_error(
+    response: httpx.Response, *, listing: bool = False, observation: CallObservation | None = None,
+) -> ModelError:
     status = response.status_code
     if status == 401:
         message = "服务商未接受 API 密钥（HTTP 401）。请检查密钥与服务地址。"
@@ -144,8 +157,9 @@ async def _provider_error(response: httpx.Response, *, listing: bool = False) ->
             payload = await _response_json(response, limit=16384)
             if isinstance(payload, dict) and isinstance(payload.get("error"), dict):
                 code = payload["error"].get("code")
-        except (ValueError, httpx.HTTPError):
-            pass
+        except (ValueError, httpx.HTTPError) as exc:
+            if observation is not None and isinstance(exc, httpx.HTTPError):
+                observation.personal_failure("timeout" if isinstance(exc, httpx.TimeoutException) else "http_error")
         if code in _MODEL_ID_ERRORS:
             message = "服务商未找到或未开放该模型。请核对 API 模型 ID，或读取可用模型后选择。"
         elif status == 404:
@@ -167,34 +181,45 @@ class PersonalModel(OpenAIChatAdapter):
         self._key = data["api_key"]
         self._test = str(base) == test_endpoint and base.scheme == "http"
 
-    async def _complete(self, payload: dict) -> ChatCompletion:
+    async def _complete(self, payload: dict, *, observation: CallObservation | None = None) -> ChatCompletion:
         try:
-            transport = _ModelTransport(self.endpoint, self._test)
+            transport = _ModelTransport(self.endpoint, self._test, observation=observation)
             headers = {"Authorization": "Bearer " + self._key}
             async with (asyncio.timeout(40), httpx.AsyncClient(transport=transport, trust_env=False,
                                                               follow_redirects=False, timeout=25) as client):
                 async with client.stream("POST", self.endpoint, json=payload, headers=headers) as response:
                     if response.status_code != 200:
-                        raise await _provider_error(response)
+                        raise await _provider_error(response, observation=observation)
                     parsed = await _response_json(response, limit=1024 * 1024)
             if json.dumps(self._key)[1:-1] in json.dumps(parsed):
                 raise ModelError("个人模型返回了敏感内容，已拒绝保存该回复。", retryable=False, responded=True)
-            return ChatCompletion.model_validate(parsed)
+            completion = ChatCompletion.model_validate(parsed)
+            if observation is not None:
+                raw_usage = parsed.get("usage")
+                observation.personal_usage(raw_usage if isinstance(raw_usage, dict) else None, response)
+            return completion
         except ModelError:
             raise
         except InvalidRequest as exc:
             raise ModelError(exc.message, retryable=False) from None
         except _ResponseTooLarge:
             raise ModelError("个人模型响应过大。", retryable=False, responded=True) from None
-        except (httpx.HTTPError, TimeoutError):
+        except (httpx.HTTPError, TimeoutError) as exc:
+            if observation is not None:
+                observation.personal_failure(
+                    "timeout" if isinstance(exc, (httpx.TimeoutException, TimeoutError)) else "http_error"
+                )
             raise ModelError("无法连接个人模型服务。", retryable=True) from None
         except (ValueError, TypeError):
             raise ModelError("个人模型返回内容不符合 Chat Completions 格式。", retryable=False, responded=True) from None
+        finally:
+            if observation is not None:
+                observation.personal_finished()
 
     async def next_step(self, context, *, max_output_tokens=None):
         request, names = self._prepare(context, max_output_tokens)
         try:
-            response = await self._complete(request)
+            response = await self._complete(request, observation=observe_personal())
             return self.parse_response(response, request=request, names=names)
         except ModelError:
             raise

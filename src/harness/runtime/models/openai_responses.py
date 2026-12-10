@@ -16,6 +16,7 @@ import openai
 
 from ...contracts import AssistantStep, ContextBundle, new_id
 from ..messages import Message, ToolCallPart, native_for, parse
+from ..model_measurement import instrument_owned_sdk, observe_sdk
 from .base import (
     ModelError,
     ToolNames,
@@ -46,6 +47,7 @@ class OpenAIResponsesAdapter:
         self.config = config.resolved()
         self.model = self.config.model
         self.max_output_tokens = self.config.max_output_tokens
+        self._hook_owner = None
         if client is None:
             client = openai.AsyncOpenAI(
                 api_key=self.config.api_key(env) or "not-needed",
@@ -54,6 +56,7 @@ class OpenAIResponsesAdapter:
                 max_retries=self.config.max_retries,
                 default_headers=dict(self.config.extra_headers) or None,
             )
+            self._hook_owner = instrument_owned_sdk(client)
         self._client = client
 
     # -- request ----------------------------------------------------------
@@ -148,6 +151,7 @@ class OpenAIResponsesAdapter:
         self, context: ContextBundle, *, max_output_tokens: int | None = None
     ) -> AssistantStep:
         request, names = self._prepare(context, max_output_tokens)
+        observation = observe_sdk(self._hook_owner, PROTOCOL)
         try:
             response = await self._client.responses.create(**request)
         except openai.APIStatusError as exc:
@@ -159,6 +163,8 @@ class OpenAIResponsesAdapter:
             ) from exc
         except openai.APIConnectionError as exc:
             raise ModelError(f"model request got no response: {str(exc)[:300]}", retryable=True, responded=False) from exc
+        if observation is not None:
+            observation.sdk_usage(response)
         return self.parse_response(response, names=names)
 
     def parse_response(self, response: Any, *, names: ToolNames | None = None) -> AssistantStep:
