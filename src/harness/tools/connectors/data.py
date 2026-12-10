@@ -431,6 +431,15 @@ class DataConnector(_Base):
     def has_session(self, lease: AttemptLease) -> bool:
         return (lease.scope_id, lease.task_id, lease.attempt_id) in self._sessions
 
+    def registered_sources(self, lease: AttemptLease) -> tuple[DataRegistration, ...]:
+        session = self._sessions.get((lease.scope_id, lease.task_id, lease.attempt_id))
+        if session is None:
+            return ()
+        return tuple(
+            DataRegistration(Path(meta["path"]), name, meta["tables"], meta.get("logical_source"))
+            for name, meta in session.views.items()
+        )
+
     async def restore(
         self, lease: AttemptLease, call: AuthorizedCall, sources: list[DataRegistration],
     ) -> ToolResult | None:

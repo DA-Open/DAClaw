@@ -74,7 +74,7 @@ from ..storage.repositories import EventRepository, Repositories
 from ..storage.runtime_controls import execution_pause_keys
 from .feishu_routes import personal_recipients
 from .local_process import LocalTaskCancelled, run_while_active
-from .policy import WhitelistPolicy
+from .policy import Decision, WhitelistPolicy
 
 if TYPE_CHECKING:
     from .connectors.data import DataConnector
@@ -84,6 +84,7 @@ log = logging.getLogger(__name__)
 TOOL_CALL = Usage(tool_calls=1)
 # Tools whose arguments name a file the policy must check (P0: files.read).
 PATH_ARGS = {"files.read": "path", "data.connect": "path", "data.profile": "path"}
+READ_TOOLS = frozenset({*PATH_ARGS, "data.query", "artifacts.read"})
 RECIPIENT_ARGS = {"feishu.send_message": ("receive_id_type", "receive_id")}
 REPLAY_RECONCILE_TOOLS = frozenset({"feishu.send_message"})
 # Tools that are handed the directories the user allows, so they can list them.
@@ -98,6 +99,15 @@ _ACTION_FOR_RESULT = {
 
 def _refused(status: ToolStatus, code: ErrorCode, message: str, action_id: str | None = None) -> ToolOutcome:
     return ToolOutcome(action_id=action_id, status=status, error=TaskError(code=code, message=message))
+
+
+class _ReadBlocked(Exception):
+    def __init__(self, status: ToolStatus, code: ErrorCode, message: str) -> None:
+        self.outcome = _refused(status, code, message)
+        super().__init__(message)
+
+    def result(self) -> ToolResult:
+        return ToolResult(status=ToolStatus.FAILED, error=self.outcome.error)
 
 
 def _not_retryable(action: Action) -> ToolOutcome | None:
@@ -207,6 +217,12 @@ class ToolGateway:
             # A prepared receipt is bound to the attempt that wrote its output.
             call = call.model_copy(update={"logical_key": f"{call.logical_key}@{lease.attempt_id}"})
         task = await self._repos.tasks.get(lease.scope_id, lease.task_id)
+        read = call.tool in READ_TOOLS
+        if read and (
+            (execution.actor.scope_id, execution.actor.actor_id, execution.agent_role)
+            != (task.scope_id, task.actor_id, task.agent_role)
+        ):
+            return _refused(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "execution actor does not match the task")
         pause_scope = execution_pause_keys(task)
         if (await self._repos.events.pauses()).intersection(pause_scope):
             return _refused(ToolStatus.DENIED, ErrorCode.BUDGET_EXHAUSTED, "tool execution is paused")
@@ -218,17 +234,14 @@ class ToolGateway:
             type_arg, id_arg = RECIPIENT_ARGS[call.tool]
             if not await self.feishu_route_allowed(task, f"{call.args[type_arg]}:{call.args[id_arg]}"):
                 return _refused(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "recipient is outside the actor route")
-        artifact = None
         # Cached content must obey current permissions, including subscription
         # revocation and (for incidental Main reads) freshness.
-        if connector is not None and call.tool in {"artifacts.read", "background_results.read", "background_results.mention"}:
+        if connector is not None and call.tool in {"background_results.read", "background_results.mention"}:
             problem = _schema_problem(connector.spec, call.args)
             if problem is not None:
                 return _refused(ToolStatus.FAILED, ErrorCode.INVALID_REQUEST, problem)
             try:
-                if call.tool == "artifacts.read":
-                    artifact = await self._repos.artifacts.get(task.scope_id, call.args["artifact_id"])
-                elif str(call.args["id"]).startswith("sug_"):
+                if str(call.args["id"]).startswith("sug_"):
                     if self._suggestions is None or not await self._suggestions.accessible(
                             task.scope_id, call.args["id"], actor_id=task.actor_id):
                         return _refused(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "suggestion is no longer available")
@@ -240,35 +253,12 @@ class ToolGateway:
             except NotFound:
                 return _refused(ToolStatus.FAILED, ErrorCode.NOT_FOUND, "result or artifact not found")
         dialogue = getattr(self, "dialogue", None)
-        pinned = None
-        if dialogue is not None:
-            path_arg = PATH_ARGS.get(call.tool)
-            path = call.args.get(path_arg) if path_arg else None
-            actor = Actor(scope_id=task.scope_id, actor_id=task.actor_id)
+        if dialogue is not None and not read:
             try:
-                if artifact is not None:
-                    await dialogue.artifact_owner(actor, artifact)
-                pinned = await dialogue.tool_source(task, call.tool,
-                    str(Path(path).expanduser().resolve()) if isinstance(path, str) else None, artifact)
+                await dialogue.tool_source(task, call.tool)
             except (NotFound, ValueError):
                 return _refused(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "resource is outside the dialogue turn")
-        if artifact is not None and task.agent_role == AgentRole.MAIN:
-            if artifact.task_id is None:
-                return _refused(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "internal artifact is unavailable to Main")
-            if artifact.task_id != task.id:
-                source = await self._repos.tasks.get(task.scope_id, artifact.task_id)
-                if source.subscription_id:
-                    from ..delivery.service import result_sources_allowed, verified_result
-                    from ..tasks.proactive_controller import active, resources_allowed
-
-                    sub = await self._repos.subscriptions.get(task.scope_id, source.subscription_id)
-                    if (not active(sub, self._business_clock()) or not resources_allowed(sub, self._policy)
-                        or not self._policy.check_path(Path(sub.subject_ref).resolve(), scope_id=task.scope_id,
-                                                       role=task.agent_role).allowed
-                        or not await verified_result(self._repos, source, artifact.id)
-                        or not await result_sources_allowed(self._repos, self._policy, source)):
-                        return _refused(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "background artifact is unavailable")
-        if task.subscription_id:
+        if task.subscription_id and not read:
             from ..tasks.proactive_controller import active, resources_allowed
             sub = await self._repos.subscriptions.get(task.scope_id, task.subscription_id)
             if not active(sub, self._business_clock()) or not resources_allowed(sub, self._policy):
@@ -277,26 +267,6 @@ class ToolGateway:
                 tool_policy_ref=self._profiles[task.agent_profile_ref], capability_ref=task.capability_ref)
             if not permission.allowed:
                 return _refused(ToolStatus.DENIED, ErrorCode.FORBIDDEN, permission.reason)
-            if call.tool in PATH_ARGS:
-                path = Path(str(call.args.get(PATH_ARGS[call.tool], ""))).expanduser().resolve()
-                if path not in {Path(p).expanduser().resolve() for p in sub.resources}:
-                    return _refused(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "resource is outside the subscription")
-            if artifact is not None:
-                if artifact.task_id not in {task.id, task.source_task_id} or artifact.task_id is None:
-                    return _refused(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "proactive cannot read Main or unrelated artifacts")
-
-        source_path = resolved_path = None
-        path_arg = PATH_ARGS.get(call.tool)
-        if path_arg is not None and self.versions is not None and isinstance(call.args.get(path_arg), str):
-            try:
-                source_path = Path(call.args[path_arg]).expanduser().resolve()
-                resolved_path = pinned or await self.versions.resolve_read(task.scope_id, source_path, task.agent_role)
-                if self.transform and task.capability_ref == TRANSFORM_CAPABILITY:
-                    frozen = await self.transform.frozen_versions(task)
-                    if pin := frozen.get(str(source_path)):
-                        resolved_path = Path(pin.payload["version_path"])
-            except (PermissionError, NotFound):
-                return _refused(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "dataset is no longer authorized")
         # -- step 1: same key seen before? --------------------------------
         request_hash = call.request_hash()
         earlier = await self._repos.actions.get(task.id, call.logical_key)
@@ -325,12 +295,9 @@ class ToolGateway:
         tool_policy_ref = self._profiles.get(task.agent_profile_ref)
         if tool_policy_ref is None:
             return _refused(ToolStatus.DENIED, ErrorCode.FORBIDDEN, f"no tool policy for profile {task.agent_profile_ref}")
-        decision = self._policy.check_tool(
-            call.tool,
-            scope_id=execution.actor.scope_id,
-            role=execution.agent_role,
-            tool_policy_ref=tool_policy_ref,
-            capability_ref=task.capability_ref,
+        decision = self._tool_decision(task, call.tool, tool_policy_ref) if read else self._policy.check_tool(
+            call.tool, scope_id=execution.actor.scope_id, role=execution.agent_role,
+            tool_policy_ref=tool_policy_ref, capability_ref=task.capability_ref,
         )
         if not decision.allowed:
             return _refused(ToolStatus.DENIED, ErrorCode.FORBIDDEN, decision.reason)
@@ -341,24 +308,11 @@ class ToolGateway:
         if problem is not None:
             return _refused(ToolStatus.FAILED, ErrorCode.INVALID_REQUEST, problem)
         args = dict(call.args)
-        if path_arg is not None:
-            resolved = resolved_path or Path(str(args.get(path_arg, ""))).expanduser().resolve()
-            # Files named in input_refs get no exemption: input_refs come from
-            # whoever created the task, so they are checked against the same
-            # user whitelist (review of #16: "file:/etc/passwd" was readable).
-            path_decision = self._policy.check_path(
-                resolved,
-                scope_id=execution.actor.scope_id,
-                role=execution.agent_role,
-            )
-            if not path_decision.allowed:
-                return _refused(ToolStatus.DENIED, ErrorCode.FORBIDDEN, path_decision.reason)
-            args[path_arg] = str(resolved)
-            if call.tool == "data.connect" and resolved_path != source_path:
-                args["logical_source"] = str(source_path)
-                if not args.get("name"):
-                    args["name"] = source_path.stem
-            decision = path_decision if path_decision.grant_ref else decision
+        if read:
+            try:
+                args, decision = await self._read_access(task, call.tool, args, delivered=False)
+            except _ReadBlocked as exc:
+                return exc.outcome
         if call.tool in RECIPIENT_ARGS:
             type_arg, id_arg = RECIPIENT_ARGS[call.tool]
             decision = self._policy.check_recipient(
@@ -516,7 +470,14 @@ class ToolGateway:
             timeout = (task.deadline - self._clock()).total_seconds()
 
         async def execute() -> ToolResult:
-            restored = await self._restore_data_session(task, execution, authorized, tool_policy_ref)
+            if read:
+                try:
+                    await self._read_access(task, call.tool, authorized.args, recorded=True)
+                    if call.tool == "data.query":
+                        await self._query_sources(task, action, lease=lease)
+                except _ReadBlocked as exc:
+                    return exc.result()
+            restored = await self._restore_data_session(task, execution, authorized)
             if restored is not None:
                 return restored
             return await connector.execute(authorized)
@@ -555,6 +516,17 @@ class ToolGateway:
                     status=ToolStatus.UNKNOWN,
                     error=TaskError(code=ErrorCode.TOOL_ERROR, message=f"{type(exc).__name__}: {exc}"),
                 )
+
+        if read and result.status is ToolStatus.SUCCEEDED:
+            try:
+                await self._read_access(task, call.tool, authorized.args, recorded=True)
+                if call.tool == "data.query":
+                    await self._query_sources(task, action, lease=lease)
+            except _ReadBlocked as exc:
+                # The read ran. Charge it normally, but persist no returned content.
+                result = exc.result()
+                if call.tool == "data.connect" and self._data_sessions is not None:
+                    self._data_sessions.release(lease)
 
         # -- step 5: settle, record, answer ---------------------------------
         now = self._clock()
@@ -601,8 +573,140 @@ class ToolGateway:
             error=result.error,
         )
 
+    def _tool_decision(self, task: Task, tool: str, policy_ref: str) -> Decision:
+        return self._policy.check_tool(
+            tool, scope_id=task.scope_id, role=task.agent_role, tool_policy_ref=policy_ref,
+            capability_ref=task.capability_ref,
+        )
+
+    async def _read_subscription(self, task: Task):
+        if not task.subscription_id:
+            return None
+        from ..tasks.proactive_controller import active, resources_allowed
+
+        try:
+            sub = await self._repos.subscriptions.get(task.scope_id, task.subscription_id)
+        except NotFound:
+            sub = None
+        if sub is None or not active(sub, self._business_clock()) or not resources_allowed(sub, self._policy):
+            raise _ReadBlocked(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "subscription is inactive or its resources were revoked")
+        return sub
+
+    async def _artifact_read_access(
+        self, task: Task, artifact_id: str, *, delivered: bool, checkpoint: bool = False,
+    ) -> None:
+        from ..delivery.service import result_sources_allowed, verified_result
+        from ..tasks.proactive_controller import active, resources_allowed
+
+        try:
+            artifact = await self._repos.artifacts.get(task.scope_id, artifact_id)
+        except NotFound as exc:
+            raise _ReadBlocked(ToolStatus.FAILED, ErrorCode.NOT_FOUND, "result or artifact not found") from exc
+        dialogue = getattr(self, "dialogue", None)
+        if dialogue is not None:
+            try:
+                await dialogue.artifact_owner(Actor(scope_id=task.scope_id, actor_id=task.actor_id), artifact)
+                # An attempt can carry its own authorized outputs without
+                # offering an artifacts.read tool (for example, a preview).
+                if not checkpoint or artifact.task_id != task.id:
+                    await dialogue.tool_source(task, "artifacts.read", artifact=artifact)
+            except (NotFound, ValueError) as exc:
+                raise _ReadBlocked(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "resource is outside the dialogue turn") from exc
+        delivery = self._delivery or getattr(self._connectors.get("artifacts.read"), "delivery", None)
+        if task.agent_role is AgentRole.MAIN:
+            if artifact.task_id is None:
+                raise _ReadBlocked(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "internal artifact is unavailable to Main")
+            if artifact.task_id != task.id:
+                try:
+                    source = await self._repos.tasks.get(task.scope_id, artifact.task_id)
+                    if source.subscription_id:
+                        sub = await self._repos.subscriptions.get(task.scope_id, source.subscription_id)
+                        if (delivery is None or not await delivery._actor_can_use_result(sub, task.actor_id)
+                                or not active(sub, self._business_clock()) or not resources_allowed(sub, self._policy)
+                                or not self._policy.check_path(Path(sub.subject_ref).resolve(), scope_id=task.scope_id,
+                                                               role=task.agent_role).allowed
+                                or not await verified_result(self._repos, source, artifact.id)
+                                or not await result_sources_allowed(self._repos, self._policy, source)):
+                            raise NotFound("background artifact is unavailable")
+                except NotFound as exc:
+                    raise _ReadBlocked(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "background artifact is unavailable") from exc
+        if task.subscription_id and (artifact.task_id is None or artifact.task_id not in {task.id, task.source_task_id}):
+            raise _ReadBlocked(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "proactive cannot read Main or unrelated artifacts")
+        if delivered and delivery is not None:
+            try:
+                allowed = await delivery.artifact_permitted(artifact, require_read_sources=True)
+            except (HarnessError, OSError, ValueError, KeyError, TypeError):
+                allowed = False
+            if not allowed:
+                raise _ReadBlocked(ToolStatus.FAILED, ErrorCode.NOT_FOUND, "result or artifact not found")
+
+    async def _read_access(
+        self, task: Task, tool: str, args: dict[str, Any], *, recorded: bool = False, delivered: bool = True,
+    ) -> tuple[dict[str, Any], Decision]:
+        """Authorize current read sources without running a tool or reserving usage."""
+        policy_ref = self._profiles.get(task.agent_profile_ref)
+        if policy_ref is None or tool not in self._connectors:
+            raise _ReadBlocked(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "read tool is no longer available")
+        decision = self._tool_decision(task, tool, policy_ref)
+        if not decision.allowed:
+            raise _ReadBlocked(ToolStatus.DENIED, ErrorCode.FORBIDDEN, decision.reason)
+        sub = await self._read_subscription(task)
+        if tool == "artifacts.read":
+            await self._artifact_read_access(task, args["artifact_id"], delivered=delivered)
+            return args, decision
+
+        key = PATH_ARGS.get(tool)
+        path = Path(args[key]).expanduser().resolve() if key else None
+        source = Path(args["logical_source"]).expanduser().resolve() if recorded and args.get("logical_source") else path
+        dialogue = getattr(self, "dialogue", None)
+        pinned = None
+        try:
+            if dialogue is not None:
+                if recorded and path is not None and source == path and task.capability_ref == "data_card@1" and self.versions:
+                    logical = await self.versions.subscriptions.version_subject(task.scope_id, str(path))
+                    if logical:
+                        source = Path(logical).resolve()
+                pinned = await dialogue.tool_source(task, tool, str(source) if source is not None else None)
+        except (NotFound, ValueError) as exc:
+            raise _ReadBlocked(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "resource is outside the dialogue turn") from exc
+        if path is None:
+            return args, decision
+        if sub is not None and source not in {Path(p).expanduser().resolve() for p in sub.resources}:
+            raise _ReadBlocked(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "resource is outside the subscription")
+
+        try:
+            resolved = path
+            if self.versions is not None:
+                if recorded:
+                    # The authority is the actual stored path. Paths under the
+                    # version root still need a registered, authorized lineage.
+                    if pinned is not None and pinned != path:
+                        raise PermissionError
+                    await self.versions.resolve_read(task.scope_id, path, task.agent_role)
+                    if source != path:
+                        await self.versions.resolve_read(task.scope_id, source, task.agent_role)
+                    resolved = path
+                else:
+                    resolved = pinned or await self.versions.resolve_read(task.scope_id, path, task.agent_role)
+                    if self.transform and task.capability_ref == TRANSFORM_CAPABILITY:
+                        frozen = await self.transform.frozen_versions(task)
+                        if pin := frozen.get(str(source)):
+                            resolved = Path(pin.payload["version_path"])
+        except (PermissionError, NotFound) as exc:
+            raise _ReadBlocked(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "dataset is no longer authorized") from exc
+        path_decision = self._policy.check_path(resolved, scope_id=task.scope_id, role=task.agent_role)
+        if not path_decision.allowed:
+            raise _ReadBlocked(ToolStatus.DENIED, ErrorCode.FORBIDDEN, path_decision.reason)
+        if not recorded:
+            args = {**args, key: str(resolved)}
+            if tool == "data.connect" and resolved != path and self.versions is not None:
+                args["logical_source"] = str(path)
+                if not args.get("name"):
+                    args["name"] = path.stem
+        return args, path_decision if path_decision.grant_ref else decision
+
     async def _restore_data_session(
-        self, task: Task, execution: ExecutionContext, call: AuthorizedCall, tool_policy_ref: str,
+        self, task: Task, execution: ExecutionContext, call: AuthorizedCall,
     ) -> ToolResult | None:
         data = self._data_sessions
         lease = execution.lease
@@ -610,68 +714,14 @@ class ToolGateway:
                 or lease.lease_epoch <= 1 or data.has_session(lease)):
             return None
 
-        from .connectors.data import DataRegistration
-
-        subscription_paths = None
+        try:
+            registrations = await self._query_sources(task, None)
+        except _ReadBlocked as exc:
+            return exc.result()
         if task.subscription_id:
-            from ..tasks.proactive_controller import active, resources_allowed
-
-            subscription = await self._repos.subscriptions.get(task.scope_id, task.subscription_id)
-            if not active(subscription, self._business_clock()) or not resources_allowed(subscription, self._policy):
-                return ToolResult(status=ToolStatus.FAILED, error=TaskError(
-                    code=ErrorCode.FORBIDDEN, message="subscription is inactive or its resources were revoked",
-                ))
+            # A new attempt only restores paths in the original input snapshot.
             snapshot = {Path(ref).expanduser().resolve() for ref in task.input_refs}
-            current = {Path(ref).expanduser().resolve() for ref in subscription.resources}
-            subscription_paths = snapshot & current
-        registrations = []
-        for action in await self._repos.actions.list_for_task(task.id):
-            if (action.task_id != task.id or action.tool != "data.connect"
-                    or not action.read_only or action.status is not ActionStatus.SUCCEEDED):
-                continue
-            try:
-                if not action.args_ref or not action.result_ref:
-                    raise ValueError("missing connection record")
-                args = await self._read_json(task.scope_id, action.args_ref)
-                if not isinstance(args["path"], str) or not Path(args["path"]).is_absolute():
-                    raise ValueError("invalid connection path")
-                path = Path(args["path"]).resolve()
-                if subscription_paths is not None and path not in subscription_paths:
-                    continue
-                result = ToolResult.model_validate(await self._read_json(task.scope_id, action.result_ref))
-                recorded = result.data or {}
-                name, tables = recorded.get("table"), recorded.get("tables")
-                if result.status is not ToolStatus.SUCCEEDED or not isinstance(name, str) or not name:
-                    raise ValueError("invalid connection record")
-                if tables is not None and (
-                    not isinstance(tables, dict)
-                    or not all(isinstance(k, str) and isinstance(v, str) for k, v in tables.items())
-                ):
-                    raise ValueError("invalid table names")
-            except (HarnessError, KeyError, TypeError, ValueError):
-                return ToolResult(status=ToolStatus.FAILED, error=TaskError(
-                    code=ErrorCode.TOOL_ERROR, message="could not restore a previously recorded data connection",
-                ))
-            tool_allowed = self._policy.check_tool(
-                action.tool, scope_id=task.scope_id, role=task.agent_role,
-                tool_policy_ref=tool_policy_ref, capability_ref=task.capability_ref,
-            ).allowed
-            path_allowed = self._policy.check_path(path, scope_id=task.scope_id, role=task.agent_role).allowed
-            if not tool_allowed or not path_allowed:
-                return ToolResult(status=ToolStatus.FAILED, error=TaskError(
-                    code=ErrorCode.FORBIDDEN, message="a previously connected source is no longer authorized",
-                ))
-            if self.versions is not None:
-                try:
-                    fresh = await self.versions.resolve_read(task.scope_id, args.get("logical_source", path), task.agent_role)
-                    if fresh != path and task.capability_ref != TRANSFORM_CAPABILITY:
-                        raise PermissionError("connected dataset changed")
-                except PermissionError:
-                    return ToolResult(status=ToolStatus.FAILED, error=TaskError(
-                        code=ErrorCode.FORBIDDEN, message="a connected dataset is no longer current or authorized",
-                    ))
-            registrations.append(DataRegistration(path, name, tables, args.get("logical_source")))
-
+            registrations = [source for source in registrations if source.path in snapshot]
         if not registrations:
             return None
         latest = await self._repos.tasks.get(lease.scope_id, lease.task_id)
@@ -682,6 +732,114 @@ class ToolGateway:
                 code=ErrorCode.CANCELLED, message="the task is being cancelled",
             ))
         return await data.restore(lease, call, registrations)
+
+    async def _recorded_read(self, task: Task, action: Action) -> tuple[dict[str, Any], ToolResult]:
+        connector = self._connectors.get(action.tool)
+        if action.task_id != task.id or connector is None or not action.read_only:
+            raise _ReadBlocked(ToolStatus.FAILED, ErrorCode.FORBIDDEN, "recorded read is unavailable")
+        try:
+            if not action.args_ref or not action.result_ref:
+                raise ValueError("missing read record")
+            args = await self._read_json(task.scope_id, action.args_ref)
+            if not isinstance(args, dict):
+                raise ValueError("invalid read arguments")
+            schema_args = dict(args)
+            if action.tool == "data.connect":
+                logical = schema_args.pop("logical_source", None)
+                if logical is not None and (not isinstance(logical, str) or not Path(logical).is_absolute()):
+                    raise ValueError("invalid logical data source")
+            key = PATH_ARGS.get(action.tool)
+            if _schema_problem(connector.spec, schema_args) or (key and not Path(args[key]).is_absolute()):
+                raise ValueError("invalid read arguments")
+            result = ToolResult.model_validate(await self._read_json(task.scope_id, action.result_ref))
+            if result.status is not ToolStatus.SUCCEEDED:
+                raise ValueError("invalid read result")
+        except (HarnessError, OSError, ValueError, TypeError, KeyError) as exc:
+            raise _ReadBlocked(ToolStatus.FAILED, ErrorCode.TOOL_ERROR, "could not verify a previously recorded read") from exc
+        await self._read_access(task, action.tool, args, recorded=True)
+        return args, result
+
+    async def _query_connections(self, task: Task, query: Action | None) -> list[Action]:
+        actions = await self._repos.actions.list_for_task(task.id)
+        connections = [action for action in actions if action.tool == "data.connect"
+                       and action.status is ActionStatus.SUCCEEDED]
+        if query is None or not connections:
+            return connections
+        # The persisted order covers Runner and direct callers, even when
+        # their action keys and timestamps do not reflect execution order.
+        sequence = {}
+        after = 0
+        while True:
+            events = await self._repos.events.list(task.scope_id, task_id=task.id, after_seq=after, limit=200)
+            for event in events:
+                if event.type is EventType.TOOL_ACTION and event.payload.get("status") == "succeeded":
+                    sequence[event.payload.get("action_id")] = event.seq
+            if len(events) < 200:
+                break
+            after = events[-1].seq
+        if query.id not in sequence or any(action.id not in sequence for action in connections):
+            raise _ReadBlocked(ToolStatus.FAILED, ErrorCode.TOOL_ERROR, "could not establish previous query sources")
+        return [action for action in connections if sequence[action.id] < sequence[query.id]]
+
+    async def _query_sources(self, task: Task, query: Action | None, *, lease=None):
+        from .connectors.data import DataRegistration
+
+        archived = query if lease is None else None
+        connections = await self._query_connections(task, archived)
+        registrations = []
+        for action in connections:
+            try:
+                args, result = await self._recorded_read(task, action)
+                path = Path(args["path"]).resolve()
+                logical = args.get("logical_source")
+                data = result.data or {}
+                table, tables = data.get("table"), data.get("tables")
+                if not isinstance(table, str) or not table or (tables is not None and (
+                    not isinstance(tables, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in tables.items())
+                )):
+                    raise _ReadBlocked(ToolStatus.FAILED, ErrorCode.TOOL_ERROR, "invalid recorded data connection")
+                if self.versions is not None:
+                    source = path if task.capability_ref == TRANSFORM_CAPABILITY else logical or path
+                    if await self.versions.resolve_read(task.scope_id, source, task.agent_role) != path:
+                        raise PermissionError
+            except _ReadBlocked as exc:
+                if exc.outcome.error and exc.outcome.error.code is ErrorCode.FORBIDDEN:
+                    raise _ReadBlocked(ToolStatus.FAILED, ErrorCode.FORBIDDEN, "a previously connected source is no longer authorized") from exc
+                raise
+            except PermissionError as exc:
+                raise _ReadBlocked(ToolStatus.FAILED, ErrorCode.FORBIDDEN, "a connected dataset is no longer current or authorized") from exc
+            registrations.append(DataRegistration(path, table, tables, logical))
+
+        if archived is not None and not registrations:
+            raise _ReadBlocked(ToolStatus.FAILED, ErrorCode.TOOL_ERROR, "recorded query has no proven data connections")
+        if lease is not None and self._data_sessions is not None:
+            live = self._data_sessions.registered_sources(lease)
+            for source in live:
+                # Legacy connection receipts may omit the optional table map.
+                # The physical and logical source and primary table still bind
+                # each live registration to a previously authorized record.
+                if source not in registrations and DataRegistration(
+                    source.path, source.table, None, source.logical_source,
+                ) not in registrations:
+                    raise _ReadBlocked(ToolStatus.FAILED, ErrorCode.FORBIDDEN, "query catalog has an unauthorized source")
+        return registrations
+
+    async def checkpoint_read_allowed(self, task: Task, action: Action) -> bool:
+        try:
+            await self._recorded_read(task, action)
+            if action.tool == "data.query":
+                await self._query_sources(task, action)
+            return True
+        except _ReadBlocked:
+            return False
+
+    async def checkpoint_artifact_allowed(self, task: Task, artifact_id: str) -> bool:
+        try:
+            await self._read_subscription(task)
+            await self._artifact_read_access(task, artifact_id, delivered=True, checkpoint=True)
+            return True
+        except _ReadBlocked:
+            return False
 
     async def _valid_approval(self, action: Action, now: datetime) -> tuple[str | None, str]:
         """("approved", ref) | ("rejected", reason) | (None, "") for these arguments."""
@@ -696,6 +854,18 @@ class ToolGateway:
 
     async def _reuse(self, task: Task, action: Action, call: ToolCall) -> ToolOutcome:
         """An earlier success of the same call: answer from its stored result."""
+        if call.tool in READ_TOOLS:
+            try:
+                _, result = await self._recorded_read(task, action)
+                if call.tool == "data.query":
+                    await self._query_sources(task, action)
+            except _ReadBlocked as exc:
+                return exc.outcome.model_copy(update={"action_id": action.id})
+            return ToolOutcome(
+                action_id=action.id, status=ToolStatus.SUCCEEDED,
+                summary=result.summary or "(result of an earlier identical call)",
+                artifact_refs=list(result.artifact_refs), receipt_ref=action.receipt_ref,
+            )
         summary = "(result of an earlier identical call)"
         refs: list[str] = []
         if action.result_ref:

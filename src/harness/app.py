@@ -43,7 +43,7 @@ from .agents import AgentRegistry, PackageInstructions, main_role_whitelist
 from .capabilities import CapabilityRegistry
 from .config import HarnessConfig
 from .context.builder import SimpleContextBuilder, WatchResumingContextBuilder
-from .context.resume import ResumingContextBuilder
+from .context.resume import CheckpointReadGuard, ResumingContextBuilder
 from .contracts import AgentRole, FeatureFlags, RunLane, utcnow
 from .interfaces import ModelAdapter
 from .results import CapabilityVerifier, FileArtifactStore
@@ -57,6 +57,7 @@ from .tools.connectors.background_results import BackgroundResultsConnector, Bac
 from .tools.connectors.charts import ChartsRenderConnector
 from .tools.connectors.data_profile import DataProfileConnector
 from .tools.connectors.reports import ReportsRenderConnector
+from .tools.gateway import READ_TOOLS
 from .results.checks.data_card import DataCardChecks
 from .results.checks.feishu import FeishuReceiptCheck
 from .results.checkers.analysis_time import AnalysisTimeChecks
@@ -384,7 +385,12 @@ def build_system(
         memory=memory,
         features=features,
     )
-    builder = WatchResumingContextBuilder(builder, artifacts, delivery, main_memories)
+    builder = WatchResumingContextBuilder(
+        builder, artifacts, delivery, main_memories,
+        read_guard=CheckpointReadGuard(
+            repos.actions, READ_TOOLS, gateway.checkpoint_read_allowed, gateway.checkpoint_artifact_allowed,
+        ),
+    )
     runner = AgentRunner(repos, model, gateway, verifier, artifacts, reminders=config.budget_reminder,
                          model_limits=config.model_limits, clock=runtime_clock, features=features,
                          measure_model_calls=config.model_call_measurement)

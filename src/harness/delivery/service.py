@@ -4,7 +4,7 @@ from pathlib import Path
 import re
 
 from ..contracts import (
-    ActionStatus, Actor, AgentRole, ErrorCode, Event, EventType, InjectedMaterial, MemoryKind, NoticeReservation,
+    ActionStatus, Actor, AgentRole, ErrorCode, Event, EventType, HarnessError, InjectedMaterial, MemoryKind, NoticeReservation,
     NotFound, TaskStatus, utcnow,
 )
 from ..personal.analysis_types import BaselineBody
@@ -138,7 +138,7 @@ class DeliveryService:
                 return False
         return True
 
-    async def task_permitted(self, task):
+    async def task_permitted(self, task, *, require_read_sources=False):
         """Recheck grants for a task or artifact, including frozen Watch inputs."""
         dialogue = getattr(self, "dialogue", None)
         try:
@@ -158,27 +158,38 @@ class DeliveryService:
                  for ref in task.input_refs if ref.startswith("file:")}
         actor = Actor(scope_id=task.scope_id, actor_id=task.actor_id)
         for action in await self.repos.actions.list_for_task(task.id):
-            if (action.tool in {"data.connect", "data.profile", "files.read"} and action.args_ref
-                    and action.status is ActionStatus.SUCCEEDED):
-                try:
-                    arguments = await self.artifacts.read(action.args_ref, actor)
-                except NotFound:
+            if action.tool not in {"data.connect", "data.profile", "files.read"} or action.status is not ActionStatus.SUCCEEDED:
+                continue
+            if not action.args_ref:
+                if require_read_sources:
                     return False
-                paths.add(json.loads(arguments.content)["path"])
+                continue
+            try:
+                arguments = await self.artifacts.read(action.args_ref, actor)
+                path = json.loads(arguments.content)["path"]
+                if require_read_sources and (not isinstance(path, str) or not Path(path).is_absolute()):
+                    return False
+                paths.add(path)
+            except NotFound:
+                return False
+            except (HarnessError, OSError, ValueError, TypeError, KeyError):
+                if require_read_sources:
+                    return False
+                raise
         return (all(self.policy.check_path(Path(path).expanduser().resolve(), scope_id=task.scope_id,
                                           role=task.agent_role).allowed for path in paths)
                 and await self._registered_paths_permitted(task.scope_id, paths, task.agent_role))
 
-    async def task_id_permitted(self, scope_id, task_id):
+    async def task_id_permitted(self, scope_id, task_id, *, require_read_sources=False):
         try:
             task = await self.repos.tasks.get(scope_id, task_id)
         except NotFound:
             return False
-        return await self.task_permitted(task)
+        return await self.task_permitted(task, require_read_sources=require_read_sources)
 
-    async def artifact_permitted(self, artifact):
+    async def artifact_permitted(self, artifact, *, require_read_sources=False):
         for task_id in artifact_tasks(artifact):
-            if not await self.task_id_permitted(artifact.scope_id, task_id):
+            if not await self.task_id_permitted(artifact.scope_id, task_id, require_read_sources=require_read_sources):
                 return False
         source_refs = artifact.source_refs
         if (self.versions is not None and artifact.task_id and artifact.media_type == "application/json"
