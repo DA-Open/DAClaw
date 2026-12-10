@@ -8,6 +8,7 @@ from ..delivery.rules import change_feedback
 from ..tasks.proactive_controller import active
 from .memory import _copy, _replace
 from .runtime_controls import pause_keys
+from ..personal.data_cards import card_binding
 from ..personal.analysis_types import VERSION_SOURCE
 from ..personal.transform_types import (
     FAILURE_SOURCE, PREPARE_SOURCE, RERUN_CAPABILITY, dependency_paths, with_registered_chain,
@@ -109,12 +110,13 @@ class InMemorySubscriptionRepository:
         async with self._s.lock:
             return [_copy(s) for s in self._s.subscriptions.values()]
 
-    async def decisions(self, scope_id, subscription_id):
+    async def decisions(self, scope_id, subscription_id, *, limit=None):
         async with self._s.lock:
             self._get(scope_id, subscription_id)
             found = [r for r in self._s.subscription_events.values() if r.subscription_id == subscription_id]
             order = {event.id: index for index, event in enumerate(self._s.events)}
-            return [_copy(r) for r in sorted(found, key=lambda r: (r.decided_at, order.get(r.event_id, 0)))]
+            ordered = sorted(found, key=lambda r: (r.decided_at, order.get(r.event_id, 0)))
+            return [_copy(r) for r in (ordered if limit is None else ordered[-limit:])]
 
     async def label_decision(self, scope_id, subscription_id, task_id, label, now, **edit):
         async with self._s.lock:
@@ -216,7 +218,7 @@ class InMemorySubscriptionRepository:
             if with_runtime_state:
                 versions = self._covered_versions(event.scope_id, set(sub.resources)) if sub.capability_ref in {
                     "analysis_watch@1", RERUN_CAPABILITY,
-                } else {}
+                } or card_binding(sub) else {}
                 paused = bool(self._s.pauses().intersection(pause_keys(sub.scope_id, sub.id, actor_id=sub.owner_id)))
                 args += (versions, paused)
             record, task = evaluate(*args)

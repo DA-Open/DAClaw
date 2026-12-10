@@ -1,5 +1,6 @@
 """Dara and the loopback Feishu API observe one private suggestion and one receipt."""
 from dataclasses import replace
+from datetime import timedelta
 from unittest.mock import patch
 
 import httpx
@@ -8,6 +9,7 @@ import pytest
 
 from harness.api.auth import token_digest
 from harness.contracts import utcnow
+from harness.delivery.rules import RESULT_SOURCE, ROUTING_SOURCE
 from harness.runtime.models import result_step
 from scripts.harness.sim_pilot import AUTH_PATH, SEND_PATH, LoopbackFeishu
 
@@ -17,6 +19,65 @@ from .test_w4_http_ops import ACTOR, RECIPIENT, TOKEN, ApiPilot, backend, respon
 from .test_w4_review import SECOND_RECIPIENT, changed_ledger, delivery_events
 
 pytestmark = pytest.mark.asyncio
+
+
+@pytest.mark.parametrize("change", ["at_connect", "before_connect", "disconnect", "switch_after_uncertain"])
+async def test_account_bot_pins_app_and_recipient_across_dispatch(backend, tmp_path, change, monkeypatch):
+    with LoopbackFeishu().serve() as original_peer:
+        runtime = Clock(utcnow())
+        pilot = ApiPilot(tmp_path, original_peer, backend, runtime_clock=runtime)
+        pilot.policy["tokens"] = [{"sha256": token_digest(TOKEN), **ACTOR, "feishu_recipient": RECIPIENT}]
+        await pilot.reset_database()
+        async with pilot.running(schedule=False) as api:
+            task_id = await changed_ledger(pilot, api)
+            system = pilot.system
+            active = {"id": "saved-bot", "recipient": "email:verified@example.org",
+                      "app_id": "cli_second", "app_secret": "fixture-secret"}
+            notice, = await system.repos.delivery.list(ACTOR["scope_id"])
+            boundary = notice.created_at + timedelta(microseconds=int(change == "before_connect"))
+            active["selected_since"] = boundary.isoformat()
+
+            async def selected(actor):
+                assert actor.scope_id == ACTOR["scope_id"] and actor.actor_id == ACTOR["actor_id"]
+                return active
+
+            monkeypatch.setattr(system.feishu_bots, "selected", selected)
+            normal_post = httpx.AsyncClient.post
+            sent = []
+
+            async def intercept(client, url, **kwargs):
+                nonlocal active
+                if client.base_url.host != "open.feishu.cn":
+                    return await normal_post(client, url, **kwargs)
+                if url == AUTH_PATH:
+                    assert kwargs["json"] == {"app_id": "cli_second", "app_secret": "fixture-secret"}
+                    if change == "disconnect":
+                        active = None
+                    return httpx.Response(200, json={"code": 0, "tenant_access_token": "mock-bot-token"})
+                assert url == SEND_PATH
+                assert kwargs["params"] == {"receive_id_type": "email"}
+                assert kwargs["headers"] == {"Authorization": "Bearer mock-bot-token"}
+                assert kwargs["json"]["receive_id"] == "verified@example.org"
+                sent.append(kwargs["json"]["uuid"])
+                if change == "switch_after_uncertain":
+                    return httpx.Response(503)
+                return httpx.Response(200, json={"code": 0, "data": {"message_id": "mock-receipt"}})
+
+            monkeypatch.setattr(httpx.AsyncClient, "post", intercept)
+            await system.dispatcher.dispatch_pending()
+            await system.dispatcher.dispatch_pending()
+            if change == "switch_after_uncertain":
+                active = {"id": "deployment"}
+                runtime.advance(65)
+                await system.dispatcher.recover(runtime())
+            results = await delivery_events(pilot, task_id)
+            if change == "before_connect":
+                assert not results and not sent and not original_peer.requests
+                return
+            assert results[-1].payload["status"] == ("succeeded" if change == "at_connect" else "denied")
+            assert len(sent) == (0 if change == "disconnect" else 1)
+            assert "fixture-secret" not in str(results) and "verified@example.org" not in str(results)
+            assert not original_peer.requests
 
 
 @pytest.mark.parametrize("owner_route", [RECIPIENT, None])
@@ -54,6 +115,8 @@ async def test_actor_dara_and_automatic_feishu_share_one_notice(backend, tmp_pat
             before = await response_json(api.get(url))
             card, = [entry for entry in before["items"] if entry["kind"] == "reminder"]
             assert card["notice"]["id"] == inbox_item["id"]
+            history_url = "/me/feishu/deliveries"
+            assert (await response_json(api.get(history_url)))["items"] == []
             await response_json(api.put(f"/conversations/{cid}/browse", json={"cursor": before["after"]}))
             assert not peer.requests
 
@@ -65,16 +128,25 @@ async def test_actor_dara_and_automatic_feishu_share_one_notice(backend, tmp_pat
             updated, = after["items"]
             assert updated["id"] == card["id"] and updated["notice"]["id"] == inbox_item["id"]
             status = updated["notice"]["delivery"]
+            events = await pilot.system.repos.events.list(scope, task_id=task_id)
             if owner_route:
                 assert status == {"channel": "feishu", "status": "succeeded"}
                 delivered, = peer.messages
                 assert delivered["receive_id"] == RECIPIENT.split(":", 1)[1]
-                events = await pilot.system.repos.events.list(scope, task_id=task_id)
-                receipt, = [e for e in events if e.source == "delivery.feishu"]
+                receipt, = [event for event in events if event.source == RESULT_SOURCE]
                 assert receipt.payload["inbox_item_id"] == inbox_item["id"]
                 assert receipt.payload["uuid"] == delivered["uuid"]
             else:
                 assert status == {"channel": "feishu", "status": "not_sent", "reason": "actor_recipient_unbound"}
+
+            history, = (await response_json(api.get(history_url)))["items"]
+            observed, = [event for event in events if event.source == (RESULT_SOURCE if owner_route else ROUTING_SOURCE)]
+            assert history == {"id": card["notice"]["id"], "topic": inbox_item["topic"],
+                               "created_at": inbox_item["created_at"], "updated_at": observed.occurred_at.isoformat(),
+                               "status": status["status"]}
+            assert (await response_json(api.get(history_url, headers=peer_headers)))["items"] == []
+            current, = await response_json(api.get("/inbox"))
+            assert current["status"] == "pending"
 
             assert (await api.get(url, headers=peer_headers)).status_code == 404
             assert not (await response_json(api.get(f"/conversations/{peer_cid}/messages",
@@ -84,6 +156,9 @@ async def test_actor_dara_and_automatic_feishu_share_one_notice(backend, tmp_pat
             assert (await response_json(api.get("/conversations/dara")))["id"] == cid
             assert len([row for row in (await response_json(api.get(url)))["items"]
                         if row["kind"] == "reminder" and row["id"] == card["id"]]) == 1
+            assert (await response_json(api.get(history_url)))["items"] == [history]
+            await response_json(api.delete(f"/subscriptions/{inbox_item['subscription_id']}"))
+            assert (await response_json(api.get(history_url)))["items"] == []
             assert len(peer.messages) == int(bool(owner_route))
 
 

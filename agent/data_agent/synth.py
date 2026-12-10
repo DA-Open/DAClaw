@@ -280,8 +280,16 @@ _S3_WORDS = ["apple", "river", "cobalt", "maple", "quartz", "ember", "harbor", "
              "onyx", "cedar", "linen", "marble", "saffron", "indigo", "basalt", "cirrus"]
 
 
-def synth_s3eval(engine: DataEngine, *, count: int = 20, difficulty: str = "medium") -> List[Dict[str, Any]]:
-    """Generate `count` synthetic SQL-execution eval examples: {table, sql, answer}."""
+def synth_s3eval(engine: Optional[DataEngine] = None, *, count: int = 20, difficulty: str = "medium") -> List[Dict[str, Any]]:
+    """Keep the legacy caller signature and isolate synthetic tables from its connection."""
+    private_db = DataEngine(restore_sources=False)
+    try:
+        return _sql_examples(private_db, count, difficulty)
+    finally:
+        private_db.con.close()
+
+
+def _sql_examples(engine: DataEngine, count: int, difficulty: str) -> List[Dict[str, Any]]:
     rng = random.Random(20260711)
     diff = difficulty if difficulty in ("easy", "medium", "hard") else "medium"
     rows: List[Dict[str, Any]] = []
@@ -301,17 +309,11 @@ def synth_s3eval(engine: DataEngine, *, count: int = 20, difficulty: str = "medi
                 "amount": rng.randint(1, 100),
                 "score": round(rng.uniform(0, 10), 1),
             })
-        # materialize the synthetic table
-        try:
-            with engine._lock:
-                engine.con.execute(f'DROP TABLE IF EXISTS "{tname}"')
-                engine.con.execute(f'CREATE TABLE "{tname}" (id INTEGER, category VARCHAR, grp VARCHAR, amount INTEGER, score DOUBLE)')
-                engine.con.executemany(
-                    f'INSERT INTO "{tname}" VALUES (?,?,?,?,?)',
-                    [(d["id"], d["category"], d["grp"], d["amount"], d["score"]) for d in data],
-                )
-        except Exception:
-            continue
+        engine.con.execute(f'CREATE TABLE "{tname}" (id INTEGER, category VARCHAR, grp VARCHAR, amount INTEGER, score DOUBLE)')
+        engine.con.executemany(
+            f'INSERT INTO "{tname}" VALUES (?,?,?,?,?)',
+            [(d["id"], d["category"], d["grp"], d["amount"], d["score"]) for d in data],
+        )
         # build a SQL query whose complexity depends on difficulty
         if diff == "easy":
             sql = f'SELECT COUNT(*) FROM "{tname}" WHERE amount > {rng.randint(20,60)}'
@@ -324,11 +326,7 @@ def synth_s3eval(engine: DataEngine, *, count: int = 20, difficulty: str = "medi
             agg = rng.choice(["SUM(amount)", "AVG(score)", "MAX(amount)", "MIN(score)"])
             sql = f'SELECT category, {agg} AS v FROM "{tname}" GROUP BY category ORDER BY v DESC'
         # execute for the ground-truth answer
-        try:
-            rt = engine.run_query(sql, max_rows=50)
-            answer = rt.to_records()
-        except Exception:
-            answer = []
+        answer = engine.run_query(sql, max_rows=50).to_records()
         # keep the table snapshot in the row so the eval is fully self-contained
         rows.append({
             "table": {"name": tname, "columns": ["id", "category", "grp", "amount", "score"], "rows": data},
@@ -336,12 +334,7 @@ def synth_s3eval(engine: DataEngine, *, count: int = 20, difficulty: str = "medi
             "answer": answer,
             "difficulty": diff,
         })
-        # clean up the throwaway table so it doesn't clutter the workspace
-        try:
-            with engine._lock:
-                engine.con.execute(f'DROP TABLE IF EXISTS "{tname}"')
-        except Exception:
-            pass
+        engine.con.execute(f'DROP TABLE "{tname}"')
     return rows
 
 

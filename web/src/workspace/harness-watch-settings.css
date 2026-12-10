@@ -1,0 +1,98 @@
+.dara-watch-settings {
+  display: grid;
+  min-width: 0;
+  gap: 26px;
+}
+
+.dara-watch-settings > .dara-settings-group {
+  gap: 11px;
+}
+
+.dara-watch-settings > .dara-settings-group > .dara-settings-group-items {
+  padding-inline: 15px;
+  border: 1px solid var(--dara-line);
+  border-radius: 10px;
+  background: var(--dara-card);
+}
+
+.dara-watch-settings .dara-watch-baseline {
+  display: grid;
+  gap: 8px;
+  width: min(100%, 370px);
+  padding-block: 14px;
+  color: var(--dara-muted);
+  font-size: 13px;
+}
+
+.dara-watch-baseline select,
+.dara-watch-setup-form :is(input, select) {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.dara-watch-settings .dara-watch-setup-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(100px, .55fr);
+  gap: 12px 18px;
+  padding-block: 15px;
+  border-top: 1px solid var(--dara-line);
+}
+
+.dara-watch-setup-form > button {
+  align-self: end;
+  justify-self: end;
+}
+
+.dara-watch-suggestion {
+  padding-block: 12px;
+  border-bottom: 1px solid var(--dara-line);
+}
+
+.dara-watch-suggestion summary {
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.dara-watch-suggestion > button {
+  margin-top: 10px;
+}
+
+.dara-watch-details {
+  display: grid;
+  gap: 5px;
+  padding: 9px 0 2px;
+  border-top: 1px solid var(--dara-line);
+}
+
+.dara-watch-details > .dara-settings-row {
+  padding-block: 6px;
+}
+
+.dara-watch-item-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-top: 7px;
+  padding-block: 10px;
+  border-top: 1px solid var(--dara-line);
+}
+
+.dara-watch-report {
+  margin: 10px 0 0;
+  font-size: 13px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+}
+
+@media (max-width: 520px) {
+  .dara-watch-settings { gap: 20px; }
+
+  .dara-watch-settings > .dara-settings-group > .dara-settings-group-items { padding-inline: 11px; }
+
+  .dara-watch-details .dara-settings-row-main,
+  .dara-watch-settings .dara-watch-setup-form { grid-template-columns: minmax(0, 1fr); }
+
+  .dara-watch-details .dara-settings-row-controls { justify-content: flex-start; }
+
+  .dara-watch-item-actions { gap: 6px; }
+}

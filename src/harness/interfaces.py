@@ -11,6 +11,7 @@ as types so their implementations can be written and faked independently.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from datetime import datetime
 from typing import Literal, Protocol
 
@@ -66,7 +67,8 @@ class TaskService(Protocol):
     async def get(self, scope_id: str, task_id: str) -> Task:
         """Not in spec 5.2; needed by GET /tasks/{id}."""
 
-    async def claim(self, worker_id: str, allowed_lanes: list[RunLane]) -> AttemptLease | None: ...
+    async def claim(self, worker_id: str, allowed_lanes: Iterable[RunLane], *,
+                    capabilities: Iterable[str] | None = None) -> AttemptLease | None: ...
 
     async def heartbeat(self, lease: AttemptLease) -> Task:
         """Spec returns None. Returning the task lets the worker see a cancel

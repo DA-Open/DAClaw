@@ -1,0 +1,119 @@
+.dara-account-footer { display: flex; align-items: center; justify-content: space-between; min-width: 0; gap: 4px; margin-top: 3px; }
+.dara-account-shell { position: relative; }
+.dara-account-trigger, .dara-account-choice {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  flex: 1;
+  min-height: 45px;
+  padding: 4px 6px;
+  border-radius: 9px;
+  text-align: left;
+  color: var(--dara-ink);
+  font-size: 13px;
+}
+.dara-account-trigger:hover, .dara-account-choice:hover { background: var(--dara-hover); }
+.dara-account-trigger > span:last-child, .dara-account-choice > span:nth-child(2) { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dara-account-footer small, .dara-account-choice small { display: block; font-size: 11px; color: var(--dara-muted); }
+.dara-avatar {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 36px;
+  height: 36px;
+  overflow: hidden;
+  border: 1px solid var(--dara-line);
+  border-radius: 50%;
+  color: var(--dara-accent);
+  background: var(--dara-tint);
+  font-size: 15px;
+  font-weight: 700;
+}
+.dara-avatar-secondary { color: #166555; background: #d6efea; }
+.dara-avatar img { width: 100%; height: 100%; object-fit: cover; }
+.dara-popover.dara-account-popover { width: 220px; min-width: 0; max-width: calc(100vw - 24px); }
+.dara-popover.dara-account-popover > button { min-height: 38px; }
+.dara-account-choices { display: grid; gap: 3px; }
+.dara-account-choices p, .dara-directory-actions .dara-popover p { margin: 2px 7px 4px; color: var(--dara-muted); font-size: 12px; }
+.dara-account-add { padding: 3px 2px 5px; }
+.dara-account-add .dara-primary { margin: 2px 6px; padding: 5px 8px; border-radius: 7px; font-size: 13px; }
+.dara-account-choice[aria-current="true"] { background: var(--dara-tint); }
+.dara-panel-divider { margin: 4px 0; border-top: 1px solid var(--dara-line); }
+.dara-appearance-options { display: grid; gap: 6px; }
+.dara-appearance-options button { display: flex; align-items: center; gap: 8px; min-height: 38px; padding: 6px 9px; border-radius: 8px; text-align: left; }
+.dara-appearance-options button[aria-pressed="true"] { color: var(--dara-accent); background: var(--dara-tint); }
+.dara-appearance-options button > svg:nth-child(2) { margin-left: auto; }
+
+.dara-dialog.dara-settings-dialog { width: min(800px, calc(100vw - 30px)); padding: 16px; }
+.dara-dialog.dara-directory-dialog { width: min(660px, calc(100vw - 30px)); padding: 16px; }
+.dara-settings-dialog, .dara-directory-dialog { max-height: min(705px, calc(100dvh - 28px)); overflow: auto; }
+.dara-settings-layout { display: grid; grid-template-columns: 172px minmax(0,1fr); gap: 17px; margin-top: 12px; }
+.dara-settings-layout nav { display: grid; align-content: start; gap: 4px; padding: 5px; border-radius: 12px; background: var(--dara-paper); }
+.dara-settings-layout nav button, .dara-directory-tabs button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 4px 9px;
+  border-radius: 9px;
+  text-align: left;
+  font-size: 14px;
+}
+.dara-settings-layout nav button[aria-current="page"], .dara-directory-tabs button[aria-pressed="true"] {
+  background: var(--dara-tint);
+  color: var(--dara-accent);
+}
+.dara-settings-content { min-width: 0; min-height: 276px; padding: 5px 8px 12px; }
+.dara-settings-content h3 { margin-bottom: 13px; font-size: 19px; font-weight: 650; }
+.dara-settings-content > p, .dara-directory-note { margin-bottom: 10px; color: var(--dara-muted); font-size: 13px; }
+.dara-settings-content .dara-appearance-options { max-width: 390px; }
+.dara-settings-content .dara-save-warning { margin: 0 0 10px; }
+.dara-profile-form { display: grid; gap: 13px; }
+.dara-profile-media { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+.dara-profile-media .dara-avatar { width: 60px; height: 60px; font-size: 24px; }
+.dara-profile-form button { display: flex; align-items: center; justify-content: center; gap: 6px; padding: 6px 9px; border-radius: 8px; }
+.dara-profile-form button[type="submit"] { justify-self: start; min-width: 60px; }
+.dara-profile-form label { display: grid; gap: 4px; max-width: 385px; }
+.dara-profile-form input:not([type="file"]), .dara-directory-dialog input[type="search"] {
+  width: 100%;
+  min-height: 38px;
+  padding: 4px 8px;
+  border: 1px solid var(--dara-line);
+  border-radius: 8px;
+  background: var(--dara-paper);
+  color: var(--dara-ink);
+}
+.dara-account-field { display: flex; flex-wrap: wrap; gap: 9px; color: var(--dara-muted); font-size: 13px; }
+.dara-muted-button { color: var(--dara-muted); }
+.dara-directory-bar, .dara-directory-tabs, .dara-directory-actions { display: flex; align-items: center; gap: 5px; }
+.dara-directory-bar { justify-content: space-between; margin: 10px 0 12px; gap: 10px; }
+.dara-directory-actions { position: relative; }
+.dara-directory-actions > button, .dara-catalog-rows button {
+  padding: 3px 8px;
+  min-height: 30px;
+  border: 1px solid var(--dara-line);
+  border-radius: 8px;
+  font-size: 13px;
+}
+.dara-directory-actions .dara-popover { min-width: 190px; }
+.dara-directory-actions .dara-popover button:disabled { color: var(--dara-muted); background: transparent; }
+.dara-directory-note { margin-top: 9px; }
+.dara-catalog-rows { display: grid; gap: 4px; }
+.dara-catalog-rows > div { display: flex; align-items: center; min-height: 39px; gap: 9px; padding: 4px 7px; border-radius: 8px; background: var(--dara-paper); }
+.dara-catalog-rows button { margin-left: auto; display: flex; align-items: center; gap: 4px; }
+.dara-catalog-rows button[aria-pressed="true"], .dara-catalog-rows button:hover { background: var(--dara-tint); color: var(--dara-accent); }
+.dara-skill-directory-link { margin-bottom: 4px; }
+
+@media (min-width: 761px) {
+  .dara-settings-layout { grid-template-columns: 187px minmax(0,1fr); min-height: min(505px, calc(100dvh - 112px)); }
+}
+
+@media (max-width: 640px) {
+  .dara-settings-layout { grid-template-columns: minmax(0,1fr); gap: 8px; }
+  .dara-settings-layout nav { display: flex; gap: 4px; overflow: auto; }
+  .dara-settings-layout nav button { flex: none; padding-inline: 6px; font-size: 12px; }
+  .dara-settings-layout nav svg { width: 14px; height: 14px; }
+  .dara-settings-content { min-height: 0; padding-inline: 2px; }
+  .dara-popover.dara-account-popover { width: min(220px, 100%); }
+}

@@ -4,12 +4,19 @@ Responses are built with the SDKs' own types, so a field the SDK renames
 breaks these tests rather than a live run.
 """
 
+import json
+from types import SimpleNamespace
+
+import httpx
 import pytest
 from anthropic.types import Message as AnthropicMessage
+from openai import AsyncOpenAI
 from openai.types.chat import ChatCompletion
 from openai.types.responses import Response
 
 from harness.contracts import Acceptance, ContextBundle, Limits, RemainingBudget, StepKind, Usage
+from harness.dialogue_context import CONTEXT_MARKER, CONTEXT_POLICY, FRAME_BYTES, MANIFEST_MARKER, context_messages
+from harness.personal.dialogue_profile import preference_semantics
 from harness.runtime import messages as msg
 from harness.runtime.models import (
     PRESETS,
@@ -278,6 +285,61 @@ async def test_anthropic_request_shape():
     assert req["tools"][0]["name"] == "files_read" and "input_schema" in req["tools"][0]
 
 
+async def test_dialogue_projects_semantics_to_real_system_roles_without_raw_text():
+    private = "synthetic personal text"
+    ref = "memory:mem_" + "a" * 32 + "@1"
+    frames = context_messages({ref: {
+        "ref": ref, "text": private, "truncated": False, "requires_original": False,
+        "semantics": {"scope": "conversation", "dimension": "detail", "value": "brief"},
+    }}, [], [], [])
+    prefix = "Fixed instructions.\n\n" + CONTEXT_POLICY
+    context = bundle([msg.system(prefix), msg.user("Current request"), *frames])
+    chat, _ = chat_adapter()
+    claude, _ = anthropic_adapter()
+    oai = OpenAIResponsesAdapter(ModelConfig(provider="openai", model="gpt"), client=Recorder())
+
+    request = chat.build_request(context)
+    instructions = [message["content"] for message in request["messages"] if message["role"] == "system"]
+    assert instructions[0] == prefix
+    assert instructions[1].startswith(MANIFEST_MARKER) and '"value":"brief"' in instructions[1]
+    assert private not in str(instructions)
+    assert any(private in message["content"] for message in request["messages"] if message["role"] == "user")
+    for adapter, system_field, input_field in ((claude, "system", "messages"), (oai, "instructions", "input")):
+        request = adapter.build_request(context)
+        assert request[system_field] == "\n\n".join(instructions)
+        assert private not in request[system_field]
+        assert private in str(request[input_field]) and CONTEXT_MARKER.strip() in str(request[input_field])
+
+
+async def test_worst_case_context_json_preserves_references_with_a_hard_byte_limit():
+    preferences = {
+        i: {"ref": f"memory:mem_{i:032x}@1", "text": "\x01" * size,
+            "semantics": {"scope": "conversation", "requires_data": True},
+            "truncated": False, "requires_original": False}
+        for i, size in enumerate((600, 600, 400))
+    }
+    reference = {"type": "turn", "user": "source" * 995}
+    _, frame = context_messages(preferences, [], [], [], [reference])
+    raw = frame["content"].removeprefix(CONTEXT_MARKER)
+    assert len(raw.encode()) <= FRAME_BYTES
+    data = json.loads(raw)
+    assert data["references"] == [reference]
+    assert data["preferences"][0]["requires_original"] and not data["preferences"][0]["text"]
+    assert preferences[0]["text"]
+
+
+@pytest.mark.parametrize("text", [
+    "请使用红色。更正，今后不要使用红色。",
+    "请使用表格。但仅限周报。",
+    "用蓝色。截至月底仅在项目记录内有效。",
+    "Use citations. Except in summaries.",
+])
+async def test_system_does_not_project_partial_or_revised_preference(text):
+    assert preference_semantics(SimpleNamespace(tags=[]), text) == {
+        "scope": "conversation", "requires_data": True,
+    }
+
+
 async def test_anthropic_thinking_blocks_are_replayed_unchanged():
     resp = anthropic_response(
         [
@@ -335,6 +397,55 @@ def responses_response(output):
             },
         }
     )
+
+
+async def test_sol_responses_dara_sends_fixed_developer_prefix_on_sdk_wire():
+    fixed_policy = "Stable policy.\n\n" + CONTEXT_POLICY
+    received = []
+
+    def response(request):
+        assert request.method == "POST" and request.url.path == "/v1/responses"
+        received.append(json.loads(request.content))
+        result = responses_response([{
+            "type": "message", "id": "msg_1", "status": "completed", "role": "assistant",
+            "content": [{"type": "output_text", "text": "OK", "annotations": []}],
+        }])
+        return httpx.Response(200, json=result.model_dump(mode="json"))
+
+    manifests = []
+    transport = httpx.AsyncClient(transport=httpx.MockTransport(response))
+    async with AsyncOpenAI(base_url="https://fixture.invalid/v1", api_key="synthetic-key",
+                           http_client=transport, max_retries=0) as client:
+        adapter = OpenAIResponsesAdapter(ModelConfig(provider="openai", model="gpt-6.2-sol"), client=client)
+        for turn in (1, 2):
+            ref = f"memory:mem_{turn:032x}@1"
+            manifest, data = context_messages({ref: {
+                "ref": ref, "text": f"synthetic private turn {turn}", "truncated": False,
+                "requires_original": False,
+                "semantics": {"scope": "conversation", "dimension": "detail", "value": "brief"},
+            }}, [], [], [])
+            manifests.append(manifest["content"])
+            messages = [msg.system(fixed_policy), msg.user(f"Question {turn}"), manifest, data]
+            await adapter.next_step(bundle(messages))
+
+    first, second = received
+    assert first["input"][0] == second["input"][0] == {"role": "developer", "content": fixed_policy}
+    assert first["instructions"] != second["instructions"]
+    for index, (request, manifest) in enumerate(zip(received, manifests), 1):
+        assert request["instructions"] == manifest
+        assert [row["role"] for row in request["input"]] == ["developer", "user", "user"]
+        assert request["input"][1]["content"] == f"Question {index}"
+        original = f"synthetic private turn {index}"
+        assert original in request["input"][2]["content"]
+        assert original not in request["instructions"] and original not in request["input"][0]["content"]
+        assert "prompt_cache_key" not in request and "prompt_cache_options" not in request
+
+
+async def test_sol_responses_without_dara_manifest_retains_legacy_shape():
+    adapter = OpenAIResponsesAdapter(ModelConfig(provider="openai", model="gpt-6.2-sol"), client=Recorder())
+    request = adapter.build_request(bundle(HISTORY))
+    assert request["instructions"] == "You draft documents."
+    assert request["input"][0] == {"role": "user", "content": "Summarise notes.md"}
 
 
 async def test_responses_round_trip_keeps_reasoning_items():

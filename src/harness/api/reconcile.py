@@ -8,7 +8,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from ..app import HarnessSystem
 from ..contracts import ActionStatus, ErrorCode, NotFound, TaskStatus, WaitCondition
@@ -20,6 +20,7 @@ from .errors import ApiError, body
 class ResolveAction(BaseModel):
     model_config = ConfigDict(extra="forbid")
     outcome: Literal["happened", "not_happened"]
+    reconciliation_ref: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 def _conflict(request: Request, status: ActionStatus, task_status: TaskStatus) -> JSONResponse:
@@ -46,10 +47,11 @@ def reconciliation_router(system: HarnessSystem) -> APIRouter:
             return _conflict(request, action.status, task.status)
         if action.read_only or action.status not in (ActionStatus.PLANNED, ActionStatus.RUNNING, ActionStatus.UNKNOWN):
             return _conflict(request, action.status, task.status)
-        history = await reconciliation_history(system.repos.events, task)
-        expected_attempt = round_attempts(
-            event.payload["status"] for event in history if event.payload["action_id"] == action.id
-        ) + 1
+        history = [event for event in await reconciliation_history(system.repos.events, task)
+                   if event.payload["action_id"] == action.id]
+        if payload.reconciliation_ref is not None and (not history or payload.reconciliation_ref != history[-1].id):
+            return _conflict(request, action.status, task.status)
+        expected_attempt = round_attempts(event.payload["status"] for event in history) + 1
         status = await system.gateway.resolve(task, action, payload.outcome == "happened", actor, expected_attempt)
         if status is None:
             current = await system.repos.actions.get(task.id, action.logical_key)

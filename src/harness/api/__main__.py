@@ -27,6 +27,7 @@ from ..config import HarnessConfig
 from ..contracts import RunLane
 from .app import create_app
 from .auth import TokenAuth
+from .feishu_login import configured_login
 
 from ..tools.transform_transfer import serve_private
 
@@ -38,11 +39,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", default="127.0.0.1", help="bind address (default 127.0.0.1, local only)")
     parser.add_argument("--port", type=int, default=8090)
     parser.add_argument("--with-worker", action="store_true", help="run a worker in this process")
+    parser.add_argument("--with-scheduler", action="store_true", help="run the scheduler beside the local worker")
     parser.add_argument("--lanes", nargs="+", default=["foreground", "background"], choices=["foreground", "background"])
     parser.add_argument("--model-config", metavar="YAML", help="ModelConfig fields, for --with-worker")
     parser.add_argument("--scripted", metavar="JSON", help="scripted steps instead of a model, for --with-worker")
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args(argv)
+    if args.with_scheduler and not args.with_worker:
+        parser.error("--with-scheduler requires --with-worker")
     logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
 
     import uvicorn
@@ -54,9 +58,9 @@ def main(argv: list[str] | None = None) -> int:
     auth = TokenAuth(spec.get("tokens") or [])
     if not len(auth):
         log.warning("no API tokens in the permissions file: every request will be refused (401)")
-    if args.with_worker and not (args.model_config or args.scripted):
-        parser.error("--with-worker needs --model-config or --scripted")
-    model = _model(args) if args.with_worker else _NoModel()
+    if args.with_worker and not (args.model_config or args.scripted or config.actor_model_key):
+        parser.error("--with-worker needs --model-config, --scripted or configured personal models")
+    model = (_model(args) if args.model_config or args.scripted else _PersonalOnly()) if args.with_worker else _NoModel()
     system = build_system(config, model, policy_spec=spec)
 
     @contextlib.asynccontextmanager
@@ -68,15 +72,19 @@ def main(argv: list[str] | None = None) -> int:
             worker = system.worker(lanes=[RunLane(l) for l in args.lanes])
             stop = asyncio.Event()
             running = asyncio.create_task(worker.run_forever(stop=stop))
+            scheduler = asyncio.create_task(system.scheduler.run_forever(stop=stop)) if args.with_scheduler else None
             try:
                 yield
             finally:
                 stop.set()
                 await running
+                if scheduler:
+                    await scheduler
 
-    app = create_app(system, auth, lifespan=lifespan)
+    login = configured_login()
+    app = create_app(system, auth, lifespan=lifespan, web_login=login)
 
-    uvicorn.run(app, host=args.host, port=args.port, log_level="info" if args.verbose else "warning")
+    uvicorn.run(app, host=args.host, port=args.port, access_log=login is None, log_level="info" if args.verbose else "warning")
     return 0
 
 
@@ -89,6 +97,16 @@ class _NoModel:
 
     async def next_step(self, *args, **kwargs):  # pragma: no cover - never called without a worker
         raise RuntimeError("this process runs no worker")
+
+
+class _PersonalOnly:
+    model = "unconfigured"
+    supports_images = False
+
+    async def next_step(self, context, *, max_output_tokens=None):
+        from ..runtime.models.base import ModelError
+
+        raise ModelError("当前任务没有可用的模型，请在设置中配置个人对话模型或联系管理员。", retryable=False)
 
 
 if __name__ == "__main__":

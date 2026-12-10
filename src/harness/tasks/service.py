@@ -51,6 +51,7 @@ from ..contracts import (
     utcnow,
 )
 from ..interfaces import ArtifactStore
+from ..personal.dialogue_memory import propose_after_dialogue
 from ..personal.memory_lookup import ANALYSIS_V5, MainMemoryLookup, analysis_pack, effective_acceptance, verified_memory_refs
 from ..storage.repositories import TaskRepository
 from ..personal.transform_types import RERUN_CAPABILITY, TRANSFORM_CAPABILITIES, TRANSFORM_CAPABILITY
@@ -164,12 +165,14 @@ class TaskService:
 
     # -- worker side -------------------------------------------------------------
 
-    async def claim(self, worker_id: str, allowed_lanes: Iterable[RunLane]) -> AttemptLease | None:
+    async def claim(self, worker_id: str, allowed_lanes: Iterable[RunLane], *,
+                    capabilities: Iterable[str] | None = None) -> AttemptLease | None:
         lanes = [RunLane(l) for l in allowed_lanes]
         if not lanes:
             raise ValueError("a worker must serve at least one lane")
+        selection = {} if capabilities is None else {"capabilities": tuple(capabilities)}
         return await self._tasks.claim(worker_id, lanes, self._config.lease_ttl_sec, self._clock(),
-                                       background_scope_limit=self._config.background_scope_limit)
+                                       background_scope_limit=self._config.background_scope_limit, **selection)
 
     async def heartbeat(self, lease: AttemptLease) -> Task:
         return await self._tasks.heartbeat(lease, self._config.lease_ttl_sec, self._clock())
@@ -212,7 +215,8 @@ class TaskService:
                 inbox = await self._delivery.prepare(task, outcome)
                 if inbox is not None:
                     options["inbox"] = inbox
-                if self.watch_commit and task.capability_ref == "analysis_watch@1" and outcome.status == TaskStatus.SUCCEEDED:
+                if (self.watch_commit and task.subscription_id and outcome.status == TaskStatus.SUCCEEDED
+                        and task.capability_ref in {"analysis_watch@1", "data_card@1"}):
                     watch = await self.watch_commit(task)
                     if watch is not None:
                         options["watch"] = watch
@@ -243,6 +247,8 @@ class TaskService:
                 await hook(task, outcome)
             except (HarnessError, OSError, ValueError) as exc:
                 log.warning("after-commit hook %r failed for task %s: %s", hook, task.id, exc)
+        if self.dialogue and outcome.personal_preference:
+            await propose_after_dialogue(self.dialogue, task, outcome)
 
     async def request_cancel(self, scope_id: str, task_id: str, reason: str) -> Task:
         return await self._tasks.request_cancel(scope_id, task_id, reason, self._clock())

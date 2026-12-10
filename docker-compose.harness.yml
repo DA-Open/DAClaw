@@ -30,6 +30,8 @@ x-worker: &worker
     - ${HARNESS_MODEL_ENV:?Set the worker credentials file}
   environment:
     <<: *settings
+    DARAOS_HARNESS_ACTOR_MODEL_KEY: ${DARAOS_HARNESS_ACTOR_MODEL_KEY:-}
+    DARAOS_HARNESS_MODEL_PUBLIC_DNS_HOSTS: ${DARAOS_HARNESS_MODEL_PUBLIC_DNS_HOSTS:-}
     DARAOS_HARNESS_SQL_NETWORK_ISOLATION: "1"
     DARAOS_HARNESS_SQL_CONTAINER_IMAGE: ${HARNESS_RUNTIME_IMAGE:-daraos-harness:local}
     DARAOS_HARNESS_PARSER_SOCKET: /run/harness-parser/parse.sock
@@ -72,6 +74,10 @@ services:
     environment:
       <<: *settings
       DARAOS_HARNESS_TRANSFORM_SOCKET: /run/harness-transform/stage.sock
+      DARAOS_HARNESS_ACTOR_MODEL_KEY: ${DARAOS_HARNESS_ACTOR_MODEL_KEY:-}
+      DARAOS_HARNESS_MODEL_PUBLIC_DNS_HOSTS: ${DARAOS_HARNESS_MODEL_PUBLIC_DNS_HOSTS:-}
+      DARAOS_HARNESS_FEISHU_AUTO_DISPATCH: ${DARAOS_HARNESS_FEISHU_AUTO_DISPATCH:-0}
+      DARAOS_HARNESS_FEISHU_ALLOWED_RECIPIENTS: ${DARAOS_HARNESS_FEISHU_ALLOWED_RECIPIENTS:-}
     volumes:
       - ${HARNESS_PILOT_CONFIG:?Set a config directory}:/etc/harness:ro
       - ${HARNESS_PILOT_DATA:?Set the dataset directory}:/data:ro

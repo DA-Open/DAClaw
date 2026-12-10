@@ -123,6 +123,7 @@ class HarnessConfig:
     reconcile_grace_sec: int = 60
     approval_ttl_sec: int = 86400
     habit_suggestions: bool = True
+    dialogue_history_prefetch: bool = True
     pilot_clock: PilotClock | None = None
     feishu_base_url: str = "https://open.feishu.cn"
     feishu_app_id_env: str = "DARAOS_HARNESS_FEISHU_APP_ID"
@@ -130,6 +131,9 @@ class HarnessConfig:
     feishu_allowed_recipients: tuple[str, ...] = ()
     feishu_timeout_sec: float = 10.0
     feishu_auto_dispatch: bool = False
+    actor_model_key: str | None = field(default=None, repr=False)
+    actor_model_test_endpoint: str | None = field(default=None, repr=False)
+    public_web_origin: str | None = None
 
     def __post_init__(self) -> None:
         if self.db_pool_size <= 0 or self.db_max_overflow < 0:
@@ -155,6 +159,12 @@ class HarnessConfig:
         url = urlsplit(self.feishu_base_url)
         if url.scheme not in {"http", "https"} or not url.hostname or url.username is not None or url.query or url.fragment:
             raise ValueError("feishu_base_url must be an HTTP(S) endpoint without credentials, query or fragment")
+        if self.public_web_origin:
+            web = urlsplit(self.public_web_origin)
+            local = web.hostname in {"localhost", "127.0.0.1", "::1"}
+            if (not web.hostname or (web.scheme != "https" and not (local and web.scheme == "http"))
+                    or web.username is not None or web.path not in {"", "/"} or web.query or web.fragment):
+                raise ValueError("public_web_origin must be a browser origin with no path, query or credentials")
         for recipient in self.feishu_allowed_recipients:
             kind, _, identifier = recipient.partition(":")
             if not kind or not identifier:
@@ -191,6 +201,7 @@ class HarnessConfig:
             "reconcile_grace_sec": self.reconcile_grace_sec,
             "approval_ttl_sec": self.approval_ttl_sec,
             "habit_suggestions": self.habit_suggestions,
+            "dialogue_history_prefetch": self.dialogue_history_prefetch,
             "pilot_clock_enabled": self.pilot_clock is not None,
             "feishu_base_url": self.feishu_base_url,
             "feishu_credential_env_names": (self.feishu_app_id_env, self.feishu_app_secret_env),
@@ -251,6 +262,9 @@ class HarnessConfig:
 
         return cls(
             database_dsn=get("DATABASE_DSN"),
+            actor_model_key=get("ACTOR_MODEL_KEY"),
+            actor_model_test_endpoint=get("ACTOR_MODEL_TEST_ENDPOINT"),
+            public_web_origin=get("PUBLIC_WEB_ORIGIN"),
             db_pool_size=get_int("DB_POOL_SIZE", cls.db_pool_size),
             db_max_overflow=get_int("DB_MAX_OVERFLOW", cls.db_max_overflow),
             artifact_root=Path(get("ARTIFACT_ROOT") or "./harness_artifacts"),
@@ -290,6 +304,7 @@ class HarnessConfig:
             reconcile_grace_sec=get_int("RECONCILE_GRACE_SEC", 60),
             approval_ttl_sec=get_int("APPROVAL_TTL_SEC", 86400),
             habit_suggestions=get_bool("HABIT_SUGGESTIONS", True),
+            dialogue_history_prefetch=get_bool("DIALOGUE_HISTORY_PREFETCH", True),
             pilot_clock=pilot_clock,
             feishu_base_url=get("FEISHU_BASE_URL") or cls.feishu_base_url,
             feishu_app_id_env=get("FEISHU_APP_ID_ENV") or cls.feishu_app_id_env,

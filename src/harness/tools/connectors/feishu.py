@@ -90,16 +90,20 @@ class FeishuSendConnector:
         self._config = config
         self._artifacts = artifacts
         self._clock = clock
+        self.authorized_action = None
 
     def _within_window(self, created_at: datetime) -> bool:
         return timedelta(0) <= self._clock() - created_at < RECONCILE_WINDOW
 
     async def execute(self, call: AuthorizedCall) -> ToolResult:
-        result = await self._send(call.action_id, call.args, None, reconciling=False)
-        status = ToolStatus(result.status)
+        check = self.authorized_action
+        result = await self._send(call.action_id, call.args, None, reconciling=False,
+                                  before_send=(lambda: check(call.scope_id, call.task_id, call.args)) if check else None)
+        status = ToolStatus.FAILED if result.status == "unsupported" else ToolStatus(result.status)
+        error_code = ErrorCode.FORBIDDEN if result.status == "unsupported" else ErrorCode.TOOL_ERROR
         return ToolResult(
             status=status, receipt_ref=result.receipt_ref, summary=result.detail,
-            error=TaskError(code=ErrorCode.TOOL_ERROR, message=result.detail) if status is ToolStatus.FAILED else None,
+            error=TaskError(code=error_code, message=result.detail) if status is ToolStatus.FAILED else None,
         )
 
     async def reconcile(self, action: ActionRef) -> ReconcileResult:
@@ -114,21 +118,25 @@ class FeishuSendConnector:
             return ReconcileResult(status="unsupported", detail="invalid stored Feishu arguments")
         if ToolCall(tool=action.tool, args=args).request_hash() != action.request_hash:
             return ReconcileResult(status="unsupported", detail="stored arguments do not match the approved request")
-        return await self._send(action.action_id, args, action.created_at, reconciling=True)
+        check = self.authorized_action
+        return await self._send(action.action_id, args, action.created_at, reconciling=True,
+                                before_send=(lambda: check(action.scope_id, action.task_id, args)) if check else None)
 
     async def _send(
         self, action_id: str, args: dict[str, Any], created_at: datetime | None, *, reconciling: bool,
         before_send: Callable[[], Awaitable[bool]] | None = None,
+        credentials: tuple[str, str] | None = None,
     ) -> ReconcileResult:
         config = self._config
-        app_id = os.environ.get(config.feishu_app_id_env)
-        secret = os.environ.get(config.feishu_app_secret_env)
+        app_id, secret = credentials or (os.environ.get(config.feishu_app_id_env),
+                                         os.environ.get(config.feishu_app_secret_env))
         # A failed token exchange tells us nothing about a previous send.
         auth_status = "unknown" if reconciling else "failed"
         if not app_id or not secret:
             return ReconcileResult(status=auth_status, detail="Feishu credentials unavailable")
         async with httpx.AsyncClient(
-            base_url=config.feishu_base_url, timeout=config.feishu_timeout_sec, trust_env=False,
+            base_url="https://open.feishu.cn" if credentials else config.feishu_base_url,
+            timeout=config.feishu_timeout_sec, trust_env=False,
         ) as client:
             try:
                 if created_at is not None and not self._within_window(created_at):

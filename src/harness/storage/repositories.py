@@ -151,8 +151,12 @@ class TaskRepository(Protocol):
         now: datetime,
         *,
         background_scope_limit: int = 2,
+        capabilities: tuple[str, ...] | None = None,
     ) -> AttemptLease | None:
         """Take one queued task on ``lanes``: highest priority, then oldest.
+
+        When provided, ``capabilities`` limits eligible tasks to exact refs.
+        ``None`` leaves capabilities unrestricted; an empty tuple matches none.
 
         Atomically: status -> running, ``lease_epoch`` + 1, new attempt row,
         status event. Two concurrent claims never return the same task.
@@ -401,7 +405,7 @@ class ProactiveSubscriptionRepository(Protocol):
 
     async def list_all(self) -> list[Subscription]: ...
 
-    async def decisions(self, scope_id: str, subscription_id: str) -> list[AdmissionDecision]: ...
+    async def decisions(self, scope_id: str, subscription_id: str, *, limit: int | None = None) -> list[AdmissionDecision]: ...
 
     async def label_decision(
         self, scope_id: str, subscription_id: str, task_id: str, label: FeedbackLabel | None, now: datetime,

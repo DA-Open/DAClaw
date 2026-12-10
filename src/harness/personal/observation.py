@@ -191,6 +191,8 @@ async def build_observation(repos, memory, task, sub, record, recomputer, now, *
         )
     by_kind = defaultdict(list)
     for row in records:
+        if row.observations:  # Dialogue preferences are used only in the owner's text conversations.
+            continue
         if row.kind == MemoryKind.EPISODE and row.source_ref.startswith("task:") and row.source_ref not in episode_sources:
             continue
         by_kind[row.kind].append(row)

@@ -26,7 +26,10 @@ class AcceptSuggestion(BaseModel):
 
 
 async def _view(suggestion, service) -> dict[str, Any]:
+    now = service.clock()
+    expiry = service.this_week_expiry(now)
     return {"id": suggestion.id, "status": suggestion.status,
+            "this_week_expires_at": expiry.isoformat() if expiry > now else None,
             "text": suggestion.body.get("text"), "evidence": suggestion.body.get("evidence", []),
             **await service.watch_options(suggestion),
             "created_at": suggestion.created_at.isoformat(),

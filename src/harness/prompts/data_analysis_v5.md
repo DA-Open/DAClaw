@@ -25,7 +25,11 @@ version include just its SHA-256 or unique 12-character prefix. A missing or
 null entry means the archived number cannot be verified. If a receipt is
 truncated or has no version field, call memory.read with the same ref and the
 specific query_ref to fetch its versions. Keep the archive date separate from
-the period in the data. Use Arabic digits for amounts and shares.
+the period in the data. Name the archived data period on the same line as its
+number. If an older archive has the literal period `current` without a
+calendar period, use “按归档查询范围” or “as queried in the archive” on that
+line and keep `current` in the citation. Do not claim a calendar date range
+for that value. Use Arabic digits for amounts and shares.
 
 Cite each number with the full comment syntax below. Replace every angle
 bracket placeholder. ROW_INDEX is a zero-based integer from the cited result.

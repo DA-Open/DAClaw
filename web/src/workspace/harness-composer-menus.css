@@ -1,0 +1,133 @@
+.dara-harness .dara-harness-shortcuts {
+  display: flex;
+  flex: 1 1 auto;
+  gap: 2px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.dara-harness .dara-harness-shortcuts::-webkit-scrollbar { display: none; }
+.dara-harness .dara-harness-shortcuts .dara-chip,
+.dara-harness .dara-harness-more-skills,
+.dara-harness .dara-compose-actions > .dara-send { flex: none; }
+.dara-harness .dara-harness-shortcuts .dara-chip { white-space: nowrap; }
+.dara-harness .dara-harness-shortcuts .dara-chip[aria-pressed="true"] {
+  color: var(--dara-accent);
+  background: var(--dara-tint);
+}
+.dara-harness .dara-harness-composer-popover {
+  position: absolute;
+  z-index: 7;
+  inset-inline-start: 12px;
+  inset-block-end: 52px;
+  width: min(320px, calc(100% - 24px));
+  max-height: min(390px, 57dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 7px;
+  border: 1px solid var(--dara-line);
+  border-radius: 12px;
+  color: var(--dara-ink);
+  background: var(--dara-card);
+  box-shadow: var(--dara-shadow);
+}
+.dara-harness .dara-harness-composer-popover[data-menu="skills"] {
+  inset-inline-start: auto;
+  inset-inline-end: 52px;
+  width: min(330px, calc(100% - 64px));
+}
+.dara-harness .dara-harness-composer-popover:focus { outline: none; }
+.dara-harness-skill-list, .dara-harness-add-list { display: grid; gap: 7px; }
+.dara-harness-skill-list section + section, .dara-harness-add-list section + section {
+  padding-block-start: 5px;
+  border-block-start: 1px solid var(--dara-line);
+}
+.dara-harness-skill-list h3, .dara-harness-add-list h3 {
+  padding: 6px 9px 4px;
+  margin: 0;
+  color: var(--dara-muted);
+  font-size: 12px;
+  font-weight: 550;
+}
+.dara-harness-skill-list p, .dara-harness-add-list p {
+  padding: 4px 9px;
+  margin: 0;
+  color: var(--dara-muted);
+  font-size: 12px;
+}
+.dara-harness-skill-list .dara-harness-skill-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  padding: 4px 8px;
+  border: 1px solid var(--dara-line);
+  border-radius: 8px;
+  background: var(--dara-card);
+  color: var(--dara-muted);
+}
+.dara-harness-skill-search svg { flex: none; }
+.dara-harness-skill-search input { width: 100%; min-width: 0; color: var(--dara-ink); background: transparent; }
+.dara-harness-skill-search:focus-within { border-color: var(--dara-accent); }
+.dara-harness-skill-search input:focus-visible { outline: none; }
+.dara-harness-menu-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 36px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  text-align: start;
+  font-size: 13px;
+}
+.dara-harness-menu-row svg { flex: none; color: var(--dara-muted); }
+.dara-harness-menu-row span { display: grid; gap: 1px; min-width: 0; }
+.dara-harness-menu-row strong { font-size: 13px; font-weight: 560; }
+.dara-harness-menu-row small { color: var(--dara-muted); font-size: 12px; line-height: 1.25; }
+.dara-harness-menu-row:enabled:hover { background: var(--dara-hover); }
+.dara-harness-menu-row[aria-pressed="true"] { background: var(--dara-tint); color: var(--dara-accent); }
+.dara-harness-menu-row:disabled { opacity: .58; cursor: default; }
+.dara-harness-current-skill { display: flex; padding: 0 2px 6px; }
+.dara-harness-current-skill button { display: inline-flex; gap: 5px; }
+.dara-harness-settings-body .dara-table-choice { display: flex; align-items: center; gap: 10px; padding-block: 5px; overflow-wrap: anywhere; }
+.dara-harness-selected-files:empty { display: none; }
+.dara-harness-selected-files { display: flex; flex-wrap: wrap; gap: 5px; padding: 0 2px 6px; min-width: 0; }
+.dara-harness-selected-file {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 28px;
+  padding-inline: 8px 4px;
+  border: 1px solid var(--dara-line);
+  border-radius: 7px;
+  color: var(--dara-muted);
+  font-size: 12px;
+}
+.dara-harness-selected-file[data-active="true"] { color: var(--dara-ink); }
+.dara-harness-selected-file > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dara-harness-selected-file :is(svg, small, button) { flex: none; }
+.dara-harness-selected-file button { display: grid; place-content: center; width: 22px; height: 22px; border-radius: 4px; }
+.dara-harness-selected-file .dara-upload-retry { width: auto; padding-inline: 5px; color: var(--dara-ink); }
+.dara-harness-selected-file button:hover { background: var(--dara-hover); }
+.dara-harness-skill-dialog .dara-harness-settings-body { display: grid; gap: 8px; }
+@container compose-area (max-width: 570px) {
+  .dara-harness .dara-harness-more-skills { width: 36px; justify-content: center; padding-inline: 0; }
+  .dara-harness .dara-harness-more-skills span { display: none; }
+  .dara-harness .dara-harness-shortcuts .dara-chip:nth-child(n+5) { display: none; }
+}
+@container compose-area (max-width: 490px) {
+  .dara-harness .dara-harness-shortcuts .dara-chip:nth-child(n+4) { display: none; }
+}
+@container compose-area (max-width: 420px) {
+  .dara-harness .dara-harness-shortcuts .dara-chip:nth-child(n+3) { display: none; }
+}
+@container compose-area (max-width: 370px) {
+  .dara-harness .dara-harness-shortcuts .dara-chip:nth-child(n+2) { display: none; }
+  .dara-harness .dara-harness-composer-popover[data-menu="skills"] {
+    inset-inline-end: 10px;
+    width: calc(100% - 20px);
+  }
+}

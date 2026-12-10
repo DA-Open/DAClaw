@@ -67,6 +67,8 @@ async def test_non_linux_transform_rejects_required_network_isolation(local_tran
         ("SELECT seats FROM source('missing')", "unknown source"),
         ("SELECT current_timestamp FROM source('arrivals')", "runtime-dependent"),
         ("SELECT random() FROM source('arrivals')", "deterministic"),
+        ("SELECT other.trim(seats) FROM source('arrivals')", "'trim' in model out"),
+        ("SELECT main.random() FROM source('arrivals')", "'random' in model out"),
         ("SELECT seats FROM source('arrivals'); SELECT 2", "exactly one"),
     ],
 )
@@ -78,6 +80,26 @@ def test_pipeline_rejects_unlocked_sql_inputs(sql, reason):
     )
     with duckdb.connect(":memory:") as connection, pytest.raises(ValueError, match=reason):
         compile_pipeline(connection, spec)
+
+
+def test_pipeline_executes_standard_sql_forms_normalized_by_duckdb():
+    spec = TransformArguments(
+        sources={"orders": "orders.csv", "customers": "customers.csv"},
+        models=[{"name": "out", "layer": "fct", "sql": """
+            SELECT SUBSTRING(c.region FROM 1) AS region, COUNT(*) AS orders, SUM(o.amount) AS total
+            FROM source('orders') AS o
+            JOIN source('customers') AS c ON TRIM(o.customer_id) = TRIM(c.customer_id)
+            GROUP BY 1 ORDER BY 1
+        """}],
+        output_model="out",
+    )
+    with duckdb.connect(":memory:") as connection:
+        connection.execute("CREATE TEMP TABLE _de_src_orders AS SELECT * FROM (VALUES "
+                           "(' C1', 47), ('C1', 31), ('C2', 17)) AS t(customer_id, amount)")
+        connection.execute("CREATE TEMP TABLE _de_src_customers AS SELECT * FROM (VALUES "
+                           "('C1', 'East'), ('C2', 'West')) AS t(customer_id, region)")
+        pipeline = compile_pipeline(connection, spec)
+        assert connection.execute(pipeline.models[0].query).fetchall() == [("East", 2, 78), ("West", 1, 17)]
 
 
 def test_pipeline_rejects_cyclic_model_dependencies():

@@ -1,0 +1,28 @@
+.dara-watch-history {
+  padding: 9px 11px;
+  border: 1px solid var(--dara-line);
+  border-radius: 8px;
+  color: var(--dara-ink);
+  background: var(--dara-card);
+}
+.dara-watch-history h4 { margin: 0; font-size: 13px; }
+.dara-watch-history p { margin: 6px 0 1px; color: var(--dara-muted); font-size: 13px; }
+.dara-account-settings .dara-watch-history ol { margin: 6px 0 0; padding: 0; list-style: none; }
+.dara-watch-history li {
+  display: grid;
+  grid-template-columns: max-content 2em minmax(0, 1fr);
+  align-items: start;
+  gap: 8px;
+  padding-block: 5px;
+  border-top: 1px solid var(--dara-line);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.dara-watch-history time { color: var(--dara-muted); }
+.dara-watch-history-decision { font-weight: 600; }
+.dara-watch-history-error { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; }
+.dara-watch-history-error p[role="alert"] { color: var(--dara-error); }
+@media (max-width: 390px) {
+  .dara-watch-history li { grid-template-columns: max-content 1fr; gap: 1px 8px; }
+  .dara-watch-history li > :last-child { grid-column: 1 / -1; }
+}

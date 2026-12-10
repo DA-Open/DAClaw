@@ -1,0 +1,230 @@
+import { useEffect, useRef, useState } from "react";
+import { Bot, Ellipsis, Plus } from "lucide-react";
+import { Dialog } from "./components";
+import { SettingsGroup, SettingsRow } from "./HarnessSettingsLayout";
+import { feishuDeliveryLabel } from "./harnessProactive";
+import { pathId } from "./harnessClient";
+import type { HarnessClient, Page } from "./harnessClient";
+import "./harness-feishu-settings.css";
+
+type BotRecord = {
+  id: string; name: string; app_id: string; selected: boolean; verified: boolean;
+  status: "online" | "offline" | "unknown"; checked_at: string | null;
+};
+type SavedBots = {
+  enabled: boolean; items: BotRecord[]; selected_id: string | null;
+  local_personal_entry: boolean; delivery_available: boolean | null; unavailable_reason?: string;
+};
+type Delivery = { id: string; topic: string; updated_at: string; status: string };
+type Panel = { kind: "add" } | { kind: "manage" | "verify" | "remove"; id: string };
+const botsPath = "/me/feishu/bots";
+const botPath = (id: string) => botsPath + "/" + pathId(id);
+const checkedTime = new Intl.DateTimeFormat("zh-CN", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+
+function availability(bot: BotRecord, reachable: boolean) {
+  if (!bot.verified) return "待验证";
+  if (!reachable || bot.status === "unknown") return "状态待确认";
+  return bot.status === "online" ? "在线" : "暂时无法连接";
+}
+
+function message(error: unknown) {
+  return error instanceof Error ? error.message : "操作未完成，请重试。";
+}
+
+export function HarnessFeishuSettings({ client, nickname }: { client: HarnessClient; nickname: string }) {
+  const [bots, setBots] = useState<SavedBots>();
+  const [reachable, setReachable] = useState(true);
+  const [panel, setPanel] = useState<Panel>();
+  const [feedback, setFeedback] = useState("");
+  const [problem, setProblem] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [deliveries, setDeliveries] = useState<Delivery[]>();
+  const [loadingHistory, setLoadingHistory] = useState(false);
+  const generation = useRef(0);
+  const writing = useRef(false);
+  const checkTimes = useRef(new Map<string, number>());
+
+  useEffect(() => {
+    let request: AbortController | undefined;
+    let timer: ReturnType<typeof setTimeout>;
+    function stop() {
+      clearTimeout(timer);
+      request?.abort();
+    }
+    async function read() {
+      stop();
+      if (!navigator.onLine) { setReachable(false); return; }
+      if (document.hidden) return;
+      const call = new AbortController();
+      request = call;
+      const version = generation.current;
+      const current = () => !call.signal.aborted && !writing.current && generation.current === version;
+      try {
+        if (!writing.current) {
+          const list = await client.get<SavedBots>(botsPath, AbortSignal.any([call.signal, AbortSignal.timeout(8000)]));
+          if (current()) {
+            setBots(list);
+            setReachable(true);
+            const now = Date.now();
+            const due = list.items.filter(bot => list.enabled && bot.id !== "deployment" && bot.verified
+              && bot.status === "unknown" && now - (checkTimes.current.get(bot.id) ?? 0) > 120000).slice(0, 2);
+            if (due.length) {
+              await Promise.allSettled(due.map(bot => {
+                checkTimes.current.set(bot.id, now);
+                return client.write(botPath(bot.id) + "/check", "POST");
+              }));
+              if (current()) {
+                const updated = await client.get<SavedBots>(botsPath, call.signal);
+                if (current()) setBots(updated);
+              }
+            }
+          }
+        }
+      } catch {
+        if (current()) setReachable(false);
+      } finally {
+        if (!call.signal.aborted) timer = setTimeout(read, 15000);
+      }
+    }
+    void read();
+    window.addEventListener("offline", read);
+    window.addEventListener("online", read);
+    document.addEventListener("visibilitychange", read);
+    return () => {
+      stop();
+      window.removeEventListener("offline", read);
+      window.removeEventListener("online", read);
+      document.removeEventListener("visibilitychange", read);
+    };
+  }, [client]);
+
+  function show(next?: Panel) {
+    setFeedback("");
+    setProblem("");
+    setPanel(next);
+  }
+
+  async function change(path: string, verb: "POST" | "DELETE", body?: object,
+                        saved?: (list: SavedBots) => void) {
+    if (writing.current) return;
+    writing.current = true;
+    generation.current++;
+    setBusy(true);
+    setProblem("");
+    setFeedback("");
+    try {
+      const list = await client.write<SavedBots>(path, verb, body);
+      setBots(list);
+      setReachable(true);
+      saved?.(list);
+    } catch (error) {
+      setProblem(message(error));
+      // A failed verification can still update the saved bot's health.
+      try {
+        setBots(await client.get<SavedBots>(botsPath));
+        setReachable(true);
+      } catch {
+        setReachable(false);
+      }
+    } finally {
+      writing.current = false;
+      setBusy(false);
+    }
+  }
+
+  async function loadHistory() {
+    setLoadingHistory(true);
+    setProblem("");
+    try {
+      setDeliveries((await client.get<Page<Delivery>>("/me/feishu/deliveries")).items);
+    } catch (error) { setProblem(message(error)); }
+    finally { setLoadingHistory(false); }
+  }
+
+  const active = panel && panel.kind !== "add" ? bots?.items.find(bot => bot.id === panel.id) : undefined;
+  const notice = <>{problem && <p role="alert">{problem}</p>}{feedback && <p role="status">{feedback}</p>}</>;
+  const disabled = busy || !reachable;
+
+  return <>
+    <SettingsGroup title="我的机器人">
+      <SettingsRow title={nickname || "当前账号"} description="机器人会保存在这个账号中。" controls={
+        bots?.enabled && <button className="dara-secondary dara-feishu-add" type="button"
+          disabled={disabled} onClick={() => show({ kind: "add" })}><Plus size={15} />添加机器人</button>
+      } />
+      {!reachable && <p role="status">暂时连不上 Dara，连接恢复后会自动更新。</p>}
+      {!bots && reachable && <p role="status">正在读取已保存的机器人…</p>}
+      {bots && !bots.enabled && <p>{bots.unavailable_reason ?? "当前账号尚未启用飞书机器人。"}</p>}
+      {bots?.enabled && !bots.items.length && <p>还没有添加机器人。</p>}
+      {bots?.items.map(bot => <SettingsRow key={bot.id} title={<span className="dara-feishu-name"><Bot size={17} />{bot.name}</span>}
+        description={<span className="dara-feishu-state"><span>{availability(bot, reachable)}</span>
+          {bot.selected && <span> · {bots.delivery_available === false ? "提醒投递已暂停" : bot.status === "online" && reachable && bots.delivery_available ? "当前接收提醒" : "已选为收件机器人"}</span>}</span>}
+        controls={<>
+          {bots.enabled && <button type="button" className="dara-secondary" disabled={disabled} onClick={() => {
+            if (!bot.verified) show({ kind: "verify", id: bot.id });
+            else void change(botPath(bot.id) + (bot.selected ? "/disconnect" : "/select"), "POST");
+          }}>{!bot.verified ? "输入验证码" : bot.selected ? "断开" : "连接"}</button>}
+          <button type="button" className="dara-icon" aria-label={"管理" + bot.name}
+            disabled={busy} onClick={() => show({ kind: "manage", id: bot.id })}><Ellipsis size={17} /></button>
+        </>} />)}
+    </SettingsGroup>
+    <SettingsGroup title="投递历史">
+      <SettingsRow title="最近的提醒" controls={<button type="button" className="dara-secondary" disabled={loadingHistory}
+        onClick={() => { void loadHistory(); }}>{loadingHistory ? "读取中…" : deliveries ? "刷新投递记录" : "查看投递记录"}</button>}>
+        {deliveries && (deliveries.length ? <ul className="dara-feishu-history">{deliveries.map(row => <li key={row.id}>
+          <strong>{row.topic}</strong><span>{feishuDeliveryLabel(row.status)} · {new Date(row.updated_at).toLocaleString()}</span>
+        </li>)}</ul> : <p>当前账号暂无飞书投递记录。</p>)}
+      </SettingsRow>
+    </SettingsGroup>
+    {(!panel || (panel.kind !== "add" && !active)) && notice}
+    {panel && (panel.kind === "add" || active) && <Dialog className="dara-feishu-dialog"
+      title={panel.kind === "add" ? "添加飞书机器人" : panel.kind === "verify" ? "验证机器人" : panel.kind === "remove" ? "删除机器人" : active!.name}
+      close={() => { if (!busy) show(); }}>
+      {panel.kind === "add" && <form className="dara-dialog-form" autoComplete="off" onSubmit={event => {
+        event.preventDefault();
+        const values = new FormData(event.currentTarget);
+        const value = (key: string) => String(values.get(key) ?? "").trim();
+        const app_id = value("app_id");
+        void change(botsPath, "POST", { name: value("name"), app_id, app_secret: value("app_secret"), recipient: value("recipient") }, list => {
+          const added = list.items.find(item => item.app_id === app_id && !item.verified);
+          show(added ? { kind: "verify", id: added.id } : undefined);
+          setFeedback("验证码已发送，请查看飞书机器人私聊。");
+        });
+      }}>
+        <p>填写自建应用的信息，机器人会向你的飞书私聊发送验证码。</p>
+        <label>应用 ID<input name="app_id" required maxLength={100} spellCheck={false} placeholder="cli_…" /></label>
+        <label>应用密钥<input name="app_secret" type="password" autoComplete="new-password" required minLength={8} maxLength={256} /></label>
+        <label>你的飞书邮箱<input name="recipient" required maxLength={256} spellCheck={false} placeholder="个人飞书邮箱，也可填写 Open ID" /></label>
+        <label>机器人名称（可选）<input name="name" maxLength={80} placeholder="留空使用飞书里的名称" /></label>
+        <details><summary>在哪里找到这些信息？</summary><p>在飞书开放平台的应用「凭证与基础信息」中查看应用 ID 和密钥。收件人可填自己的飞书登录邮箱，也可填管理员提供的、你在这个应用下的 Open ID。</p></details>
+        <button type="submit" className="dara-primary" disabled={disabled}>{busy ? "发送中…" : "发送验证码"}</button>
+      </form>}
+      {panel.kind === "verify" && active && <form className="dara-dialog-form" onSubmit={event => {
+        event.preventDefault();
+        const code = String(new FormData(event.currentTarget).get("code") ?? "").trim();
+        void change(botPath(active.id) + "/verify", "POST", { code }, () => { show(); setFeedback("已连接「" + active.name + "」。"); });
+      }}>
+        <p>输入「{active.name}」私聊里的验证码。验证后，新的 Dara 提醒会发到这个机器人。</p>
+        <label>验证码<input name="code" required autoComplete="one-time-code" inputMode="numeric" pattern="[0-9]{6}" maxLength={6} placeholder="6 位数字" /></label>
+        <div className="dara-feishu-actions"><button type="button" className="dara-secondary" disabled={disabled}
+          onClick={() => { void change(botPath(active.id) + "/resend", "POST", undefined, () => setFeedback("新的验证码已发送。")); }}>重新发送</button>
+          <button type="submit" className="dara-primary" disabled={disabled}>验证并连接</button></div>
+      </form>}
+      {panel.kind === "manage" && active && <div className="dara-dialog-form">
+        <p>{availability(active, reachable)}{active.checked_at && <> · 上次检查 <time dateTime={active.checked_at}>{checkedTime.format(new Date(active.checked_at))}</time></>}</p>
+        <div className="dara-feishu-actions">
+          {/^cli_[A-Za-z0-9]+$/.test(active.app_id) && <a className="dara-secondary"
+            href={"https://applink.feishu.cn/client/bot/open?appId=" + encodeURIComponent(active.app_id)} target="_blank" rel="noreferrer">打开飞书机器人 ↗</a>}
+          {bots?.enabled && <button type="button" className="dara-secondary" disabled={disabled}
+            onClick={() => { void change(botPath(active.id) + "/check", "POST", undefined, () => setFeedback("已更新连接状态。")); }}>检查连接</button>}
+        </div>
+        {bots?.enabled && <button type="button" className="dara-secondary" disabled={disabled} onClick={() => show({ kind: "remove", id: active.id })}>删除机器人</button>}
+      </div>}
+      {panel.kind === "remove" && active && <div className="dara-dialog-form"><p>从当前账号删除「{active.name}」？再次使用时需要重新添加。</p>
+        <div className="dara-feishu-actions"><button type="button" className="dara-secondary" disabled={busy} onClick={() => show()}>取消</button>
+          <button type="button" className="dara-primary" disabled={disabled} onClick={() => {
+            void change(botPath(active.id), "DELETE", undefined, () => { show(); setFeedback("机器人已删除。"); });
+          }}>确认删除</button></div></div>}
+      {notice}
+    </Dialog>}
+  </>;
+}

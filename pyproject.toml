@@ -84,6 +84,7 @@ web = ["fastapi>=0.104.0,<1", "uvicorn[standard]>=0.24.0,<1", "python-multipart>
 # Kept out of [all]; the Docker image selects this extra explicitly.
 # Keep SQLAlchemy on 2.0.x for the image's snowflake-sqlalchemy 1.11 integration.
 harness = [
+  "cryptography>=46,<50",
   "fastapi>=0.104.0,<1",
   "uvicorn[standard]>=0.24.0,<1",
   "asyncpg>=0.29,<1",

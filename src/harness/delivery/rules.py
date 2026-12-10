@@ -86,7 +86,9 @@ def delivery_item(task, sub, record, card, now, *, allowed):
     version = record.input_snapshot["data_version"]
     return InboxItem(scope_id=task.scope_id, subscription_id=sub.id, task_id=task.id,
         result_ref=task.result_ref, subject_ref=task.subject_ref, data_version=version,
-        topic=("Data card: " + task.subject_ref.rsplit("/", 1)[-1])[:80], mode=mode, score=score,
+        topic=(sub.goal if record.input_snapshot.get("source_versions") else
+               ("Data card: " + task.subject_ref.rsplit("/", 1)[-1]))[:80], mode=mode, score=score,
+        source_versions=record.input_snapshot.get("source_versions", {}),
         keywords=list(dict.fromkeys(word for table in card["profile"]["tables"] for word in [table["table"], *table["columns"]])),
         dedup_key=f"{sub.id}:{task.subject_ref}:{version}", valid_until=now + timedelta(seconds=sub.result_ttl_seconds),
         created_at=now)

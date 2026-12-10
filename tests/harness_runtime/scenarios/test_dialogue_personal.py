@@ -1,7 +1,10 @@
 """V4 dialogue controls through the authenticated API and both stores."""
 import asyncio
+from base64 import b64decode, b64encode
+from io import BytesIO
 
 import pytest
+from PIL import Image, PngImagePlugin
 
 from harness.contracts import (
     Actor, AgentRole, MemoryKind, MemoryStatus, RunLane, Subscription, Task, TaskOrigin, TaskRequest, TaskStatus,
@@ -10,7 +13,7 @@ from harness.contracts import (
 from harness.runtime.models import ScriptedModelAdapter, result_step
 from ..fakes import ACTOR, Clock
 from ..unit.test_repositories import repos
-from .test_dialogue import clients, page, send
+from .test_dialogue import clients, context_part, page, send
 from .test_w4_http_ops import response_json
 from .test_w6_s4b_memory import setup
 from .test_w7_data_transform import upload
@@ -20,6 +23,70 @@ pytestmark = pytest.mark.asyncio
 
 async def new(api, path="/conversations", **data):
     return (await response_json(api.post(path, json=data)))["id"]
+
+
+async def test_watch_delivery_preferences_are_projected_after_owner_confirmation(repos, tmp_path):
+    system = setup(tmp_path, repos, ScriptedModelAdapter())
+    async with system.lifespan(), clients(system) as (api, peer, _):
+        watch = await repos.subscriptions.create(Subscription(
+            scope_id=ACTOR.scope_id, owner_id=ACTOR.actor_id, goal="Inventory",
+            capability_ref="analysis_watch@1", event_filter={"kind": "source_changed"},
+            quiet_hours=(14, 23), delivery_mode="ask",
+        ))
+        dara = (await response_json(api.get("/conversations/dara")))["id"]
+        path = f"/conversations/{dara}/actions"
+        initial, = (await response_json(api.get("/me/watches")))["items"]
+        assert initial["id"] == watch.id and initial["quiet_hours"] == [14, 23]
+        assert initial["delivery_mode"] == "ask"
+        assert not (await response_json(peer.get("/me/watches")))["items"]
+
+        for hours, mode in (([15, 0], "digest"), ([0, 0], "silent")):
+            request = {"subscription_id": watch.id, "operation": "preferences",
+                       "preferences": {"quiet_hours": hours, "delivery_mode": mode}}
+            proposal = await response_json(api.post(path, json=request))
+            assert (await response_json(api.get("/me/watches")))["items"] == [initial]
+            confirm = {"token": proposal["confirmation_token"]}
+            assert (await peer.post(path + "/confirm", json=confirm)).status_code == 404
+            saved = await response_json(api.post(path + "/confirm", json=confirm))
+            assert saved["version"] == initial["version"] + 1
+            initial, = (await response_json(api.get("/me/watches")))["items"]
+            assert initial["quiet_hours"] == hours and initial["delivery_mode"] == mode
+
+
+async def test_profile_avatar_is_private_normalized_and_resettable(repos, tmp_path):
+    original = BytesIO()
+    metadata = PngImagePlugin.PngInfo()
+    metadata.add_text("Comment", "removed on save")
+    Image.new("RGBA", (300, 180), (48, 124, 180, 160)).save(original, format="PNG", pnginfo=metadata)
+    uri = "data:image/png;base64," + b64encode(original.getvalue()).decode("ascii")
+    system = setup(tmp_path, repos, ScriptedModelAdapter())
+
+    async with system.lifespan(), clients(system) as (api, same_scope, other_scope):
+        assert (await response_json(api.get("/me")))["avatar"] is None
+        saved = await response_json(api.patch("/me", json={"avatar": uri, "nickname": "Anzu"}))
+        assert saved["avatar"] != uri
+        header, encoded = saved["avatar"].split(",", 1)
+        assert header == "data:image/png;base64"
+        with Image.open(BytesIO(b64decode(encoded))) as avatar:
+            assert avatar.size == (128, 128)
+            assert "Comment" not in avatar.info
+            assert avatar.getpixel((57, 58)) == pytest.approx((48, 124, 180, 160), abs=1)
+
+        assert (await response_json(same_scope.get("/me")))["avatar"] is None
+        assert (await response_json(other_scope.get("/me")))["avatar"] is None
+        assert (await same_scope.patch("/me", json={"actor_id": ACTOR.actor_id, "avatar": uri})).status_code == 400
+
+        for invalid in ("data:image/png;base64,notAnImage", uri.replace("/png", "/jpeg"),
+                        "data:image/svg+xml;base64,PHN2Zz4K", "https://example.com/avatar.png"):
+            response = await api.patch("/me", json={"avatar": invalid, "nickname": "unsaved"})
+            assert response.status_code == 400
+        assert await response_json(api.get("/me")) == saved
+
+        updated = await response_json(api.patch("/me", json={"nickname": "Azure", "use_memory": False}))
+        assert updated["avatar"] == saved["avatar"]
+        reset = await response_json(api.patch("/me", json={"avatar": None}))
+        assert reset["avatar"] is None and reset["nickname"] == "Azure" and not reset["use_memory"]
+        assert (await response_json(api.get("/me")))["avatar"] is None
 
 
 async def test_pin_pagination_and_delete_revokes_queue_and_artifacts(repos, tmp_path):
@@ -68,6 +135,107 @@ async def test_pin_pagination_and_delete_revokes_queue_and_artifacts(repos, tmp_
         dara = (await response_json(api.get("/conversations/dara")))["id"]
         assert (await api.delete(f"/conversations/{dara}")).status_code == 409
         assert (await response_json(api.get("/conversations/dara")))["id"] == dara
+
+
+async def test_recent_conversation_rename_and_read_markers_are_owner_only(repos, tmp_path):
+    system = setup(tmp_path, repos, ScriptedModelAdapter())
+    async with system.lifespan(), clients(system) as (api, same, other):
+        cid = await new(api)
+        path = f"/conversations/{cid}"
+        initial = await response_json(api.get(path))
+        assert not initial["unread"]
+        assert (await same.patch(path, json={"title": "另一个账号"})).status_code == 404
+        renamed = await response_json(api.patch(path, json={"title": " 重命名 "}))
+        assert renamed["title"] == "重命名"
+        assert renamed["activity_at"] == initial["activity_at"]
+
+        for peer in (same, other):
+            assert (await peer.put(path + "/unread", json={"unread": True})).status_code == 404
+        marked = await response_json(api.put(path + "/unread", json={"unread": True}))
+        assert marked["unread"] and marked["activity_at"] == initial["activity_at"]
+        assert await response_json(api.put(path + "/unread", json={"unread": True})) == marked
+        await page(api, cid)
+        assert (await response_json(api.get(path)))["unread"]
+        assert (await response_json(api.get("/conversations")))["items"][0]["unread"]
+        assert not (await response_json(api.put(path + "/unread", json={"unread": False})))["unread"]
+        assert not (await response_json(api.get("/conversations")))["items"][0]["unread"]
+
+        dara = await response_json(api.get("/conversations/dara"))
+        assert "unread" not in dara
+        assert (await api.put(f"/conversations/{dara['id']}/unread", json={"unread": True})).status_code == 409
+        assert (await api.patch(f"/conversations/{dara['id']}", json={"title": "a" * 49})).status_code == 400
+        assert (await response_json(api.get("/conversations/dara")))["new_reminders"] == dara["new_reminders"]
+
+
+async def test_recent_conversation_moves_owner_text_history_out_of_and_between_projects(repos, tmp_path):
+    model = ScriptedModelAdapter([result_step("已完成")])
+    system = setup(tmp_path, repos, model)
+    async with system.lifespan(), clients(system) as (api, same, other):
+        cid = await new(api, title="可移动对话")
+        path = f"/conversations/{cid}"
+        own_project = await new(api, "/projects", name="我的项目")
+        another_project = await new(api, "/projects", name="第二个项目")
+        foreign_projects = [await new(peer, "/projects", name="其他账号项目") for peer in (same, other)]
+        pending = await response_json(send(api, cid, "保留内容", "text"))
+        assert (await api.put(path + "/project", json={"project_id": own_project})).status_code == 409
+        lease = await system.tasks.claim("move-fixture", [RunLane.FOREGROUND])
+        assert lease.task_id == pending["task_id"]
+        assert (await api.put(path + "/project", json={"project_id": own_project})).status_code == 409
+        assert (await system.worker()._run(lease)).status is TaskStatus.SUCCEEDED
+        for peer, foreign_project in zip((same, other), foreign_projects):
+            assert (await peer.put(path + "/project", json={"project_id": foreign_project})).status_code == 404
+            assert (await api.put(path + "/project", json={"project_id": foreign_project})).status_code == 404
+
+        await response_json(api.put(path + "/pin", json={"pinned": True}))
+        await response_json(api.put(path + "/unread", json={"unread": True}))
+        moved = await response_json(api.put(path + "/project", json={"project_id": own_project}))
+        assert (moved["kind"], moved["project_id"], moved["pinned"], moved["unread"]) == ("project", own_project, True, True)
+        assert await response_json(api.put(path + "/project", json={"project_id": own_project})) == moved
+        assert (await page(api, cid))["items"][-1]["text"] == "已完成"
+        assert [row["id"] for row in (await response_json(api.get("/conversations", params={"project_id": own_project})))["items"]] == [cid]
+
+        await response_json(api.patch(path, json={"archived": True}))
+        assert (await api.put(path + "/project", json={"project_id": another_project})).status_code == 409
+        await response_json(api.patch(path, json={"archived": False}))
+        assert (await response_json(api.put(path + "/project", json={"project_id": another_project})))["project_id"] == another_project
+        assert not (await response_json(api.get("/conversations", params={"project_id": own_project})))["items"]
+        detached = await response_json(api.put(path + "/project", json={"project_id": None}))
+        assert (detached["kind"], detached["project_id"]) == ("ordinary", None)
+        dara = await response_json(api.get("/conversations/dara"))
+        assert (await api.put(f"/conversations/{dara['id']}/project", json={"project_id": own_project})).status_code == 409
+
+
+async def test_recent_conversation_project_move_rejects_bound_resources(repos, tmp_path):
+    system = setup(tmp_path, repos, ScriptedModelAdapter([result_step("已记录")]))
+    async with system.lifespan(), clients(system) as (api, _, __):
+        project = await new(api, "/projects", name="项目")
+        has_attachment = await new(api)
+        path = f"/conversations/{has_attachment}"
+        assert (await api.post(path + "/attachments", params={"filename": "sample.csv"},
+                               headers={"Idempotency-Key": "upload"}, content=b"qty\n2\n")).status_code == 201
+        response = await api.put(path + "/project", json={"project_id": project})
+        assert response.status_code == 409
+        assert (await response_json(api.get(path)))["project_id"] is None
+
+        source = await response_json(api.post(f"/projects/{project}/uploads", params={"filename": "input.csv"},
+                                              headers={"Idempotency-Key": "source"}, content=b"qty\n2\n"))
+        has_source = await new(api, project_id=project)
+        selected = await response_json(send(api, has_source, "整理", "source-turn",
+                                            mode="transform", source_ids=[source["source_id"]]))
+        await system.tasks.request_cancel(ACTOR.scope_id, selected["task_id"], "fixture complete")
+        endpoint = f"/conversations/{has_source}"
+        assert (await api.put(endpoint + "/project", json={"project_id": None})).status_code == 409
+        assert (await response_json(api.get(endpoint)))["project_id"] == project
+
+        linked = await new(api)
+        await response_json(send(api, linked, "旧内容", "linked"))
+        assert (await system.worker().run_once()).status is TaskStatus.SUCCEEDED
+        result = (await page(api, linked))["items"][-1]["result_ref"]
+        await repos.subscriptions.create(Subscription(
+            scope_id=ACTOR.scope_id, owner_id=ACTOR.actor_id, goal="原有关联",
+            capability_ref="data_card@1", event_filter={"kind": "test"}, baseline_ref=result,
+        ))
+        assert (await api.put(f"/conversations/{linked}/project", json={"project_id": project})).status_code == 409
 
 
 async def test_project_deletion_rolls_back_cancellation_and_replays_once(repos, tmp_path, monkeypatch):
@@ -272,9 +440,8 @@ async def test_personal_preferences_and_actor_pause_are_isolated(repos, tmp_path
             assert (await system.worker().run_once()).status is TaskStatus.SUCCEEDED
 
         def enabled_followup(ctx):
-            payload = str(ctx.messages)
-            assert "Confirmed personal preferences" in payload
-            assert "Earlier ordered turns" in payload and "Style for this test?" in payload
+            payload = context_part(ctx)
+            assert payload["preferences"] and "Style for this test?" in str(payload["recent_turns"])
             return result_step("A continued synthetic answer")
 
         model._script.append(enabled_followup)

@@ -67,10 +67,17 @@ def personal_profile(metadata):
         sa.Column("scope_id", sa.String, primary_key=True),
         sa.Column("actor_id", sa.String, primary_key=True),
         sa.Column("nickname", sa.String, nullable=False),
-        sa.Column("use_memory", sa.Boolean, nullable=False))
+        sa.Column("use_memory", sa.Boolean, nullable=False),
+        sa.Column("model_envelope", sa.LargeBinary),
+        sa.Column("feishu_envelope", sa.LargeBinary),
+        sa.Column("avatar", sa.Text))
 
 
 def add_personal_columns(projects, conversations):
     for table in (projects, conversations):
         table.append_column(sa.Column("pinned", sa.Boolean, nullable=False, server_default=sa.false()))
         table.append_column(sa.Column("deleted_at", sa.DateTime(timezone=True)))
+
+
+def add_conversation_unread(conversations):
+    conversations.append_column(sa.Column("unread", sa.Boolean, nullable=False, server_default=sa.false()))

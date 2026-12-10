@@ -22,6 +22,8 @@ from ..proactive_types import DataEvent, default_daily_budget
 from ..personal.calendar_admission import decide_personal
 from ..personal.calendar_types import PersonalWindowEvent
 
+from ..personal.data_cards import card_binding, card_trigger_data, versioned_card_event
+
 POLICY_VERSION = "proactive-admission@1"
 UNFINISHED = {TaskStatus.QUEUED, TaskStatus.RUNNING, TaskStatus.CANCELLING, TaskStatus.WAITING}
 
@@ -33,6 +35,8 @@ def active(sub: Subscription, now: datetime) -> bool:
 def matches(sub: Subscription, event: Event) -> bool:
     if sub.capability_ref == RERUN_CAPABILITY:
         return event.source == VERSION_SOURCE and event.subject_ref in sub.resources
+    if card_binding(sub):
+        return versioned_card_event(event) and sub.subject_ref == event.subject_ref
     if event.payload.get("kind") == "source_changed" and sub.capability_ref != "analysis_watch@1":
         return False
     if event.source == VERSION_SOURCE and sub.schedule:
@@ -92,7 +96,7 @@ def daily_budget_reached(used: Usage, budget: Usage) -> bool:
 
 
 def decide(sub, event, tasks, records, daily_usage, now, scope_limit, allowed):
-    data = DataEvent.model_validate({k: event.payload[k] for k in DataEvent.model_fields})
+    data = card_trigger_data(event)
     own = [t for t in tasks if t.subscription_id == sub.id]
     success = {t.id: t for t in own if t.status == TaskStatus.SUCCEEDED}
     prior = [r for r in records if r.task_id in success]
@@ -148,7 +152,14 @@ class ProactiveController:
                 raise PermissionError("subscription resources exceed the user's main whitelist")
         elif sub.capability_ref == "analysis_watch@1":
             baseline = await self._check_analysis_subscription(sub)
-        elif sub.capability_ref != "data_card@1":
+        elif sub.capability_ref == "data_card@1":
+            if card_binding(sub):
+                from ..personal.data_cards import check_card_binding
+
+                if getattr(self, "dialogue", None) is None or sub.schedule or sub.event_filter != {"kind": "source_changed", "source": VERSION_SOURCE}:
+                    raise ValueError("project data overview requires a versioned project source")
+                await check_card_binding(self.dialogue, Actor(scope_id=sub.scope_id, actor_id=sub.owner_id), sub)
+        else:
             raise ValueError("Q1-Q3 subscriptions support data_card@1")
         self.tasks.prepare(self._request(sub, "validate"), Actor(scope_id=sub.scope_id, actor_id=sub.owner_id),
                            self._origin(sub, "validate"))
@@ -278,7 +289,7 @@ class ProactiveController:
             baseline = None
             dialogue_allowed = True
             dialogue = getattr(self, "dialogue", None)
-            if dialogue is not None and sub.baseline_ref:
+            if dialogue is not None and (sub.baseline_ref or card_binding(sub)):
                 try:
                     await dialogue.subscription_access(sub)
                 except NotFound:
@@ -313,6 +324,20 @@ class ProactiveController:
                 else:
                     record = decide(current, event, tasks, records, usage, now, self.scope_limit,
                                     resources_allowed(current, self.policy))
+                    if card_binding(current):
+                        latest = versions.get(current.subject_ref)
+                        path = event.payload.get("version_path")
+                        if record.decision == "admit":
+                            if latest is None or latest.id != event.id or not path:
+                                record = record.model_copy(update={"decision": "skip", "reason": "source_revision_superseded", "kind": None})
+                            elif not all(self.policy.check_path(Path(path).resolve(), scope_id=current.scope_id, role=role).allowed
+                                         for role in (AgentRole.MAIN, AgentRole.PROACTIVE)):
+                                record = record.model_copy(update={"decision": "skip", "reason": "resource_permission_revoked", "kind": None})
+                            elif not watch_covered(versions):
+                                record = record.model_copy(update={"decision": "defer", "reason": "upstream_transform_pending", "kind": None})
+                        if path:
+                            record.input_snapshot["source_versions"] = {event.subject_ref: {
+                                "path": path, "sha256": event.payload["sha256"], "revision": event.seq}}
                 task = None
                 if record.decision == "admit" and not dialogue_allowed:
                     return record.model_copy(update={"decision": "skip", "reason": "resource_permission_revoked", "kind": None}), None
@@ -337,7 +362,7 @@ class ProactiveController:
             await self.repos.subscriptions.mark_processed(event.scope_id, event.id, self.clock())
         return out
 
-    async def register_transform(self, actor, task_id):
+    async def _transform_registration(self, actor, task_id):
         task = await self.tasks.get(actor.scope_id, task_id)
         if task.actor_id != actor.actor_id or task.capability_ref != TRANSFORM_CAPABILITY:
             raise NotFound("verified transformation not found")
@@ -348,10 +373,60 @@ class ProactiveController:
         lineage = receipt.payload["lineage"]
         versions = await self.repos.subscriptions.current_versions(actor.scope_id, [logical])
         event = versions.get(logical)
-        if not event or event.payload.get("lineage", {}).get("run_key") != lineage["run_key"]:
+        try:
+            existing = await self.repos.subscriptions.get(actor.scope_id, chain_identity(actor.scope_id, logical))
+        except NotFound:
+            existing = None
+        if not event or not await self._transform_source_allowed(actor.scope_id, event):
+            state = "unavailable"
+        elif existing:
+            if (existing.owner_id != actor.actor_id or existing.baseline_ref != task.result_ref
+                    or not active(existing, self.clock())):
+                state = "unavailable"
+            else:
+                paused = await self.repos.events.pauses()
+                state = "stopped" if f"subscription:{existing.id}" in paused else "active"
+        elif event.payload.get("lineage", {}).get("run_key") != lineage["run_key"]:
+            state = "unavailable"
+        else:
+            state = "available"
+        return task, receipt, existing, event, state
+
+    async def transform_registration(self, actor, task_id):
+        _, receipt, _, event, state = await self._transform_registration(actor, task_id)
+        view = {"state": state, "can_register": state == "available", "can_stop": state == "active"}
+        if state in {"active", "stopped"}:
+            view["output_revision"] = event.seq
+            if state == "active":
+                progress = await self.transform_status(actor.scope_id, [receipt.subject_ref])
+                view["progress"] = progress["reason"] if progress else "current"
+        return view
+
+    async def pause_transform(self, actor, task_id, paused):
+        _, _, sub, _, state = await self._transform_registration(actor, task_id)
+        if state not in {"active", "stopped"}:
+            raise ValueError("this transformation has no available registration")
+        await self.repos.events.set_pause(f"subscription:{sub.id}", paused, self.clock())
+        if not paused:
+            await self._catch_up_transform(sub)
+        return await self.transform_registration(actor, task_id)
+
+    async def _catch_up_transform(self, sub):
+        latest = await self.repos.subscriptions.current_versions(sub.scope_id, sub.resources)
+        if latest:
+            await self.on_event(max(latest.values(), key=lambda row: row.seq), subscription_id=sub.id)
+
+    async def register_transform(self, actor, task_id):
+        task, receipt, existing, event, state = await self._transform_registration(actor, task_id)
+        if state in {"active", "stopped"}:
+            if state == "active":
+                await self._catch_up_transform(existing)
+            return existing
+        if state == "unavailable":
+            if event and not await self._transform_source_allowed(actor.scope_id, event):
+                raise PermissionError("the transformation is no longer authorized")
             raise ValueError("register the current published transformation")
-        if not await self.versions.derived_allowed(actor.scope_id, event, AgentRole.MAIN):
-            raise PermissionError("the transformation is no longer authorized")
+        logical, lineage = receipt.subject_ref, receipt.payload["lineage"]
         now = self.clock()
         sub = Subscription(
             id=chain_identity(actor.scope_id, logical), scope_id=actor.scope_id, owner_id=actor.actor_id,
@@ -364,10 +439,7 @@ class ProactiveController:
         stored = await self.repos.subscriptions.register_transform_chain(sub)
         if stored.baseline_ref != sub.baseline_ref or not active(stored, now):
             raise ValueError("a different or inactive transformation already owns this name")
-        latest = await self.repos.subscriptions.current_versions(actor.scope_id, stored.resources)
-        if latest:
-            latest_event = max(latest.values(), key=lambda row: row.seq)
-            await self.on_event(latest_event, subscription_id=stored.id)
+        await self._catch_up_transform(stored)
         return stored
 
     async def transform_status(self, scope_id, paths):
@@ -441,7 +513,9 @@ class ProactiveController:
     async def watch_commit(self, task):
         sub = await self.repos.subscriptions.get(task.scope_id, task.subscription_id)
         current = await self.repos.subscriptions.current_versions(task.scope_id, sub.resources)
-        if not any(event.payload.get("lineage") for event in current.values()):
+        if task.capability_ref == "data_card@1" and not card_binding(sub):
+            return None
+        if not card_binding(sub) and not any(event.payload.get("lineage") for event in current.values()):
             return None
         rows = await self.repos.subscriptions.decisions(task.scope_id, sub.id)
         row = next((row for row in rows if row.task_id == task.id), None)

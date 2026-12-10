@@ -21,12 +21,13 @@ from ...contracts import (
     ContextBundle,
     ErrorCode,
     HarnessError,
+    PersonalPreferenceProposal,
     StepKind,
     ToolCall,
     ToolSpec,
     Usage,
-    canonical_json,
 )
+from ..context_sizes import measure
 from ..messages import SUBMIT_RESULT, Message, ToolCallPart
 from .config import WireProtocol
 
@@ -78,9 +79,7 @@ def estimate_tokens(messages: Sequence[dict[str, Any]], tools: Iterable[ToolSpec
     Errs high for English and is close for Chinese; real usage replaces it
     when the call is settled.
     """
-    chars = len(canonical_json(list(messages)))
-    chars += sum(len(canonical_json(t.model_dump(mode="json"))) for t in tools)
-    return chars // 3 + 1
+    return measure(messages, tools).est_tokens
 
 
 # -- tool names ----------------------------------------------------------------
@@ -170,12 +169,19 @@ def _candidate_from_submit(part: ToolCallPart) -> CandidateResult | None:
         args = _SubmitArgs.model_validate(part.args)
     except ValidationError:
         return None
+    proposal = None
+    if "personal_preference" in part.args:
+        try:
+            proposal = PersonalPreferenceProposal.model_validate(part.args["personal_preference"])
+        except ValidationError:
+            pass  # Malformed optional metadata must not suppress the user's answer.
     return CandidateResult(
         summary=args.summary,
         artifact_refs=dict(args.artifacts),
         evidence_refs=list(args.evidence),
         time_intent=args.time_intent,
         memory_refs=list(args.memory_refs),
+        personal_preference=proposal,
     )
 
 

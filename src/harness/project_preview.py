@@ -27,22 +27,39 @@ async def attachment_pin(dialogue, actor, cid, aid):
     return uploads.pin(row)
 
 
-async def start_preview(system, actor, pid, sid, request_key=None, *, cid=None):
+async def message_pin(dialogue, actor, cid, mid, sid):
+    conv = await dialogue.store.get("conversations", cid, actor)
+    row = await dialogue.parent(actor, conv, mid)
+    if row["kind"] == "turn" and mid == row["id"] + ":user":
+        for pin in row["body"]["selected"]:
+            if pin["id"] == sid:
+                return conv, pin
+    raise NotFound("message input is unavailable")
+
+
+async def start_preview(system, actor, pid, sid, request_key=None, *, cid=None, mid=None):
     dialogue = system.dialogue
-    if cid is None:
+    subject = sid
+    if mid:
+        conv, pin = await message_pin(dialogue, actor, cid, mid, sid)
+        pid = conv["project_id"]
+        subject = "message-input:" + mid + ":" + sid
+    elif cid is None:
         await dialogue.store.get("projects", pid, actor)
         pin, = await dialogue.source_pins(actor, {"project_id": pid}, [sid])
     else:
         pin = await attachment_pin(dialogue, actor, cid, sid)
-    request = TaskRequest(request_key="project-preview:" + digest([actor.actor_id, cid, sid, pin["event"], request_key]),
-                          goal="Preview this exact table version.", capability_ref=CAPABILITY, subject_ref=sid,
+    request = TaskRequest(request_key="project-preview:" + digest([actor.actor_id, cid, subject, pin["event"], request_key]),
+                          goal="Preview this exact table version.", capability_ref=CAPABILITY, subject_ref=subject,
                           acceptance=Acceptance(required_artifacts=["preview"], checks=[CheckSpec(id="artifact_readable")]),
                           input_refs=["file:" + pin["physical"], "dataset-version:" + pin["event"]],
                           limits=dialogue.tasks._config.default_limits, conversation_id=cid)
     origin = TaskOrigin(agent_role=AgentRole.MAIN, agent_profile_ref="main@1", run_lane=RunLane.FOREGROUND,
                         trigger_type=TriggerType.USER)
     planned = await dialogue.tasks.prepare_for_storage(request, actor, origin)
-    task = await dialogue.store.create_preview(actor, pid, cid, sid, planned)
+    # The store locks the original binding or the private attachment during admission.
+    lock_cid = None if mid and not sid.startswith("att_") else cid
+    task = await dialogue.store.create_preview(actor, pid, lock_cid, sid, planned)
     return {"task_id": task.id, "status": task.status, "version_event": pin["event"],
             "source_id": sid, "revision": pin["revision"], "result_ref": task.result_ref}
 
@@ -50,6 +67,12 @@ async def start_preview(system, actor, pid, sid, request_key=None, *, cid=None):
 async def check_preview(dialogue, actor, task):
     if actor.actor_id != task.actor_id or actor.scope_id != task.scope_id:
         raise NotFound("preview is unavailable")
+    if task.subject_ref and task.subject_ref.startswith("message-input:") and task.conversation_id:
+        mid, _, sid = task.subject_ref.removeprefix("message-input:").rpartition(":")
+        _, pin = await message_pin(dialogue, actor, task.conversation_id, mid, sid)
+        if task.input_refs != ["file:" + pin["physical"], "dataset-version:" + pin["event"]]:
+            raise NotFound("message input version is unavailable")
+        return await dialogue.repos.subscriptions.event(actor.scope_id, pin["event"])
     if task.subject_ref and task.subject_ref.startswith("att_") and task.conversation_id:
         pin = await attachment_pin(dialogue, actor, task.conversation_id, task.subject_ref)
         path = pin["logical"]
@@ -87,7 +110,7 @@ async def execute_preview(dialogue, gateway, verifier, task, execution):
     document = await dialogue.delivery.artifacts.read(query.artifact_refs[1], actor)
     rows = list(csv.reader(StringIO(document.content.decode(), newline="")))
     await check_preview(dialogue, actor, task)
-    sample = {"source_id": task.subject_ref, "version_event": event.id, "revision": event.seq,
+    sample = {"source_id": task.subject_ref.rsplit(":", 1)[-1], "version_event": event.id, "revision": event.seq,
               "columns": columns, "column_count": len(meta["columns"]), "table": meta["table"],
               "row_count": meta["row_count"], "rows": [[cell[1:] if cell else None for cell in row] for row in rows[1:]]}
     artifact = await dialogue.delivery.artifacts.put(ArtifactInput(

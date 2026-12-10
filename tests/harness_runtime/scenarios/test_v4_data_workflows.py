@@ -3,7 +3,7 @@ import asyncio
 
 import pytest
 
-from harness.contracts import TaskStatus
+from harness.contracts import Action, ActionStatus, RunLane, TaskStatus
 from harness.runtime.models import ScriptedModelAdapter, tool_step
 from ..fakes import ACTOR
 from ..unit.test_repositories import repos
@@ -47,7 +47,34 @@ async def test_preview_uses_the_parser_and_loses_access_after_unbind(repos, tmp_
         assert (await api.get(url)).status_code == 404
 
 
-@pytest.mark.parametrize("blocked", [None, "cancel", "revoke", "failed", "missing_receipt"])
+async def test_workflow_tool_progress_updates_same_running_turn(repos, tmp_path):
+    path = tmp_path / "progress.csv"
+    path.touch()
+    system = setup(tmp_path, repos, ScriptedModelAdapter())
+    async with system.lifespan(), clients(system) as (api, _, __):
+        _, cid, source = await project_source(api, path)
+        endpoint = f"/conversations/{cid}/data-workflows"
+        original = await response_json(api.post(endpoint, headers={"Idempotency-Key": "progress"}, json={
+            "transform": "整理表格", "analysis": "读合计", "source_ids": [source],
+        }))
+        lease = await system.tasks.claim("progress-worker", [RunLane.FOREGROUND])
+        assert lease.task_id == original["transform_task_id"]
+        timeline = f"/conversations/{cid}/messages"
+        initial = await response_json(api.get(timeline))
+        initial_reply = next(item for item in initial["items"] if item["kind"] == "assistant")
+        assert initial_reply["status"] == "running" and "progress" not in initial_reply
+        await repos.actions.register(Action(
+            task_id=lease.task_id, attempt_id=lease.attempt_id, logical_key="step-1:0",
+            tool="de.run_pipeline", request_hash="sha256:test", read_only=False, status=ActionStatus.RUNNING,
+        ))
+        delta = await response_json(api.get(timeline, params={"after": initial["after"]}))
+        reply = next(item for item in delta["items"] if item["kind"] == "assistant")
+        assert reply["status"] == "running"
+        assert reply["progress"] == {"label": "整理表格", "status": "running"}
+        assert (await response_json(api.get(timeline, params={"after": delta["after"]})))["items"] == []
+
+
+@pytest.mark.parametrize("blocked", [None, "cancel", "revoke", "failed", "missing_receipt", "archived"])
 async def test_durable_project_data_workflow(repos, tmp_path, blocked, monkeypatch):
     path = tmp_path / "arrivals.csv"
     path.touch()
@@ -63,7 +90,7 @@ async def test_durable_project_data_workflow(repos, tmp_path, blocked, monkeypat
         assert (await api.post(endpoint, headers=headers, json=payload | {"analysis": "changed"})).status_code == 409
         resource = endpoint + "/" + run["id"]
         assert (await peer.get(resource)).status_code == 404
-        if blocked in (None, "failed", "cancel"):
+        if blocked in (None, "failed", "cancel", "archived"):
             later = await response_json(send(api, cid, "After both stages", "later"))
         if blocked == "cancel":
             await response_json(api.post("/tasks/" + run["transform_task_id"] + "/cancel"))
@@ -75,7 +102,7 @@ async def test_durable_project_data_workflow(repos, tmp_path, blocked, monkeypat
                 model._script.extend([tool_step(("de.run_pipeline", pipeline(path))), submit])
             report = await system.worker().run_once()
             assert report.status == (TaskStatus.FAILED if blocked == "failed" else TaskStatus.SUCCEEDED), report.error
-            if blocked is None:
+            if blocked in (None, "archived"):
                 assert await system.worker().run_once() is None
                 page = await response_json(api.get(f"/conversations/{cid}/messages"))
                 waiting = next(item for item in page["items"] if item.get("task_id") == later["task_id"])
@@ -94,7 +121,7 @@ async def test_durable_project_data_workflow(repos, tmp_path, blocked, monkeypat
         # New scheduler objects can resume using only the shared repository.
         from harness.data_workflows import DataWorkflows
         await asyncio.gather(*(DataWorkflows(system.dialogue).advance_ready() for _ in range(2)))
-        if blocked:
+        if blocked not in (None, "archived"):
             row = await system.dialogue.store.lookup("workflows", run["id"])
             assert row["analysis_task_id"] is None and row["phase"] in {"failed", "cancelled"}
             return
@@ -111,9 +138,11 @@ async def test_durable_project_data_workflow(repos, tmp_path, blocked, monkeypat
         assert nodes["source:arrivals"]["sample"]["rows"] == [["2"], ["7"]]
         assert nodes["model:capacity"]["sample"]["rows"] == [["9"]]
         assert (await peer.get(base + "/lineage")).status_code == 404
+        placeholder_secret = "sk-proj-" + "ReadOnlyFixture" * 3
         def answer(ctx):
             ref, = query_refs(ctx)
-            return write("Seats " + annotated("9", outlet("seats", ref, "seats", 0, "2030-04")))
+            return write("Seats " + annotated("9", outlet("seats", ref, "seats", 0, "2030-04"))
+                         + "\n合成令牌：" + placeholder_secret + "\n\n## 方法\n仅显示已核验的座位数。\n" + "补充说明。" * 3200)
 
         event = await system.repos.subscriptions.event(ACTOR.scope_id, result["version_event"])
         model._script.extend([tool_step(("data.connect", {"path": event.subject_ref, "name": "capacity"})),
@@ -126,6 +155,42 @@ async def test_durable_project_data_workflow(repos, tmp_path, blocked, monkeypat
         later_turn = await system.dialogue.store.run_entry(later["task_id"])
         child_turn = await system.dialogue.store.run_entry(child.id)
         assert child_turn["position"] < later_turn["position"]
+        child_reply_id = child_turn["id"] + ":assistant"
+        timeline = await response_json(api.get(f"/conversations/{cid}/messages"))
+        reply = next(entry for entry in timeline["items"] if entry["id"] == child_reply_id)
+        assert reply["text"].startswith("Seats 9")
+        assert "## 方法" in reply["text"] and placeholder_secret not in reply["text"]
+        assert "## Question" not in reply["text"] and "## Evidence" not in reply["text"] and "result_ref" not in reply
+        assert reply["preview_truncated"]
+        full = await api.get(reply["full_text_url"])
+        assert full.status_code == 200 and len(full.text) > len(reply["text"])
+        assert full.text.startswith("Seats 9") and placeholder_secret not in full.text and "## Evidence" not in full.text
+        assert (await peer.get(reply["full_text_url"])).status_code == 404
+        shared = await api.get(f"/conversations/{cid}/export")
+        assert shared.status_code == 200 and "Seats 9" in shared.text
+        assert "正文节选" in shared.text and placeholder_secret not in shared.text and "## Evidence" not in shared.text
+        sent = await response_json(send(api, cid, "请复述结论", "quoted-safe", reply_to=child_reply_id))
+        timeline = await response_json(api.get(f"/conversations/{cid}/messages"))
+        quote = next(entry["quote"]["text"] for entry in timeline["items"] if entry["id"] == sent["message_id"])
+        assert quote.startswith("Seats 9") and placeholder_secret not in quote
+        evidence_path = f"/conversations/{cid}/messages/{child_turn['id']}:assistant/artifacts"
+        compact = (await response_json(api.get(evidence_path + "?evidence=summary")))["evidence"]
+        assert compact["output"]["row_count"] == compact["output"]["column_count"] == 1
+        assert compact["output"]["rows"] == [["9"]]
+        assert not compact["nodes"] and not compact["queries"]
+        assert (await peer.get(evidence_path + "?evidence=details")).status_code == 404
+        details = (await response_json(api.get(evidence_path + "?evidence=details")))["evidence"]
+        raw = next(item for item in details["sources"] if item["name"] == path.name)
+        assert raw["sample"]["rows"] == [["2"], ["7"]]
+        assert raw["revision"] != details["output"]["revision"]
+        assert "sum(" in next(node["sql"] for node in details["nodes"] if node["name"] == "capacity").lower()
+        assert details["queries"][0]["rows"] == [["2030-04", "9"]]
+        assert details["queries"][0]["sql"] == "SELECT '2030-04' AS period, seats FROM capacity"
+        if blocked == "archived":
+            await upload(api, path, "v2-evidence", b"seats\n20\n70\n")
+            refreshed = (await response_json(api.get(evidence_path + "?evidence=details")))["evidence"]
+            assert refreshed["sources"] == details["sources"]
+            assert refreshed["output"] == details["output"]
 
         read = system.dialogue.transform._json
         async def revoke_after_read(*args):
@@ -133,7 +198,113 @@ async def test_durable_project_data_workflow(repos, tmp_path, blocked, monkeypat
             await system.dialogue.store.remove_source(ACTOR, project, source)
             return manifest
         monkeypatch.setattr(system.dialogue.transform, "_json", revoke_after_read)
-        assert (await api.get(base + "/lineage")).status_code == 404
+        target = evidence_path + "?evidence=details" if blocked == "archived" else base + "/lineage"
+        assert (await api.get(target)).status_code == 404
+        assert (await api.get(evidence_path + "?evidence=details")).status_code == 404
+
+
+async def test_failed_workflow_restarts_with_its_original_attachment(repos, tmp_path):
+    from harness.runtime.models.base import ModelError
+
+    def unavailable(_):
+        raise ModelError("Fixture model unavailable")
+
+    model = ScriptedModelAdapter([unavailable])
+    system = setup(tmp_path, repos, model)
+    async with system.lifespan(), clients(system) as (api, peer, _):
+        cid = (await response_json(api.get("/conversations/dara")))["id"]
+        file = await response_json(api.post(f"/conversations/{cid}/attachments", params={"filename": "orders.csv"},
+                                            headers={"Idempotency-Key": "upload"}, content=b"amount\n30\n70\n"))
+        base = f"/conversations/{cid}/data-workflows"
+        run = await response_json(api.post(base, headers={"Idempotency-Key": "run"},
+                                           json={"transform": "Clean orders", "analysis": "Analyze orders", "attachment_ids": [file["id"]]}))
+        restart = base + "/" + run["id"] + "/restart"
+        headers = {"Idempotency-Key": "same-restart"}
+        assert (await api.post(restart, headers=headers)).status_code == 409
+        report = await system.worker().run_once()
+        assert report.status == TaskStatus.FAILED
+        failure = await response_json(api.get(base + "/" + run["id"]))
+        assert failure["phase"] == "failed" and failure["analysis_task_id"] is None
+        assert failure["transform_error"]["code"] == "model_error"
+        assert (await peer.post(restart, headers=headers)).status_code == 404
+        restarted = await response_json(api.post(restart, headers=headers))
+        replay = await response_json(api.post(restart, headers=headers))
+        assert replay["id"] == restarted["id"] != run["id"]
+        entry = await system.dialogue.store.run_entry(restarted["transform_task_id"])
+        assert entry["body"]["attachments"] == [file["id"]]
+        assert entry["body"]["selected"][0]["id"] == file["id"]
+        assert entry["body"]["workflow"]["goal"] == "Analyze orders"
+
+
+@pytest.mark.parametrize("historical", [False, True], ids=["analysis-only", "older-full-rerun"])
+async def test_workflow_retries_only_failed_analysis_with_same_verified_version(repos, tmp_path, historical):
+    from harness.runtime.models.base import ModelError
+
+    def unavailable(_):
+        raise ModelError("Fixture analysis unavailable")
+
+    path = tmp_path / "arrivals.csv"
+    path.touch()
+    model = ScriptedModelAdapter()
+    system = setup(tmp_path, repos, model)
+    async with system.lifespan(), clients(system) as (api, peer, _):
+        _, cid, source = await project_source(api, path)
+        base = f"/conversations/{cid}/data-workflows"
+        run = await response_json(api.post(base, headers={"Idempotency-Key": "run"}, json={
+            "transform": "Summarize arrivals", "analysis": "Read total seats", "source_ids": [source],
+        }))
+        model._script.extend([tool_step(("de.run_pipeline", pipeline(path))), submit, unavailable])
+        worker = system.worker()
+        first = await worker.run_once()
+        assert first.status == TaskStatus.SUCCEEDED
+        await system.dialogue.workflows.advance_ready()
+        original = await response_json(api.get(base + "/" + run["id"]))
+        failed = await worker.run_once()
+        assert failed.task_id == original["analysis_task_id"] and failed.status == TaskStatus.FAILED
+        assert (await response_json(api.get(base + "/" + run["id"])))["phase"] == "failed"
+
+        restart = base + "/" + run["id"] + "/restart"
+        if historical:
+            await response_json(send(api, cid, "later conversation", "later"))
+            assert (await api.post(restart + "?analysis_only=true",
+                                   headers={"Idempotency-Key": "older-analysis"})).status_code == 409
+            headers = {"Idempotency-Key": "historical-legacy-restart"}
+            entire = await response_json(api.post(restart, headers=headers))
+            repeated = await response_json(api.post(restart, headers=headers))
+            assert entire["id"] == repeated["id"] != original["id"] and entire["phase"] == "transforming"
+            rerun = await system.dialogue.store.run_entry(entire["transform_task_id"])
+            initial = await system.dialogue.store.run_entry(original["transform_task_id"])
+            assert rerun["body"]["selected"] == initial["body"]["selected"]
+            return
+
+        restart += "?analysis_only=true"
+        headers = {"Idempotency-Key": "same-analysis-retry"}
+        assert (await peer.post(restart, headers=headers)).status_code == 404
+        restarted = await response_json(api.post(restart, headers=headers))
+        replay = await response_json(api.post(restart, headers=headers))
+        assert replay == restarted
+        assert restarted["analysis_task_id"] != original["analysis_task_id"]
+        for field in ("id", "transform_task_id", "version_event", "transform_result_ref"):
+            assert restarted[field] == original[field]
+
+        event = await repos.subscriptions.event(ACTOR.scope_id, restarted["version_event"])
+
+        def write_total(context):
+            query, = query_refs(context)
+            return write("总计 " + annotated("9", outlet("seats", query, "seats", 0, "2030-04")))
+
+        model._script.extend([
+            tool_step(("data.connect", {"path": event.subject_ref, "name": "capacity"})),
+            tool_step(("data.query", {"sql": "SELECT '2030-04' AS period, seats FROM capacity"})),
+            write_total,
+            lambda context: analysis_result(context, "recompute"),
+        ])
+        recovered = await worker.run_once()
+        assert recovered.task_id == restarted["analysis_task_id"] and recovered.status == TaskStatus.SUCCEEDED
+        current = await response_json(api.get(base + "/" + run["id"]))
+        assert current["phase"] == "succeeded"
+        assert (await response_json(api.post(restart, headers=headers)))["analysis_task_id"] == recovered.task_id
+        assert await worker.run_once() is None
 
 
 @pytest.mark.parametrize("owner_kind", ["dara", "project", "project-chat"])
@@ -261,3 +432,53 @@ async def test_mixed_upload_transform_is_hidden_from_project_catalog_and_binding
         assert (await api.get(f"/conversations/{sibling}/attachments/{output['id']}/lineage")).status_code == 404
         nodes = (await response_json(api.get(f"/conversations/{cid}/attachments/{output['id']}/lineage")))["nodes"]
         assert nodes[-1]["sample"]["rows"] == [["4"]]
+
+
+async def test_message_table_join_preview_uses_original_version_and_current_access(repos, tmp_path):
+    model = ScriptedModelAdapter()
+    system = setup(tmp_path, repos, model)
+    async with system.lifespan(), clients(system) as (api, peer, _):
+        assert (await response_json(api.get("/dialogue/skills")))["max_table_inputs"] == 12
+        project = (await response_json(api.post("/projects", json={"name": "Orders"})))["id"]
+        cid = (await response_json(api.post("/conversations", json={"project_id": project})))["id"]
+        orders = await response_json(api.post(f"/projects/{project}/uploads", params={"filename": "orders.csv"},
+            headers={"Idempotency-Key": "orders"}, content=b"customer_id,amount\n1,20\n2,8\n1,10\n"))
+        customers = await response_json(api.post(f"/conversations/{cid}/attachments", params={"filename": "customers.csv"},
+            headers={"Idempotency-Key": "customers"}, content=b"customer_id,segment\n1,retail\n2,trade\n"))
+        turn = await response_json(send(api, cid, "按客户类别关联订单并合计", "combine", mode="transform",
+                                      source_ids=[orders["source_id"]], attachment_ids=[customers["id"]]))
+        entry = await system.dialogue.store.run_entry(turn["task_id"])
+        left, right = entry["body"]["selected"]
+        spec = {
+            "sources": {"orders": left["logical"], "customers": right["logical"]},
+            "models": [{"name": "segment_totals", "layer": "fct", "sql":
+                "SELECT c.segment, SUM(o.amount)::BIGINT AS total FROM source('orders') o "
+                "JOIN source('customers') c ON c.customer_id=o.customer_id GROUP BY c.segment ORDER BY c.segment"}],
+            "output_model": "segment_totals",
+        }
+        model._script.extend([tool_step(("de.run_pipeline", spec)), submit])
+        done = await system.worker().run_once()
+        assert done.status == TaskStatus.SUCCEEDED, done.error
+        manifest = await system.dialogue.transform._json(ACTOR.scope_id, ACTOR.actor_id, done.result_ref)
+        assert sorted(manifest["output"]["models"][-1]["sample"]["rows"]) == [["retail", "30"], ["trade", "8"]]
+        source = f"/projects/{project}/sources/{orders['source_id']}"
+        await response_json(api.put(source + "/versions", headers={"Idempotency-Key": "v2"}, content=b"customer_id,amount\n1,99\n"))
+        timeline = f"/conversations/{cid}/messages"
+        msg = next(item for item in (await response_json(api.get(timeline)))["items"] if item["id"] == turn["message_id"])
+        assert [(item["name"], item["revision"]) for item in msg["inputs"]] == [
+            ("orders.csv", left["revision"]), ("customers.csv", right["revision"])]
+        historical = f"{timeline}/{msg['id']}/inputs/{orders['source_id']}"
+        assert (await peer.post(historical + "/preview")).status_code == 404
+        assert (await response_json(api.get(historical + "/lineage")))["version_event"] == left["event"]
+        preview = await response_json(api.post(historical + "/preview"))
+        assert preview["version_event"] == left["event"]
+        task = await system.worker().run_once()
+        assert task.status == TaskStatus.SUCCEEDED, task.error
+        artifact = "/artifacts/" + task.result_ref
+        assert (await response_json(api.get(artifact)))["rows"] == [["1", "20"], ["2", "8"], ["1", "10"]]
+        await response_json(api.delete(source))
+        assert (await api.post(historical + "/preview")).status_code == 404
+        assert (await api.get(historical + "/lineage")).status_code == 404
+        assert (await api.get(artifact)).status_code == 404
+        hidden = next(item for item in (await response_json(api.get(timeline)))["items"] if item["id"] == turn["message_id"])
+        assert "inputs" not in hidden

@@ -57,20 +57,21 @@ class MemoryService:
         self.artifacts = artifacts
         self.clock = clock
 
-    async def _content(self, record, text):
+    async def _content(self, record, text, *, source_refs=None):
         ref = await self.artifacts.put(ArtifactInput(scope_id=record.scope_id, task_id=None,
             name=f"memory/{record.id}", media_type="text/plain", content=text.encode("utf-8"),
-            source_refs=[record.source_ref]))
+            source_refs=[record.source_ref] if source_refs is None else source_refs))
         return changed(record, content_ref=ref.id)
 
     async def remember(self, scope_id, actor_id, kind, text, *, status, summary, tags,
-                       source_ref, subject_ref, expires_at, created_at=None):
+                       source_ref, subject_ref, expires_at, created_at=None, observations=()):
         now = self.clock()
         _expiry(expires_at, now)
         record = MemoryRecord(scope_id=scope_id, kind=kind, status=status, summary=summary,
             tags=_tags(kind, tags, expires_at), source_ref=source_ref, subject_ref=subject_ref,
-            expires_at=expires_at, content_ref="", created_at=created_at or now, updated_at=now)
-        record = await self._content(record, text)
+            expires_at=expires_at, content_ref="", created_at=created_at or now, updated_at=now,
+            observations=list(observations))
+        record = await self._content(record, text, source_refs=[item.source_ref for item in observations] or None)
         try:
             return await self.memories.put(record)
         except IntegrityError:
@@ -105,13 +106,13 @@ class MemoryService:
         return changed(old, id=new_id("mem"), source_ref=f"user:{actor_id}",
                        created_at=self.clock(), updated_at=self.clock(), **updates)
 
-    async def revise(self, scope_id, actor_id, memory_id, revision: MemoryRevision):
+    async def revise(self, scope_id, actor_id, memory_id, revision: MemoryRevision, *, source_refs=None):
         old = await self._current(scope_id, memory_id)
         expiry = revision.expires_at if "expires_at" in revision.model_fields_set else old.expires_at
         _expiry(expiry, self.clock())
         replacement = self._replacement(old, actor_id, summary=revision.summary,
             tags=_tags(old.kind, revision.tags, expiry), expires_at=expiry)
-        replacement = await self._content(replacement, revision.text)
+        replacement = await self._content(replacement, revision.text, source_refs=source_refs)
         return await self.memories.supersede(scope_id, memory_id, replacement, self.clock())
 
     async def confirm(self, scope_id, actor_id, memory_id):
@@ -132,7 +133,7 @@ class MemoryService:
         await self.memories.get(scope_id, memory_id)
         return await self.memories.retract(scope_id, memory_id, "retracted", self.clock())
 
-    async def propose(self, scope_id, kind, text, *, summary, tags, source_ref, actor_id=None):
+    async def propose(self, scope_id, kind, text, *, summary, tags, source_ref, actor_id=None, observations=()):
         now = self.clock()
         current = await self.memories.list(scope_id, now=now, limit=ALL_RECORDS)
         if sum(r.status == MemoryStatus.CANDIDATE for r in current) >= 10:
@@ -149,4 +150,5 @@ class MemoryService:
                 if _normalized(prior) == _normalized(text):
                     return None
         return await self.remember(scope_id, "harness", kind, text, status=MemoryStatus.CANDIDATE,
-            summary=summary, tags=tags, source_ref=source_ref, subject_ref=None, expires_at=None)
+            summary=summary, tags=tags, source_ref=source_ref, subject_ref=None, expires_at=None,
+            observations=observations)

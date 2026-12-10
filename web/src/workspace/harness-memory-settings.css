@@ -1,0 +1,84 @@
+.dara-dialog.dara-memory-summary {
+  width: min(670px, calc(100vw - 24px));
+  max-height: calc(100dvh - 24px);
+  overflow: auto;
+}
+.dara-memory-summary > .dara-dialog-inner > header {
+  padding-block-end: 12px;
+  border-bottom: 1px solid var(--dara-line);
+}
+.dara-memory-content {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 18px;
+  min-width: 0;
+  padding-block-start: 14px;
+}
+.dara-memory-time {
+  white-space: nowrap;
+}
+.dara-memory-content .dara-settings-row-controls {
+  max-width: 100%;
+}
+.dara-memory-content .dara-dialog-form {
+  gap: 12px;
+}
+.dara-memory-content .dara-settings-row-controls button,
+.dara-memory-content .dara-settings-form-actions button,
+.dara-memory-add > button {
+  padding: 6px 10px;
+}
+.dara-memory-add {
+  padding-block: 10px;
+}
+.dara-memory-sources {
+  color: var(--dara-muted);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.dara-memory-sources > summary {
+  padding-block: 6px;
+  cursor: pointer;
+}
+.dara-memory-sources ul {
+  margin: 4px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.dara-memory-sources li {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 8px;
+  padding: 5px 0;
+}
+.dara-memory-sources q {
+  color: var(--dara-ink);
+  white-space: pre-wrap;
+}
+@media (max-width: 520px) {
+  .dara-memory-content .dara-settings-row-main {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .dara-memory-content .dara-settings-row-controls {
+    max-width: 100%;
+    justify-content: flex-start;
+  }
+}
+
+
+.dara-memory-add {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.dara-memory-content .dara-dialog-form .dara-memory-pin {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.dara-memory-content .dara-memory-pin > input {
+  width: auto;
+  margin: 0;
+}

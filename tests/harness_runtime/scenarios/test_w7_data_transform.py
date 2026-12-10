@@ -1,4 +1,5 @@
 """DE-1 through the HTTP task API and ordinary workers on both stores."""
+import asyncio
 import re
 from pathlib import Path
 
@@ -7,7 +8,7 @@ import pytest
 from harness.contracts import RunLane, TaskStatus
 from harness.runtime.models import ScriptedModelAdapter, result_step, tool_step
 from ..fakes import ACTOR
-from ..unit.test_repositories import repos
+from ..unit.test_repositories import created, repos
 from .test_data_analysis_end_to_end import tool_texts
 from .test_delivery_feedback import api_client
 from .test_w4_http_ops import response_json
@@ -105,13 +106,32 @@ async def test_registered_pipeline_recovers_same_content_revision(repos, tmp_pat
         await upload(api, path, "one", b"seats\n2\n7\n")
         task = await initial(api, system, model, path)
         assert task.status is TaskStatus.SUCCEEDED, task.error
-        chain = await response_json(api.post(f"/data-transforms/{task.id}/register"))
+        registration = f"/data-transforms/{task.id}/registration"
+        followed = "/me/transform-watches"
+        register = f"/data-transforms/{task.id}/register"
+        assert (await response_json(api.get(registration)))["state"] == "available"
+        assert (await response_json(api.get(followed)))["items"] == []
+        chain, repeated = await asyncio.gather(response_json(api.post(register)), response_json(api.post(register)))
+        assert chain["id"] == repeated["id"]
+        assert (await response_json(api.get(registration)))["can_stop"]
+        item, = (await response_json(api.get(followed)))["items"]
+        assert item["id"] == chain["id"] and item["task_id"] == task.id
+        assert item["title"] == "derived_capacity.parquet" and item["source_names"] == ["arrivals.csv"]
+        assert item["paused"] is False and item["progress"] == "current"
+        assert (await response_json(api.get(followed, headers={"Authorization": "Bearer other"})))["items"] == []
         logical = chain["subject_ref"]
-        runner = system.worker(lanes=(RunLane.BACKGROUND,))
+        unrelated = await created(repos, key="unrelated-watch", lane=RunLane.BACKGROUND, priority=100,
+                                  capability_ref="analysis_watch@1")
+        foreground = await created(repos, key="foreground-rerun", priority=100, capability_ref="data_transform_rerun@1")
+        runner = system.worker(lanes=(RunLane.BACKGROUND,), capabilities=("data_transform_rerun@1",))
         await upload(api, path, "two", b"seats\n3\n7\n")
         report = await runner.run_once()
         assert report.status is TaskStatus.SUCCEEDED, report.error
         second = (await repos.subscriptions.current_versions(ACTOR.scope_id, [logical]))[logical]
+        assert (await response_json(api.get(registration)))["output_revision"] == second.seq
+        assert (await response_json(api.post(f"/data-transforms/{task.id}/register")))["id"] == chain["id"]
+        item, = (await response_json(api.get(followed)))["items"]
+        assert item["id"] == chain["id"] and item["output_revision"] == second.seq
         assert (await system.tasks.get(ACTOR.scope_id, report.task_id)).usage.model_calls == 0
 
         bad = await upload(api, path, "three", b"unrelated\n1\n")
@@ -131,6 +151,23 @@ async def test_registered_pipeline_recovers_same_content_revision(repos, tmp_pat
         assert await system.transform.collect_prepared(grace_seconds=0) == []
         assert Path(fourth.payload["version_path"]).is_file()
         assert await runner.run_once() is None
+        stopped = await response_json(api.patch(registration, json={"paused": True}))
+        assert stopped["state"] == "stopped" and not stopped["can_register"]
+        assert (await response_json(api.patch(registration, json={"paused": True}))) == stopped
+        assert (await response_json(api.get(followed)))["items"][0]["paused"] is True
+        assert (await response_json(api.post(register)))["id"] == chain["id"]
+        assert (await response_json(api.get(followed)))["items"][0]["paused"] is True
+        await upload(api, path, "five", b"seats\n30\n")
+        assert await runner.run_once() is None
+        assert (await response_json(api.patch(registration, json={"paused": False})))["state"] == "active"
+        assert (await response_json(api.get(followed)))["items"][0]["paused"] is False
+        assert (await runner.run_once()).status is TaskStatus.SUCCEEDED
+        assert await runner.run_once() is None
+        assert await system.worker(lanes=(RunLane.BACKGROUND,), capabilities=()).run_once() is None
+        for untouched in unrelated, foreground:
+            assert (await system.tasks.get(ACTOR.scope_id, untouched.id)).status is TaskStatus.QUEUED
+        assert (await system.tasks.claim("default-background", [RunLane.BACKGROUND])).task_id == unrelated.id
+        assert (await system.tasks.claim("default-foreground", [RunLane.FOREGROUND])).task_id == foreground.id
 
 
 async def test_task_keeps_its_revision_when_identical_bytes_are_registered_again(repos, tmp_path):

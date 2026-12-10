@@ -96,6 +96,7 @@ class Worker:
         agents,
         *,
         lanes: Iterable[RunLane] = (RunLane.FOREGROUND,),
+        capabilities: Iterable[str] | None = None,
         heartbeat_interval_sec: float = 15.0,
         worker_id: str | None = None,
         grant_refs: Callable[[Task], list[str]] | None = None,
@@ -109,6 +110,7 @@ class Worker:
         self.lanes = [RunLane(l) for l in lanes]
         if not self.lanes:
             raise ValueError("a worker must serve at least one lane")
+        self.capabilities = None if capabilities is None else tuple(capabilities)
         self.heartbeat_interval_sec = heartbeat_interval_sec
         self.worker_id = worker_id or f"worker-{uuid.uuid4().hex[:8]}"
         self._grant_refs = grant_refs or (lambda task: [])
@@ -118,7 +120,8 @@ class Worker:
 
     async def run_once(self) -> AttemptReport | None:
         """Claim one task and run one attempt. ``None`` when nothing is queued."""
-        lease = await self.tasks.claim(self.worker_id, self.lanes)
+        selection = {} if self.capabilities is None else {"capabilities": self.capabilities}
+        lease = await self.tasks.claim(self.worker_id, self.lanes, **selection)
         if lease is None:
             return None
         try:

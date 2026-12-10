@@ -144,7 +144,79 @@ async def test_s4b_compare_verifies_versions_and_preserves_model_submit(repos, t
         assert archived_current["memory_refs"] == [ref]
 
 
+async def test_dialogue_compares_only_the_explicitly_quoted_verified_report(repos, tmp_path):
+    from harness.contracts import NotFound
+    from .test_dialogue import clients, send
+
+    path = tmp_path / "ledger.csv"
+    path.touch()
+    script = ScriptedModelAdapter()
+    system = setup(tmp_path, repos, script)
+    async with system.lifespan(), clients(system) as (api, peer, _):
+        first, upload = await snapshots(api, path)
+        project = (await response_json(api.post("/projects", json={"name": "合成台账"})))["id"]
+        cid = (await response_json(api.post("/conversations", json={"project_id": project})))["id"]
+        sid = (await response_json(api.post(f"/projects/{project}/sources", json={"path": str(path)})))["id"]
+        script._script.extend([*archive_steps(first["version_path"])[:-1], lambda ctx: result(ctx, "recompute")])
+        initial = await response_json(send(api, cid, "统计 2027-03 净销售额", "initial", mode="analysis", source_ids=[sid]))
+        worker = system.worker()
+        old = await worker.run_once()
+        assert old.status == TaskStatus.SUCCEEDED
+        ref, body = await archive_record(api, initial["task_id"])
+        quote = initial["message_id"].replace(":user", ":assistant")
+        second = await upload(2)
+        goal = "把上次报告的数和现在的数并排列出，期间是 2027-03。"
+        assert (await send(peer, cid, goal, "peer", mode="analysis", source_ids=[sid], reply_to=quote)).status_code == 404
+
+        def read_selected(context):
+            assert ref in context.messages[1]["content"]
+            assert "memory.search" not in {tool.name for tool in context.tool_specs}
+            assert "memory.read" in {tool.name for tool in context.tool_specs}
+            return tool_step(("memory.read", {"ref": ref}))
+
+        def comparison(context):
+            current = current_steps(second["version_path"])[-1](context)
+            answer = current.tool_calls[0].args["content"].split("## Answer\n")[1].split("\n\n## Evidence")[0]
+            return write(history_line(ref, body) + "\n" + answer)
+
+        script._script.extend([read_selected, *current_steps(second["version_path"])[:2],
+                               comparison, lambda ctx: result(ctx, "compare", [ref])])
+        submitted = await response_json(send(api, cid, goal, "compare", mode="analysis",
+                                              source_ids=[sid], reply_to=quote))
+        outcome = await worker.run_once()
+        assert outcome.task_id == submitted["task_id"] and outcome.status == TaskStatus.SUCCEEDED, outcome.error
+        check = next(c for c in (await repos.verifications.list_for_task(outcome.task_id))[-1].checks
+                     if c.id == "analysis_time_evidence")
+        assert check.time_intent == "compare" and check.memory_refs == [ref]
+        _, new = await published_archive(api, outcome.task_id)
+        assert new["sources"][0]["sha256"] == second["sha256"] != body["sources"][0]["sha256"]
+        assert "2307.39" in new["answer"] and "2482.61" in new["answer"]
+        timeline = await response_json(api.get(f"/conversations/{cid}/messages"))
+        assert "2307.39" in next(item["text"] for item in timeline["items"] if item["id"] == quote)
+
+        independent = await response_json(send(api, cid, "只读本次净销售额", "without-quote",
+                                               mode="analysis", source_ids=[sid]))
+        unquoted_task = await system.tasks.get(ACTOR.scope_id, independent["task_id"])
+        with pytest.raises(NotFound):
+            await system.main_memories.resolve(unquoted_task, ref)
+
+
 HISTORY_GOAL = "上次那份报告里 2027-03 净销售额是多少？"
+
+
+@pytest.mark.parametrize(("visible", "period", "citation", "accepted"), [
+    ("历史值按归档查询范围", None, "current", True),
+    ("历史值", None, "current", False),
+    ("历史值按归档查询范围 2028 年", None, "current", False),
+    ("历史值按归档查询范围 2028-03", ("2028", 3), "current", False),
+    ("历史值按归档查询范围", None, "2027-03", False),
+    ("历史值 2027-03", ("2027", 3), "2027-03", True),
+    ("历史值 2028-03", ("2028", 3), "2027-03", False),
+])
+def test_historical_period_keeps_a_noncalendar_archive_label_verifiable(visible, period, citation, accepted):
+    from harness.results.checkers.analysis_time import _historical_period_matches
+
+    assert _historical_period_matches(period, citation, visible) is accepted
 
 
 @pytest.mark.parametrize("goal,intent,shown,failed_check", [

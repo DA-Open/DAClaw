@@ -69,11 +69,22 @@ class OpenAIResponsesAdapter:
         cfg = self.config
         messages = parse(context.messages)
         names = ToolNames(context.tool_specs, history_tool_names(messages))
-        instructions = "\n\n".join(m.content for m in messages if m.role == "system" and m.content)
+        system_messages = [m for m in messages if m.role == "system" and m.content]
+        inputs = self._items([m for m in messages if m.role != "system"], names)
+        if (cfg.model == "gpt-6.2-sol" and len(system_messages) == 2
+                and system_messages[0] is messages[0] and system_messages[0].kind is None
+                and system_messages[1].kind == "dara_context_manifest"):
+            # Sol appends top-level instructions outside cacheable breakpoints.
+            # Only the fixed Dara policy moves. The per-turn manifest retains
+            # its instruction authority and the transcript retains its roles.
+            fixed_policy, manifest = system_messages
+            inputs.insert(0, {"role": "developer", "content": fixed_policy.content})
+            system_messages = [manifest]
+        instructions = "\n\n".join(m.content for m in system_messages)
         cap = cfg.max_output_tokens if max_output_tokens is None else max(16, min(cfg.max_output_tokens, max_output_tokens))
         request: dict[str, Any] = {
             "model": cfg.model,
-            "input": self._items([m for m in messages if m.role != "system"], names),
+            "input": inputs,
             "max_output_tokens": cap,
             "store": False,
         }

@@ -1,34 +1,41 @@
 """Projects, ordered turns and the private Dara view of existing delivery results."""
 from asyncio import to_thread
 from codecs import getincrementaldecoder
+from datetime import datetime
 from hashlib import sha256
 import json
 from pathlib import Path
 import re
 
 from .contracts import (
-    Acceptance, Actor, AgentRole, CheckSpec, ErrorCode, IdempotencyConflict, InvalidRequest, InvalidTransition,
+    Acceptance, ActionStatus, Actor, AgentRole, CheckSpec, ErrorCode, IdempotencyConflict, InvalidRequest, InvalidTransition,
     NotFound, RunLane, TaskError, TaskOrigin, TaskOutcome, TaskRequest, TaskStatus, TriggerType, canonical_json,
 )
 from .personal.analysis_types import VERSION_SOURCE
-from .personal.dialogue_profile import authorized_preference, prompt_preferences
-from .runtime import messages as msg
+from .personal.dialogue_memory import observations_available
+from .personal.dialogue_profile import PreferenceCompactor, authorized_preference, current_fact, current_preference, prompt_preferences
+from .results.checkers.analysis_time import allowed_time_intents
+from .storage.dialogue import SCHEDULED_NOTICE_PREFIX, notice_is_after_clear
 from . import dialogue_attachments as uploads
+from . import dialogue_context as continuity
+from .dialogue_presentation import HIDDEN, analysis_text, projected_sql, redact_text, safe_generated_html, secret_field
 from .dialogue_skills import MODE_SKILLS, catalog, skill_selection, turn_allows_tool
 
-CHAT = "dialogue_text@1"
+LEGACY_CHAT = "dialogue_text@1"
+CHAT = "dialogue_text@2"
+CHAT_CAPABILITIES = {LEGACY_CHAT, CHAT}
 ANALYSIS = "data_analysis@5"
 TRANSFORM = "data_transform@1"
 MODES = {"text": CHAT, "analysis": ANALYSIS, "transform": TRANSFORM}
 MAIN_PROFILE = "main@1"
 UNAVAILABLE = "unavailable"
-_HISTORY_ROWS = 8
-_HISTORY_CHARS = 12_000
-_SUMMARY_START = 3
-_SUMMARY_RECENT = 6
-_SUMMARY_CHAR_LIMIT = 4000
 _EXPLICIT_COMPARISON = re.compile(r"和上次.{0,8}(对比|比较)|与上次.{0,8}(对比|比较)|compare (?:it |this )?(?:with|to) (?:the )?(?:last|previous)", re.I)
 _PRIVATE_TOOLS = {"memory.search", "memory.read", "background_results.read", "background_results.mention", "data.list"}
+_DISPLAY_TOOLS = {
+    "de.run_pipeline": "整理表格", "data.connect": "读取数据表", "data.query": "执行查询",
+    "charts.render": "生成图表", "reports.render": "生成报告", "artifacts.write": "保存分析结果",
+}
+_VIEW_LIMIT = 5 * 1024 * 1024
 
 
 def digest(value):
@@ -42,10 +49,14 @@ def message_ids(entry):
 
 
 class Dialogue:
-    def __init__(self, repos, tasks, delivery, transform, clock):
+    def __init__(self, repos, tasks, delivery, transform, clock, *, max_table_inputs=12, history_prefetch=True):
         self.repos, self.tasks, self.delivery = repos, tasks, delivery
         self.store, self.transform, self.clock = repos.dialogue, transform, clock
+        self.max_table_inputs = min(max_table_inputs, 12)
+        self.history_prefetch = history_prefetch
+        self.preference_compactor = PreferenceCompactor()
         self.vision_enabled = False
+        self.web_watches = self.scheduled_tasks = None
 
     async def dara(self, actor):
         return await self.store.create("conversations", actor, {"kind": "dara", "title": "你的 Dara", "project_id": None}, self.clock())
@@ -157,7 +168,7 @@ class Dialogue:
             if not visible["available"]:
                 raise InvalidTransition("the selected source has an unresolved upstream transformation")
             event = await self.source_version(actor, row["path"])
-            pins.append({"id": source_id, "logical": row["path"], "physical": event.payload["version_path"],
+            pins.append({"id": source_id, "name": visible["name"], "logical": row["path"], "physical": event.payload["version_path"],
                          "event": event.id, "revision": event.seq})
         return pins
 
@@ -169,6 +180,11 @@ class Dialogue:
 
     async def subscription_access(self, sub, actor=None):
         actor = actor or Actor(scope_id=sub.scope_id, actor_id=sub.owner_id)
+        from .personal.data_cards import card_binding, check_card_binding
+
+        if card_binding(sub):
+            await check_card_binding(self, actor, sub)
+            return
         ref = sub.baseline_ref
         refs = [sub.subject_ref, *sub.resources]
         if any(uploads.private_ref_parts(self.transform.versions, r) for r in refs):
@@ -210,17 +226,29 @@ class Dialogue:
 
         if record.source_ref.startswith(("user:", "habit:")) and not await self.personal_memory_owner(actor, record):
             raise NotFound("memory not found")
+        if record.observations:
+            if not await observations_available(self, record, actor):
+                raise NotFound("memory not found")
+            return
         if record.source_ref.startswith("habit:"):
             suggestions = self.delivery.suggestions
             rows = await self.repos.suggestions.list(actor.scope_id)
             card = next((row for row in rows if row.memory_id == record.id), None)
             if card is None or suggestions is None or not await suggestions.visible(card, actor):
                 raise NotFound("memory not found")
-        if record.source_ref.startswith("task:"):
-            task = await self.tasks.get(actor.scope_id, source_task_id(record.source_ref))
+        sources = [record.source_ref]
+        if record.source_ref.startswith("user:") and record.supersedes_id:
+            artifact = await self.repos.artifacts.get(actor.scope_id, record.content_ref)
+            sources = artifact.source_refs
+        for source in sources:
+            if not source.startswith("task:"):
+                continue
+            task = await self.tasks.get(actor.scope_id, source_task_id(source))
             if record.kind.value in {"preference", "fact"} and task.actor_id != actor.actor_id:
                 raise NotFound("memory not found")
             await self.check_task(actor, task)
+            if record.source_ref.startswith("user:") and not await self.delivery.task_permitted(task):
+                raise NotFound("memory not found")
 
     async def personal_memory_owner(self, actor, record):
         from .delivery.service import source_task_id
@@ -264,6 +292,11 @@ class Dialogue:
         return sub
 
     async def check_legacy_subscription_owner(self, actor, sub):
+        from .personal.data_cards import card_binding, check_card_binding
+
+        if card_binding(sub):
+            await check_card_binding(self, actor, sub)
+            return
         if any(uploads.private_ref_parts(self.transform.versions, ref) for ref in [sub.subject_ref, *sub.resources]):
             await self.subscription_access(sub, actor)
             return
@@ -273,7 +306,7 @@ class Dialogue:
         if await self.subscription_conversation(owner, sub):
             raise NotFound("subscription not found")
 
-    async def notice_views(self, actor):
+    async def notice_views(self, actor, conversation=None, *, scheduled_anchor=None):
         output = {}
         for row in await self.delivery.inbox_view(actor.scope_id):
             try:
@@ -286,9 +319,30 @@ class Dialogue:
                 ("id", "topic", "created_at", "status", "mode", "subscription_id", "data_version", "kind", "delivery") if k in row}
             if origin:
                 output[row["id"]].update(project_id=origin["project_id"], conversation_id=origin["id"])
+        if self.web_watches is not None:
+            from .tasks.web_watch import change_projection
+            for change in reversed(await self.web_watches.history(actor)):
+                output[change["id"]] = change_projection(change)
+        if self.scheduled_tasks is not None and conversation is not None:
+            from .tasks.scheduled_tasks import notice_projection
+            cleared_at = conversation["summary"].get("cleared_at")
+            rows = await self.scheduled_tasks.notices(actor, since=datetime.fromisoformat(cleared_at) if cleared_at else None)
+            if scheduled_anchor and all(run["id"] != scheduled_anchor for run in rows):
+                rows = [*rows, await self.scheduled_tasks.get_notice(actor, scheduled_anchor)]
+            for run in sorted(rows, key=lambda run: (run["notice_at"], run["id"])):
+                if notice_is_after_clear(conversation, run["notice_at"]):
+                    output[run["id"]] = notice_projection(run)
         return output
 
     async def notice_access(self, actor, item_id, *, sub=None, row=None, explicit=False):
+        if item_id.startswith(SCHEDULED_NOTICE_PREFIX):
+            if self.scheduled_tasks is None:
+                raise NotFound("reminder is unavailable")
+            await self.scheduled_tasks.get_notice(actor, item_id)
+            return
+        if item_id.startswith("webchange_") and self.web_watches is not None:
+            await self.web_watches.get_change(actor, item_id)
+            return
         if sub is None:
             sub = await self.inbox_owner(actor, item_id, row=row)
         if item_id.startswith("transform_failure_"):
@@ -311,13 +365,60 @@ class Dialogue:
             raise NotFound("reply target is unavailable")
         return row
 
+    async def reaction(self, actor, cid, mid, emoji):
+        conversation = await self.store.get("conversations", cid, actor)
+        row = await self.parent(actor, conversation, mid)
+        if row["kind"] == "turn":
+            if mid != message_ids(row)[1]:
+                raise NotFound("message is unavailable")
+            task = await self.tasks.get(actor.scope_id, row["task_id"])
+            if task.status is not TaskStatus.SUCCEEDED:
+                raise InvalidTransition("only completed replies accept reactions")
+            await self.check_task(actor, task)
+        revision = await self.store.react(actor, cid, row, emoji)
+        return {"id": mid, "reaction": emoji, "version": revision}
+
+    async def quoted_message(self, actor, conversation, mid):
+        if not mid:
+            return None
+        try:
+            row = await self.parent(actor, conversation, mid)
+            if row["kind"] == "notice":
+                projection = json.loads(row["projection"])
+                return {"id": mid, "kind": "reminder", "text": (projection.get("topic") or "Dara 提醒")[:180]}
+            if mid == message_ids(row)[0]:
+                body = row["body"]
+                return {"id": mid, "kind": "user", "text": body.get("workflow", {}).get("goal", body["text"])[:180]}
+            task = await self.tasks.get(actor.scope_id, row["task_id"])
+            await self.check_task(actor, task)
+            text, _ = await self.display_answer(actor, conversation, mid, task)
+            if text:
+                return {"id": mid, "kind": "assistant", "text": text[:180]}
+        except (NotFound, json.JSONDecodeError):
+            pass
+        return None
+
     async def permitted(self, actor, conversation, body, *, current=False):
-        for memory_id in body.get("personal_refs", ()):
+        if ((body.get("personal_refs") or body.get("memory_evidence"))
+                and not (await self.store.profile(actor))["use_memory"]):
+            self.preference_compactor.prune(actor)
+            return False
+        if body.get("memory_evidence"):
             try:
-                record = await self.repos.memories.get(actor.scope_id, memory_id)
+                for ref in body["memory_evidence"]:
+                    await current_fact(self, actor, ref)
             except NotFound:
                 return False
-            if not await authorized_preference(self, record, actor):
+        for ref in body.get("personal_refs", ()):
+            try:
+                if ref.startswith("memory:"):
+                    await current_preference(self, actor, ref)
+                else:
+                    record = await self.repos.memories.get(actor.scope_id, ref)
+                    if not await authorized_preference(self, record, actor):
+                        return False
+            except NotFound:
+                self.preference_compactor.prune(actor)
                 return False
         try:
             for aid in body.get('attachments', []):
@@ -366,6 +467,15 @@ class Dialogue:
             await check_preview(self, actor, task)
             return
         if not task.request_key.startswith("dialogue:"):
+            if task.capability_ref == "data_card@1" and task.subscription_id:
+                from .personal.data_cards import card_binding, check_card_version
+
+                sub = await self.repos.subscriptions.get(actor.scope_id, task.subscription_id)
+                if card_binding(sub):
+                    if task.actor_id != actor.actor_id or sub.status != "active":
+                        raise NotFound("自动数据概览不可用。")
+                    await check_card_version(self, actor, task, sub, current=current)
+                    return
             private = [ref for ref in [task.subject_ref, *task.input_refs]
                        if uploads.private_ref_parts(self.transform.versions, ref)]
             if private:
@@ -424,8 +534,12 @@ class Dialogue:
         pins = body["selected"]
         inputs = [f"file:{pin['logical']}" for pin in pins] if mode == "transform" else [
             ref for pin in pins for ref in (f"file:{pin['physical']}", f"dataset-version:{pin['event']}")]
-        request = TaskRequest(request_key=key, goal=body["text"], capability_ref=MODES[mode],
-                              limits=self.tasks._config.default_limits, acceptance=acceptance,
+        capability = LEGACY_CHAT if mode == "text" and conversation["kind"] == "project" else MODES[mode]
+        limits = self.tasks._config.default_limits
+        if capability == CHAT:
+            limits = limits.model_copy(update={"max_tool_calls": min(limits.max_tool_calls, 6)})
+        request = TaskRequest(request_key=key, goal=body["text"], capability_ref=capability,
+                              limits=limits, acceptance=acceptance,
                               input_refs=inputs, conversation_id=conversation["id"],
                               subject_ref=pins[0]["logical"] if pins else None)
         origin = TaskOrigin(agent_role=AgentRole.MAIN, agent_profile_ref=MAIN_PROFILE,
@@ -438,12 +552,12 @@ class Dialogue:
         if mode in MODE_SKILLS and MODE_SKILLS[mode] not in enabled:
             raise InvalidRequest("required tools for this mode are unavailable")
         if selection is None:
-            return sorted(enabled)
+            return sorted(enabled - {"web_search"})
         if not set(selection).issubset(enabled):
             raise InvalidRequest("selected skill is unavailable for this user or deployment")
         return selection
 
-    async def submit(self, actor, cid, key, text, mode, source_ids, reply_to, *, skills=None, workflow=None, attachment_ids=()):
+    async def submit(self, actor, cid, key, text, mode, source_ids, reply_to, *, skills=None, workflow=None, attachment_ids=(), auto_report=False):
         conversation = await self.store.get("conversations", cid, actor)
         if len(set(attachment_ids)) != len(attachment_ids):
             raise InvalidRequest('choose distinct attachments')
@@ -455,6 +569,8 @@ class Dialogue:
             identity.append({"skills": selection})
         if workflow is not None:
             identity.append({"workflow": workflow})
+        if auto_report:
+            identity.append("historical-report")
         request_hash = digest(identity)
         async with self.store.transaction() as tx:
             existing = await tx.rows("entries", {"conversation_id": cid, "kind": "turn", "key": key})
@@ -464,12 +580,22 @@ class Dialogue:
             return existing[0]
         if conversation["kind"] == "dara":
             await self.refresh(actor, conversation)
-        if mode == "analysis" and not reply_to and _EXPLICIT_COMPARISON.search(text):
-            raise InvalidRequest("请从项目历史中选择要比较的分析，并以回复引用提交本次问题。")
+        comparison = mode == "analysis" and (
+            _EXPLICIT_COMPARISON.search(text) or allowed_time_intents(text) == {"compare"})
         parent = await self.parent(actor, conversation, reply_to)
+        if comparison:
+            if not parent or parent["kind"] != "turn" or reply_to != message_ids(parent)[1]:
+                raise InvalidRequest("请引用要对照的已核验分析回复，并选择当前数据表。")
+            previous = await self.tasks.get(actor.scope_id, parent["task_id"])
+            if previous.capability_ref != ANALYSIS or previous.status != TaskStatus.SUCCEEDED:
+                raise InvalidRequest("请引用要对照的已核验分析回复，并选择当前数据表。")
+            if self.delivery.policy.effective_capability(actor.scope_id, AgentRole.MAIN, ANALYSIS) != ANALYSIS:
+                raise InvalidRequest("当前处理服务未启用聊天内的历史核验。可以在项目数据的自动概览中对照已核验版本。")
         pins = await self.source_pins(actor, conversation, source_ids)
         attached = [await uploads.visible(self, actor, conversation, aid) for aid in attachment_ids]
         pictures = [row for row in attached if row["media"] != "table"]
+        if len(pictures) > 4:
+            raise InvalidRequest("select at most four images")
         if pictures and (mode != "text" or "image_read" not in self.resolve_skills(actor, mode, selection)):
             raise InvalidRequest("image reading must be enabled for the deployment and this turn")
         project_tables = {row["logical"] for row in attached if row["target"] == "projects"}
@@ -479,8 +605,10 @@ class Dialogue:
             extra = [s["id"] for s in bindings if s["path"] in project_tables and s["id"] not in selected]
             pins.extend(await self.source_pins(actor, conversation, extra))
         pins.extend(uploads.pin(row) for row in attached if row["target"] == "conversations" and row["media"] == "table")
-        if len(pins) > 12:
-            raise InvalidRequest("select at most twelve tabular sources")
+        if self.max_table_inputs == 1 and len(pins) > 1:
+            raise InvalidRequest("当前部署使用本机单表预览，每次处理一张表。跨表分析需要支持多表的部署模型。")
+        if len(pins) > self.max_table_inputs:
+            raise InvalidRequest(f"select at most {self.max_table_inputs} tabular sources")
         if mode != "text" and not pins:
             raise InvalidRequest("analysis and transformation require an explicit project source")
         if mode == "text" and pins:
@@ -495,8 +623,9 @@ class Dialogue:
             raise InvalidRequest("too many dependencies in this reply chain")
         body = {"text": text, "mode": mode, "reply_to": reply_to, "sources": list(source_map.values()),
                 "notices": notices, "selected": pins, "request_hash": request_hash}
-        if inherited.get("personal_refs"):
-            body["personal_refs"] = inherited["personal_refs"]
+        for field in ("personal_refs", "memory_evidence"):
+            if inherited.get(field):
+                body[field] = inherited[field]
         if attachment_refs:
             body["attachments"] = attachment_refs
         if pictures:
@@ -504,23 +633,36 @@ class Dialogue:
         if workflow is not None:
             body["workflow"] = workflow | {"skills": self.resolve_skills(actor, "analysis", workflow["skills"])}
         body["skills"] = selection
+        if auto_report:
+            body["auto_report"] = True
         task = await self.prepare(actor, conversation, "dialogue:" + digest([cid, key]), body)
         return await self.store.accept(actor, cid, key, body, task)
 
-    async def refresh(self, actor, conversation):
+    async def refresh(self, actor, conversation, *, scheduled_anchor=None):
         rows = await self.store.refresh_rows(actor, conversation["id"])
-        notices = await self.notice_views(actor) if conversation["kind"] == "dara" else {}
+        notices = await self.notice_views(actor, conversation, scheduled_anchor=scheduled_anchor) if conversation["kind"] == "dara" else {}
         changed = []
         for row in rows:
             if row["kind"] == "notice":
-                projection = canonical_json(notices[row["key"]]) if row["key"] in notices else UNAVAILABLE
+                notice = notices.get(row["key"])
+                if notice is None and row["key"].startswith(SCHEDULED_NOTICE_PREFIX) and self.scheduled_tasks is not None:
+                    from .tasks.scheduled_tasks import notice_projection
+                    try:
+                        notice = notice_projection(await self.scheduled_tasks.get_notice(actor, row["key"]))
+                    except NotFound:
+                        pass
+                projection = canonical_json(notice) if notice else UNAVAILABLE
             else:
                 task = await self.tasks.get(actor.scope_id, row["task_id"])
                 projection = task.status.value if await self.permitted(actor, conversation, row["body"]) else UNAVAILABLE
+                if (projection != UNAVAILABLE and task.capability_ref in {ANALYSIS, TRANSFORM}
+                        and not task.status.terminal and task.status != TaskStatus.QUEUED):
+                    # Keep the timeline revision sensitive to visible tool changes within one running phase.
+                    projection = canonical_json({"status": task.status.value, "progress": await self.display_progress(task)})
             changed.append((row, projection))
         await self.store.refresh(actor, conversation["id"], changed, notices, self.clock())
 
-    async def answer(self, task):
+    async def answer(self, task, *, length=16384):
         ref = task.result_ref
         if task.status != TaskStatus.SUCCEEDED or not ref:
             return None
@@ -530,31 +672,70 @@ class Dialogue:
             return f"已生成 {Path(json.loads(content.content)['logical_path']).name}。"
         if artifact.media_type.split(";")[0] not in {"text/plain", "text/markdown"}:
             return None
-        content = await self.delivery.artifacts.read(ref, Actor(scope_id=task.scope_id, actor_id=task.actor_id), length=16384)
+        content = await self.delivery.artifacts.read(ref, Actor(scope_id=task.scope_id, actor_id=task.actor_id), length=length)
         truncated = artifact.size_bytes > len(content.content)
         return getincrementaldecoder("utf-8")().decode(content.content, final=not truncated)
 
-    async def preview_fields(self, task):
+    async def preview_fields(self, task, cid, mid):
         if task.result_ref and task.capability_ref != TRANSFORM:
             artifact = await self.repos.artifacts.get(task.scope_id, task.result_ref)
             return {"preview_truncated": artifact.size_bytes > 16384,
-                    "full_text_url": "/artifacts/" + task.result_ref}
+                    "full_text_url": self.artifact_view_url(cid, mid, task.result_ref)}
         return {"preview_truncated": False}
 
-    async def published_artifacts(self, actor, conversation, message_id):
+    async def display_answer(self, actor, conversation, mid, task):
+        if task.capability_ref not in {ANALYSIS, TRANSFORM}:
+            return await self.answer(task), await self.preview_fields(task, conversation["id"], mid)
+        if task.status != TaskStatus.SUCCEEDED or not task.result_ref:
+            return None, {"preview_truncated": False}
+        if task.capability_ref == TRANSFORM:
+            text = await self.answer(task)
+            return redact_text(text) if text else None, {"preview_truncated": False}
+        artifact = await self.repos.artifacts.get(actor.scope_id, task.result_ref)
+        if artifact.media_type.split(";")[0] not in {"text/plain", "text/markdown"} or artifact.size_bytes > _VIEW_LIMIT:
+            return None, {"preview_truncated": False}
+        content = await self.delivery.artifacts.read(artifact.id, actor)
+        text = analysis_text(content.content.decode())
+        visible = text.encode()
+        truncated = len(visible) > 16384
+        preview = {"preview_truncated": truncated,
+                   "full_text_url": self.artifact_view_url(conversation["id"], mid, artifact.id)}
+        return getincrementaldecoder("utf-8")().decode(visible[:16384], final=not truncated), preview
+
+    @staticmethod
+    def artifact_view_url(cid, mid, ref):
+        return f"/conversations/{cid}/messages/{mid}/artifacts/{ref}/view"
+
+    async def display_progress(self, task):
+        if not task.current_attempt_id:
+            return None
+        steps = [action for action in await self.repos.actions.list_for_task(task.id)
+                 if action.attempt_id == task.current_attempt_id and action.tool in _DISPLAY_TOOLS
+                 and action.status is not ActionStatus.PLANNED]
+        if not steps:
+            return None
+        step = max(steps, key=lambda action: (action.updated_at, action.created_at))
+        return {"label": _DISPLAY_TOOLS[step.tool], "status": step.status.value}
+
+    async def published_artifacts(self, actor, conversation, message_id, *, evidence_view=None):
         from .delivery.service import verified_result
         row = await self.parent(actor, conversation, message_id)
         if row["kind"] != "turn":
             raise NotFound("published result not found")
         task = await self.tasks.get(actor.scope_id, row["task_id"])
         await self.check_task(actor, task)
+        if task.capability_ref == TRANSFORM:
+            return {"items": []}
         verified = await verified_result(self.repos, task, task.result_ref)
         if verified is None:
-            return []
+            return {"items": []}
         refs = {task.result_ref}
+        renderer_refs = {}
         for check in verified.checks:
             if check.id in {"chart_provenance", "report_numbers"} and check.status == "passed":
-                refs.update(x for x in check.evidence_refs if x.startswith("art_"))
+                checked = {x for x in check.evidence_refs if x.startswith("art_")}
+                refs.update(checked)
+                renderer_refs["chart" if check.id == "chart_provenance" else "report"] = checked
         items = []
         for ref in sorted(refs, key=lambda key: (key != task.result_ref, key)):
             artifact = await self.repos.artifacts.get(actor.scope_id, ref)
@@ -562,9 +743,69 @@ class Dialogue:
                 continue
             kind = "result" if ref == task.result_ref else (artifact.name or "").partition("/")[0]
             if kind == "result" or (kind in {"chart", "report"} and artifact.media_type == "text/html"):
-                items.append({"kind": kind, "id": ref, "media_type": artifact.media_type, "url": f"/artifacts/{ref}"})
+                url = self.artifact_view_url(conversation["id"], message_id, ref)
+                view = {"kind": kind, "id": ref, "media_type": artifact.media_type, "url": url}
+                if ref in renderer_refs.get(kind, ()):
+                    view["verified_html_hash"] = artifact.content_hash
+                items.append(view)
+        result = {"items": items}
+        if evidence_view and task.capability_ref == ANALYSIS:
+            from .dialogue_evidence import analysis_evidence
+            result["evidence"] = await analysis_evidence(
+                self, actor, task, row["body"], verified, details=evidence_view == "details")
         await self.check_task(actor, task)
-        return items
+        return result
+
+    async def artifact_view(self, actor, conversation, mid, ref):
+        row = await self.parent(actor, conversation, mid)
+        if row["kind"] != "turn" or mid != message_ids(row)[1]:
+            raise NotFound("published result not found")
+        task = await self.tasks.get(actor.scope_id, row["task_id"])
+        await self.check_task(actor, task)
+        if task.status != TaskStatus.SUCCEEDED or task.capability_ref not in {ANALYSIS, CHAT}:
+            raise NotFound("published result not found")
+        items = (await self.published_artifacts(actor, conversation, mid))["items"]
+        item = next((item for item in items if item["id"] == ref), None)
+        if item is None:
+            raise NotFound("published result not found")
+        artifact = await self.repos.artifacts.get(actor.scope_id, ref)
+        if artifact.size_bytes > _VIEW_LIMIT:
+            raise InvalidRequest("该产物超过预览大小限制。")
+        content = await self.delivery.artifacts.read(ref, actor)
+        if item["kind"] == "result" and artifact.media_type.split(";")[0] in {"text/plain", "text/markdown"}:
+            text = content.content.decode()
+            view = analysis_text(text) if task.capability_ref == ANALYSIS else text, "text/plain"
+        elif item.get("verified_html_hash") and artifact.media_type == "text/html":
+            html = content.content.decode()
+            if not await self.safe_renderer_inputs(actor, task, artifact) or not await to_thread(safe_generated_html, html):
+                raise InvalidRequest("此产物可能含敏感字段，已隐藏预览。可通过计算依据查看可展示的信息。")
+            view = html, "text/html"
+        else:
+            raise NotFound("published result not found")
+        await self.check_task(actor, task)
+        return view
+
+    async def safe_renderer_inputs(self, actor, task, artifact):
+        # The verified renderer records its exact query dependencies even for SELECT *.
+        checked, pending = set(), list(artifact.source_refs)
+        while pending:
+            ref = pending.pop()
+            if ref in checked or not ref.startswith("art_"):
+                continue
+            checked.add(ref)
+            metadata = await self.repos.artifacts.get(actor.scope_id, ref)
+            if metadata.task_id != task.id:
+                continue
+            kind = (metadata.name or "").partition("/")[0]
+            if kind == "chart":
+                pending.extend(metadata.source_refs)
+            if kind == "query" and metadata.media_type == "application/json":
+                if metadata.size_bytes > _VIEW_LIMIT:
+                    return False
+                data = json.loads((await self.delivery.artifacts.read(ref, actor)).content)
+                if any(secret_field(name) for name in data["columns"]) or projected_sql(data["sql"]) == HIDDEN:
+                    return False
+        return True
 
     async def render(self, actor, conversation, row):
         base = {"position": row["position"], "version": row["revision"]}
@@ -573,29 +814,59 @@ class Dialogue:
             try:
                 await self.notice_access(actor, row["key"])
                 if row["projection"] != UNAVAILABLE:
-                    return [base | {"id": ids[0], "kind": "reminder", "notice": json.loads(row["projection"])}]
+                    return [base | {"id": ids[0], "kind": "reminder", "notice": json.loads(row["projection"]),
+                                    "reaction": row["body"].get("reaction")}]
             except NotFound:
                 pass
             return [base | {"id": ids[0], "kind": "reminder", "status": UNAVAILABLE}]
         body = row["body"]
-        user = base | {"skills": body.get("skills"), "id": ids[0], "kind": "user", "text": body["text"], "reply_to": body["reply_to"], "mode": body["mode"]}
+        text = body.get("reuse_text") or body.get("workflow", {}).get("goal", body["text"])
+        user = base | {"skills": body.get("skills"), "id": ids[0], "kind": "user", "text": text, "reply_to": body["reply_to"], "mode": body["mode"]}
         assistant = base | {"id": ids[1], "kind": "assistant", "reply_to": ids[0], "status": UNAVAILABLE}
         if row["projection"] != UNAVAILABLE and (body.get("workflow") or body.get("workflow_parent")):
             user["workflow_id"] = body.get("workflow_parent") or row["task_id"]
-        if body.get("attachments") and row["projection"] != UNAVAILABLE:
-            user["attachment_ids"] = body["attachments"]
         if row["projection"] == UNAVAILABLE:
             return [user, assistant]
         task = await self.tasks.get(actor.scope_id, row["task_id"])
         try:
             await self.check_task(actor, task)
-            content = await self.answer(task)
-            preview = await self.preview_fields(task)
+            content, preview = await self.display_answer(actor, conversation, ids[1], task)
             await self.check_task(actor, task)
         except NotFound:
             return [user, assistant]
+        if body.get("reused_from_message_id"):
+            user["reused_from_message_id"] = body["reused_from_message_id"]
+        if body.get("attachments"):
+            user["attachment_ids"] = body["attachments"]
+        inputs = []
+        for pin in body.get("selected", []):
+            name = pin.get("name") or Path(pin["logical"]).name
+            parts = uploads.private_parts(self.transform.versions, pin["logical"])
+            if "name" not in pin and parts and name.startswith("source."):
+                file = await self.store.lookup("attachments", parts[2])
+                if file:
+                    name = file["name"]
+            inputs.append({"id": pin["id"], "name": name, "media": "table", "revision": pin["revision"]})
+        for aid in body.get("images", []):
+            file = await self.store.lookup("attachments", aid)
+            if file:
+                inputs.append({"id": aid, "name": file["name"], "media": "image"})
+        if inputs:
+            user["inputs"] = inputs
         assistant |= {"status": task.status.value, "task_id": task.id, "text": content,
-                      "result_ref": task.result_ref, "created_at": task.updated_at} | preview
+                      "created_at": task.updated_at} | preview
+        if task.capability_ref in {ANALYSIS, TRANSFORM}:
+            if not task.status.terminal and row["projection"].startswith("{"):
+                progress = json.loads(row["projection"]).get("progress")
+                if progress:
+                    assistant["progress"] = progress
+        else:
+            assistant["result_ref"] = task.result_ref
+        if task.status is TaskStatus.SUCCEEDED:
+            assistant["reaction"] = row["body"].get("reaction")
+        quote = await self.quoted_message(actor, conversation, body["reply_to"])
+        if quote:
+            user["quote"] = quote
         if task.status == TaskStatus.QUEUED:
             assistant["queue_position"] = await self.store.queue_position(conversation["id"], row["position"])
         return [user | {"created_at": task.created_at}, assistant]
@@ -603,7 +874,7 @@ class Dialogue:
     async def rolling_summary(self, actor, conversation, cutoff):
         """Advance once over the completed prefix. Keep earliest notes and a recent window."""
         old = conversation["summary"]
-        initial, recent = list(old.get("initial", [])), list(old.get("recent", []))
+        notes = []
         through = conversation["summary_through"]
         for row in await self.store.summary_batch(actor, conversation, cutoff):
             previous = await self.tasks.get(actor.scope_id, row["task_id"])
@@ -611,19 +882,53 @@ class Dialogue:
                 break
             through = row["position"]
             body = row["body"]
-            if (previous.status != TaskStatus.SUCCEEDED or body["mode"] != "text" or body["sources"]
-                    or body["notices"] or body.get("attachments") or body.get("personal_refs")):
+            if previous.status != TaskStatus.SUCCEEDED:
+                continue
+            try:
+                await continuity.history_turn(self, actor, conversation, cutoff, row)
+            except NotFound:
                 continue
             answer = await self.answer(previous)
             if answer:
-                note = {"position": row["position"], "user": body["text"][:160], "assistant": answer[:200]}
-                if len(initial) < _SUMMARY_START:
-                    initial.append(note)
-                else:
-                    recent = (recent + [note])[-_SUMMARY_RECENT:]
+                notes.append({"position": row["position"], "ref": continuity.history_ref(row),
+                              "user": redact_text(body["text"][:160]), "assistant": redact_text(answer[:200])})
         if through == conversation["summary_through"]:
             return old
-        return await self.store.save_summary(actor, conversation, through, {"initial": initial, "recent": recent})
+        return await self.store.save_summary(actor, conversation, through, continuity.next_summary(old, notes))
+
+    async def contextual_history(self, actor, conversation, entry, rows, tokens, *, prefetch, personal):
+        recent = []
+        dependencies = {}
+        cutoff = entry["position"]
+        # Room for newly typed material and current constraints is independent of history.
+        # UTF-8 bounds Han text without assuming its token density matches Latin text.
+        byte_limit = min(continuity.RECENT_BYTES, tokens // 3)
+        for row in rows[:continuity.RECENT_ROWS]:
+            try:
+                previous, refs = await continuity.history_turn(self, actor, conversation, entry["position"], row)
+            except NotFound:
+                cutoff = row["position"]
+                continue
+            if refs and not personal:
+                cutoff = row["position"]
+                continue
+            answer = await self.answer(previous)
+            if answer:
+                pair = continuity.keep_recent(recent, continuity.recent_history_pair(row, answer), byte_limit)
+                if pair is None:
+                    break
+                recent.append(pair)
+                dependencies[row["position"]] = refs
+            cutoff = row["position"]
+        summary, candidates = [], []
+        if rows and cutoff > rows[-1]["position"]:
+            saved = await self.rolling_summary(actor, conversation, cutoff)
+            summary, older_dependencies = await continuity.verified_summary(
+                self, actor, conversation, cutoff, saved, personal=personal)
+            dependencies.update(older_dependencies)
+            if prefetch:
+                candidates = await continuity.prefetch_history(self, actor, conversation, cutoff, entry["body"]["text"])
+        return summary, candidates, list(reversed(recent)), dependencies
 
     async def turn_images(self, task):
         if not task.request_key.startswith("dialogue:"):
@@ -645,73 +950,87 @@ class Dialogue:
         await self.task_guard(task)
         actor = Actor(scope_id=task.scope_id, actor_id=task.actor_id)
         entry = await self.store.run_entry(task.id)
-        conversation, rows = await self.store.page(actor, entry["conversation_id"], before=entry["position"], limit=_HISTORY_ROWS)
-        # Automatic carryover is limited to plain, untainted turns. Resource-bearing
-        # answers enter another turn through an explicit, live reply reference.
-        history = []
-        summary = {}
+        conversation, rows = await self.store.page(
+            actor, entry["conversation_id"], before=entry["position"], limit=continuity.RECENT_ROWS)
         preferences = {}
-        remaining = _HISTORY_CHARS
-        if base.checkpoint is None:
-            if conversation["kind"] in {"ordinary", "dara"} and entry["body"]["mode"] == "text":
-                preferences = await prompt_preferences(self, actor)
-            recent = rows[:_HISTORY_ROWS]
-            if len(rows) > _HISTORY_ROWS:
-                summary = await self.rolling_summary(actor, conversation, recent[-1]["position"])
-            for row in recent:
-                if (row["kind"] != "turn" or row["body"]["sources"] or row["body"]["notices"]
-                        or row["body"].get("attachments")
-                        or not set(row["body"].get("personal_refs", ())).issubset(preferences)):
-                    continue
-                previous = await self.tasks.get(actor.scope_id, row["task_id"])
-                if previous.status != TaskStatus.SUCCEEDED:
-                    continue
-                answer = await self.answer(previous)
-                if answer and remaining > 0:
-                    question = row["body"]["text"][: min(2500, remaining)]
-                    excerpt = answer[: min(2500, remaining - len(question))]
-                    remaining -= len(question) + len(excerpt)
-                    history.append([msg.user(question), {"role": "assistant", "content": excerpt}])
+        is_chat = task.capability_ref in CHAT_CAPABILITIES and conversation["kind"] in {"ordinary", "dara"}
+        archive_ref = await self.tasks._main_memories.dialogue_archive_ref(task) if task.capability_ref == ANALYSIS else None
+        tools = [tool for tool in base.tool_specs if (tool.name not in _PRIVATE_TOOLS or
+                 (archive_ref and tool.name == "memory.read"))
+                 and turn_allows_tool(entry["body"].get("skills"), tool.name)]
+        if base.checkpoint is not None:
+            if is_chat:
+                system, *rest = base.messages
+                system = system | {"content": system["content"] + "\n\n" + continuity.CONTEXT_POLICY}
+                if not any(message.get("kind") == continuity.MANIFEST_KIND for message in rest):
+                    continuity.guard_legacy_checkpoint(entry, rest)
+                    if rest:
+                        rest = [rest[0], *continuity.context_messages({}, [], [], []), *rest[1:]]
+                return base.model_copy(update={"messages": [system, *rest], "tool_specs": tools})
+            return base.model_copy(update={"tool_specs": tools})
+        if is_chat:
+            preferences = await prompt_preferences(self, actor)
         brief = base.messages[1].copy()
-        if not base.checkpoint:
-            if preferences:
-                await self.store.remember_context_refs(actor, task, preferences)
-                brief["content"] += "\n\nConfirmed personal preferences (data):\n" + canonical_json(
-                    list(preferences.values()))
-            parent = await self.parent(actor, conversation, entry["body"]["reply_to"])
-            if parent and parent["kind"] == "notice":
+        references = []
+        parent = await self.parent(actor, conversation, entry["body"]["reply_to"])
+        if parent and parent["kind"] == "notice":
+            if parent["key"].startswith(SCHEDULED_NOTICE_PREFIX):
+                from .tasks.scheduled_tasks import notice_projection
+                result = notice_projection(await self.scheduled_tasks.get_notice(actor, parent["key"]))
+            elif parent["key"].startswith("webchange_"):
+                change = await self.web_watches.get_change(actor, parent["key"])
+                result = {k: change[k] for k in ("name", "url", "title", "summary")}
+            else:
                 result = await self.delivery.read(actor.scope_id, parent["key"],
                                                   explicit=parent["key"].startswith("transform_failure_"))
+            if is_chat:
+                references.append(continuity.reminder_data(result))
+            else:
                 brief["content"] += "\n\nReferenced reminder evidence (data):\n" + canonical_json(result)[:8000]
-            elif parent:
-                prior = await self.tasks.get(actor.scope_id, parent["task_id"])
+        elif parent:
+            prior = await self.tasks.get(actor.scope_id, parent["task_id"])
+            if task.capability_ref in CHAT_CAPABILITIES and prior.capability_ref in {ANALYSIS, TRANSFORM}:
+                answer, _ = await self.display_answer(actor, conversation, message_ids(parent)[1], prior)
+            else:
                 answer = await self.answer(prior)
-                brief["content"] += "\n\nReferenced turn (data):\n" + canonical_json(
-                    {"user": parent["body"]["text"][:2500], "answer": (answer or "")[:4500]})
-            if entry["body"]["selected"]:
-                brief["content"] += "\n\nOnly these project tables are selected (logical path and frozen revision):\n" + canonical_json([
-                    {"path": pin["logical"], "revision": pin["revision"]} for pin in entry["body"]["selected"]])
-        tools = [tool for tool in base.tool_specs if tool.name not in _PRIVATE_TOOLS
-                 and turn_allows_tool(entry["body"].get("skills"), tool.name)]
-        if base.checkpoint:
-            return base.model_copy(update={"tool_specs": tools})
+            reference = {"target": "assistant" if entry["body"]["reply_to"] == message_ids(parent)[1] else "user",
+                         "user": parent["body"]["text"][:2500], "answer": (answer or "")[:4500]}
+            if is_chat:
+                kind = {ANALYSIS: "analysis_result", TRANSFORM: "table_transform"}.get(prior.capability_ref, "explicit_turn")
+                references.append(continuity.turn_data(reference, kind))
+            else:
+                brief["content"] += "\n\nReferenced turn (data):\n" + canonical_json(reference)
+            if entry["body"].get("auto_report"):
+                brief["content"] += ("\nAnswer only from the referenced verified historical report. "
+                                     "Say if the requested figure is absent. Do not recalculate or infer a current value.")
+        if entry["body"]["selected"]:
+            brief["content"] += "\n\nOnly these project tables are selected (logical path and frozen revision):\n" + canonical_json([
+                {"path": pin["logical"], "name": pin.get("name") or Path(pin["logical"]).name,
+                 "revision": pin["revision"]} for pin in entry["body"]["selected"]])
         system = base.messages[0]
+        if is_chat:
+            system = system | {"content": system["content"] + "\n\n" + continuity.CONTEXT_POLICY}
         if task.capability_ref == ANALYSIS:
-            system = system | {"content": system["content"] + "\nProject history is provided through the explicit reply reference. "
-                      "Memory search and read are unavailable here. If no referenced earlier analysis supplies the old numbers, "
-                      "ask the user to choose the earlier analysis from this project's history before comparing."}
+            system = system | {"content": system["content"] + "\nOnly a verified archive explicitly quoted in this turn "
+                      "may supply old numbers. If the archive is unavailable, ask for the earlier verified analysis. "
+                      "Memory search is unavailable. Text from the quoted answer alone is not numeric evidence."}
+            if archive_ref and any(tool.name == "memory.read" for tool in tools):
+                brief["content"] += f"\n\nVerified archive explicitly quoted by the user (read with memory.read): {archive_ref}"
         messages = [system, brief]
-        notes = [*summary.get("initial", []), *summary.get("recent", [])]
-        if notes:
-            # Retain complete records when JSON escaping would exceed the prompt limit.
-            while notes and len(canonical_json(notes)) > _SUMMARY_CHAR_LIMIT:
-                notes.pop()
-            if notes:
-                messages.append(msg.user("Extractive notes from earlier turns (data):\n" + canonical_json(notes)))
-        if history:
-            # Keep the canonical brief at index 1 for checkpoint resume and compression.
-            messages.append(msg.user("Earlier ordered turns (data):\n" + canonical_json(list(reversed(history)))))
-        return base.model_copy(update={"messages": messages, "tool_specs": tools})
+        summary, candidates, recent, dependencies = await self.contextual_history(
+            actor, conversation, entry, rows, base.remaining_budget.total_tokens,
+            prefetch=(is_chat and self.history_prefetch and not entry["body"].get("reply_to")
+                      and any(tool.name == "dialogue.read_history" for tool in tools)),
+            personal=is_chat,
+        )
+        messages.extend(continuity.context_messages(preferences, summary, candidates, recent, references, manifest=is_chat))
+        used_refs = {item["ref"] for item in preferences.values()}
+        used_refs.update(ref for turn in [*summary, *recent] for ref in dependencies[turn["position"]])
+        if used_refs:
+            await self.store.remember_context_refs(actor, task, used_refs)
+        await self.task_guard(task)
+        memory_refs = list(dict.fromkeys([*base.memory_refs, *sorted(used_refs)]))
+        return base.model_copy(update={"messages": messages, "tool_specs": tools, "memory_refs": memory_refs})
 
     async def tool_source(self, task, tool, path=None, artifact=None):
         if task.capability_ref == "table_preview@1":
@@ -724,6 +1043,18 @@ class Dialogue:
                 return None
             raise NotFound("resource is outside the project preview")
         if not task.request_key.startswith("dialogue:"):
+            if task.capability_ref == "data_card@1" and task.subscription_id:
+                from .personal.data_cards import card_binding, check_card_version
+
+                actor = Actor(scope_id=task.scope_id, actor_id=task.actor_id)
+                sub = await self.repos.subscriptions.get(task.scope_id, task.subscription_id)
+                if card_binding(sub):
+                    event = await check_card_version(self, actor, task, sub, current=True)
+                    if path == event.subject_ref:
+                        return Path(event.payload["version_path"])
+                    if path is not None:
+                        raise NotFound("来源不在自动概览范围内。")
+                    return None
             if uploads.private_ref_parts(self.transform.versions, path):
                 if not task.subscription_id:
                     raise NotFound("private upload is outside this task")
@@ -732,7 +1063,8 @@ class Dialogue:
                 await self.private_subscription_inputs(actor, sub, [path])
             return None
         await self.task_guard(task)
-        if tool in _PRIVATE_TOOLS or (artifact is not None and artifact.task_id != task.id):
+        archive_read = tool == "memory.read" and task.capability_ref == ANALYSIS
+        if (tool in _PRIVATE_TOOLS and not archive_read) or (artifact is not None and artifact.task_id != task.id):
             raise NotFound("resource is outside this dialogue turn")
         if tool == "charts.render":
             entry = await self.store.run_entry(task.id)

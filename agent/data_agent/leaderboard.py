@@ -295,7 +295,7 @@ CURRENT_VERSION = 5
 
 
 def load_leaderboard(*, seed_if_missing: bool = True) -> Dict[str, Any]:
-    p = _store_path()
+    p = get_daclaw_home() / "leaderboard" / "leaderboard.json"
     if p.is_file():
         try:
             data = json.loads(p.read_text(encoding="utf-8"))
@@ -308,7 +308,7 @@ def load_leaderboard(*, seed_if_missing: bool = True) -> Dict[str, Any]:
             return data
     data = generate_seed()
     if seed_if_missing:
-        p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        save_leaderboard(data)
     return data
 
 
@@ -333,9 +333,10 @@ def add_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
 # -- aggregations for the UI -------------------------------------------------
 
 
-def harness_by_benchmark_matrix() -> Dict[str, Any]:
+def harness_by_benchmark_matrix(*, data: Dict[str, Any] | None = None) -> Dict[str, Any]:
     """Average score per (harness, benchmark), plus an overall ranking."""
-    data = load_leaderboard()
+    if data is None:
+        data = load_leaderboard()
     from collections import defaultdict
 
     acc: Dict[tuple, List[float]] = defaultdict(list)
@@ -366,9 +367,10 @@ def harness_by_benchmark_matrix() -> Dict[str, Any]:
     }
 
 
-def best_combos(top_n: int = 10) -> List[Dict[str, Any]]:
+def best_combos(top_n: int = 10, *, data: Dict[str, Any] | None = None) -> List[Dict[str, Any]]:
     """Top (model × harness) combos by mean score across all benchmarks."""
-    data = load_leaderboard()
+    if data is None:
+        data = load_leaderboard()
     from collections import defaultdict
 
     acc: Dict[tuple, List[float]] = defaultdict(list)
@@ -384,7 +386,7 @@ def best_combos(top_n: int = 10) -> List[Dict[str, Any]]:
     return combos[:top_n]
 
 
-def model_ranking() -> List[Dict[str, Any]]:
+def model_ranking(*, data: Dict[str, Any] | None = None) -> List[Dict[str, Any]]:
     """Per-model leaderboard, artificialanalysis.ai style.
 
     For each model we report its Intelligence Index (static metadata) plus an
@@ -392,7 +394,8 @@ def model_ranking() -> List[Dict[str, Any]]:
     harness (i.e. the model paired with whatever scaffold suits it best), so the
     ranking rewards raw model capability rather than a specific harness.
     """
-    data = load_leaderboard()
+    if data is None:
+        data = load_leaderboard()
     from collections import defaultdict
 
     # mean score per (model, harness) across all benchmarks

@@ -1,0 +1,68 @@
+.dara-workspace[data-route="research"] {
+  --dara-paper: #fff;
+  --dara-side: #f5f5f5;
+  --dara-card: #fff;
+  --dara-ink: #171717;
+  --dara-muted: #5d5d5d;
+  --dara-line: #dedede;
+  --dara-hover: #eaeaea;
+  --dara-tint: #e8e8e8;
+  --dara-accent: #222;
+  --dara-on-accent: #fff;
+  --dara-shadow: 0 14px 42px -24px #0005;
+}
+.dara-workspace[data-route="research"][data-theme="dark"] {
+  --dara-paper: #000;
+  --dara-side: #101010;
+  --dara-card: #151515;
+  --dara-ink: #f5f5f5;
+  --dara-muted: #b0b0b0;
+  --dara-line: #353535;
+  --dara-hover: #262626;
+  --dara-tint: #303030;
+  --dara-accent: #ededed;
+  --dara-on-accent: #101010;
+  --dara-shadow: 0 14px 42px -24px #000c;
+}
+.dara-research-nav { display: flex; align-items: center; gap: 3px; flex-shrink: 0; }
+.dara-research-nav a, .dara-back-chat { display: flex; align-items: center; gap: 5px; min-height: 32px; padding: 3px 8px; border-radius: 8px; color: var(--dara-muted); font-size: 13px; white-space: nowrap; }
+.dara-research-nav a:hover, .dara-back-chat:hover { background: var(--dara-hover); color: var(--dara-ink); }
+.dara-research-nav a[aria-current="page"] { background: var(--dara-tint); color: var(--dara-accent); }
+.dara-research-content {
+  flex: 1; min-height: 0; overflow: auto;
+  --color-background: var(--dara-paper);
+  --color-foreground: var(--dara-ink);
+  --color-card: var(--dara-card);
+  --color-muted: var(--dara-hover);
+  --color-muted-foreground: var(--dara-muted);
+  --color-secondary: var(--dara-hover);
+  --color-border: var(--dara-line);
+}
+.dara-research-offline { max-width: 940px; padding: 28px; margin: auto; }
+.dara-research-offline h1 { font-size: 27px; font-weight: 700; }
+.dara-research-offline > p { color: var(--dara-muted); margin: 4px 0 16px; }
+.dara-research-offline-tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 14px; color: var(--dara-muted); }
+.dara-research-offline-tabs span, .dara-research-state button { padding: 5px 8px; border: 1px solid var(--dara-line); border-radius: 8px; font-size: 13px; }
+.dara-research-state { display: grid; gap: 8px; justify-items: start; border: 1px solid var(--dara-line); background: var(--dara-card); border-radius: 12px; padding: 14px; }
+.dara-research-state button { display: inline-flex; align-items: center; gap: 6px; }
+.dara-research-state p, .dara-research-notice { color: var(--dara-muted); font-size: 13px; }
+.dara-research-notice { margin-bottom: 12px; }
+.dara-research-synthesis .dara-synthesis-configuration { width: min(400px, 45%); }
+.dara-synthesis-export {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 5px 10px;
+  border-radius: 8px;
+}
+.dara-synthesis-cell { max-width: clamp(120px, 20vw, 280px); }
+@media (max-width:760px) {
+  .dara-research-nav svg { display: none; }
+  .dara-research-nav a, .dara-back-chat { padding-inline: 5px; font-size: 12px; }
+  .dara-research-synthesis { display: block; height: auto; }
+  .dara-research-synthesis .dara-synthesis-configuration { width: 100%; border-right: 0; border-bottom: 1px solid var(--dara-line); }
+  .dara-research-offline { padding: 17px; }
+}
+
+.dara-sidebar-scroll .dara-research-nav { flex-direction: column; align-items: stretch; margin: 0 0 6px 20px; }

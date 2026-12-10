@@ -474,7 +474,7 @@ class PgTaskRepository:
         lanes: list[RunLane],
         lease_ttl_sec: int,
         now: datetime,
-        *, background_scope_limit: int = 2,
+        *, background_scope_limit: int = 2, capabilities: tuple[str, ...] | None = None,
     ) -> AttemptLease | None:
         async with self._db.engine.begin() as conn:
             pauses = await self._db.pauses(conn)
@@ -487,6 +487,7 @@ class PgTaskRepository:
                 running.c.agent_role == "proactive", running.c.status.in_(_LEASED)).correlate(s.tasks).scalar_subquery()
             from .dialogue_sessions import pg_dialogue_live_at_claim, pg_ordered
 
+            permitted_capabilities = [] if capabilities is None else [s.tasks.c.capability_ref.in_(capabilities)]
             row = (
                 await conn.execute(
                     select(s.tasks)
@@ -499,6 +500,7 @@ class PgTaskRepository:
                         or_(s.tasks.c.agent_role != "proactive",
                             tuple_(s.tasks.c.scope_id, s.tasks.c.actor_id).not_in(paused_actors(pauses))),
                         or_(s.tasks.c.agent_role != "proactive", scope_count < background_scope_limit),
+                        *permitted_capabilities,
                     )
                     .order_by(s.tasks.c.priority.desc(), s.tasks.c.created_at, s.tasks.c.id)
                     .limit(1)
@@ -1544,7 +1546,14 @@ class PgRepositories(Repositories):
                 select(s.subscriptions.c.id), select(s.subscription_events.c.event_id),
                 select(s.inbox_items.c.id), select(s.delivery_counters.c.dedup_key),
                 select(s.memories.c.id), select(s.approvals.c.id), select(s.suggestions.c.id),
-                *([select(s.dialogue_data_workflows.c.id)] if self.dialogue is not None else []),
+                *([
+                    select(s.dialogue_data_workflows.c.id),
+                    select(s.web_watch_rules.c.id), select(s.web_watch_changes.c.id),
+                    select(s.scheduled_task_rules.c.id), select(s.scheduled_task_runs.c.id),
+                    select(s.research_runs.c.id), select(s.research_run_exports.c.id),
+                    select(s.dialogue_profiles.c.actor_id).where(s.dialogue_profiles.c.model_envelope.is_(None),
+                                                                 s.dialogue_profiles.c.feishu_envelope.is_(None)),
+                ] if self.dialogue is not None else []),
             ).limit(0))
 
     async def close(self) -> None:

@@ -6,8 +6,14 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ..contracts import InvalidTransition, NotFound
 from ..dialogue_skills import Skill
-from ..project_preview import attachment_pin, start_preview
+from ..project_preview import attachment_pin, message_pin, start_preview
 from .dialogue import _idempotency
+
+
+class ReuseIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    text: str = Field(min_length=1, max_length=8000)
+    reply_to: str | None = Field(default=None, max_length=160)
 
 
 class FlowIn(BaseModel):
@@ -30,9 +36,24 @@ def routes(system):
         return await flows.start(request.state.actor, cid, _idempotency(key), payload.source_ids, payload.transform,
                                  payload.analysis, payload.transform_skills, payload.analysis_skills, payload.attachment_ids)
 
+    @router.post("/conversations/{cid}/data-workflows/reuse", status_code=202)
+    async def reuse(cid: str, payload: ReuseIn, request: Request, key: str | None = Header(None, alias="Idempotency-Key")):
+        from ..data_workflows import analysis_intent
+
+        if analysis_intent(payload.text) not in {"reuse", "choose"}:
+            raise InvalidTransition("请提交明确的重新分析请求。")
+        actor = request.state.actor
+        entry = await flows.reuse(actor, cid, _idempotency(key), payload.text, payload.reply_to, explicit=True)
+        return await flows.status(actor, cid, entry["task_id"])
+
     @router.get("/conversations/{cid}/data-workflows/{flow_id}")
     async def status(cid: str, flow_id: str, request: Request):
         return await flows.status(request.state.actor, cid, flow_id)
+
+    @router.post("/conversations/{cid}/data-workflows/{flow_id}/restart", status_code=202)
+    async def restart(cid: str, flow_id: str, request: Request, analysis_only: bool = False,
+                      key: str | None = Header(None, alias="Idempotency-Key")):
+        return await flows.restart(request.state.actor, cid, flow_id, _idempotency(key), analysis_only=analysis_only)
 
     @router.post("/projects/{pid}/sources/{sid}/preview", status_code=202)
     async def preview(pid: str, sid: str, request: Request, key: str | None = Header(None, alias="Idempotency-Key")):
@@ -42,6 +63,14 @@ def routes(system):
     async def preview_attachment(cid: str, aid: str, request: Request, key: str | None = Header(None, alias="Idempotency-Key")):
         return await start_preview(system, request.state.actor, None, aid, _idempotency(key) if key is not None else None, cid=cid)
 
+    @router.post("/conversations/{cid}/messages/{mid}/inputs/{sid}/preview", status_code=202)
+    async def message_preview(cid: str, mid: str, sid: str, request: Request):
+        return await start_preview(system, request.state.actor, None, sid, cid=cid, mid=mid)
+
+    @router.get("/conversations/{cid}/messages/{mid}/inputs/{sid}/lineage")
+    async def message_lineage(cid: str, mid: str, sid: str, request: Request):
+        return await lineage(request.state.actor, None, sid, cid=cid, mid=mid)
+
     @router.get("/projects/{pid}/sources/{sid}/lineage")
     async def project_lineage(pid: str, sid: str, request: Request):
         return await lineage(request.state.actor, pid, sid)
@@ -50,8 +79,10 @@ def routes(system):
     async def attachment_lineage(cid: str, aid: str, request: Request):
         return await lineage(request.state.actor, None, aid, cid=cid)
 
-    async def lineage(actor, pid, sid, *, cid=None):
+    async def lineage(actor, pid, sid, *, cid=None, mid=None):
         async def source_pin():
+            if mid:
+                return (await message_pin(dialogue, actor, cid, mid, sid))[1]
             if cid is not None:
                 return await attachment_pin(dialogue, actor, cid, sid)
             await dialogue.store.get("projects", pid, actor)
@@ -62,8 +93,9 @@ def routes(system):
         event = await dialogue.repos.subscriptions.event(actor.scope_id, pin["event"])
         result = {"source_id": sid, "version_event": event.id, "revision": event.seq, "nodes": []}
         if not event.payload.get("lineage"):
-            result["nodes"] = [{"id": "source", "name": Path(event.subject_ref).name, "kind": "source",
-                                "preview_url": (f"/conversations/{cid}/attachments/{sid}/preview" if cid else
+            result["nodes"] = [{"id": "source", "name": pin.get("name") or Path(event.subject_ref).name, "kind": "source",
+                                "upstream": [], "preview_url": (f"/conversations/{cid}/messages/{mid}/inputs/{sid}/preview" if mid else
+                                                f"/conversations/{cid}/attachments/{sid}/preview" if cid else
                                                 f"/projects/{pid}/sources/{sid}/preview")}]
             return result
         task = await dialogue.tasks.get(actor.scope_id, event.task_id)

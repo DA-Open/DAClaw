@@ -15,8 +15,13 @@ _TABLES["workflows"] = schema.dialogue_data_workflows
 _NAMES = (*_NAMES, "workflows")
 _TABLES["attachments"] = schema.dialogue_attachments
 _NAMES = (*_NAMES, "attachments")
+_TABLES.update(web_rules=schema.web_watch_rules, web_changes=schema.web_watch_changes)
+_TABLES.update(scheduled_rules=schema.scheduled_task_rules, scheduled_runs=schema.scheduled_task_runs)
+_TABLES.update(research_runs=schema.research_runs, research_run_exports=schema.research_run_exports)
+_NAMES = (*_NAMES, "web_rules", "web_changes", "scheduled_rules", "scheduled_runs", "research_runs", "research_run_exports")
 _KEY = {name: "task_id" if name == "runs" else "id" for name in _NAMES}
 _TERMINAL = ("succeeded", "failed", "cancelled")
+_RESOURCE_FIELDS = ("sources", "selected", "attachments", "images", "notices", "personal_refs")
 
 
 class DeletionBusy(InvalidTransition):
@@ -88,6 +93,14 @@ class _Owned:
 
 
 class _Pg(_Owned):
+    async def remove_research_exports(self, run_id):
+        table = schema.research_run_exports
+        await self.conn.execute(table.delete().where(table.c.run_id == run_id))
+
+    async def remove_web_watch(self, rule_id):
+        table = schema.web_watch_rules
+        await self.conn.execute(table.delete().where(table.c.id == rule_id))
+
     def __init__(self, connection, tasks):
         self.conn, self.tasks = connection, tasks
 
@@ -145,6 +158,32 @@ class _Pg(_Owned):
             query = query.where(table.c.position < before)
         return [dict(row) for row in (await self.conn.execute(query.order_by(table.c.position.desc()).limit(limit))).mappings()]
 
+    async def analysis_inputs(self, conversation, limit):
+        table = _TABLES["entries"]
+        body = table.c.body
+        query = sa.select(table).where(
+            table.c.conversation_id == conversation["id"],
+            table.c.position > conversation["cleared"],
+            table.c.kind == "turn",
+            sa.func.jsonb_array_length(body["selected"]) > 0,
+            sa.or_(body.has_key("workflow"), sa.and_(
+                body["mode"].astext == "analysis", body["workflow_parent"].astext.is_(None))),
+        ).order_by(table.c.position.desc()).limit(limit)
+        return [dict(row) for row in (await self.conn.execute(query)).mappings()]
+
+    async def latest_analysis_report(self, conversation):
+        entries, tasks, verdicts = _TABLES["entries"], schema.tasks, schema.verifications
+        verified = sa.exists().where(verdicts.c.task_id == tasks.c.id, verdicts.c.result_ref == tasks.c.result_ref,
+                                     verdicts.c.status == "passed")
+        query = sa.select(entries).join(tasks, entries.c.task_id == tasks.c.id).where(
+            entries.c.conversation_id == conversation["id"], entries.c.kind == "turn",
+            entries.c.body["mode"].astext == "analysis", entries.c.position > conversation["cleared"],
+            tasks.c.scope_id == conversation["scope_id"], tasks.c.actor_id == conversation["actor_id"],
+            tasks.c.status == "succeeded", verified,
+        ).order_by(entries.c.position.desc()).limit(1)
+        row = (await self.conn.execute(query)).mappings().first()
+        return dict(row) if row else None
+
     async def finished_transforms(self, limit, after):
         flows, tasks = _TABLES["workflows"], schema.tasks
         query = sa.select(flows).outerjoin(tasks, tasks.c.id == flows.c.transform_task_id).where(
@@ -157,8 +196,10 @@ class _Pg(_Owned):
     async def ensure_dara(self, row):
         table = _TABLES["conversations"]
         where = {k: row[k] for k in ("scope_id", "actor_id", "kind")}
+        # PostgreSQL needs the literal partial-index predicate even when reusing a generic plan.
+        dara_kind = sa.literal("dara", literal_execute=True)
         statement = insert(table).values(row).on_conflict_do_nothing(
-            index_elements=[table.c.scope_id, table.c.actor_id], index_where=table.c.kind == "dara")
+            index_elements=[table.c.scope_id, table.c.actor_id], index_where=table.c.kind == dara_kind)
         await self.conn.execute(statement)
         existing, = await self.rows("conversations", where)
         return existing
@@ -198,7 +239,8 @@ class _Pg(_Owned):
             sa.or_(entries.c.kind == "notice", entries.c.projection != task.c.status,
                    entries.c.body["sources"].cast(sa.Text) != "[]",
                    entries.c.body["notices"].cast(sa.Text) != "[]",
-                   entries.c.body["personal_refs"].astext.is_not(None)))
+                   entries.c.body["personal_refs"].astext.is_not(None),
+                   entries.c.body["memory_evidence"].astext.is_not(None)))
         return [dict(row) for row in (await self.conn.execute(query)).mappings()]
 
     async def unseen(self, conv):
@@ -207,6 +249,24 @@ class _Pg(_Owned):
             table.c.conversation_id == conv["id"], table.c.position > max(conv["seen"], conv["cleared"]),
             table.c.kind == "notice", table.c.projection != "unavailable")
         return (await self.conn.execute(query)).scalar_one()
+
+    async def has_active_conversation_task(self, actor, cid):
+        table = schema.tasks
+        query = sa.select(table.c.id).where(
+            table.c.scope_id == actor.scope_id, table.c.actor_id == actor.actor_id,
+            table.c.conversation_id == cid, table.c.status.not_in(_TERMINAL),
+        )
+        return await self.conn.scalar(sa.select(query.exists()))
+
+    async def has_resource_bound_turn(self, cid):
+        table = _TABLES["entries"]
+        body = table.c.body
+        query = sa.select(table.c.id).where(
+            table.c.conversation_id == cid,
+            sa.or_(table.c.kind != "turn", body["mode"].astext.is_distinct_from("text"),
+                   *(sa.func.coalesce(body[field].astext, "[]") != "[]" for field in _RESOURCE_FIELDS)),
+        )
+        return await self.conn.scalar(sa.select(query.exists()))
 
 
     async def turns_ahead(self, cid, position):
@@ -290,6 +350,16 @@ class PgDialogue:
 
 
 class _Memory(_Owned):
+    async def remove_research_exports(self, run_id):
+        for row in await self.rows("research_run_exports", {"run_id": run_id}):
+            row_id = row["id"]
+            self.undo.append(("research_run_exports", row_id, self.engine.rows["research_run_exports"].pop(row_id)))
+
+    async def remove_web_watch(self, rule_id):
+        for row in await self.rows("web_changes", {"watch_id": rule_id}):
+            self.undo.append(("web_changes", row["id"], self.engine.rows["web_changes"].pop(row["id"])))
+        self.undo.append(("web_rules", rule_id, self.engine.rows["web_rules"].pop(rule_id)))
+
     def __init__(self, engine):
         self.engine = engine
         self.undo = []
@@ -336,6 +406,27 @@ class _Memory(_Owned):
                                order="position", descending=True)
         return [row for row in rows if text.lower() in row["body"]["text"].lower()][:limit]
 
+    async def analysis_inputs(self, conversation, limit):
+        selected = [row for row in self.engine.rows["entries"].values()
+                    if row["conversation_id"] == conversation["id"] and row["kind"] == "turn"
+                    and row["position"] > conversation["cleared"] and row["body"].get("selected")
+                    and (row["body"].get("workflow") or (
+                        row["body"].get("mode") == "analysis" and not row["body"].get("workflow_parent")))]
+        return deepcopy(sorted(selected, key=lambda row: row["position"], reverse=True)[:limit])
+
+    async def latest_analysis_report(self, conversation):
+        store = self.engine.store
+        passed = {(row.task_id, row.result_ref) for row in store.verifications.values() if row.status == "passed"}
+        entries = [row for row in self.engine.rows["entries"].values()
+                   if row["conversation_id"] == conversation["id"] and row["kind"] == "turn"
+                   and row["position"] > conversation["cleared"] and row["body"].get("mode") == "analysis"]
+        for row in sorted(entries, key=lambda row: row["position"], reverse=True):
+            task = store.tasks.get(row["task_id"])
+            if (task and task.status == TaskStatus.SUCCEEDED and (task.id, task.result_ref) in passed
+                    and (task.scope_id, task.actor_id) == (conversation["scope_id"], conversation["actor_id"])):
+                return deepcopy(row)
+        return None
+
     async def finished_transforms(self, limit, after):
         rows = await self.rows("workflows", {"phase": "transforming"}, gt={"id": after} if after else None, order="id")
         return [row for row in rows if (task := self.engine.store.tasks.get(row["transform_task_id"])) is None
@@ -376,13 +467,28 @@ class _Memory(_Owned):
     async def refresh_rows(self, conv):
         rows = await self.rows("entries", {"conversation_id": conv["id"]}, gt={"position": conv["cleared"]})
         return [row for row in rows if row["kind"] == "notice" or row["body"]["sources"] or row["body"]["notices"]
-                or row["body"].get("personal_refs")
+                or row["body"].get("personal_refs") or row["body"].get("memory_evidence")
                 or row["projection"] != self.engine.store.tasks[row["task_id"]].status]
 
     async def unseen(self, conv):
         rows = await self.rows("entries", {"conversation_id": conv["id"], "kind": "notice"},
                                gt={"position": max(conv["seen"], conv["cleared"])})
         return sum(row["projection"] != "unavailable" for row in rows)
+
+    async def has_active_conversation_task(self, actor, cid):
+        return any(
+            task.scope_id == actor.scope_id and task.actor_id == actor.actor_id
+            and task.conversation_id == cid and not task.status.terminal
+            for task in self.engine.store.tasks.values()
+        )
+
+    async def has_resource_bound_turn(self, cid):
+        return any(
+            row["conversation_id"] == cid
+            and (row["kind"] != "turn" or row["body"].get("mode") != "text"
+                 or any(row["body"].get(field) for field in _RESOURCE_FIELDS))
+            for row in self.engine.rows["entries"].values()
+        )
 
 
     async def turns_ahead(self, cid, position):

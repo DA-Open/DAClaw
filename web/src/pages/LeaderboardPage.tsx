@@ -4,6 +4,7 @@ import {
   Crown, Layers, Boxes, Database, Sparkles, BarChart3, Zap, Brain,
   Unlock, Lock,
 } from "lucide-react";
+import type { HarnessClient } from "../workspace/harnessClient";
 import { api } from "@/lib/api";
 import type {
   LeaderboardOverview, LeaderboardRaw, LeaderboardLevel, ModelRankRow,
@@ -62,8 +63,8 @@ function indexColor(idx: number): string {
 
 type Tab = "models" | "ranking" | "matrix" | "combos";
 
-export default function LeaderboardPage() {
-  const { t } = useI18n();
+export default function LeaderboardPage({ client }: { client?: HarnessClient }) {
+  const { t, locale } = useI18n();
   const T = t.lb;
   const [overview, setOverview] = useState<LeaderboardOverview | null>(null);
   const [raw, setRaw] = useState<LeaderboardRaw | null>(null);
@@ -80,12 +81,16 @@ export default function LeaderboardPage() {
 
   const load = () => {
     setLoading(true);
-    Promise.all([api.lbOverview(), api.lbRaw()])
+    const result = client
+      ? client.get<{ overview: LeaderboardOverview; raw: LeaderboardRaw }>("/research/leaderboard")
+          .then(({overview, raw}) => [overview, raw] as const)
+      : Promise.all([api.lbOverview(), api.lbRaw()]);
+    result
       .then(([o, r]) => { setOverview(o); setRaw(r); setError(null); })
       .catch((e) => setError(String(e)))
       .finally(() => setLoading(false));
   };
-  useEffect(load, []);
+  useEffect(load, [client]);
 
   useEffect(() => {
     if (raw && !evalModel) {
@@ -125,7 +130,6 @@ export default function LeaderboardPage() {
       (by[lvl] ??= []).push(b);
     }
     return by;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [overview]);
 
   const modelRows: ModelRankRow[] = useMemo(() => {
@@ -138,37 +142,38 @@ export default function LeaderboardPage() {
   const nCreators = new Set(overview?.model_ranking.map((r) => r.creator)).size;
   const maxIndex = Math.max(1, ...(overview?.model_ranking.map((r) => r.index) ?? [1]));
 
-  if (loading && !overview) {
+  if (!overview || !raw) {
     return (
-      <div className="flex h-full items-center justify-center text-muted-foreground">
-        <RefreshCw className="mr-2 h-4 w-4 animate-spin" /> {T.loading}
-      </div>
+      <section className="dara-research-offline" aria-label={T.title}>
+        <h1>{T.title}</h1>
+        <p>{T.subtitle}</p>
+        <div className="dara-research-offline-tabs" aria-label={locale === "zh" ? "评测模块" : "Benchmark views"}>
+          {[T.tabModels, T.tabRanking, T.tabMatrix, T.tabCombos].map(label => <span key={label}>{label}</span>)}
+        </div>
+        <div className="dara-research-state" role="status">
+          <strong>{loading ? T.loading : locale === "zh" ? "评测服务暂不可用" : "Benchmark service is unavailable"}</strong>
+          {error && <p>{locale === "zh" ? "服务恢复后可刷新查看评测结果。当前没有可展示的榜单数据。" : "Refresh when the service returns. No results are available to display."}</p>}
+          <button type="button" onClick={load} disabled={loading}><RefreshCw size={16} />{T.refresh}</button>
+        </div>
+      </section>
     );
   }
-  if (error) return <div className="p-8 text-red-500">{T.failed}: {error}</div>;
-  if (!overview || !raw) return null;
 
   const { ranking, benchmarks, harnesses, matrix } = overview.matrix;
+  const sampleCount = raw.entries.filter(entry => /seed/i.test(entry.source)).length;
   const top3 = ranking.slice(0, 3);
 
   return (
-    <div className="mission-shell relative min-h-full overflow-hidden bg-[#07111f] text-slate-100">
-      {/* ambient glow background */}
-      <div className="pointer-events-none absolute inset-0 -z-10">
-        <div className="absolute -left-40 -top-40 h-96 w-96 rounded-full bg-[#2DD4BF]/20 blur-[120px]" />
-        <div className="absolute right-0 top-20 h-80 w-80 rounded-full bg-[#6366F1]/15 blur-[120px]" />
-        <div className="absolute bottom-0 left-1/3 h-72 w-72 rounded-full bg-[#EC4899]/10 blur-[120px]" />
-      </div>
-
+    <div className="relative min-h-full overflow-hidden bg-background text-foreground">
       <div className="mx-auto max-w-6xl px-6 py-8">
         {/* ---- Hero ---- */}
         <div className="mb-8 flex items-end justify-between gap-4">
           <div>
-            <div className="mb-2 inline-flex items-center gap-1.5 rounded-full border border-[#2DD4BF]/30 bg-[#2DD4BF]/10 px-3 py-1 text-xs font-medium text-[#2DD4BF]">
+            <div className="mb-2 inline-flex items-center gap-1.5 rounded-full border border-[var(--dara-accent)]/30 bg-[var(--dara-accent)]/10 px-3 py-1 text-xs font-medium text-[var(--dara-accent)]">
               <Zap className="h-3 w-3" /> Full-Stack Data-Agent Evaluation
             </div>
-            <h1 className="flex items-center gap-3 bg-gradient-to-r from-[#2DD4BF] via-[#6366F1] to-[#EC4899] bg-clip-text text-3xl font-black tracking-tight text-transparent">
-              <Trophy className="h-8 w-8 text-[#2DD4BF]" />
+            <h1 className="flex items-center gap-3 text-3xl font-black tracking-tight text-foreground">
+              <Trophy className="h-8 w-8 text-[var(--dara-accent)]" />
               {T.title}
             </h1>
             <p className="mt-2 max-w-2xl text-sm text-muted-foreground">{T.subtitle}</p>
@@ -181,6 +186,12 @@ export default function LeaderboardPage() {
           </button>
         </div>
 
+        {sampleCount > 0 && <p className="dara-research-notice" role="note">
+          {locale === "zh"
+            ? `当前榜单 ${raw.entries.length.toLocaleString()} 条记录中，有 ${sampleCount.toLocaleString()} 条 Seed 示例。`
+            : `${sampleCount.toLocaleString()} of the ${raw.entries.length.toLocaleString()} leaderboard records are seed examples.`}
+        </p>}
+        {error && <p className="dara-research-notice" role="status">{locale === "zh" ? "刷新失败，当前展示上次读取的榜单。" : "Refresh failed. Showing the last loaded results."}</p>}
         {/* ---- Stat strip ---- */}
         <div className="mb-8 grid grid-cols-2 gap-3 md:grid-cols-4">
           {[
@@ -210,7 +221,7 @@ export default function LeaderboardPage() {
               key={id}
               onClick={() => setTab(id)}
               className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-sm font-medium transition-colors ${
-                tab === id ? "border-[#2DD4BF] text-foreground" : "border-transparent text-muted-foreground hover:text-foreground"
+                tab === id ? "border-[var(--dara-accent)] text-foreground" : "border-transparent text-muted-foreground hover:text-foreground"
               }`}
             >
               <Icon className="h-4 w-4" /> {label}
@@ -233,7 +244,7 @@ export default function LeaderboardPage() {
                   onClick={() => setLicenseFilter(id)}
                   className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium transition-colors ${
                     licenseFilter === id
-                      ? "border-[#2DD4BF] bg-[#2DD4BF]/10 text-[#2DD4BF]"
+                      ? "border-[var(--dara-accent)] bg-[var(--dara-accent)]/10 text-[var(--dara-accent)]"
                       : "border-border text-muted-foreground hover:bg-secondary"
                   }`}
                 >
@@ -281,7 +292,7 @@ export default function LeaderboardPage() {
                               <Unlock className="h-2.5 w-2.5" /> {T.open}
                             </span>
                           ) : (
-                            <span className="inline-flex items-center gap-1 rounded-full border border-slate-300/60 bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-500 dark:bg-slate-800/60">
+                            <span className="inline-flex items-center gap-1 rounded-full border border-slate-300/60 bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-muted-foreground dark:bg-slate-800/60">
                               <Lock className="h-2.5 w-2.5" /> {T.proprietary}
                             </span>
                           )}
@@ -494,9 +505,9 @@ export default function LeaderboardPage() {
         )}
 
         {/* ---- One-click evaluate (always visible below tabs) ---- */}
-        <div className="mt-8 rounded-2xl border border-border bg-gradient-to-br from-[#2DD4BF]/10 via-card/70 to-transparent p-4 backdrop-blur">
+        {!client && <div className="mt-8 rounded-2xl border border-border bg-gradient-to-br from-[#2DD4BF]/10 via-card/70 to-transparent p-4 backdrop-blur">
           <div className="mb-3 flex items-center gap-2 text-sm font-semibold">
-            <Play className="h-4 w-4 text-[#2DD4BF]" /> {T.evaluateTitle}
+            <Play className="h-4 w-4 text-[var(--dara-accent)]" /> {T.evaluateTitle}
             <span className="font-normal text-muted-foreground">— {T.evaluateDesc}</span>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -511,13 +522,13 @@ export default function LeaderboardPage() {
             <select value={evalBenchmark} onChange={(e) => setEvalBenchmark(e.target.value)} className="rounded-lg border border-border bg-background px-3 py-2 text-sm">
               {benchmarks.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
             </select>
-            <button onClick={runEvaluate} disabled={evaluating} className="inline-flex items-center gap-1.5 rounded-lg bg-[#2DD4BF] px-4 py-2 text-sm font-medium text-white hover:opacity-90 disabled:opacity-50">
+            <button onClick={runEvaluate} disabled={evaluating} className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--dara-accent)] px-4 py-2 text-sm font-medium text-white hover:opacity-90 disabled:opacity-50">
               {evaluating ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
               {evaluating ? T.running : T.evaluate}
             </button>
             {evalMsg && <span className="text-sm text-muted-foreground">{evalMsg}</span>}
           </div>
-        </div>
+        </div>}
       </div>
     </div>
   );

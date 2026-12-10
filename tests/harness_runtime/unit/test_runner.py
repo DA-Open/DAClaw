@@ -449,6 +449,21 @@ async def test_context_sizes_match_the_reservation_estimate():
         assert sum(s["chars"] for s in sizes["sections"]) <= sizes["total_chars"]
 
 
+async def test_reasoning_history_estimate_counts_either_replay_representation_once():
+    from harness.runtime.context_sizes import measure
+
+    sql = "SELECT net_sales FROM orders " * 80
+    normalized = {"role": "assistant", "tool_calls": [{"name": "data.query", "args": {"sql": sql}}]}
+    native = {"protocol": "openai_responses", "output": [
+        {"type": "reasoning", "encrypted_content": "A" * 2_200},
+        {"type": "function_call", "arguments": sql},
+    ]}
+    complete = measure([normalized | {"native": native}])
+    replay = measure([{"role": "assistant", "native": native}])
+    assert complete == replay
+    assert complete.est_tokens > measure([normalized]).est_tokens
+
+
 async def test_unexpected_adapter_error_closes_its_reservation():
     """Review of #14: a non-ModelError must not leave the reservation open."""
     h = Harness([ValueError("bad AssistantStep")], limits=Limits(max_model_calls=5))
