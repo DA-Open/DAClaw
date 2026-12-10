@@ -62,6 +62,7 @@ class DataProfileConnector(_Base):
         ref = await self._artifacts.put(ArtifactInput(
             scope_id=call.scope_id, task_id=call.task_id, name=f"data-result-{call.action_id}",
             media_type="application/json", content=text.encode("utf-8"),
+            source_refs=[f"file:{call.args['path']}", f"action:{call.action_id}"],
         ))
         return ToolResult(
             status=ToolStatus.SUCCEEDED,

@@ -556,8 +556,11 @@ class DataConnector(_Base):
             return _failed(ErrorCode.TOOL_ERROR, _short(f"query failed: {exc}"))
         columns, total, capped = result["columns"], result["row_count"], result["capped"]
         query_id = new_id("q")
-        source_refs = [f"file:{m['path']}" for m in session.views.values()
-                       if self._versions and Path(m["path"]).is_relative_to(self._versions.root)]
+        source_paths = dict.fromkeys(
+            path for source in session.views.values()
+            for path in (source["path"], source.get("logical_source")) if path
+        )
+        source_refs = [f"file:{path}" for path in source_paths]
         csv_ref = await self._artifacts.put(
             ArtifactInput(
                 scope_id=call.scope_id,
@@ -565,7 +568,7 @@ class DataConnector(_Base):
                 name=f"query/{query_id}.csv",
                 media_type="text/csv",
                 content=result["csv"].encode("utf-8"),
-                source_refs=[f"sql:{query_id}", *source_refs],
+                source_refs=[f"sql:{query_id}", f"action:{call.action_id}", *source_refs],
             )
         )
         evidence = {

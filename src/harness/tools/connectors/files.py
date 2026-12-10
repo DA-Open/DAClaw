@@ -164,7 +164,7 @@ class FilesReadConnector(_Base):
                 name=f"read:{path.name}:{offset}",
                 media_type="text/plain",
                 content=chunk.encode("utf-8"),
-                source_refs=[f"file:{path}"],
+                source_refs=[f"file:{path}", f"action:{call.action_id}"],
             )
         )
         return ToolResult(

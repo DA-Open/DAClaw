@@ -16,13 +16,15 @@
 
 旧 checkpoint 的消息没有逐回执 Action ID。结构完整且请求相同的合法 cached/replay 历史可恢复。出现显式缺失的 Action ID 或未经匹配的成功读取回执时，拒绝恢复。若中断发生在成功 Action 落盘与查询事件写入之间，缺少必要事件的旧查询无法可靠证明来源顺序，按缺少来源证明处理。
 
-## 待验收边界
+## 产物授权复核
 
-首次长文件读取若在连接器写入派生产物之后撤权，失败回执不携带正文或引用。既有 DeliveryService 对这个无成功 producer 的派生物可能仍允许访问，其处理待主协调裁决。B1c 候选保留该问题的复核记录。
+共享的 `DeliveryService.artifact_permitted` 按来源任务角色复核普通 `file:` 引用，并沿既有 query JSON→CSV 关联检查来源。新长文件页面、外置数据统计和查询保留实际来源及生产 Action 引用。共享入口会拒绝明确关联到未成功读取 Action 的产物。历史 profile 仍可用同任务的实际 profile Action 识别，手工产物和复算证据继续沿原来的来源和归属规则处理。
+
+合成用例经真实 Gateway、恢复授权和 HTTP 路由检查合法交付。产物落盘与读取 Action 成功之间，底层内容可用于既有内部处理，共享读取不可用。执行途中撤权时只结算一次，失败回执没有正文或引用，产物证据保留。重新授予路径权限时，未成功生成的产物也不会成为可交付结果。
 
 ## 验证与回退
 
-- 三份 B1c 定向场景验证真实 Gateway、DataConnector、DeliveryService 和 Worker。Windows 安装环境 34 项通过，独立 PostgreSQL 16 用 `-n0` 验证 32 项通过。既有相关回归为 108 内存通过、1 个 Windows 跳过、32 PG16 通过。
+- 三份 B1c 定向场景验证真实 Gateway、DataConnector、DeliveryService 和 Worker。首轮 Windows 安装环境 34 项通过，独立 PostgreSQL 16 用 `-n0` 验证 32 项通过。既有相关回归为 108 内存通过、1 个 Windows 跳过、32 PG16 通过。
 - 已覆盖撤路径/撤工具、缺源记录、持久 Action 事件先后、旧 checkpoint、合法重复与崩溃窗口、缺可选表映射的旧连接记录、相同 scope 共享、私有与订阅隔离、实际只读执行后结算。
 - 数据卡和项目概览相关兼容用例 14 项通过。
 - 仓库与 Harness 不变量 44 项通过，`scripts/lint_repo_invariants.py --scope all` 通过。阶段全量验证按施工顺序在末卡同一提交执行。

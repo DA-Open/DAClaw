@@ -29,6 +29,7 @@ from ..fakes import ACTOR, Clock
 from ..unit.test_repositories import repos  # noqa: F401
 from .test_dialogue import clients, send
 from .test_p2_acceptance import d2_flow
+from .test_proactive import subscribe
 from .test_w4_http_ops import response_json
 
 pytestmark = pytest.mark.asyncio
@@ -380,3 +381,147 @@ async def test_cached_data_source_tool_rechecks_grant(read_system, monkeypatch, 
     _check_refusal(await system.gateway.invoke(execution, fresh), ToolStatus.DENIED, ErrorCode.FORBIDDEN)
     assert await system.repos.actions.get(task.id, call.logical_key) == original
     assert (await system.tasks.get(task.scope_id, task.id)).usage == before
+
+
+@pytest.mark.parametrize("tool", ["files.read", "data.profile", "data.query"])
+@pytest.mark.parametrize("revoke_during_read", [False, True])
+async def test_read_artifact_delivery_uses_source_and_producer(read_system, monkeypatch, tool, revoke_during_read):
+    system, root = read_system
+    text_file = root / "report.txt"
+    text_file.write_text(SOURCE, encoding="utf-8")
+    table = root / "numbers.csv"
+    rows = [[f"metric_{column}" for column in range(40)], ["27"] * 40, ["54"] * 40]
+    table.write_text("\n".join(",".join(row) for row in rows) + "\n", encoding="utf-8")
+    capability = "document_draft@1" if tool == "files.read" else "data_card@1"
+    task, execution = await _claim(system, "read-artifact-producer", capability=capability)
+    if tool == "data.query":
+        connected = await system.gateway.invoke(execution, _call("data.connect", "connect", path=str(table)))
+        assert connected.status is ToolStatus.SUCCEEDED
+    args = {
+        "files.read": {"path": str(text_file)},
+        "data.profile": {"path": str(table)},
+        "data.query": {"sql": "SELECT SUM(metric_0) AS total FROM numbers"},
+    }[tool]
+    call = _call(tool, "publish", **args)
+    connector = system.gateway._connectors[tool]
+    execute = connector.execute
+    produced = []
+
+    async def observe_publication(authorized):
+        result = await execute(authorized)
+        assert result.status is ToolStatus.SUCCEEDED and result.artifact_refs
+        produced.extend(result.artifact_refs)
+        for ref in produced:
+            artifact = await system.repos.artifacts.get(task.scope_id, ref)
+            assert not await system.delivery.artifact_permitted(artifact)
+            assert (await system.artifacts.read(ref, ACTOR)).complete
+        if revoke_during_read:
+            _revoke_main(system)
+        return result
+
+    monkeypatch.setattr(connector, "execute", observe_publication)
+    before = (await system.tasks.get(task.scope_id, task.id)).usage.tool_calls
+    outcome = await system.gateway.invoke(execution, call)
+    action = await system.repos.actions.get(task.id, "publish")
+    assert len(produced) == (2 if tool == "data.query" else 1)
+    assert (await system.tasks.get(task.scope_id, task.id)).usage.tool_calls == before + 1
+    assert not await system.repos.usage.open_reservations(task.id)
+    if revoke_during_read:
+        _check_refusal(outcome, ToolStatus.FAILED, ErrorCode.FORBIDDEN)
+        assert action.status is ActionStatus.FAILED
+        stored = json.loads((await system.artifacts.read(action.result_ref, ACTOR)).content)
+        assert not stored["artifact_refs"] and not stored["summary"]
+    else:
+        assert outcome.status is ToolStatus.SUCCEEDED and outcome.artifact_refs == produced
+        assert action.status is ActionStatus.SUCCEEDED
+
+    async with clients(system) as (api, _, _):
+        for ref in produced:
+            assert (await api.get(f"/artifacts/{ref}")).status_code == (404 if revoke_during_read else 200)
+            assert await system.gateway.checkpoint_artifact_allowed(task, ref) is not revoke_during_read
+        if revoke_during_read:
+            system.policy.users[ACTOR.scope_id][str(AgentRole.MAIN)] = UserGrant(
+                paths=(root,), ref="test-restored-grant",
+            )
+            for ref in produced:
+                assert (await api.get(f"/artifacts/{ref}")).status_code == 404
+
+    _, reader = await _claim(system, "read-artifact-peer", actor=NEIGHBOR, capability=capability)
+    for index, ref in enumerate(produced):
+        page = await system.gateway.invoke(reader, _call("artifacts.read", f"page-{index}", artifact_id=ref))
+        if revoke_during_read:
+            _check_refusal(page, ToolStatus.FAILED, ErrorCode.NOT_FOUND)
+        else:
+            assert page.status is ToolStatus.SUCCEEDED
+        assert (await system.artifacts.read(ref, ACTOR)).complete
+    assert await system.repos.actions.get(task.id, "publish") == action
+
+
+async def test_legacy_profile_and_handwritten_artifacts_remain_deliverable(read_system, monkeypatch):
+    system, root = read_system
+    table = root / "many_columns.csv"
+    columns = ",".join(f"measure_{column}" for column in range(40))
+    table.write_text(columns + "\n" + ",".join(["27"] * 40) + "\n", encoding="utf-8")
+    task, execution = await _claim(system, "legacy-profile", capability="data_card@1")
+    put = system.artifacts.put
+
+    async def store_legacy_profile(artifact):
+        if (artifact.name or "").startswith("data-result-act_"):
+            artifact = artifact.model_copy(update={"source_refs": []})
+        return await put(artifact)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(system.artifacts, "put", store_legacy_profile)
+        profile = await system.gateway.invoke(execution, _call("data.profile", "profile", path=str(table)))
+    assert profile.status is ToolStatus.SUCCEEDED
+    legacy, = profile.artifact_refs
+    metadata = await system.repos.artifacts.get(task.scope_id, legacy)
+    assert not metadata.source_refs
+    write = await system.gateway.invoke(execution, _call(
+        "artifacts.write", "manual", name=metadata.name, media_type="application/json",
+        content='{"manual": true}',
+    ))
+    assert write.status is ToolStatus.SUCCEEDED
+    hand_written, = write.artifact_refs
+    async with clients(system) as (api, _, _):
+        assert (await api.get(f"/artifacts/{legacy}")).status_code == 200
+        response = await api.get(f"/artifacts/{hand_written}")
+        assert response.status_code == 200 and response.json() == {"manual": True}
+
+
+async def test_query_artifact_uses_its_proactive_producer_role(read_system):
+    system, root = read_system
+    table = root / "sales.csv"
+    table.write_text("total\n27\n", encoding="utf-8")
+    subject = root / "main-subject.csv"
+    subject.write_text("total\n12\n", encoding="utf-8")
+    system.policy.users[ACTOR.scope_id][str(AgentRole.MAIN)] = UserGrant(
+        paths=(subject,), ref="synthetic-subject-only",
+    )
+    system.policy.users[ACTOR.scope_id][str(AgentRole.PROACTIVE)] = UserGrant(
+        paths=(root,), ref="synthetic-proactive-only",
+    )
+    resources = [str(subject), str(table)]
+    subscription = await subscribe(system, subject, resources=resources)
+    task = await system.tasks.create(
+        TaskRequest(request_key="proactive-artifact-role", goal="Read synthetic evidence", capability_ref="data_card@1",
+                    subject_ref=str(subject), input_refs=resources),
+        ACTOR, TaskOrigin(agent_role=AgentRole.PROACTIVE, agent_profile_ref="proactive@1",
+                          run_lane=RunLane.BACKGROUND, trigger_type=TriggerType.USER, subscription_id=subscription.id),
+    )
+    lease = await system.tasks.claim("proactive-reader", [RunLane.BACKGROUND])
+    assert lease is not None and lease.task_id == task.id
+    execution = ExecutionContext(lease=lease, actor=ACTOR, agent_role=task.agent_role, run_lane=task.run_lane)
+    assert (await system.gateway.invoke(execution, _call("data.connect", "connect", path=str(table)))).status is ToolStatus.SUCCEEDED
+    outcome = await system.gateway.invoke(execution, _call("data.query", "query", sql="SELECT total FROM sales"))
+    assert outcome.status is ToolStatus.SUCCEEDED and len(outcome.artifact_refs) == 2
+
+    async with clients(system) as (api, _, _):
+        for ref in outcome.artifact_refs:
+            assert (await api.get(f"/artifacts/{ref}")).status_code == 200
+            assert await system.gateway.checkpoint_artifact_allowed(task, ref)
+        system.policy.users[ACTOR.scope_id][str(AgentRole.PROACTIVE)] = UserGrant(
+            paths=(), ref="synthetic-proactive-revoked",
+        )
+        for ref in outcome.artifact_refs:
+            assert (await api.get(f"/artifacts/{ref}")).status_code == 404
