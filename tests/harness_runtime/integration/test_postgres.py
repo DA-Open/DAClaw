@@ -302,7 +302,7 @@ async def test_approval_decision_is_atomic(pools):
 
 def test_one_migration_head():
     # Two people branching from the same revision give two heads; merge them.
-    assert heads() == ["0008"]
+    assert heads() == ["0015"]
 
 
 @pytest.mark.asyncio

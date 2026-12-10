@@ -7,7 +7,7 @@ from sqlalchemy import inspect, text
 from harness.contracts import InvalidTransition
 from harness.personal.memory import MemoryService
 from harness.results import FileArtifactStore
-from harness.storage.migrate import heads, run
+from harness.storage.migrate import run
 from ..fakes import Clock, T0
 from ..unit.test_memory_store import record
 from ..unit.test_memory_service import remember
@@ -34,7 +34,6 @@ async def test_concurrent_remember_same_task_once(pools, tmp_path):
 
 async def test_migration_0004_round_trip(pools):
     # Downgrading past 0004 drops memories and all later tables.
-    assert heads() == ["0008"]
     engine = pools[0].engine
     async with engine.connect() as conn:
         columns = await conn.run_sync(lambda c: {v["name"]: str(v["type"]) for v in inspect(c).get_columns("memories")})
@@ -44,6 +43,7 @@ async def test_migration_0004_round_trip(pools):
     assert any("UNIQUE" in i and "source_ref" in i and "task:%" in i for i in indexes.values())
     await run(engine, "downgrade", "0003")
     async with engine.connect() as conn:
+        assert await conn.scalar(text("SELECT version_num FROM alembic_version")) == "0003"
         assert "memories" not in await conn.run_sync(lambda c: inspect(c).get_table_names())
     await run(engine, "upgrade", "head")
     await pools[0].check_ready()
