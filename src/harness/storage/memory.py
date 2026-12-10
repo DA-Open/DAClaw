@@ -74,7 +74,7 @@ def _replace(model: M, **updates: Any) -> M:
     return type(model).model_validate(data)
 
 
-from .runtime_controls import CONTROL_SCOPE, GLOBAL, PAUSE_SOURCE, day_start, execution_pause_keys, model_exceeded, pause_event, pause_keys
+from .runtime_controls import CONTROL_SCOPE, GLOBAL, PAUSE_SOURCE, day_start, execution_pause_keys, model_exceeded, pause_event
 
 
 class _Store:
@@ -317,7 +317,7 @@ class InMemoryTaskRepository:
                 t
                 for t in self._s.tasks.values()
                 if t.status is TaskStatus.QUEUED and t.run_lane in lanes
-                and (t.request_key.startswith("dialogue:") or not pauses.intersection(pause_keys(t.scope_id, t.subscription_id)))
+                and not pauses.intersection(execution_pause_keys(t))
                 and self._s.dialogue.ordered(t, t.conversation_id)
                 and (t.agent_role != "proactive" or sum(
                     running.agent_role == "proactive" and running.scope_id == t.scope_id
@@ -616,26 +616,18 @@ class InMemoryTaskRepository:
             task = self._s.tasks.get(task_id)
             if task is None or task.scope_id != scope_id:
                 raise NotFound(f"task {task_id} not found")
-            if task.status.terminal or task.status is TaskStatus.CANCELLING:
-                return _copy(task)
-            if task.status in (TaskStatus.QUEUED, TaskStatus.WAITING):
-                target = TaskStatus.CANCELLED
-            else:
-                target = TaskStatus.CANCELLING
-            assert_transition(task.status, target)
-            old = task.status
-            updated = _replace(
-                task,
-                status=target,
-                wait_condition=None,
-                cancel_requested_at=now,
-                cancel_reason=reason,
-                version=task.version + 1,
-                updated_at=now,
-            )
-            self._s.tasks[task.id] = updated
-            self._record_transition(updated, old, now, reason=reason)
-            return _copy(updated)
+            return _copy(self._cancel_locked(task, reason, now))
+
+    def _cancel_locked(self, task, reason, now):
+        if task.status.terminal or task.status is TaskStatus.CANCELLING:
+            return task
+        target = TaskStatus.CANCELLED if task.status in (TaskStatus.QUEUED, TaskStatus.WAITING) else TaskStatus.CANCELLING
+        assert_transition(task.status, target)
+        updated = _replace(task, status=target, wait_condition=None, cancel_requested_at=now,
+                           cancel_reason=reason, version=task.version + 1, updated_at=now)
+        self._s.tasks[task.id] = updated
+        self._record_transition(updated, task.status, now, reason=reason)
+        return updated
 
     async def resume(
         self, scope_id: str, task_id: str, *, expected_version: int, input_refs: list[str], now: datetime,
@@ -745,30 +737,32 @@ class InMemoryTaskRepository:
             self._s.status_event(updated, old, now, reason="wait condition settled")
             return _copy(updated)
 
-    async def revoke_subscription(self, scope_id, subscription_id, now):
+    async def revoke_subscription(self, scope_id, subscription_id, now, *, expected_version=None, owner_id=None):
         async with self._s.lock:
             sub = self._s.subscriptions.get(subscription_id)
-            if sub is None or sub.scope_id != scope_id:
+            if sub is None or sub.scope_id != scope_id or (owner_id is not None and sub.owner_id != owner_id):
                 raise NotFound("subscription not found")
             if sub.status == SubscriptionStatus.REVOKED:
                 return _copy(sub)
-            sub = _replace(sub, status=SubscriptionStatus.REVOKED, version=sub.version + 1, updated_at=now)
-            self._s.subscriptions[sub.id] = sub
+            if expected_version is not None and sub.version != expected_version:
+                raise InvalidTransition("subscription version changed")
             for task in list(self._s.tasks.values()):
-                if task.subscription_id != sub.id or task.status in (TaskStatus.SUCCEEDED, TaskStatus.FAILED, TaskStatus.CANCELLED):
-                    continue
-                status = TaskStatus.CANCELLING if task.current_attempt_id else TaskStatus.CANCELLED
-                changed = _replace(task, status=status, wait_condition=None, cancel_requested_at=now,
-                                   cancel_reason="subscription revoked", version=task.version + 1, updated_at=now)
-                self._s.tasks[task.id] = changed
-                self._record_transition(changed, task.status, now)
-            for item in self._s.inbox.values():
-                if item.subscription_id == sub.id:
-                    if item.status == "pending":
-                        item.status = "cancelled"
-                    if item.mode != "silent":
-                        self._s.append_event(inbox_mutation(scope_id, item.id, now, "invalidate"))
-            return _copy(sub)
+                if task.subscription_id == sub.id:
+                    self._cancel_locked(task, "subscription revoked", now)
+            return _copy(self._revoke_locked(sub, now))
+
+    def _revoke_locked(self, sub, now):
+        if sub.status == SubscriptionStatus.REVOKED:
+            return sub
+        sub = _replace(sub, status=SubscriptionStatus.REVOKED, version=sub.version + 1, updated_at=now)
+        self._s.subscriptions[sub.id] = sub
+        for item in self._s.inbox.values():
+            if item.subscription_id == sub.id:
+                if item.status == "pending":
+                    self._s.inbox[item.id] = _replace(item, status="cancelled")
+                if item.mode != "silent":
+                    self._s.append_event(inbox_mutation(sub.scope_id, item.id, now, "invalidate"))
+        return sub
 
 class InMemoryEventRepository:
     def __init__(self, store: _Store) -> None:

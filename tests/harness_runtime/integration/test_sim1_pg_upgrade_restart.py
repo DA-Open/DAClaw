@@ -47,7 +47,7 @@ async def core_rows(engine):
 async def migrated_replay(dsn, root: Path):
     runtime = BusinessClock(utcnow())
     with LoopbackFeishu().serve() as feishu:
-        old_db = PgRepositories.from_dsn(dsn)
+        old_db = PgRepositories.from_dsn(dsn, with_dialogue=False)
         try:
             await run(old_db.engine, "upgrade", "0005")
             assert await schema_state(old_db.engine) == ("0005", False)
@@ -76,7 +76,7 @@ async def migrated_replay(dsn, root: Path):
         finally:
             await old_db.close()
 
-        new_db = PgRepositories.from_dsn(dsn)
+        new_db = PgRepositories.from_dsn(dsn, with_dialogue=False)
         try:
             await new_db.check_ready()
             sim.repos = new_db

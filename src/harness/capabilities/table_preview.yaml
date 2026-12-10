@@ -1,0 +1,8 @@
+id: table_preview
+version: "1"
+description: Read a small sample of one authorized immutable project table.
+tools: [data.connect, data.query]
+result_artifact: preview
+verifiers: [artifact_readable]
+required_checks: [artifact_readable]
+default_mode: analysis

@@ -54,6 +54,9 @@ class InMemorySubscriptionRepository:
 
     async def create(self, subscription):
         async with self._s.lock:
+            from .dialogue_sessions import memory_check_baseline_live
+
+            memory_check_baseline_live(self._s, subscription)
             if subscription.id in self._s.subscriptions:
                 raise ValueError("subscription ID already exists")
             self._s.subscriptions[subscription.id] = _copy(subscription)
@@ -61,6 +64,9 @@ class InMemorySubscriptionRepository:
 
     async def register_transform_chain(self, subscription):
         async with self._s.lock:
+            from .dialogue_sessions import memory_check_baseline_live
+
+            memory_check_baseline_live(self._s, subscription)
             existing = self._s.subscriptions.get(subscription.id)
             if existing is None:
                 event = self._current_versions(subscription.scope_id, {subscription.subject_ref}).get(subscription.subject_ref)
@@ -211,7 +217,7 @@ class InMemorySubscriptionRepository:
                 versions = self._covered_versions(event.scope_id, set(sub.resources)) if sub.capability_ref in {
                     "analysis_watch@1", RERUN_CAPABILITY,
                 } else {}
-                paused = bool(self._s.pauses().intersection(pause_keys(sub.scope_id, sub.id)))
+                paused = bool(self._s.pauses().intersection(pause_keys(sub.scope_id, sub.id, actor_id=sub.owner_id)))
                 args += (versions, paused)
             record, task = evaluate(*args)
             from ..tasks.proactive_controller import retain_evaluations

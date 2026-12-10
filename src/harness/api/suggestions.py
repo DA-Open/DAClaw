@@ -41,7 +41,9 @@ def routes(system):
         actor = request.state.actor
         rows = await system.repos.suggestions.list(
             actor.scope_id, statuses=[status] if status else None)
-        return [await _view(row, system.suggestions) for row in rows if row.actor_id == actor.actor_id]
+        pauses = await system.repos.events.pauses()
+        return [await _view(row, system.suggestions) for row in rows
+                if await system.suggestions.visible(row, actor, pauses=pauses)]
 
     @router.post("/suggestions/{suggestion_id}/accept")
     async def accept(suggestion_id: str, payload: AcceptSuggestion, request: Request):

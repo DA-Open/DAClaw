@@ -25,7 +25,8 @@ import uuid
 import pytest
 
 IMAGE = os.environ.get("DARAOS_HARNESS_TEST_PG_IMAGE", "postgres:16")
-TABLES = ("dialogue_runs", "dialogue_entries", "dialogue_conversations", "dialogue_sources", "dialogue_projects",
+TABLES = ("dialogue_profiles", "dialogue_attachments", "dialogue_data_workflows",
+          "dialogue_runs", "dialogue_entries", "dialogue_conversations", "dialogue_sources", "dialogue_projects",
           "suggestions", "approvals", "memories", "delivery_counters", "inbox_items", "subscription_events", "subscriptions", "usage_reservations", "verifications", "artifacts", "actions", "events", "attempts", "tasks")
 
 

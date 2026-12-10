@@ -53,6 +53,10 @@ def routes(system):
         if payload.source_refs:
             if payload.kind != MemoryKind.FACT or any(not ref.startswith("file:") for ref in payload.source_refs):
                 raise ApiError(400, ErrorCode.INVALID_REQUEST, "fact source_refs must be registered file references")
+            if dialogue:
+                from ..dialogue_attachments import private_ref_parts
+                if any(private_ref_parts(system.proactive.versions, ref) for ref in payload.source_refs):
+                    raise ApiError(400, ErrorCode.INVALID_REQUEST, "use a conversation for private dataset facts")
             project = await system.main_memories.source_scope(actor.scope_id, payload.source_refs)
             if not project:
                 raise ApiError(400, ErrorCode.INVALID_REQUEST, "fact source_refs are unavailable")

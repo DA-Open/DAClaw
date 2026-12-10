@@ -44,6 +44,7 @@ _STANDARD_CALL_KEYS = {"id", "type", "function", "index"}
 
 
 class OpenAIChatAdapter:
+    supports_images = True
     protocol = PROTOCOL
 
     def __init__(
@@ -100,7 +101,11 @@ class OpenAIChatAdapter:
         out: list[dict[str, Any]] = []
         for m in messages:
             if m.role in ("system", "user"):
-                out.append({"role": m.role, "content": m.content})
+                content = m.content
+                if m.images:
+                    content = [{"type": "text", "text": m.content}, *[
+                        {"type": "image_url", "image_url": {"url": f"data:{i.media};base64,{i.data}"}} for i in m.images]]
+                out.append({"role": m.role, "content": content})
             elif m.role == "tool":
                 content = f"Error: {m.content}" if m.is_error else m.content
                 out.append({"role": "tool", "tool_call_id": m.tool_call_id, "content": content})

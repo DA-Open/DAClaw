@@ -58,7 +58,7 @@ from .results.checks.data_card import DataCardChecks
 from .results.checks.feishu import FeishuReceiptCheck
 from .results.checkers.analysis_time import AnalysisTimeChecks
 from .results.verifier import DEFAULT_CHECKERS
-from .delivery.dispatcher import NoticeDispatcher
+from .delivery.dispatcher import NoticeDispatcher, actor_recipient_bindings
 from .delivery.service import AuthorizedArtifactReadConnector, DeliveryService
 from .tasks.proactive_controller import ProactiveController
 from .tasks.recovery import Recovery
@@ -143,8 +143,9 @@ def load_policy_file(path: Path | str | None) -> dict[str, Any]:
         raise PolicyFileError(f"{p.name}: tokens must be a list")
     seen: set[str] = set()
     for i, entry in enumerate(tokens):
-        if not isinstance(entry, dict) or set(entry) != _TOKEN_KEYS:
-            raise PolicyFileError(f"{p.name}: tokens[{i}] needs exactly {sorted(_TOKEN_KEYS)}")
+        if (not isinstance(entry, dict) or not _TOKEN_KEYS.issubset(entry)
+                or set(entry) - (_TOKEN_KEYS | {"feishu_recipient"})):
+            raise PolicyFileError(f"{p.name}: tokens[{i}] needs exactly {sorted(_TOKEN_KEYS)} plus optional feishu_recipient")
         if not all(isinstance(entry[k], str) and entry[k] for k in _TOKEN_KEYS):
             raise PolicyFileError(f"{p.name}: tokens[{i}] values must be non-empty strings")
         digest = entry["sha256"].lower()
@@ -153,6 +154,10 @@ def load_policy_file(path: Path | str | None) -> dict[str, Any]:
         if digest in seen:
             raise PolicyFileError(f"{p.name}: tokens[{i}] repeats a token")
         seen.add(digest)
+    try:
+        actor_recipient_bindings(tokens)
+    except ValueError as exc:
+        raise PolicyFileError(str(exc)) from exc
     spec = {"disabled_tools": disabled, "users": users, "tokens": tokens}
     if "features" in data:
         _read_features(data["features"])
@@ -290,6 +295,7 @@ def build_system(
     suggestions = SuggestionService(repos, memory, controller=lambda: controller[0], clock=clock,
                                     pilot_clock=config.pilot_clock)
     delivery = DeliveryService(repos, artifacts, policy, memory=memory, suggestions=suggestions, clock=clock)
+    suggestions.delivery = delivery
     main_memories = MainMemoryLookup(memory, delivery, features)
     feishu = FeishuSendConnector(config, artifacts, runtime_clock)
     versions = DatasetVersions(config.data_version_root, repos.subscriptions, policy, clock=clock) if config.data_version_root else None
@@ -311,12 +317,14 @@ def build_system(
         MemorySearchConnector(memory, delivery, main_memories),
         MemoryReadConnector(memory, delivery, main_memories),
     ]
+    bindings = actor_recipient_bindings(spec["tokens"]) if "tokens" in spec else None
     gateway = ToolGateway(
         repos,
         artifacts,
         policy,
         connectors,
         profiles=agents.tool_policies(),
+        actor_bindings=bindings,
         clock=runtime_clock,
         business_clock=clock,
         delivery=delivery,
@@ -367,12 +375,16 @@ def build_system(
     from .dialogue import Dialogue, DialogueContext
     dialogue = Dialogue(repos, tasks, delivery, transform, clock) if repos.dialogue else None
     if dialogue is not None:
+        from .dialogue_attachments import vision_model
+        dialogue.vision_enabled = vision_model(model)
         builder = DialogueContext(builder, dialogue)
         gateway.dialogue = tasks.dialogue = runner.dialogue = delivery.dialogue = dialogue
     proactive = ProactiveController(repos, tasks, policy, memories=memory, versions=versions,
                                     scope_limit=config.background_scope_limit, clock=clock)
     if dialogue is not None:
         proactive.dialogue = dialogue
+        from .data_workflows import DataWorkflows
+        dialogue.workflows = DataWorkflows(dialogue)
     if versions:
         versions.transform_status = proactive.transform_status
     delivery.transform_status = proactive.transform_status
@@ -382,10 +394,12 @@ def build_system(
     controller.append(proactive)
     habits = HabitDetector(repos, memory, suggestions, config,
                            scopes=lambda: sorted(policy.users), clock=clock)
-    dispatcher = NoticeDispatcher(delivery, feishu, system_clock=runtime_clock, max_attempts=config.max_attempts,
+    dispatcher = NoticeDispatcher(delivery, feishu, actor_bindings=bindings,
+                                  system_clock=runtime_clock, max_attempts=config.max_attempts,
                                   reconcile_grace_sec=config.reconcile_grace_sec)
     recovery = Recovery(repos.tasks, config, runtime_clock, gateway=gateway, actions=repos.actions,
                         events=repos.events, repair_baselines=lambda: baseline_writer.recover(policy.users),
+                        recover_deletions=dialogue.store.recover_deletions if dialogue else None,
                         recover_notices=dispatcher.recover if config.feishu_auto_dispatch else None)
     return HarnessSystem(
         config=config,
@@ -403,6 +417,7 @@ def build_system(
         delivery=delivery,
         dispatcher=dispatcher,
         scheduler=Scheduler(repos, proactive, recovery, MockCalendarSource(), habits=habits, clock=clock,
+                            data_workflows=dialogue.workflows if dialogue is not None else None,
                             heartbeat_root=config.artifact_root, system_clock=runtime_clock,
                             dispatch_pending=dispatcher.dispatch_pending if config.feishu_auto_dispatch else None),
         memory=memory,

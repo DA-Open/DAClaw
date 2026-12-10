@@ -4,19 +4,85 @@ from copy import deepcopy
 
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import DBAPIError
 
-from ..contracts import HarnessError, NotFound
+from ..contracts import ActionStatus, HarnessError, InvalidTransition, NotFound, Subscription, TaskStatus
 from . import schema
 
 _NAMES = ("projects", "sources", "conversations", "entries", "runs")
 _TABLES = dict(zip(_NAMES, schema.dialogue_tables))
+_TABLES["workflows"] = schema.dialogue_data_workflows
+_NAMES = (*_NAMES, "workflows")
+_TABLES["attachments"] = schema.dialogue_attachments
+_NAMES = (*_NAMES, "attachments")
 _KEY = {name: "task_id" if name == "runs" else "id" for name in _NAMES}
+_TERMINAL = ("succeeded", "failed", "cancelled")
+
+
+class DeletionBusy(InvalidTransition):
+    """A worker holds one of the rows to cancel. Retry after releasing the owner locks."""
+
+
+async def pg_baseline_task(conn, scope, ref):
+    from ..delivery.service import source_task_id
+
+    if ref.startswith("memory:"):
+        table = schema.memories
+        source = await conn.scalar(sa.select(table.c.source_ref).where(
+            table.c.scope_id == scope, table.c.id == ref[7:].split("@", 1)[0]))
+        return source_task_id(source) if source and source.startswith("task:") else None
+    if ref.startswith("art_"):
+        table = schema.artifacts
+        return await conn.scalar(sa.select(table.c.task_id).where(table.c.scope_id == scope, table.c.id == ref))
+    return None
+
+
+def memory_baseline_task(store, scope, ref):
+    from ..delivery.service import source_task_id
+
+    if ref.startswith("memory:"):
+        row = store.memories.get(ref[7:].split("@", 1)[0])
+        if row and row.scope_id == scope and row.source_ref.startswith("task:"):
+            return source_task_id(row.source_ref)
+    if ref.startswith("art_"):
+        row = store.artifacts.get(ref)
+        if row and row.scope_id == scope:
+            return row.task_id
+    return None
+
+
+async def pg_check_baseline_live(conn, sub):
+    if not sub.baseline_ref:
+        return
+    task_id = await pg_baseline_task(conn, sub.scope_id, sub.baseline_ref)
+    runs, entries, conv = (_TABLES[name] for name in ("runs", "entries", "conversations"))
+    row = (await conn.execute(sa.select(entries.c.position, entries.c.task_id, conv.c.cleared, conv.c.deleted_at,
+                                        conv.c.scope_id, conv.c.actor_id).select_from(
+        runs.join(entries, runs.c.entry_id == entries.c.id).join(conv, entries.c.conversation_id == conv.c.id)
+    ).where(runs.c.task_id == task_id).with_for_update(read=True, of=conv))).first() if task_id else None
+    if row and (row.deleted_at is not None or row.position <= row.cleared or row.task_id != task_id
+                or (row.scope_id, row.actor_id) != (sub.scope_id, sub.owner_id)):
+        raise NotFound("subscription baseline is unavailable")
+
+
+def memory_check_baseline_live(store, sub):
+    if sub.baseline_ref:
+        task_id = memory_baseline_task(store, sub.scope_id, sub.baseline_ref)
+        rows = store.dialogue.rows
+        run = rows["runs"].get(task_id)
+        if run:
+            entry = rows["entries"][run["entry_id"]]
+            conv = rows["conversations"][entry["conversation_id"]]
+            if (conv["deleted_at"] is not None or entry["position"] <= conv["cleared"] or entry["task_id"] != task_id
+                    or (conv["scope_id"], conv["actor_id"]) != (sub.scope_id, sub.owner_id)):
+                raise NotFound("subscription baseline is unavailable")
 
 
 class _Owned:
-    async def owned(self, table, key, actor, *, lock=False):
+    async def owned(self, table, key, actor, *, lock=False, include_deleted=False):
         row = await self.get(table, key, lock=lock)
-        if not row or (row["scope_id"], row["actor_id"]) != (actor.scope_id, actor.actor_id):
+        if (not row or (row["scope_id"], row["actor_id"]) != (actor.scope_id, actor.actor_id)
+                or (row.get("deleted_at") and not include_deleted)):
             raise NotFound("conversation or project not found")
         return row
 
@@ -59,13 +125,17 @@ class _Pg(_Owned):
     async def recent(self, name, where, before, limit):
         table = _TABLES[name]
         stamp = table.c.activity_at if name == "conversations" else table.c.created_at
-        query = sa.select(table).where(*(table.c[k] == v for k, v in where.items()))
+        query = sa.select(table).where(table.c.deleted_at.is_(None), *(table.c[k] == v for k, v in where.items()))
         if name == "conversations":
             query = query.where(table.c.kind != "dara")
         if before is not None:
-            query = query.where(sa.tuple_(stamp, table.c.id) < sa.tuple_(*before))
+            pinned, at, key = before
+            recent = sa.tuple_(stamp, table.c.id) < sa.tuple_(at, key)
+            query = query.where(recent if pinned is None else
+                                sa.or_(sa.and_(table.c.pinned == pinned, recent),
+                                       sa.and_(table.c.pinned.is_(False), sa.literal(pinned))))
         return [dict(row) for row in (await self.conn.execute(
-            query.order_by(stamp.desc(), table.c.id.desc()).limit(limit))).mappings()]
+            query.order_by(table.c.pinned.desc(), stamp.desc(), table.c.id.desc()).limit(limit))).mappings()]
 
     async def search(self, conv, text, before, limit):
         table = _TABLES["entries"]
@@ -74,6 +144,15 @@ class _Pg(_Owned):
         if before is not None:
             query = query.where(table.c.position < before)
         return [dict(row) for row in (await self.conn.execute(query.order_by(table.c.position.desc()).limit(limit))).mappings()]
+
+    async def finished_transforms(self, limit, after):
+        flows, tasks = _TABLES["workflows"], schema.tasks
+        query = sa.select(flows).outerjoin(tasks, tasks.c.id == flows.c.transform_task_id).where(
+            flows.c.phase == "transforming",
+            sa.or_(tasks.c.id.is_(None), tasks.c.status.in_(("succeeded", "failed", "cancelled"))))
+        if after is not None:
+            query = query.where(flows.c.id > after)
+        return [dict(row) for row in (await self.conn.execute(query.order_by(flows.c.id).limit(limit))).mappings()]
 
     async def ensure_dara(self, row):
         table = _TABLES["conversations"]
@@ -84,16 +163,33 @@ class _Pg(_Owned):
         existing, = await self.rows("conversations", where)
         return existing
 
-    async def task(self, scope, task_id):
+    async def task(self, scope, task_id, *, lock=False):
         from .postgres import _task
-        row = (await self.conn.execute(sa.select(schema.tasks).where(
-            schema.tasks.c.scope_id == scope, schema.tasks.c.id == task_id))).mappings().one()
+        query = sa.select(schema.tasks).where(schema.tasks.c.scope_id == scope, schema.tasks.c.id == task_id)
+        row = (await self.conn.execute(query.with_for_update() if lock else query)).mappings().one()
         return _task(row)
 
-    async def create_task(self, task):
+    async def edit_goal(self, task, goal, now):
+        await self.conn.execute(schema.tasks.update().where(schema.tasks.c.id == task.id)
+            .values(goal=goal, updated_at=now, version=task.version + 1))
+
+    async def profile(self, actor, changes):
+        table = schema.dialogue_profiles
+        owner = {"scope_id": actor.scope_id, "actor_id": actor.actor_id}
+        if changes:
+            values = owner | {"nickname": "", "use_memory": True} | changes
+            statement = insert(table).values(values).on_conflict_do_update(
+                index_elements=[table.c.scope_id, table.c.actor_id], set_=changes).returning(*table.c)
+        else:
+            statement = sa.select(table).where(table.c.scope_id == actor.scope_id, table.c.actor_id == actor.actor_id)
+        row = (await self.conn.execute(statement)).mappings().first()
+        return dict(row) if row else {"nickname": "", "use_memory": True}
+
+    async def create_task(self, task, *, replay=False):
         result = await self.tasks._create(self.conn, task)
-        if not result.created:
+        if not result.created and not replay:
             raise HarnessError("dialogue run key already exists")
+        return result.task
 
     async def refresh_rows(self, conv):
         entries, task = _TABLES["entries"], schema.tasks
@@ -101,7 +197,8 @@ class _Pg(_Owned):
             entries.c.conversation_id == conv["id"], entries.c.position > conv["cleared"],
             sa.or_(entries.c.kind == "notice", entries.c.projection != task.c.status,
                    entries.c.body["sources"].cast(sa.Text) != "[]",
-                   entries.c.body["notices"].cast(sa.Text) != "[]"))
+                   entries.c.body["notices"].cast(sa.Text) != "[]",
+                   entries.c.body["personal_refs"].astext.is_not(None)))
         return [dict(row) for row in (await self.conn.execute(query)).mappings()]
 
     async def unseen(self, conv):
@@ -110,6 +207,76 @@ class _Pg(_Owned):
             table.c.conversation_id == conv["id"], table.c.position > max(conv["seen"], conv["cleared"]),
             table.c.kind == "notice", table.c.projection != "unavailable")
         return (await self.conn.execute(query)).scalar_one()
+
+
+    async def turns_ahead(self, cid, position):
+        entries, tasks = _TABLES["entries"], schema.tasks
+        query = sa.select(sa.func.count()).select_from(entries.join(tasks, tasks.c.id == entries.c.task_id)).where(
+            entries.c.conversation_id == cid, entries.c.position < position,
+            tasks.c.status.not_in(("succeeded", "failed", "cancelled")))
+        flow = _TABLES["workflows"]
+        reserved = sa.select(sa.func.count()).select_from(
+            flow.join(entries, entries.c.task_id == flow.c.transform_task_id)
+                .join(tasks, tasks.c.id == flow.c.transform_task_id)).where(
+            flow.c.conversation_id == cid, flow.c.phase == "transforming", entries.c.position < position,
+            tasks.c.status.not_in(("failed", "cancelled")))
+        return (await self.conn.execute(sa.select(query.scalar_subquery() + reserved.scalar_subquery()))).scalar_one()
+
+
+    async def lock_scope(self, scope):
+        from .postgres_proactive import lock_scope
+
+        await lock_scope(self.conn, scope)
+
+    async def linked_subscriptions(self, actor, conversations):
+        runs, entries, table = _TABLES["runs"], _TABLES["entries"], schema.subscriptions
+        ids = set(await self.conn.scalars(sa.select(runs.c.task_id).join(entries, runs.c.entry_id == entries.c.id)
+                                         .where(entries.c.conversation_id.in_(conversations))))
+        if not ids:
+            return []
+        records = await self.conn.scalars(sa.select(table.c.body).where(
+            table.c.scope_id == actor.scope_id, table.c.body["owner_id"].astext == actor.actor_id,
+            table.c.body["baseline_ref"].astext.is_not(None)).order_by(table.c.id))
+        return [Subscription.model_validate(body) for body in records
+                if await pg_baseline_task(self.conn, actor.scope_id, body["baseline_ref"]) in ids]
+
+    async def deletion_tasks(self, actor, conversations, sources, subscriptions):
+        from .postgres import _task
+
+        tasks = schema.tasks
+        query = sa.select(tasks).where(tasks.c.scope_id == actor.scope_id, tasks.c.actor_id == actor.actor_id,
+            tasks.c.status.not_in(_TERMINAL), sa.or_(
+                tasks.c.conversation_id.in_(conversations) & tasks.c.request_key.like("dialogue:%"),
+                (tasks.c.capability_ref == "table_preview@1") & tasks.c.request_key.like("project-preview:%")
+                    & (tasks.c.conversation_id.in_(conversations) | tasks.c.subject_ref.in_(sources)),
+                tasks.c.subscription_id.in_(subscriptions))).order_by(tasks.c.id).with_for_update(nowait=True)
+        try:
+            return [_task(row) for row in (await self.conn.execute(query)).mappings()]
+        except DBAPIError as exc:
+            if getattr(exc.orig, "sqlstate", None) == "55P03":
+                raise DeletionBusy("conversation has an active task transition; retry deletion") from exc
+            raise
+
+    async def cancel(self, task, now):
+        await self.tasks._cancel_locked(self.conn, task, "owner deleted conversation", now)
+
+    async def revoke(self, sub, now):
+        await self.tasks._revoke_locked(self.conn, sub, now)
+
+    async def unfinished_deletions(self, limit):
+        conv, projects, sources, flows = (_TABLES[name] for name in ("conversations", "projects", "sources", "workflows"))
+        tasks = schema.tasks
+        unfinished = tasks.c.status.in_(("queued", "running", "waiting"))
+        turns = sa.select(1).where(tasks.c.conversation_id == conv.c.id, unfinished,
+            sa.or_(tasks.c.request_key.like("dialogue:%"), tasks.c.capability_ref == "table_preview@1"))
+        workflows = sa.select(1).where(flows.c.conversation_id == conv.c.id, flows.c.phase.in_(("transforming", "analyzing")))
+        previews = sa.select(1).select_from(sources.join(tasks, tasks.c.subject_ref == sources.c.id)).where(
+            sources.c.project_id == projects.c.id, tasks.c.capability_ref == "table_preview@1", unfinished)
+        projects_to_fix = sa.select(sa.literal("projects"), projects.c.id, projects.c.scope_id, projects.c.actor_id).where(
+            projects.c.deleted_at.is_not(None), previews.correlate(projects).exists())
+        conversations_to_fix = sa.select(sa.literal("conversations"), conv.c.id, conv.c.scope_id, conv.c.actor_id).where(
+            conv.c.deleted_at.is_not(None), sa.or_(turns.correlate(conv).exists(), workflows.correlate(conv).exists()))
+        return (await self.conn.execute(projects_to_fix.union_all(conversations_to_fix).limit(limit))).all()
 
 
 class PgDialogue:
@@ -155,10 +322,13 @@ class _Memory(_Owned):
     async def recent(self, name, where, before, limit):
         rows = await self.rows(name, where)
         stamp = "activity_at" if name == "conversations" else "created_at"
+        if before:
+            pinned, at, key = before
+            rows = [row for row in rows if ((row[stamp], row["id"]) < (at, key) if pinned is None else
+                    (row["pinned"], row[stamp], row["id"]) < (pinned, at, key))]
         return sorted((row for row in rows
-                       if (name != "conversations" or row["kind"] != "dara")
-                       and (before is None or (row[stamp], row["id"]) < before)),
-                      key=lambda row: (row[stamp], row["id"]), reverse=True)[:limit]
+                       if row["deleted_at"] is None and (name != "conversations" or row["kind"] != "dara")),
+                      key=lambda row: (row["pinned"], row[stamp], row["id"]), reverse=True)[:limit]
 
     async def search(self, conv, text, before, limit):
         rows = await self.rows("entries", {"conversation_id": conv["id"], "kind": "turn"},
@@ -166,25 +336,47 @@ class _Memory(_Owned):
                                order="position", descending=True)
         return [row for row in rows if text.lower() in row["body"]["text"].lower()][:limit]
 
+    async def finished_transforms(self, limit, after):
+        rows = await self.rows("workflows", {"phase": "transforming"}, gt={"id": after} if after else None, order="id")
+        return [row for row in rows if (task := self.engine.store.tasks.get(row["transform_task_id"])) is None
+                or task.status.terminal][:limit]
+
     async def ensure_dara(self, row):
         existing = await self.rows("conversations", {k: row[k] for k in ("scope_id", "actor_id", "kind")})
         return existing[0] if existing else await self.insert("conversations", row)
 
-    async def task(self, scope, task_id):
+    async def task(self, scope, task_id, *, lock=False):
         task = self.engine.store.tasks[task_id]
         if task.scope_id != scope:
             raise NotFound("task not found")
         return deepcopy(task)
 
-    async def create_task(self, task):
-        if self.engine.tasks._create(task).created:
+    async def edit_goal(self, task, goal, now):
+        self.undo.append(("tasks", task.id, task))
+        self.engine.store.tasks[task.id] = task.model_copy(update={
+            "goal": goal, "updated_at": now, "version": task.version + 1})
+
+    async def profile(self, actor, changes):
+        key = (actor.scope_id, actor.actor_id)
+        previous = self.engine.rows["profiles"].get(key)
+        value = (previous or {"nickname": "", "use_memory": True}) | changes
+        if changes:
+            self.undo.append(("profiles", key, previous))
+            self.engine.rows["profiles"][key] = value
+        return value
+
+    async def create_task(self, task, *, replay=False):
+        result = self.engine.tasks._create(task)
+        if result.created:
             self.engine.created_tasks.append(task)
-        else:
+        elif not replay:
             raise HarnessError("dialogue run key already exists")
+        return result.task
 
     async def refresh_rows(self, conv):
         rows = await self.rows("entries", {"conversation_id": conv["id"]}, gt={"position": conv["cleared"]})
         return [row for row in rows if row["kind"] == "notice" or row["body"]["sources"] or row["body"]["notices"]
+                or row["body"].get("personal_refs")
                 or row["projection"] != self.engine.store.tasks[row["task_id"]].status]
 
     async def unseen(self, conv):
@@ -193,15 +385,76 @@ class _Memory(_Owned):
         return sum(row["projection"] != "unavailable" for row in rows)
 
 
+    async def turns_ahead(self, cid, position):
+        rows = await self.rows("entries", {"conversation_id": cid, "kind": "turn"}, lt={"position": position})
+        earlier_tasks = {row["task_id"]: self.engine.store.tasks[row["task_id"]].status for row in rows}
+        reserved = await self.rows("workflows", {"conversation_id": cid, "phase": "transforming"})
+        return (sum(not status.terminal for status in earlier_tasks.values())
+                + sum(flow["id"] in earlier_tasks and earlier_tasks[flow["id"]] not in ("failed", "cancelled")
+                      for flow in reserved))
+
+
+    async def lock_scope(self, scope):
+        # The memory transaction already owns the store lock.
+        pass
+
+    async def linked_subscriptions(self, actor, conversations):
+        store = self.engine.store
+        entries = {row["id"] for row in self.engine.rows["entries"].values() if row["conversation_id"] in conversations}
+        ids = {run["task_id"] for run in self.engine.rows["runs"].values() if run["entry_id"] in entries}
+        return [sub for sub in store.subscriptions.values() if sub.scope_id == actor.scope_id
+                and sub.owner_id == actor.actor_id and sub.baseline_ref
+                and memory_baseline_task(store, actor.scope_id, sub.baseline_ref) in ids]
+
+    async def deletion_tasks(self, actor, conversations, sources, subscriptions):
+        return sorted((task for task in self.engine.store.tasks.values()
+            if task.scope_id == actor.scope_id and task.actor_id == actor.actor_id and not task.status.terminal
+            and ((task.conversation_id in conversations and task.request_key.startswith("dialogue:"))
+                 or (task.capability_ref == "table_preview@1" and task.request_key.startswith("project-preview:")
+                     and (task.conversation_id in conversations or task.subject_ref in sources))
+                 or task.subscription_id in subscriptions)), key=lambda task: task.id)
+
+    async def cancel(self, task, now):
+        self.undo.append(("tasks", task.id, task))
+        if task.status in (TaskStatus.QUEUED, TaskStatus.WAITING):
+            self.undo.extend(("actions", action.id, action) for action in self.engine.store.actions.values()
+                             if action.task_id == task.id and action.status == ActionStatus.NEEDS_APPROVAL)
+        self.engine.tasks._cancel_locked(task, "owner deleted conversation", now)
+
+    async def revoke(self, sub, now):
+        self.undo.append(("subscriptions", sub.id, sub))
+        self.undo.extend(("inbox", item.id, item) for item in self.engine.store.inbox.values()
+                         if item.subscription_id == sub.id and item.status == "pending")
+        self.engine.tasks._revoke_locked(sub, now)
+
+    async def unfinished_deletions(self, limit):
+        rows = self.engine.rows
+        conversations, projects = set(), set()
+        for task in self.engine.store.tasks.values():
+            if task.status.terminal or task.status == TaskStatus.CANCELLING:
+                continue
+            if task.request_key.startswith("dialogue:") or task.capability_ref == "table_preview@1":
+                conversations.add(task.conversation_id)
+            if task.capability_ref == "table_preview@1" and task.subject_ref in rows["sources"]:
+                projects.add(rows["sources"][task.subject_ref]["project_id"])
+        conversations.update(flow["conversation_id"] for flow in rows["workflows"].values()
+                             if flow["phase"] in ("transforming", "analyzing"))
+        return [(table, row["id"], row["scope_id"], row["actor_id"])
+                for table, ids in (("projects", projects), ("conversations", conversations))
+                for row in rows[table].values() if row["id"] in ids and row["deleted_at"] is not None][:limit]
+
+
 class MemoryDialogue:
     def __init__(self, store, tasks):
-        self.rows = {name: {} for name in _NAMES}
+        self.rows = {name: {} for name in (*_NAMES, "profiles")}
         self.store, self.tasks = store, tasks
         self.created_tasks = []
 
     @asynccontextmanager
     async def transaction(self):
         async with self.store.lock:
+            self.rows.update(tasks=self.store.tasks, actions=self.store.actions,
+                             subscriptions=self.store.subscriptions, inbox=self.store.inbox)
             transaction = _Memory(self)
             event_count = len(self.store.events)
             try:
@@ -226,14 +479,22 @@ class MemoryDialogue:
             return False
         entry = self.rows["entries"][run["entry_id"]]
         conv = self.rows["conversations"][entry["conversation_id"]]
-        return (entry["task_id"] == task.id and entry["position"] > conv["cleared"]
-                and all(self.rows["sources"][pin["id"]]["active"] for pin in entry["body"]["sources"]))
+        return (conv["deleted_at"] is None and entry["task_id"] == task.id and entry["position"] > conv["cleared"]
+                and all(self.rows["sources"][pin["id"]]["active"] for pin in entry["body"]["sources"]
+                        if not pin["id"].startswith("att_")))
 
     def ordered(self, task, conversation_id):
         run = self.rows["runs"].get(task.id)
         if run is None:
             return True
+        if self.rows["conversations"][conversation_id]["deleted_at"] is not None:
+            return False
         entry = self.rows["entries"][run["entry_id"]]
+        for flow in self.rows["workflows"].values():
+            if flow["phase"] == "transforming" and flow["conversation_id"] == conversation_id:
+                parent = self.store.tasks[flow["transform_task_id"]]
+                if parent.status not in ("failed", "cancelled") and parent.trigger_ref < task.trigger_ref:
+                    return False
         return all(row["conversation_id"] != conversation_id or row["position"] >= entry["position"]
                    or row["kind"] != "turn" or self.store.tasks[row["task_id"]].status.terminal
                    for row in self.rows["entries"].values())
@@ -241,13 +502,13 @@ class MemoryDialogue:
 
 async def pg_publishable(conn, task):
     runs, entries, conv, sources = (_TABLES[name] for name in ("runs", "entries", "conversations", "sources"))
-    query = sa.select(entries.c.body, entries.c.position, conv.c.cleared).select_from(
+    query = sa.select(entries.c.body, entries.c.position, conv.c.cleared, conv.c.deleted_at).select_from(
         runs.join(entries, runs.c.entry_id == entries.c.id).join(conv, entries.c.conversation_id == conv.c.id)
     ).where(runs.c.task_id == task.id, entries.c.task_id == task.id).with_for_update(read=True, of=conv)
     row = (await conn.execute(query)).one_or_none()
-    if row is None or row.position <= row.cleared:
+    if row is None or row.deleted_at is not None or row.position <= row.cleared:
         return False
-    ids = {pin["id"] for pin in row.body["sources"]}
+    ids = {pin["id"] for pin in row.body["sources"] if not pin["id"].startswith("att_")}
     if not ids:
         return True
     selected = (await conn.execute(sa.select(sources.c.id, sources.c.active)
@@ -257,9 +518,26 @@ async def pg_publishable(conn, task):
 
 def pg_ordered():
     tasks = schema.tasks
+    conv = _TABLES["conversations"]
     prior = tasks.alias("earlier_dialogue_turn")
     unfinished = sa.select(1).where(
         prior.c.conversation_id == tasks.c.conversation_id, prior.c.scope_id == tasks.c.scope_id,
         prior.c.trigger_ref.like("dialogue-position:%"), prior.c.trigger_ref < tasks.c.trigger_ref,
         prior.c.status.not_in(("succeeded", "failed", "cancelled")))
-    return sa.or_(~tasks.c.request_key.like("dialogue:%"), ~unfinished.correlate(tasks).exists())
+    flow = _TABLES["workflows"]
+    deferred = sa.select(1).select_from(flow.join(prior, prior.c.id == flow.c.transform_task_id)).where(
+        flow.c.phase == "transforming", flow.c.conversation_id == tasks.c.conversation_id,
+        prior.c.status.not_in(("failed", "cancelled")), prior.c.trigger_ref < tasks.c.trigger_ref)
+    live = sa.select(1).where(conv.c.id == tasks.c.conversation_id, conv.c.deleted_at.is_(None))
+    return sa.or_(~tasks.c.request_key.like("dialogue:%"),
+                  sa.and_(live.correlate(tasks).exists(), ~unfinished.correlate(tasks).exists(),
+                          ~deferred.correlate(tasks).exists()))
+
+
+async def pg_dialogue_live_at_claim(conn, task):
+    if not task.request_key.startswith("dialogue:"):
+        return True
+    conv = _TABLES["conversations"]
+    row = (await conn.execute(sa.select(conv.c.deleted_at).where(conv.c.id == task.conversation_id)
+                              .with_for_update(read=True))).first()
+    return row is not None and row.deleted_at is None

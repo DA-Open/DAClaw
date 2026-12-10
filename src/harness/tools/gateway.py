@@ -72,6 +72,7 @@ from ..personal.memory_lookup import ANALYSIS_V5, MAIN_MEMORY_TOOLS, MainMemoryL
 from .connectors.memory import MemoryReadConnector, MemorySearchConnector
 from ..storage.repositories import EventRepository, Repositories
 from ..storage.runtime_controls import execution_pause_keys
+from .feishu_routes import personal_recipients
 from .local_process import LocalTaskCancelled, run_while_active
 from .policy import WhitelistPolicy
 
@@ -151,6 +152,7 @@ class ToolGateway:
         connectors: Iterable[Connector],
         *,
         profiles: dict[str, str],
+        actor_bindings=None,
         clock: Callable[[], datetime] = utcnow,
         business_clock: Callable[[], datetime] | None = None,
         delivery=None,
@@ -158,6 +160,7 @@ class ToolGateway:
         suggestions=None,
         main_memories: MainMemoryLookup | None = None,
     ) -> None:
+        self._actor_bindings = actor_bindings
         self._repos = repos
         self._artifacts = artifacts
         self._policy = policy
@@ -170,6 +173,19 @@ class ToolGateway:
         self._suggestions = suggestions
         self._main_memories = main_memories
         self.versions = self.transform = None
+
+    def _feishu_route_allowed(self, task, recipient):
+        if not self._policy.check_recipient("feishu.send_message", recipient, scope_id=task.scope_id,
+                                            role=task.agent_role).allowed:
+            return False
+        # Standalone, human-approved messages may target an explicitly granted group.
+        if recipient.startswith("chat_id:"):
+            return task.agent_role == "main" and task.capability_ref == "feishu_message@1" and not task.subscription_id
+        allowed = self._policy.allowed_recipients.get("feishu.send_message", ())
+        allowed = [target for target in allowed if self._policy.check_recipient(
+            "feishu.send_message", target, scope_id=task.scope_id, role=task.agent_role).allowed]
+        routes = personal_recipients(self._actor_bindings, task.scope_id, task.actor_id, allowed)
+        return len(routes) == 1 and recipient in routes
 
     @property
     def specs(self) -> list[ToolSpec]:
@@ -190,6 +206,10 @@ class ToolGateway:
         main_lookup = task.capability_ref == ANALYSIS_V5 and call.tool in MAIN_MEMORY_TOOLS
         if main_lookup and (not self._main_memories or not self._main_memories.tool_allowed(task, call.tool)):
             return _refused(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "memory lookup is not granted")
+        if call.tool in RECIPIENT_ARGS and connector is not None and not _schema_problem(connector.spec, call.args):
+            type_arg, id_arg = RECIPIENT_ARGS[call.tool]
+            if not self._feishu_route_allowed(task, f"{call.args[type_arg]}:{call.args[id_arg]}"):
+                return _refused(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "recipient is outside the actor route")
         artifact = None
         # Cached content must obey current permissions, including subscription
         # revocation and (for incidental Main reads) freshness.
@@ -206,7 +226,8 @@ class ToolGateway:
                         return _refused(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "suggestion is no longer available")
                 elif self._delivery is not None:
                     item = await self._repos.delivery.get(task.scope_id, call.args["id"])
-                    if not await self._delivery.accessible(task.scope_id, item, explicit=call.args.get("explicit", False)):
+                    if not await self._delivery.accessible(task.scope_id, item, actor_id=task.actor_id,
+                                                           explicit=call.args.get("explicit", False)):
                         return _refused(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "background result is no longer accessible")
             except NotFound:
                 return _refused(ToolStatus.FAILED, ErrorCode.NOT_FOUND, "result or artifact not found")
@@ -734,7 +755,7 @@ class ToolGateway:
                 recipient = f"{args[type_arg]}:{args[id_arg]}"
             except (HarnessError, OSError, ValueError, TypeError, KeyError):
                 return "args_unavailable"
-            if not self._policy.check_recipient(action.tool, recipient, scope_id=task.scope_id, role=task.agent_role).allowed:
+            if not self._feishu_route_allowed(task, recipient):
                 return "recipient_revoked"
         return None
 

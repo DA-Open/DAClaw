@@ -84,6 +84,8 @@ class _NoModel:
     """Model for an API-only process: it never runs tasks."""
 
     model = "none"
+    # The operator declares the separate worker pool vision-capable via the deployment flag.
+    supports_images = True
 
     async def next_step(self, *args, **kwargs):  # pragma: no cover - never called without a worker
         raise RuntimeError("this process runs no worker")

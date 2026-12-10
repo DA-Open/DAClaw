@@ -41,6 +41,15 @@ class LimitingWriter(io.RawIOBase):
         return self.size
 
 
+def _sample(con, table, columns):
+    # Bound both the SQL result and the parser-to-API receipt independently of table width.
+    display = columns[:8]
+    projection = ", ".join(f"left(cast({_quoted(column)} as varchar), 64)" for column, *_ in display)
+    rows = con.execute(f"SELECT {projection} FROM {table} LIMIT 3").fetchall()
+    return {"columns": [{"name": column[:128], "type": kind[:96]} for column, kind, *_ in display],
+            "rows": rows, "column_count": len(columns)}
+
+
 def _check_model(con, table, name):
     columns = con.execute(f"DESCRIBE {table}").fetchall()
     if not 1 <= len(columns) <= 128:
@@ -63,7 +72,8 @@ def _check_model(con, table, name):
             raise ValueError(f"quality error in model {name}: column {col!r} is {problem}")
         if rows and zero == rows:
             warnings.append(f"column {col!r} is zero in every row")
-    return {"name": name, "status": "ok", "row_count": rows, "warnings": warnings}
+    return {"name": name, "status": "ok", "row_count": rows, "warnings": warnings,
+            "sample": _sample(con, table, columns)}
 
 
 def _bind_sources(con, inputs):
@@ -71,7 +81,11 @@ def _bind_sources(con, inputs):
         path = Path(source["path"])
         kind = _SUFFIXES.get(path.suffix.lower())
         view = _quoted(f"_de_src_{name}")
-        if kind == "duckdb":
+        if kind == "xlsx":
+            from .workbook import excel_table
+            con.register(f"_de_src_{name}", excel_table(path))
+            continue
+        elif kind == "duckdb":
             database = _quoted(f"_de_db_{index}")
             con.execute(f"ATTACH {_literal(path)} AS {database} (READ_ONLY)")
             tables = con.execute(
@@ -103,13 +117,18 @@ def run_transform(request):
     with _restricted_connection(paths, threads=1) as con:
         compiled = compile_pipeline(con, spec)
         _bind_sources(con, inputs)
+        source_samples = {}
+        for alias in inputs:
+            view = _quoted(f"_de_src_{alias}")
+            schema = con.execute(f"DESCRIBE {view}").fetchall()
+            source_samples[alias] = _sample(con, view, schema)
         models = []
         for model in compiled.models:
             name = model.definition.name
             table = _quoted(f"_de_model_{name}")
             try:
                 con.execute(f"CREATE TEMP TABLE {table} AS ({model.query})", model.definition.parameters)
-                models.append(_check_model(con, table, name))
+                models.append(_check_model(con, table, name) | {"upstream": list(model.upstream)})
             except duckdb.OutOfMemoryException:
                 raise
             except duckdb.Error as exc:
@@ -123,7 +142,7 @@ def run_transform(request):
                         writer.write_batch(batch)
     if any(file_digest(Path(item["path"])) != item["sha256"] for item in inputs.values()):
         raise ValueError("a source changed during its transformation")
-    return {"pipeline_version": compiled.version, "models": models,
+    return {"pipeline_version": compiled.version, "models": models, "source_samples": source_samples,
             "sha256": file_digest(output), "size_bytes": output.stat().st_size}
 
 

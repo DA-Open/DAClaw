@@ -91,6 +91,8 @@ harness = [
   "alembic>=1.13,<2",
   "croniter>=6.0.0,<7",
   "duckdb==1.5.6",
+  "openpyxl>=3.1.0,<4",
+  "pillow>=12.1.1,<13",
   "pyarrow==23.0.1",
   "jsonschema>=4,<5",
 ]

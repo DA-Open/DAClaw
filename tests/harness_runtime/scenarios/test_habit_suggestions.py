@@ -42,6 +42,8 @@ from harness.storage.memory import InMemoryRepositories
 from harness.tools.connectors.data import file_digest
 
 from ..fakes import ACTOR, Clock
+from ..unit.test_repositories import repos
+from .test_dialogue import clients
 
 UTC = timezone.utc
 BASE = datetime(2026, 11, 2, 9, 0, tzinfo=UTC)
@@ -166,12 +168,13 @@ class World:
 
     async def baseline(self, at, conversation, *, question=QUESTION, sql=SINGLE_METRIC_SQL,
                        columns=("revenue",), values=(("219912.81",),), row_count=1,
-                       path=None, paths=None, actor="u1"):
+                       path=None, paths=None, actor="u1", task=None):
         self.sequence += 1
         path = path or self.path
         paths = paths or [path]
-        task = (await self.repos.tasks.create(self.task_request(
-            f"k{self.sequence}", conversation, question, at, path))).task
+        if task is None:
+            task = (await self.repos.tasks.create(self.task_request(
+                f"k{self.sequence}", conversation, question, at, path, actor=actor))).task
         body = {
             "task_id": task.id, "actor_id": actor, "question": question,
             "sources": [{"path": p, "sha256": file_digest(Path(p)),
@@ -191,13 +194,13 @@ class World:
             self.clock.now = saved
         return task
 
-    def task_request(self, key, conversation, question, at, path):
+    def task_request(self, key, conversation, question, at, path, *, actor="u1"):
         from harness.contracts import Task
 
         return Task.new(
             TaskRequest(request_key=key, goal=question, capability_ref="data_analysis@1",
                         conversation_id=conversation, input_refs=[path]),
-            ACTOR,
+            Actor(scope_id=ACTOR.scope_id, actor_id=actor),
             TaskOrigin(agent_role=AgentRole.MAIN, agent_profile_ref="main@1",
                        run_lane=RunLane.FOREGROUND, trigger_type=TriggerType.USER),
             now=at)
@@ -679,6 +682,42 @@ async def test_suggestion_pointer_and_tools_stay_with_the_owner(tmp_path):
     with pytest.raises(PermissionError):
         await world.system.suggestions.mention("s1", suggestion.id, actor=Actor(scope_id="s1", actor_id="u2"))
     assert await world.system.suggestions.accessible("s1", suggestion.id, actor_id="u2") is False
+
+
+@pytest.mark.asyncio
+async def test_pause_and_project_deletion_hide_suggestions_and_block_accept(repos, tmp_path):
+    world = World(tmp_path, repos=repos)
+    async with world.system.lifespan(), clients(world.system) as (api, same, _):
+        project = (await api.post("/projects", json={"name": "Habit source"})).json()["id"]
+        conversations = [(await api.post("/conversations", json={"project_id": project})).json()["id"] for _ in range(3)]
+        for day, cid in zip((0, 2, 5, 10), [*conversations, conversations[0]], strict=True):
+            at = BASE + timedelta(days=day)
+            world.clock.now = at
+            response = await api.post(f"/conversations/{cid}/messages", headers={"Idempotency-Key": f"practice-{day}"},
+                                      json={"text": QUESTION})
+            assert response.status_code == 202
+            task = await repos.tasks.get(ACTOR.scope_id, response.json()["task_id"])
+            await world.baseline(at, cid, task=task)
+        await repos.events.set_pause("global", True, world.clock())
+        assert not await world.detect()
+        await repos.events.set_pause("global", False, world.clock())
+        assert (await api.put("/me/proactive-pause", json={"paused": True})).status_code == 200
+        assert not await world.system.habits._candidates("s1", world.clock())
+        await api.put("/me/proactive-pause", json={"paused": False})
+        suggestion, = await world.detect()
+        endpoint = f"/suggestions/{suggestion.id}/accept"
+        assert [row["id"] for row in (await api.get("/suggestions")).json()] == [suggestion.id]
+        assert (await same.get("/suggestions")).json() == []
+        assert (await same.get(f"/memories/{suggestion.memory_id}")).status_code == 404
+        assert (await same.post(endpoint, json={})).status_code == 403
+        await api.put("/me/proactive-pause", json={"paused": True})
+        assert (await api.get("/suggestions")).json() == []
+        assert (await api.post(endpoint, json={})).status_code == 404
+        await api.put("/me/proactive-pause", json={"paused": False})
+        assert (await api.delete(f"/projects/{project}")).status_code == 200
+        assert (await api.get("/suggestions")).json() == []
+        assert (await api.post(endpoint, json={})).status_code == 404
+        assert not await repos.subscriptions.list_for_scope(ACTOR.scope_id)
 
 
 async def _digest_events(world, due):

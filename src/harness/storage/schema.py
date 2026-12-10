@@ -285,6 +285,20 @@ __all__ = [
 ]
 
 
-from .dialogue_schema import tables as build_dialogue_tables
+from .dialogue_schema import add_personal_columns, personal_profile, tables as build_dialogue_tables
 
+from .attachment_schema import attachment_table
+
+dialogue_attachments = attachment_table(metadata)
 dialogue_tables = build_dialogue_tables(metadata)
+dialogue_data_workflows = Table(
+    "dialogue_data_workflows", metadata,
+    Column("id", Text, primary_key=True), Column("scope_id", Text, nullable=False),
+    Column("actor_id", Text, nullable=False), Column("conversation_id", Text, nullable=False),
+    Column("transform_task_id", Text, nullable=False), Column("analysis_goal", Text, nullable=False),
+    Column("phase", Text, nullable=False), Column("analysis_task_id", Text),
+    Column("source_id", Text), Column("version_event", Text), Column("error", Text))
+Index("ix_dialogue_data_workflows_pending", dialogue_data_workflows.c.transform_task_id,
+      postgresql_where=dialogue_data_workflows.c.phase == "transforming")
+add_personal_columns(dialogue_tables[0], dialogue_tables[2])
+dialogue_profiles = personal_profile(metadata)

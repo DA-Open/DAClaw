@@ -1,0 +1,101 @@
+"""Read a bounded, versioned project sample using the ordinary audited parser tools."""
+import csv
+from io import StringIO
+import json
+
+from .contracts import (
+    Acceptance, AgentRole, ArtifactInput, CandidateResult, CheckSpec, ErrorCode, NotFound,
+    RunLane, TaskError, TaskOrigin, TaskOutcome, TaskRequest, TaskStatus, ToolCall, ToolStatus,
+    TriggerType, VerificationStatus,
+)
+from .dialogue import digest
+from .tools.connectors.data import _quoted
+
+CAPABILITY = "table_preview@1"
+
+
+async def attachment_pin(dialogue, actor, cid, aid):
+    from . import dialogue_attachments as uploads
+
+    conv = await dialogue.store.get("conversations", cid, actor)
+    row = await uploads.visible(dialogue, actor, conv, aid)
+    if row["media"] != "table":
+        raise NotFound("the attachment is not a table")
+    event = await dialogue.source_version(actor, row["logical"])
+    if event.id != row["event"]:
+        raise NotFound("attachment source version is unavailable")
+    return uploads.pin(row)
+
+
+async def start_preview(system, actor, pid, sid, request_key=None, *, cid=None):
+    dialogue = system.dialogue
+    if cid is None:
+        await dialogue.store.get("projects", pid, actor)
+        pin, = await dialogue.source_pins(actor, {"project_id": pid}, [sid])
+    else:
+        pin = await attachment_pin(dialogue, actor, cid, sid)
+    request = TaskRequest(request_key="project-preview:" + digest([actor.actor_id, cid, sid, pin["event"], request_key]),
+                          goal="Preview this exact table version.", capability_ref=CAPABILITY, subject_ref=sid,
+                          acceptance=Acceptance(required_artifacts=["preview"], checks=[CheckSpec(id="artifact_readable")]),
+                          input_refs=["file:" + pin["physical"], "dataset-version:" + pin["event"]],
+                          limits=dialogue.tasks._config.default_limits, conversation_id=cid)
+    origin = TaskOrigin(agent_role=AgentRole.MAIN, agent_profile_ref="main@1", run_lane=RunLane.FOREGROUND,
+                        trigger_type=TriggerType.USER)
+    planned = await dialogue.tasks.prepare_for_storage(request, actor, origin)
+    task = await dialogue.store.create_preview(actor, pid, cid, sid, planned)
+    return {"task_id": task.id, "status": task.status, "version_event": pin["event"],
+            "source_id": sid, "revision": pin["revision"], "result_ref": task.result_ref}
+
+
+async def check_preview(dialogue, actor, task):
+    if actor.actor_id != task.actor_id or actor.scope_id != task.scope_id:
+        raise NotFound("preview is unavailable")
+    if task.subject_ref and task.subject_ref.startswith("att_") and task.conversation_id:
+        pin = await attachment_pin(dialogue, actor, task.conversation_id, task.subject_ref)
+        path = pin["logical"]
+    else:
+        binding = await dialogue.store.lookup("sources", task.subject_ref)
+        if not binding or not binding["active"]:
+            raise NotFound("preview source is unavailable")
+        await dialogue.store.get("projects", binding["project_id"], actor)
+        path = binding["path"]
+    event = await dialogue.source_version(actor, path)
+    if (task.input_refs != ["file:" + event.payload["version_path"], "dataset-version:" + event.id]
+            or await dialogue.delivery.transform_status(actor.scope_id, [path])):
+        raise NotFound("preview version is unavailable")
+    return event
+
+
+async def execute_preview(dialogue, gateway, verifier, task, execution):
+    actor = execution.actor
+    event = await check_preview(dialogue, actor, task)
+    connected = await gateway.invoke(execution, ToolCall(tool="data.connect", logical_key="preview-connect:" + execution.lease.attempt_id,
+        args={"path": event.payload["version_path"], "name": "preview_input"}))
+    if connected.status != ToolStatus.SUCCEEDED:
+        return TaskOutcome(status=TaskStatus.FAILED, error=connected.error)
+    action = next(row for row in await dialogue.repos.actions.list_for_task(task.id) if row.id == connected.action_id)
+    stored = await dialogue.delivery.artifacts.read(action.result_ref, actor)
+    meta = json.loads(stored.content)["data"]
+    columns = meta["columns"][:8]
+    names = [_quoted(c["name"]) for c in columns]
+    # CSV uses the same spelling for NULL and the empty string; tag non-null cells.
+    selection = ", ".join(f"'v' || left(cast({name} as varchar), 64) as {name}" for name in names)
+    query = await gateway.invoke(execution, ToolCall(tool="data.query", logical_key="preview-rows:" + execution.lease.attempt_id,
+        args={"sql": f"SELECT {selection} FROM {_quoted(meta['table'])} LIMIT 3"}))
+    if query.status != ToolStatus.SUCCEEDED:
+        return TaskOutcome(status=TaskStatus.FAILED, error=query.error)
+    document = await dialogue.delivery.artifacts.read(query.artifact_refs[1], actor)
+    rows = list(csv.reader(StringIO(document.content.decode(), newline="")))
+    await check_preview(dialogue, actor, task)
+    sample = {"source_id": task.subject_ref, "version_event": event.id, "revision": event.seq,
+              "columns": columns, "column_count": len(meta["columns"]), "table": meta["table"],
+              "row_count": meta["row_count"], "rows": [[cell[1:] if cell else None for cell in row] for row in rows[1:]]}
+    artifact = await dialogue.delivery.artifacts.put(ArtifactInput(
+        scope_id=task.scope_id, task_id=task.id, name="table-preview.json", media_type="application/json",
+        source_refs=query.artifact_refs, content=json.dumps(sample, ensure_ascii=False).encode()))
+    verdict = await verifier.verify(CandidateResult(summary="Table preview.", artifact_refs={"preview": artifact.id}), task)
+    if verdict.status != VerificationStatus.PASSED:
+        return TaskOutcome(status=TaskStatus.FAILED, verification_ref=verdict.id,
+                           error=TaskError(code=ErrorCode.VERIFICATION_FAILED, message="preview failed verification"))
+    return TaskOutcome(status=TaskStatus.SUCCEEDED, verification_ref=verdict.id, result_ref=artifact.id,
+                       artifact_refs=[artifact.id])

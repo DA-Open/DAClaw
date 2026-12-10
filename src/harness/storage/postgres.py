@@ -28,7 +28,7 @@ from contextvars import ContextVar
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, func, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
@@ -165,7 +165,7 @@ def _reservation_result(row: RowMapping) -> ReservationResult:
 # -- shared helpers (run inside the caller's transaction) -----------------------------
 
 
-from .runtime_controls import CONTROL_SCOPE, GLOBAL, PAUSE_SOURCE, day_start, execution_pause_keys, model_exceeded, pause_event, pause_keys
+from .runtime_controls import CONTROL_SCOPE, GLOBAL, PAUSE_SOURCE, day_start, execution_pause_keys, model_exceeded, pause_event, paused_actors
 
 
 def _latest_event_seqs(*filters):
@@ -174,7 +174,8 @@ def _latest_event_seqs(*filters):
 
 
 class _Db:
-    def __init__(self, engine: AsyncEngine) -> None:
+    def __init__(self, engine: AsyncEngine, *, with_dialogue: bool = True) -> None:
+        self.with_dialogue = with_dialogue
         self.engine = engine
         self.inbox_connection: ContextVar[AsyncConnection | None] = ContextVar("inbox_connection", default=None)
 
@@ -484,17 +485,19 @@ class PgTaskRepository:
             running = s.tasks.alias("running")
             scope_count = select(func.count()).where(running.c.scope_id == s.tasks.c.scope_id,
                 running.c.agent_role == "proactive", running.c.status.in_(_LEASED)).correlate(s.tasks).scalar_subquery()
-            from .dialogue_sessions import pg_ordered
+            from .dialogue_sessions import pg_dialogue_live_at_claim, pg_ordered
 
             row = (
                 await conn.execute(
                     select(s.tasks)
                     .where(
                         s.tasks.c.status == TaskStatus.QUEUED.value,
-                        pg_ordered(),
+                        pg_ordered() if self._db.with_dialogue else ~s.tasks.c.request_key.like("dialogue:%"),
                         s.tasks.c.run_lane.in_([RunLane(lane).value for lane in lanes]),
                         or_(s.tasks.c.scope_id.not_in(paused_scopes), s.tasks.c.request_key.like("dialogue:%")),
                         or_(s.tasks.c.subscription_id.is_(None), s.tasks.c.subscription_id.not_in(paused_subs)),
+                        or_(s.tasks.c.agent_role != "proactive",
+                            tuple_(s.tasks.c.scope_id, s.tasks.c.actor_id).not_in(paused_actors(pauses))),
                         or_(s.tasks.c.agent_role != "proactive", scope_count < background_scope_limit),
                     )
                     .order_by(s.tasks.c.priority.desc(), s.tasks.c.created_at, s.tasks.c.id)
@@ -505,6 +508,8 @@ class PgTaskRepository:
             if row is None:
                 return None
             task = _task(row)
+            if not await pg_dialogue_live_at_claim(conn, task):
+                return None
             if task.agent_role == "proactive":
                 locked = (await conn.execute(select(func.pg_try_advisory_xact_lock(
                     func.hashtextextended(task.scope_id, 0))))).scalar_one()
@@ -875,36 +880,22 @@ class PgTaskRepository:
 
     async def request_cancel(self, scope_id: str, task_id: str, reason: str, now: datetime) -> Task:
         async with self._db.engine.begin() as conn:
-            row = (
-                await conn.execute(
-                    select(s.tasks).where(s.tasks.c.id == task_id, s.tasks.c.scope_id == scope_id).with_for_update()
-                )
-            ).mappings().first()
-            if row is None:
+            task = await self._db.lock_task(conn, task_id)
+            if task.scope_id != scope_id:
                 raise NotFound(f"task {task_id} not found")
-            task = _task(row)
-            if task.status.terminal or task.status is TaskStatus.CANCELLING:
-                return task
-            target = TaskStatus.CANCELLED if task.status in (TaskStatus.QUEUED, TaskStatus.WAITING) else TaskStatus.CANCELLING
-            assert_transition(task.status, target)
-            updated_row = (
-                await conn.execute(
-                    update(s.tasks)
-                    .where(s.tasks.c.id == task.id)
-                    .values(
-                        status=target.value,
-                        wait_condition=None,
-                        cancel_requested_at=now,
-                        cancel_reason=reason,
-                        version=task.version + 1,
-                        updated_at=now,
-                    )
-                    .returning(*s.tasks.c)
-                )
-            ).mappings().one()
-            updated = _task(updated_row)
-            await self._record_transition(conn, updated, task.status, now, reason=reason)
-            return updated
+            return await self._cancel_locked(conn, task, reason, now)
+
+    async def _cancel_locked(self, conn, task, reason, now):
+        if task.status.terminal or task.status is TaskStatus.CANCELLING:
+            return task
+        target = TaskStatus.CANCELLED if task.status in (TaskStatus.QUEUED, TaskStatus.WAITING) else TaskStatus.CANCELLING
+        assert_transition(task.status, target)
+        row = (await conn.execute(update(s.tasks).where(s.tasks.c.id == task.id).values(
+            status=target.value, wait_condition=None, cancel_requested_at=now, cancel_reason=reason,
+            version=task.version + 1, updated_at=now).returning(*s.tasks.c))).mappings().one()
+        updated = _task(row)
+        await self._record_transition(conn, updated, task.status, now, reason=reason)
+        return updated
 
     async def resume(
         self, scope_id: str, task_id: str, *, expected_version: int, input_refs: list[str], now: datetime,
@@ -1060,36 +1051,38 @@ class PgTaskRepository:
             await self._db.status_event(conn, updated, task.status, now, reason="approval decided")
             return updated, approval
 
-    async def revoke_subscription(self, scope_id, subscription_id, now):
+    async def revoke_subscription(self, scope_id, subscription_id, now, *, expected_version=None, owner_id=None):
         from .postgres_proactive import lock_scope, PgSubscriptionRepository
         async with self._db.engine.begin() as conn:
             await lock_scope(conn, scope_id)
             sub = await PgSubscriptionRepository(self._db)._get(conn, scope_id, subscription_id)
+            if owner_id is not None and sub.owner_id != owner_id:
+                raise NotFound("subscription not found")
             if sub.status == SubscriptionStatus.REVOKED:
                 return sub
-            sub.status, sub.updated_at = SubscriptionStatus.REVOKED, now
-            sub.version += 1
-            await conn.execute(update(s.subscriptions).where(s.subscriptions.c.id == sub.id)
-                               .values(status=sub.status.value, body=_dump(sub)))
+            if expected_version is not None and sub.version != expected_version:
+                raise InvalidTransition("subscription version changed")
             rows = (await conn.execute(select(s.tasks).where(s.tasks.c.subscription_id == sub.id,
-                s.tasks.c.status.in_(["queued", "running", "waiting", "cancelling"])).with_for_update())).mappings().all()
+                s.tasks.c.status.in_(["queued", "running", "waiting", "cancelling"]))
+                .order_by(s.tasks.c.id).with_for_update())).mappings().all()
             for row in rows:
-                task = _task(row)
-                old = task.status
-                task = task.model_copy(update={"status": TaskStatus.CANCELLING if task.current_attempt_id else TaskStatus.CANCELLED, "wait_condition": None})
-                task.cancel_requested_at, task.cancel_reason = now, "subscription revoked"
-                task.version += 1
-                task.updated_at = now
-                await conn.execute(update(s.tasks).where(s.tasks.c.id == task.id).values(**_task_row(task)))
-                await self._record_transition(conn, task, old, now)
-            inbox = s.inbox_items
-            await conn.execute(update(inbox).where(inbox.c.subscription_id == sub.id,
-                               inbox.c.status == "pending").values(status="cancelled"))
-            bodies = (await conn.execute(select(inbox.c.body).where(inbox.c.subscription_id == sub.id,
-                        inbox.c.scope_id == scope_id, inbox.c.body["mode"].astext != "silent"))).scalars()
-            for body in bodies:
-                await self._db.append_event(conn, inbox_mutation(scope_id, body["id"], now, "invalidate"))
+                await self._cancel_locked(conn, _task(row), "subscription revoked", now)
+            return await self._revoke_locked(conn, sub, now)
+
+    async def _revoke_locked(self, conn, sub, now):
+        if sub.status == SubscriptionStatus.REVOKED:
             return sub
+        sub = sub.model_copy(update={"status": SubscriptionStatus.REVOKED, "updated_at": now, "version": sub.version + 1})
+        await conn.execute(update(s.subscriptions).where(s.subscriptions.c.id == sub.id)
+                           .values(status=sub.status.value, body=_dump(sub)))
+        inbox = s.inbox_items
+        await conn.execute(update(inbox).where(inbox.c.subscription_id == sub.id,
+                           inbox.c.status == "pending").values(status="cancelled"))
+        bodies = (await conn.execute(select(inbox.c.body).where(inbox.c.subscription_id == sub.id,
+                    inbox.c.scope_id == sub.scope_id, inbox.c.body["mode"].astext != "silent"))).scalars()
+        for body in bodies:
+            await self._db.append_event(conn, inbox_mutation(sub.scope_id, body["id"], now, "invalidate"))
+        return sub
 
 class PgEventRepository:
     def __init__(self, db: _Db) -> None:
@@ -1515,8 +1508,8 @@ class PgRepositories(Repositories):
     (``python -m harness.storage.migrate upgrade``).
     """
 
-    def __init__(self, engine: AsyncEngine) -> None:
-        db = _Db(engine)
+    def __init__(self, engine: AsyncEngine, *, with_dialogue: bool = True) -> None:
+        db = _Db(engine, with_dialogue=with_dialogue)
         from .postgres_approvals import PgApprovalRepository
         from .postgres_proactive import PgSubscriptionRepository
         from .postgres_delivery import PgDeliveryRepository
@@ -1525,7 +1518,7 @@ class PgRepositories(Repositories):
         from .dialogue_sessions import PgDialogue
         task_repo = PgTaskRepository(db)
         super().__init__(
-            tasks=task_repo, dialogue=DialogueRepository(PgDialogue(db, task_repo)),
+            tasks=task_repo, dialogue=DialogueRepository(PgDialogue(db, task_repo)) if with_dialogue else None,
             events=PgEventRepository(db),
             actions=PgActionRepository(db),
             artifacts=PgArtifactRepository(db),
@@ -1540,9 +1533,9 @@ class PgRepositories(Repositories):
         object.__setattr__(self, "engine", engine)
 
     @classmethod
-    def from_dsn(cls, dsn: str, **engine_kwargs: Any) -> PgRepositories:
+    def from_dsn(cls, dsn: str, *, with_dialogue: bool = True, **engine_kwargs: Any) -> PgRepositories:
         engine_kwargs.setdefault("pool_pre_ping", True)
-        return cls(create_async_engine(async_url(dsn), **engine_kwargs))
+        return cls(create_async_engine(async_url(dsn), **engine_kwargs), with_dialogue=with_dialogue)
 
     async def check_ready(self) -> None:
         """Require a reachable, migrated database without changing its schema."""
@@ -1551,6 +1544,7 @@ class PgRepositories(Repositories):
                 select(s.subscriptions.c.id), select(s.subscription_events.c.event_id),
                 select(s.inbox_items.c.id), select(s.delivery_counters.c.dedup_key),
                 select(s.memories.c.id), select(s.approvals.c.id), select(s.suggestions.c.id),
+                *([select(s.dialogue_data_workflows.c.id)] if self.dialogue is not None else []),
             ).limit(0))
 
     async def close(self) -> None:

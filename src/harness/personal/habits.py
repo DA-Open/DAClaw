@@ -10,8 +10,9 @@ from datetime import datetime, timedelta
 
 from pydantic import BaseModel, Field
 
-from ..contracts import (HarnessError, MemoryKind, MemoryStatus, NotFound, SubscriptionStatus,
+from ..contracts import (Actor, HarnessError, MemoryKind, MemoryStatus, NotFound, SubscriptionStatus,
                          canonical_json, utcnow)
+from ..storage.runtime_controls import GLOBAL, pause_keys
 from .analysis_types import BaselineBody, BaselineQuery, WatchCandidate, watch_candidates
 from .memory import ALL_RECORDS, MemoryService
 
@@ -168,6 +169,8 @@ class HabitDetector:
         now = now or self.clock()
         if not self.config.habit_suggestions:
             return []
+        if GLOBAL in await self.repos.events.pauses():
+            return []
         pilot = self.config.pilot_clock
         pilot_now = pilot.read() if pilot else None
         created = []
@@ -214,6 +217,9 @@ class HabitDetector:
         return None
 
     async def _candidates(self, scope: str, now: datetime, *, pilot_only=False) -> list[Habit]:
+        pauses = await self.repos.events.pauses()
+        if pauses.intersection(pause_keys(scope)):
+            return []
         records = await self.memory.memories.list(
             scope, now=now, kinds=[MemoryKind.ANALYSIS], include_ended=True, limit=ALL_RECORDS)
         baselines = []
@@ -222,6 +228,10 @@ class HabitDetector:
                 _, text = await self.memory.read(scope, "harness", record.id)
                 body = BaselineBody.model_validate_json(text)
                 if not self._includes(scope, body.actor_id, pilot_only):
+                    continue
+                actor = Actor(scope_id=scope, actor_id=body.actor_id)
+                if (pauses.intersection(pause_keys(scope, actor_id=body.actor_id))
+                        or not await self.suggestions.baseline_allowed(actor, record)):
                     continue
                 try:
                     task = await self.repos.tasks.get(scope, body.task_id)
@@ -251,6 +261,12 @@ class HabitDetector:
                 or (len(dismissed) >= 3 and now < max(dismissed) + timedelta(days=14)))
 
     async def _suggest(self, habit: Habit, now: datetime):
+        actor = Actor(scope_id=habit.scope_id, actor_id=habit.actor_id)
+        if (await self.repos.events.pauses()).intersection(pause_keys(actor.scope_id, actor_id=actor.actor_id)):
+            return None
+        record = await self.repos.memories.get(actor.scope_id, habit.baseline_memory_id)
+        if not await self.suggestions.baseline_allowed(actor, record):
+            return None
         text = card_text(habit)
         candidate = await self.memory.propose(
             habit.scope_id, MemoryKind.PREFERENCE, text, summary=candidate_summary(habit),

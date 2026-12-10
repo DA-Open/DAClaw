@@ -37,6 +37,7 @@ PROTOCOL = WireProtocol.ANTHROPIC_MESSAGES
 
 
 class AnthropicMessagesAdapter:
+    supports_images = True
     protocol = PROTOCOL
 
     def __init__(
@@ -115,7 +116,9 @@ class AnthropicMessagesAdapter:
 
         for m in messages:
             if m.role == "user":
-                append("user", [{"type": "text", "text": m.content or " "}])
+                append("user", [{"type": "text", "text": m.content or " "}, *[
+                    {"type": "image", "source": {"type": "base64", "media_type": i.media, "data": i.data}}
+                    for i in m.images]])
             elif m.role == "tool":
                 block: dict[str, Any] = {
                     "type": "tool_result",

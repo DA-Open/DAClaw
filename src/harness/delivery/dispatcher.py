@@ -9,6 +9,7 @@ from uuid import NAMESPACE_URL, uuid5
 from ..contracts import AgentRole, Event, EventType, NoticeOutcome, NoticeRequest, NotFound, utcnow
 from ..storage.runtime_controls import pause_keys
 from ..tools.connectors.feishu import FeishuSendConnector, RECONCILE_WINDOW
+from ..tools.feishu_routes import PERSONAL_ID_TYPES, personal_recipients
 from .rules import ATTEMPT_SOURCE, RESULT_SOURCE, ROUTING_SOURCE, auto_delivery_allowed
 from .service import DeliveryService
 
@@ -28,11 +29,34 @@ def _recipient_digest(recipient: str) -> str:
     return "sha256:" + sha256(recipient.encode()).hexdigest()
 
 
+def actor_recipient_bindings(tokens):
+    """Group deployment token identities, including actors without an explicit route."""
+    bindings = {}
+    for entry in tokens:
+        scope = bindings.setdefault(entry["scope_id"], {})
+        actor = entry["actor_id"]
+        previous = scope.setdefault(actor, None)
+        if "feishu_recipient" in entry:
+            recipient = entry["feishu_recipient"]
+            if not isinstance(recipient, str):
+                raise ValueError("feishu_recipient must be a typed recipient")
+            kind, _, value = recipient.partition(":")
+            if kind not in PERSONAL_ID_TYPES or not value.strip() or value != value.strip():
+                raise ValueError("feishu_recipient must identify an individual user")
+            if previous and previous != recipient:
+                raise ValueError("tokens for the same actor have conflicting Feishu recipients")
+            if any(other != actor and dest == recipient for other, dest in scope.items()):
+                raise ValueError("a personal Feishu recipient belongs to more than one actor in this scope")
+            scope[actor] = recipient
+    return bindings
+
+
 class NoticeDispatcher:
     """Reserve a notice, journal each HTTP attempt, then record its outcome."""
 
-    def __init__(self, delivery: DeliveryService, connector: FeishuSendConnector, *, system_clock=utcnow,
+    def __init__(self, delivery: DeliveryService, connector: FeishuSendConnector, *, actor_bindings=None, system_clock=utcnow,
                  max_attempts: int = 3, reconcile_grace_sec: int = 60):
+        self.actor_bindings = actor_bindings
         self.delivery = delivery
         self.connector = connector
         self.system_clock = system_clock
@@ -56,6 +80,9 @@ class NoticeDispatcher:
             if recipient.partition(":")[0] in RECEIVE_ID_TYPES and self._recipient_grant(scope_id, recipient)
         ]
 
+    def _owner_recipients(self, scope_id, owner):
+        return personal_recipients(self.actor_bindings, scope_id, owner, self._recipients(scope_id))
+
     async def dispatch_pending(self) -> None:
         repos = self.delivery.repos
         for scope_id in sorted(self.delivery.policy.users):
@@ -63,31 +90,36 @@ class NoticeDispatcher:
             if not recipients:
                 continue
             items = [item for item in await repos.delivery.list(scope_id)
-                     if item.mode == "notify" and item.status != "cancelled" and not item.notice_reserved]
+                     if item.mode == "notify" and item.status == "pending" and not item.notice_reserved]
             if not items:
                 continue
-            if len(recipients) > 1:
-                await self._record_ambiguous_route(scope_id, items)
-                continue
-            recipient_type, recipient_id = recipients[0].split(":", 1)
+            blocked = []
             for item in items:
+                sub = await repos.subscriptions.get(scope_id, item.subscription_id)
+                route = self._owner_recipients(scope_id, sub.owner_id)
+                if len(route) != 1:
+                    blocked.append((item, "recipient_not_unique" if route else "actor_recipient_unbound"))
+                    continue
+                recipient_type, recipient_id = route[0].split(":", 1)
                 await self.dispatch(scope_id, item.id, recipient_id, recipient_type)
+            if blocked:
+                await self._record_blocked_routes(scope_id, blocked)
 
-    async def _record_ambiguous_route(self, scope_id, items):
+    async def _record_blocked_routes(self, scope_id, blocked):
         events = self.delivery.repos.events
-        recorded = await events.latest_notice_events(scope_id, {item.id for item in items}, (ROUTING_SOURCE,))
-        for item in items:
+        recorded = await events.latest_notice_events(scope_id, {item.id for item, _ in blocked}, (ROUTING_SOURCE,))
+        for item, reason in blocked:
             if item.id in recorded or not await self.delivery.accessible(scope_id, item):
                 continue
             now = self.system_clock()
             await events.append(Event(
                 scope_id=scope_id, task_id=item.task_id, subject_ref=item.subject_ref,
                 type=EventType.TOOL_ACTION, source=ROUTING_SOURCE,
-                source_event_id=f"feishu:{item.id}:recipient-not-unique",
+                source_event_id=f"feishu:{item.id}:{reason}",
                 occurred_at=now, received_at=now, payload={
                     "kind": "notice_delivery_blocked", "status": "not_sent", "channel": "feishu",
                     "inbox_item_id": item.id, "subscription_id": item.subscription_id,
-                    "reason": "recipient_not_unique",
+                    "reason": reason,
                 },
             ))
 
@@ -101,7 +133,10 @@ class NoticeDispatcher:
         repos = self.delivery.repos
         try:
             item = await repos.delivery.get(scope_id, inbox_item_id)
-            if item.status == "cancelled" or not await self.delivery.accessible(scope_id, item):
+            sub = await repos.subscriptions.get(scope_id, item.subscription_id)
+            if self._owner_recipients(scope_id, sub.owner_id) != [recipient]:
+                return DispatchResult("denied")
+            if item.status != "pending" or not await self.delivery.accessible(scope_id, item):
                 return DispatchResult("suppressed")
         except NotFound:
             return DispatchResult("suppressed")
@@ -122,17 +157,24 @@ class NoticeDispatcher:
             return DispatchResult(status)
         return await self._send_attempt(item, recipient, initial)
 
-    async def _authorize_send(self, item, recipient):
+    async def _authorize_send(self, item, recipient, *, replaying):
         scope_id = item.scope_id
         repos = self.delivery.repos
         try:
             current = await repos.delivery.get(scope_id, item.id)
             sub = await repos.subscriptions.get(scope_id, current.subscription_id)
-            if (current.status == "cancelled"
-                    or (await repos.events.pauses()).intersection(pause_keys(scope_id, sub.id))
+            if self._owner_recipients(scope_id, sub.owner_id) != [recipient]:
+                return DispatchResult("denied")
+            if ((await repos.events.pauses()).intersection(pause_keys(scope_id, sub.id, actor_id=sub.owner_id))
                     or not auto_delivery_allowed(current, sub, self.delivery.clock())):
                 return DispatchResult("suppressed")
             body = await self.delivery.read(scope_id, item.id)
+            # The result/permission reads above can block while the UI acknowledges the notice.
+            latest = await repos.delivery.get(scope_id, item.id)
+            if replaying and latest.status in {"read", "handled", "ignored"}:
+                return DispatchResult("manual_confirmation_required", reason="acknowledged_before_replay")
+            if latest.status != "pending":
+                return DispatchResult("suppressed")
         except NotFound:
             return DispatchResult("suppressed")
         grant = self._recipient_grant(scope_id, recipient)
@@ -160,7 +202,8 @@ class NoticeDispatcher:
     async def _send_attempt(self, item, recipient, stored: Event):
         first_attempt_at = datetime.fromisoformat(stored.payload["first_attempt_at"])
         receive_type, receive_id = recipient.split(":", 1)
-        checked = await self._authorize_send(item, recipient)
+        replaying = stored.payload["attempt"] > 1
+        checked = await self._authorize_send(item, recipient, replaying=replaying)
         if isinstance(checked, DispatchResult):
             await self._finish(stored, checked)
             return checked
@@ -180,7 +223,7 @@ class NoticeDispatcher:
 
         async def authorized():
             nonlocal denial
-            current = await self._authorize_send(item, recipient)
+            current = await self._authorize_send(item, recipient, replaying=replaying)
             if isinstance(current, DispatchResult):
                 denial = current
             elif current[1] != grant_ref:
@@ -190,7 +233,7 @@ class NoticeDispatcher:
         try:
             reply = await self.connector._send(stored.payload["uuid"], {
                 "receive_id_type": receive_type, "receive_id": receive_id, "text": text,
-            }, first_attempt_at, reconciling=stored.payload["attempt"] > 1, before_send=authorized)
+            }, first_attempt_at, reconciling=replaying, before_send=authorized)
             if reply.status == "unsupported":
                 result = DispatchResult("manual_confirmation_required", reason="replay_window_expired")
             else:
@@ -235,19 +278,25 @@ class NoticeDispatcher:
                 reason = "replay_window_expired" if window_expired else "attempt_limit_reached"
                 await self._finish(event, DispatchResult("manual_confirmation_required", reason=reason), terminal=True)
                 continue
-            if (await repos.events.pauses()).intersection(pause_keys(scope_id, record["subscription_id"])):
+            try:
+                subscription = await repos.subscriptions.get(scope_id, record["subscription_id"])
+            except NotFound:
+                await self._finish(event, DispatchResult("suppressed"), terminal=True)
                 continue
-            recipient = next((candidate for candidate in self._recipients(scope_id)
-                              if _recipient_digest(candidate) == record["receive_id"]), None)
-            if recipient is None:
+            if (await repos.events.pauses()).intersection(
+                    pause_keys(scope_id, subscription.id, actor_id=subscription.owner_id)):
+                continue
+            routes = self._owner_recipients(scope_id, subscription.owner_id)
+            if len(routes) != 1 or _recipient_digest(routes[0]) != record["receive_id"]:
                 await self._finish(event, DispatchResult("denied", reason="recipient_not_authorized"), terminal=True)
                 continue
+            recipient = routes[0]
             try:
                 item = await repos.delivery.get(scope_id, record["inbox_item_id"])
             except NotFound:
                 await self._finish(event, DispatchResult("suppressed"), terminal=True)
                 continue
-            checked = await self._authorize_send(item, recipient)
+            checked = await self._authorize_send(item, recipient, replaying=True)
             if isinstance(checked, DispatchResult):
                 if (record["status"] == "unknown" and checked.status == "suppressed"
                         and not await self.delivery.accessible(scope_id, item)

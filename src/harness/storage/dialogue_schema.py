@@ -60,3 +60,17 @@ def tables(metadata):
         sa.Column("task_id", sa.String, primary_key=True),
         sa.Column("entry_id", sa.ForeignKey(entries.c.id), nullable=False))
     return projects, sources, conversations, entries, runs
+
+
+def personal_profile(metadata):
+    return sa.Table("dialogue_profiles", metadata,
+        sa.Column("scope_id", sa.String, primary_key=True),
+        sa.Column("actor_id", sa.String, primary_key=True),
+        sa.Column("nickname", sa.String, nullable=False),
+        sa.Column("use_memory", sa.Boolean, nullable=False))
+
+
+def add_personal_columns(projects, conversations):
+    for table in (projects, conversations):
+        table.append_column(sa.Column("pinned", sa.Boolean, nullable=False, server_default=sa.false()))
+        table.append_column(sa.Column("deleted_at", sa.DateTime(timezone=True)))

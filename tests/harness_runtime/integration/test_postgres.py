@@ -302,7 +302,26 @@ async def test_approval_decision_is_atomic(pools):
 
 def test_one_migration_head():
     # Two people branching from the same revision give two heads; merge them.
-    assert heads() == ["0007"]
+    assert heads() == ["0008"]
+
+
+@pytest.mark.asyncio
+async def test_workspace_upgrade_preserves_existing_project(pools):
+    engine = pools[0].engine
+    await run(engine, "downgrade", "0007")
+    try:
+        async with engine.begin() as conn:
+            await conn.execute(text(
+                "INSERT INTO dialogue_projects (id, scope_id, actor_id, name, created_at) "
+                "VALUES ('old-project', 'workspace', 'owner', 'Original', now())"
+            ))
+    finally:
+        await run(engine, "upgrade", "head")
+    async with engine.connect() as conn:
+        row = (await conn.execute(text(
+            "SELECT actor_id, name, pinned, deleted_at FROM dialogue_projects WHERE id = 'old-project'"
+        ))).one()
+    assert tuple(row) == ("owner", "Original", False, None)
 
 
 @pytest.mark.asyncio

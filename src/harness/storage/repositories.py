@@ -129,7 +129,8 @@ class TaskRepository(Protocol):
 
     async def recent_conversation(self, scope_id: str, conversation_id: str) -> list[Task]: ...
 
-    async def revoke_subscription(self, scope_id: str, subscription_id: str, now: datetime) -> Subscription: ...
+    async def revoke_subscription(self, scope_id: str, subscription_id: str, now: datetime,
+                                  *, expected_version: int | None = None, owner_id: str | None = None) -> Subscription: ...
 
     async def create(self, task: Task) -> CreateResult:
         """Insert a task and its ``task_created`` event.

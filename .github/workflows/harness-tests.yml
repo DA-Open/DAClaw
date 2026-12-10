@@ -63,7 +63,7 @@ jobs:
           source .venv/bin/activate
           heads=$(PYTHONPATH=src python -m harness.storage.migrate heads)
           printf '%s\n' "$heads"
-          test "$heads" = 0007
+          test "$heads" = 0008
 
       - name: Run memory tests
         id: pytest

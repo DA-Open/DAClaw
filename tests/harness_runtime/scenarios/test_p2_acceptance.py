@@ -689,6 +689,38 @@ async def test_d5_reading_and_mentioning_are_separate(tmp_path, repos):
     assert await notice_count(c) == 1
 
 
+@pytest.mark.parametrize("access", ["same_scope_peer", "paused_owner"])
+async def test_private_background_result_isolation(tmp_path, repos, access):
+    from harness.contracts import AuthorizedCall, NotFound
+    from harness.storage.runtime_controls import actor_pause_key
+
+    c, item = await d2_flow(tmp_path, repos)
+    actor = ACTOR if access == "paused_owner" else Actor(scope_id=ACTOR.scope_id, actor_id="u2")
+    main = await c.system.tasks.create(
+        TaskRequest(request_key="private-result", goal=c.main.goal, capability_ref="data_analysis@2",
+                    input_refs=[item["subject_ref"]]), actor,
+        TaskOrigin(agent_role="main", agent_profile_ref="main@1", run_lane="foreground", trigger_type="user"))
+    lease = await c.system.tasks.claim("private-main", [RunLane.FOREGROUND])
+    assert lease.task_id == main.id
+    ctx = ExecutionContext(lease=lease, actor=actor, agent_role=main.agent_role, run_lane=main.run_lane)
+    if access == "paused_owner":
+        assert [p.ref_ids for p in await c.system.delivery.materials(main)] == [[item["id"]]]
+        await repos.events.set_pause(actor_pause_key(actor.scope_id, actor.actor_id), True, c.clock())
+    assert not await c.system.delivery.materials(main)
+    for name, args in (("read", {"explicit": True}), ("mention", {})):
+        tool = "background_results." + name
+        args = {"id": item["id"], **args}
+        connector = c.system.gateway._connectors[tool]
+        direct = AuthorizedCall(action_id=tool, task_id=main.id, attempt_id=lease.attempt_id,
+                                scope_id=actor.scope_id, actor_id=ACTOR.actor_id,
+                                tool=tool, args=args, logical_key=tool)
+        with pytest.raises(NotFound):
+            await connector.execute(direct)
+        outcome = await c.system.gateway.invoke(ctx, ToolCall(tool=tool, args=args, logical_key=tool))
+        assert outcome.status == "denied"
+    assert not (await repos.delivery.get(actor.scope_id, item["id"])).notice_reserved
+
+
 async def test_d6_label_sources(tmp_path, repos):
     c = await analysis_case(tmp_path, repos)
     first = await subscribe_analysis(c, MARCH_REVENUE, "三月销售额变化超过 5% 时告诉我")

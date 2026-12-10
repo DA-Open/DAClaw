@@ -13,15 +13,14 @@ class BackgroundResultsConnector(_Base):
     def __init__(self, delivery, suggestions=None, tasks=None):
         self.delivery = delivery
         self.suggestions = suggestions
-        # A suggestion belongs to the user who asked the question, so reading
-        # one needs the actor of the task that issued the call.
-        self.tasks = tasks
+        self.tasks = tasks or delivery.repos.tasks
 
     async def execute(self, call):
+        task = await self.tasks.get(call.scope_id, call.task_id)
         if not str(call.args["id"]).startswith("sug_"):
-            data = await self.delivery.read(call.scope_id, call.args["id"], explicit=call.args.get("explicit", False))
+            data = await self.delivery.read(call.scope_id, call.args["id"], explicit=call.args.get("explicit", False),
+                                            actor_id=task.actor_id)
         else:
-            task = await self.tasks.get(call.scope_id, call.task_id)
             data = await self.suggestions.read(call.scope_id, call.args["id"], actor=Actor(
                 scope_id=call.scope_id, actor_id=task.actor_id))
         return ToolResult(status=ToolStatus.SUCCEEDED, summary=canonical_json(data), data=data)
@@ -39,13 +38,13 @@ class BackgroundResultsMentionConnector(_Base):
     def __init__(self, delivery, suggestions=None, tasks=None):
         self.delivery = delivery
         self.suggestions = suggestions
-        self.tasks = tasks
+        self.tasks = tasks or delivery.repos.tasks
 
     async def execute(self, call):
+        task = await self.tasks.get(call.scope_id, call.task_id)
         if not str(call.args["id"]).startswith("sug_"):
-            data = await self.delivery.mention(call.scope_id, call.args["id"])
+            data = await self.delivery.mention(call.scope_id, call.args["id"], actor_id=task.actor_id)
         else:
-            task = await self.tasks.get(call.scope_id, call.task_id)
             data = await self.suggestions.mention(call.scope_id, call.args["id"], actor=Actor(
                 scope_id=call.scope_id, actor_id=task.actor_id))
         return ToolResult(status=ToolStatus.SUCCEEDED, summary=canonical_json(data), data=data)

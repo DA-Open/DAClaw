@@ -304,9 +304,31 @@ async def test_project_transform_analysis_watch_and_dara(repos, tmp_path):
         detail_url = f"/conversations/{dara}/reminders/{notice['id']}"
         await response_json(api.get(detail_url))
         assert (await page(api, dara))["items"][0]["notice"]["status"] == "read"
-        updated = await response_json(api.post(detail_url + "/feedback", json={"label": "not_useful"}))
+        updated = await response_json(api.post(detail_url + "/feedback", json={
+            "label": "not_useful", "feedback_reason": "duplicate"}))
+        reopened = await response_json(api.get(detail_url))
+        assert reopened["feedback"]["feedback_reason"] == "duplicate"
+        assert reopened["feedback"]["feedback_version"] == updated["feedback_version"]
         await response_json(api.post(detail_url + "/feedback", json={
             "clear_feedback": True, "expected_feedback_version": updated["feedback_version"]}))
+        assert (await response_json(api.get(detail_url)))["feedback"]["feedback_reason"] is None
+
+        second_watch = await response_json(api.post("/subscriptions", json={
+            "goal": "核对座位数的大幅变化", "subject_ref": logical, "resources": [logical],
+            "capability_ref": "analysis_watch@1", "event_filter": {"kind": "source_changed"},
+            "baseline_ref": baseline, "watch": {"query_index": 0, "column": "seats", "min_relative_change": 0.5},
+        }))
+        command = await response_json(send(api, dara, "不再关注 seats", "unfollow"))
+        assert {option["id"] for option in command["watch_choices"]} == {watch["id"], second_watch["id"]}
+        assert "proposal" not in command
+        assert not (await response_json(same.get("/me/watches")))["items"]
+        chosen = await response_json(api.post(path, json={"subscription_id": second_watch["id"], "operation": "revoke"}))
+        assert (await repos.subscriptions.get(ACTOR.scope_id, second_watch["id"])).status == "active"
+        data = {"token": chosen["confirmation_token"]}
+        applied = await response_json(api.post(path + "/confirm", json=data))
+        assert applied == await response_json(api.post(path + "/confirm", json=data))
+        assert applied["subscription_id"] == second_watch["id"] and applied["status"] == "revoked"
+        assert [item["id"] for item in (await response_json(api.get("/me/watches")))["items"]] == [watch["id"]]
 
         await response_json(api.delete(f"/projects/{project}/sources/{source['id']}"))
         delta = await page(api, dara, after=timeline["after"])

@@ -55,9 +55,11 @@ class InMemoryDeliveryRepository:
             from ..tasks.proactive_controller import active
             if not active(sub, now) or item.valid_until <= now or item.status == "cancelled":
                 return NoticeReservation(outcome="suppressed", dedup_key=item.dedup_key, reason="inactive or expired")
+            if channel == "feishu" and item.status != "pending":
+                return NoticeReservation(outcome="suppressed", dedup_key=item.dedup_key, reason="notice acknowledged")
             if not auto_delivery_allowed(item, sub, now):
                 return NoticeReservation(outcome="suppressed", dedup_key=item.dedup_key, reason="automatic delivery disabled")
-            if self._s.pauses().intersection(pause_keys(item.scope_id, item.subscription_id)):
+            if self._s.pauses().intersection(pause_keys(item.scope_id, item.subscription_id, actor_id=sub.owner_id)):
                 return NoticeReservation(outcome="suppressed", dedup_key=item.dedup_key, reason="delivery is paused")
             if item.source_versions and not _is_current(self._s, item):
                 return NoticeReservation(outcome="suppressed", dedup_key=item.dedup_key, reason="dataset version superseded")

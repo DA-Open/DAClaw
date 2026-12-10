@@ -12,6 +12,7 @@ from ..contracts import (
     DeliveryMode, ErrorCode, Event, EventType, FeedbackLabel, FeedbackReason, Limits, NotFound, ProactivityLevel,
     Subscription, TaskStatus, Usage,
 )
+from ..dialogue_attachments import check_private_refs, private_ref_parts
 from ..personal.analysis_types import SourceChangedEvent, VERSION_SOURCE, watch_candidates
 from ..personal.silent_digest import check_feedback_target, silent_digest
 from ..personal.transform_types import RERUN_CAPABILITY
@@ -148,6 +149,11 @@ def routes(system):
         actor = request.state.actor
         try:
             if dialogue:
+                paths = [payload.subject_ref, *payload.resources]
+                if any(private_ref_parts(system.proactive.versions, p) for p in paths):
+                    if payload.capability_ref != "analysis_watch@1" or not (payload.baseline_ref or "").startswith("memory:"):
+                        raise NotFound("private subscriptions need an accessible analysis baseline")
+                    await check_private_refs(dialogue, actor, paths)
                 await dialogue.baseline_owner(actor, payload.baseline_ref)
             sub = Subscription(
                 scope_id=actor.scope_id, owner_id=actor.actor_id, daily_budget=payload.daily_budget,
@@ -248,7 +254,7 @@ def routes(system):
             state, reason = "not_due", last.reason if last else None
             if sub.status == "revoked":
                 state = "revoked"
-            elif paused.intersection(pause_keys(actor.scope_id, sub.id)) or reason == "daily_budget":
+            elif paused.intersection(pause_keys(actor.scope_id, sub.id, actor_id=sub.owner_id)) or reason == "daily_budget":
                 state = "paused"
             elif task and task.error and task.error.code == ErrorCode.BUDGET_EXHAUSTED:
                 state, reason = "paused", task.error.message
@@ -353,6 +359,11 @@ def routes(system):
         if payload.source == VERSION_SOURCE or payload.source.startswith("harness:") or (isinstance(payload.data, SourceChangedEvent)
                                                 and (payload.data.version_path is not None or payload.data.initial)):
             raise ApiError(400, ErrorCode.INVALID_REQUEST, "dataset version events are created by the dataset endpoint")
+        paths = [payload.subject_ref]
+        if isinstance(payload.data, SourceChangedEvent):
+            paths.append(payload.data.path)
+        if any(private_ref_parts(system.proactive.versions, path) for path in paths):
+            raise ApiError(400, ErrorCode.INVALID_REQUEST, "private dataset events are registered at upload")
         event = Event(scope_id=request.state.actor.scope_id, type=EventType.EXTERNAL, source=payload.source,
                       source_event_id=payload.source_event_id, subject_ref=payload.subject_ref, payload=payload.data.model_dump())
         return {"tasks": await system.proactive.on_event(event)}
