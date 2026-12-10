@@ -26,6 +26,12 @@
 .dara-harness pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .dara-harness .dara-data-preview iframe { height: min(64dvh, 610px); }
 .dara-harness-reminder { display: flex; align-items: center; gap: 7px; padding: 8px 10px; background: var(--dara-tint); border-radius: 9px; }
+.dara-reminder-summary { display: grid; gap: 12px; overflow-wrap: anywhere; }
+.dara-reminder-summary p, .dara-reminder-summary-text { white-space: pre-wrap; }
+.dara-reminder-summary ul { display: grid; gap: 8px; }
+.dara-harness-settings-body .dara-reminder-source-link {
+  color: var(--dara-accent); text-decoration: underline; text-underline-offset: 0.16em;
+}
 .dara-reminder-actions-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .dara-harness-badge { padding: 1px 6px; border-radius: 12px; background: var(--dara-tint); color: var(--dara-accent); }
 .dara-harness-source { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 12px; color: var(--dara-muted); }

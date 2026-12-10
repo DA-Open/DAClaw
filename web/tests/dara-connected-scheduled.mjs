@@ -185,7 +185,8 @@ test("a completed run opens the exact old Dara message and supports secured hist
   const initial = { id: "complete", name: "已完成合成任务", status: "completed", instruction: "找新论文",
     kind: "paper_search", source: { query: "memory", lookback_days: 7 }, schedule: weekly,
     delivery: { web: true, feishu: true }, model_profile_id: null, last_run_at: time };
-  const notice = { kind: "scheduled_task", topic, summary: "旧运行的原消息", sources: [paper], delivery: { channel: "feishu", status: "failed" } };
+  const summary = "旧运行的原消息\n\n• " + paper.title + "\n保留原论文的推荐理由。";
+  const notice = { kind: "scheduled_task", topic, summary, sources: [paper], delivery: { channel: "feishu", status: "failed" } };
   const oldMessage = { id: old, kind: "reminder", position: 4, version: 1, status: "succeeded", notice };
   const nearby = [{ id: "other-previous", kind: "user", text: "定位前一条", position: 3, version: 1 }, oldMessage,
     { id: "other-next", kind: "user", text: "定位后一条", position: 5, version: 1 }];
@@ -233,7 +234,15 @@ test("a completed run opens the exact old Dara message and supports secured hist
   await capture(page, "scheduled-dara-anchor-904");
   await target.getByRole("button", { name: new RegExp(topic) }).click();
   const detail = page.getByRole("dialog", { name: "提醒详情" });
-  await detail.getByRole("link", { name: paper.title }).waitFor();
+  const paperLink = detail.getByRole("link", { name: paper.title, exact: true });
+  await paperLink.waitFor();
+  assert.equal(await paperLink.getAttribute("href"), paper.url);
+  assert.equal(await detail.getByText(paper.title, { exact: false }).count(), 1);
+  await detail.getByText(/保留原论文的推荐理由/).waitFor();
+  await page.context().route(paper.url, route => route.fulfill({ body: "Synthetic paper landing page" }));
+  const [paperTab] = await Promise.all([page.waitForEvent("popup"), paperLink.click()]);
+  await paperTab.waitForURL(paper.url);
+  await paperTab.close();
   assert.equal(await detail.getByRole("button", { name: "有用", exact: true }).count(), 0);
   await pick(detail, "在 Dara 中追问").click();
   await page.getByRole("textbox", { name: "消息" }).fill("请追问这条旧提醒");
@@ -253,6 +262,35 @@ test("a completed run opens the exact old Dara message and supports secured hist
 });
 
 
+
+test("saved public event titles link to their source within the description on a narrow screen", async t => {
+  const id = "scheduledrun_public_events";
+  const topic = "周末公开活动";
+  const event = { title: "展览开放活动", url: "https://example.org/exhibition" };
+  const other = { title: "活动主办方", url: "https://example.org/organizer" };
+  const invalid = { title: "无有效来源的活动", url: "javascript:void(0)" };
+  const summary = `公开活动建议\n\n1. ${event.title}\n本周六开放。\n\n2. ${invalid.title}\n日期未核实。`;
+  const notice = { kind: "scheduled_task", topic, summary, sources: [event, invalid, other] };
+  const page = await context(t, path => {
+    if (path === "/conversations/dara/messages") return response({ items: [
+      { id, kind: "reminder", position: 1, version: 1, status: "succeeded", notice },
+    ] });
+    if (path === "/conversations/dara/reminders/" + id) return response({ ...notice, decision: { summary } });
+  }, { dark: true, viewport: { width: 390, height: 844 } });
+  await page.goto(origin + "/chat/dara");
+  await page.getByRole("button", { name: new RegExp(topic) }).click();
+  const detail = page.getByRole("dialog", { name: "提醒详情" });
+  const eventLink = detail.getByRole("link", { name: event.title, exact: true });
+  await eventLink.waitFor();
+  assert.equal(await eventLink.getAttribute("href"), event.url);
+  assert.equal(await eventLink.getAttribute("target"), "_blank");
+  assert.equal(await eventLink.locator("..").textContent(), event.title + " ↗\n本周六开放。");
+  assert.equal(await detail.getByRole("link", { name: invalid.title }).count(), 0);
+  await detail.getByText(/日期未核实/).waitFor();
+  assert.equal(await detail.getByRole("list", { name: "推荐来源" }).getByRole("link", { name: other.title }).getAttribute("href"), other.url);
+  assert.equal(await detail.evaluate(node => node.scrollWidth <= node.clientWidth), true);
+  await capture(page, "scheduled-event-links-dark-390");
+});
 test("suggestions render the actual local cutoff and accept, keep or dismiss explicitly", async t => {
   const expiry = "2029-12-02T23:59:59+00:00";
   const suggestions = ["本周验收", "长期验收", "忽略验收"].map((text, index) => ({

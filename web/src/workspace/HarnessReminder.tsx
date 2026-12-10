@@ -5,9 +5,11 @@ import { convPath, pathId } from "./harnessClient";
 import type { HarnessClient, Message } from "./harnessClient";
 import { feishuDeliveryLabel } from "./harnessProactive";
 
+type ReminderSource = { title: string; url: string };
+
 type Detail = {
   kind?: string; url?: string; status?: string;
-  task_id?: string; sources?: { title: string; url: string }[];
+  task_id?: string; sources?: ReminderSource[];
   decision?: { rationale?: string; summary?: string; draft?: { title?: string; body?: string } }; card?: Record<string, unknown>;
   data_version?: string;
   overview?: { project_id: string; tables: { rows: number; columns: number; missing_cells: number }[] };
@@ -16,6 +18,44 @@ type Detail = {
 const reasons = {
   irrelevant: "和我无关", bad_timing: "时机不合适", duplicate: "内容重复", too_frequent: "提醒过多", stale_fact: "信息已过时",
 };
+
+function reminderUrl(url: string) {
+  try {
+    const target = new URL(url);
+    if (["https:", "http:"].includes(target.protocol) && !target.username && !target.password) return target.href;
+  } catch {
+    // Keep the recommendation readable even if its saved URL is invalid.
+  }
+  return undefined;
+}
+
+function ReminderSourceLink({ title, url }: ReminderSource) {
+  const href = reminderUrl(url);
+  return href ? <a className="dara-reminder-source-link" href={href} target="_blank" rel="noopener noreferrer">
+    {title} <span aria-hidden="true">↗</span>
+  </a> : title;
+}
+
+function ScheduledSummary({ summary, sources }: { summary?: string; sources: ReminderSource[] }) {
+  const remaining = new Set(sources);
+  const paragraphs = (summary?.split(/\r?\n[ \t]*\r?\n/) ?? []).map(paragraph => {
+    const [heading, ...description] = paragraph.split(/\r?\n/);
+    const title = heading.trim().replace(/^(?:[•*-]\s+|\d+[.)、]\s*)/, "");
+    const matches = sources.filter(source => source.title.trim() === title);
+    const [source] = matches;
+    if (matches.length !== 1 || !remaining.delete(source)) return { paragraph };
+    return { paragraph, source, description: description.join("\n") };
+  });
+
+  return <div className="dara-reminder-summary">
+    {paragraphs.map(({ paragraph, source, description }, index) => <p key={index}>
+      {source ? <><ReminderSourceLink {...source} />{description && "\n" + description}</> : paragraph}
+    </p>)}
+    {remaining.size > 0 && <ul aria-label="推荐来源">
+      {[...remaining].map(source => <li key={source.url}><ReminderSourceLink {...source} /></li>)}
+    </ul>}
+  </div>;
+}
 
 export function HarnessReminder({ client, conversation, message, close, reply }: {
   client: HarnessClient; conversation: string; message: Message; close: () => void; reply: () => void;
@@ -59,11 +99,9 @@ export function HarnessReminder({ client, conversation, message, close, reply }:
     <div className="dara-harness-settings-body">
       {detail ? <>
         {title && <h3>{title}</h3>}
-        {summary && <p style={{ whiteSpace: "pre-wrap" }}>{summary}</p>}
-        {detail.kind === "web_change" && detail.url && <a href={detail.url} target="_blank" rel="noreferrer">查看网页 ↗</a>}
-        {scheduled && !!detail.sources?.length && <ul>{detail.sources.map(source => <li key={source.url}>
-          {/^(https?):\/\//i.test(source.url) ? <a href={source.url} target="_blank" rel="noreferrer">{source.title} ↗</a> : source.title}
-        </li>)}</ul>}
+        {scheduled ? <ScheduledSummary summary={summary} sources={detail.sources ?? []} /> :
+          summary && <p className="dara-reminder-summary-text">{summary}</p>}
+        {detail.kind === "web_change" && detail.url && <ReminderSourceLink url={detail.url} title="查看网页" />}
         {message.notice?.delivery?.channel === "feishu" && <p>{feishuDeliveryLabel(message.notice.delivery.status)}</p>}
         {detail.status === "handled" && <p>这条提醒已处理。</p>}
         {detail.status === "ignored" && <p>这条提醒已忽略。</p>}
