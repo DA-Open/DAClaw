@@ -15,6 +15,7 @@ def test_defaults_without_env():
     assert config.lease_ttl_sec == 60
     assert config.sse_max_connections == 64
     assert config.sse_max_connections_per_scope == 4
+    assert config.model_call_measurement is False
 
 
 def test_reads_env():
@@ -27,6 +28,7 @@ def test_reads_env():
             P + "LEASE_TTL_SEC": "120",
             P + "SSE_MAX_CONNECTIONS": "12",
             P + "SSE_MAX_CONNECTIONS_PER_SCOPE": "2",
+            P + "MODEL_CALL_MEASUREMENT": "on",
         }
     )
     assert config.database_dsn == "postgresql://u:secret@db/harness"
@@ -36,6 +38,7 @@ def test_reads_env():
     assert config.lease_ttl_sec == 120
     assert config.safe_dict()["sse_max_connections"] == 12
     assert config.safe_dict()["sse_max_connections_per_scope"] == 2
+    assert config.model_call_measurement is True
 
 
 def test_dsn_never_shown():

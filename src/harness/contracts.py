@@ -15,11 +15,12 @@ import hashlib
 import json
 import re
 import uuid
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_serializer, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, model_serializer, model_validator
 
 # ---------------------------------------------------------------------------
 # helpers
@@ -771,6 +772,131 @@ class Event(_Model):
     processed_at: datetime | None = None
 
 
+ModelUsageProtocol = Literal["openai_chat", "openai_responses", "anthropic_messages"]
+ModelBudgetSource = Literal["adapter_usage", "reserved_on_no_response", "released", "unknown"]
+ModelCallErrorClass = Literal["model_error", "adapter_error"]
+
+_NATIVE_USAGE_FIELDS: dict[ModelUsageProtocol, tuple[str, ...]] = {
+    "openai_chat": (
+        "prompt_tokens", "completion_tokens", "prompt_tokens_details.cached_tokens",
+        "completion_tokens_details.reasoning_tokens",
+    ),
+    "openai_responses": (
+        "input_tokens", "output_tokens", "input_tokens_details.cached_tokens",
+        "output_tokens_details.reasoning_tokens",
+    ),
+    "anthropic_messages": (
+        "input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens",
+    ),
+}
+
+
+class NativeUsageField(_Model):
+    status: Literal["reported", "absent", "invalid"]
+    value: int | None = Field(default=None, strict=True, ge=0, exclude_if=lambda value: value is None)
+    reason: Literal["null", "not_integer", "negative", "not_object"] | None = Field(
+        default=None, exclude_if=lambda reason: reason is None
+    )
+
+    @model_validator(mode="after")
+    def _check_state(self) -> NativeUsageField:
+        if (self.status == "reported") != (self.value is not None):
+            raise ValueError("only reported usage has a value")
+        if (self.status == "invalid") != (self.reason is not None):
+            raise ValueError("only invalid usage has a reason")
+        return self
+
+
+class ModelNativeUsage(_Model):
+    """Whitelisted native counters, with no inference from the budget charge."""
+
+    status: Literal["unknown", "observed"] = "unknown"
+    protocol: ModelUsageProtocol | None = None
+    fields: dict[str, NativeUsageField] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _check_fields(self) -> ModelNativeUsage:
+        if self.status == "unknown" and self.fields:
+            raise ValueError("unknown usage cannot contain observed fields")
+        if self.status == "observed" and self.protocol is None:
+            raise ValueError("observed usage needs a known protocol")
+        if self.protocol is not None and self.fields.keys() - set(_NATIVE_USAGE_FIELDS[self.protocol]):
+            raise ValueError("unsupported native usage fields")
+        return self
+
+    @classmethod
+    def from_report(
+        cls, protocol: str | None, usage: Mapping[str, object] | None
+    ) -> ModelNativeUsage:
+        if protocol not in _NATIVE_USAGE_FIELDS:
+            return cls()
+        known_protocol = cast(ModelUsageProtocol, protocol)
+        if usage is None:
+            return cls(protocol=known_protocol)
+        fields = {path: _native_usage_field(usage, path) for path in _NATIVE_USAGE_FIELDS[known_protocol]}
+        return cls(status="observed", protocol=known_protocol, fields=fields)
+
+
+def _native_usage_field(usage: Mapping[str, object], path: str) -> NativeUsageField:
+    key, _, subkey = path.partition(".")
+    if key not in usage:
+        return NativeUsageField(status="absent")
+    value = usage[key]
+    if value is None:
+        return NativeUsageField(status="invalid", reason="null")
+    if subkey:
+        if not isinstance(value, Mapping):
+            return NativeUsageField(status="invalid", reason="not_object")
+        if subkey not in value:
+            return NativeUsageField(status="absent")
+        value = value[subkey]
+    if value is None:
+        return NativeUsageField(status="invalid", reason="null")
+    if type(value) is not int:
+        return NativeUsageField(status="invalid", reason="not_integer")
+    if value < 0:
+        return NativeUsageField(status="invalid", reason="negative")
+    return NativeUsageField(status="reported", value=value)
+
+
+class ModelLogicalMeasurement(_Model):
+    started_at: AwareDatetime
+    duration_ms: int = Field(ge=0)
+    outcome: Literal["succeeded", "failed"]
+    error_class: ModelCallErrorClass | None = None
+
+
+class ModelBudgetMeasurement(_Model):
+    status: ReservationStatus
+    source: ModelBudgetSource
+    reserved: Usage
+    settled: Usage | None
+
+
+class ModelCallEstimate(_Model):
+    source: Literal["context_sizes"] = "context_sizes"
+    context_input_tokens: int = Field(ge=0)
+    image_input_allowance: int = Field(ge=0)
+    # The current adapter result carries only the legacy aggregate Usage.
+    adapter_estimate: Literal["unknown"] = "unknown"
+
+
+class ModelCallMeasurement(_Model):
+    version: Literal[1] = 1
+    coverage: Literal["runner_next_step"] = "runner_next_step"
+    logical: ModelLogicalMeasurement
+    budget: ModelBudgetMeasurement
+    estimate: ModelCallEstimate
+    native_usage: ModelNativeUsage
+    transport: Literal["unknown"] = "unknown"
+
+
+class ModelCallMeasurementGap(_Model):
+    version: Literal[1] = 1
+    coverage: Literal["runner_next_step"] = "runner_next_step"
+    diagnostic_gap: Literal["measurement_unavailable"]
+
+
 class ModelCallRecord(_Model):
     """Payload of a `model_call` event.
 
@@ -786,6 +912,9 @@ class ModelCallRecord(_Model):
     usage: Usage
     step_kind: StepKind | None = None
     latency_ms: int | None = None
+    measurement: ModelCallMeasurement | ModelCallMeasurementGap | None = Field(
+        default=None, exclude_if=lambda measurement: measurement is None
+    )
 
 
 class ContextSection(_Model):

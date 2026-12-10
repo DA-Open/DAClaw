@@ -57,6 +57,8 @@ from ..contracts import (
     InvalidRequest,
     InvalidTransition,
     NotFound,
+    ModelBudgetSource,
+    ModelCallErrorClass,
     ModelCallRecord,
     RemainingBudget,
     ReservationResult,
@@ -85,6 +87,7 @@ from ..personal.memory_lookup import ANALYSIS_V5, analysis_pack
 from . import messages as msg
 from ..personal.transform_types import TRANSFORM_CAPABILITY, TRANSFORM_TOOL
 from .budget import MIN_OUTPUT_TOKENS, BudgetReminders, ModelBudget, ModelReservation, ReminderState
+from .model_measurement import ModelCallStart
 from ..storage.runtime_controls import execution_pause_keys
 from .models.base import ModelAdapter, ModelError
 
@@ -138,6 +141,7 @@ class AgentRunner:
         model_retries: int = 2,
         clock: Callable[[], datetime] = utcnow,
         features: Mapping[str, FeatureFlags] | None = None,
+        measure_model_calls: bool = False,
     ) -> None:
         self._repos = repos
         self._model = model
@@ -149,6 +153,7 @@ class AgentRunner:
         self._model_retries = model_retries
         self._clock = clock
         self._features = features or {}
+        self._measure_model_calls = measure_model_calls
         self.personal_models = None
 
     async def run(
@@ -331,7 +336,8 @@ class AgentRunner:
         )
         step_id = _step_id(task.id, run.steps + 1)
         # Reserve an image allowance without serializing binary pixels into the audit trail.
-        input_tokens = sizes.est_tokens + 4096 * len(images)
+        image_allowance = 4096 * len(images)
+        input_tokens = sizes.est_tokens + image_allowance
         reservation = await self._budget.reserve(
             task,
             run.lease.attempt_id,
@@ -362,6 +368,7 @@ class AgentRunner:
             wire_messages = list(context.messages)
             wire_messages[1] = wire_messages[1] | {"images": images}
             context = context.model_copy(update={"messages": wire_messages})
+        measurement = ModelCallStart(utcnow(), sizes.est_tokens, image_allowance) if self._measure_model_calls else None
         started = time.monotonic()
         try:
             if "max_output_tokens" in inspect.signature(run.model.next_step).parameters:
@@ -369,7 +376,7 @@ class AgentRunner:
             else:
                 step = await run.model.next_step(context)
         except ModelError as exc:
-            return await self._model_failed(task, run, reservation, input_ref, exc, started)
+            return await self._model_failed(task, run, reservation, input_ref, exc, started, measurement)
         except StaleLease:
             await self._budget.settle(reservation.call_id, reservation.reserved, self._clock())
             raise
@@ -380,9 +387,11 @@ class AgentRunner:
                 retryable=False,
                 responded=False,
             )
-            return await self._model_failed(task, run, reservation, input_ref, wrapped, started)
+            return await self._model_failed(
+                task, run, reservation, input_ref, wrapped, started, measurement, error_class="adapter_error",
+            )
         latency = int((time.monotonic() - started) * 1000)
-        await self._budget.settle(reservation.call_id, step.usage, self._clock())
+        charge = await self._budget.settle(reservation.call_id, step.usage, self._clock())
         run.usage_refs.append(reservation.call_id)
         run.model_failures = 0
         if step.model and step.model != run.model_version:
@@ -399,6 +408,7 @@ class AgentRunner:
             usage=step.usage,
             step_kind=step.kind,
             latency_ms=latency,
+            measurement=measurement.finish(run.model, latency, charge, "adapter_usage") if measurement else None,
         )
         await self._event(task, run, EventType.MODEL_CALL, record.model_dump(mode="json"))
         run.messages.append(_assistant_message(step))
@@ -412,18 +422,26 @@ class AgentRunner:
         input_ref: str,
         exc: ModelError,
         started: float,
+        measurement: ModelCallStart | None,
+        *,
+        error_class: ModelCallErrorClass = "model_error",
     ) -> TaskOutcome | None:
+        duration = int((time.monotonic() - started) * 1000) if measurement else None
         now = self._clock()
+        source: ModelBudgetSource
         if exc.usage is not None:
-            await self._budget.settle(reservation.call_id, exc.usage, now)
+            charge = await self._budget.settle(reservation.call_id, exc.usage, now)
+            source = "adapter_usage"
             run.usage_refs.append(reservation.call_id)
         elif exc.details.get("responded") is False:
             # No answer (timeout, dropped connection): the provider may have
             # run and billed the call, so charge what was reserved.
-            await self._budget.settle(reservation.call_id, reservation.reserved, now)
+            charge = await self._budget.settle(reservation.call_id, reservation.reserved, now)
+            source = "reserved_on_no_response"
             run.usage_refs.append(reservation.call_id)
         else:
-            await self._budget.release(reservation.call_id, now)
+            charge = await self._budget.release(reservation.call_id, now)
+            source = "released"
         output_ref = await self._store_json(
             task,
             "model_output",
@@ -437,6 +455,10 @@ class AgentRunner:
             usage=exc.usage or Usage(),
             step_kind=None,
             latency_ms=int((time.monotonic() - started) * 1000),
+            measurement=(
+                measurement.finish(run.model, duration, charge, source, error_class=error_class)
+                if measurement is not None and duration is not None else None
+            ),
         )
         await self._event(task, run, EventType.MODEL_CALL, record.model_dump(mode="json") | {"error": exc.message})
         run.model_failures += 1

@@ -386,7 +386,8 @@ def build_system(
     )
     builder = WatchResumingContextBuilder(builder, artifacts, delivery, main_memories)
     runner = AgentRunner(repos, model, gateway, verifier, artifacts, reminders=config.budget_reminder,
-                         model_limits=config.model_limits, clock=runtime_clock, features=features)
+                         model_limits=config.model_limits, clock=runtime_clock, features=features,
+                         measure_model_calls=config.model_call_measurement)
     baseline_writer = BaselineWriter(repos, memory, artifacts, clock=clock, pilot_clock=config.pilot_clock)
     tasks = TaskService(
         repos.tasks, config, artifacts=artifacts, capabilities=capabilities, agents=agents, clock=clock,
