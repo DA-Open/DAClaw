@@ -77,7 +77,7 @@ from .local_process import LocalTaskCancelled, run_while_active
 from .policy import Decision, WhitelistPolicy
 
 if TYPE_CHECKING:
-    from .connectors.data import DataConnector
+    from .connectors.data import DataConnector, DataRegistration
 
 log = logging.getLogger(__name__)
 
@@ -473,13 +473,16 @@ class ToolGateway:
             if read:
                 try:
                     await self._read_access(task, call.tool, authorized.args, recorded=True)
-                    if call.tool == "data.query":
-                        await self._query_sources(task, action, lease=lease)
                 except _ReadBlocked as exc:
                     return exc.result()
             restored = await self._restore_data_session(task, execution, authorized)
             if restored is not None:
                 return restored
+            if call.tool == "data.query":
+                try:
+                    await self._check_live_query_sources(task, lease)
+                except _ReadBlocked as exc:
+                    return exc.result()
             return await connector.execute(authorized)
 
         try:
@@ -521,7 +524,7 @@ class ToolGateway:
             try:
                 await self._read_access(task, call.tool, authorized.args, recorded=True)
                 if call.tool == "data.query":
-                    await self._query_sources(task, action, lease=lease)
+                    await self._check_live_query_sources(task, lease)
             except _ReadBlocked as exc:
                 # The read ran. Charge it normally, but persist no returned content.
                 result = exc.result()
@@ -715,13 +718,18 @@ class ToolGateway:
             return None
 
         try:
-            registrations = await self._query_sources(task, None)
+            sub = await self._read_subscription(task)
+            include = None
+            if sub is not None:
+                snapshot = {Path(ref).expanduser().resolve() for ref in task.input_refs}
+                active = {Path(ref).expanduser().resolve() for ref in sub.resources}
+                permitted = snapshot & active
+                include = lambda path, logical: Path(logical or path).resolve() in permitted
+            registrations = await self._connection_registrations(
+                task, await self._query_connections(task, None), include=include,
+            )
         except _ReadBlocked as exc:
             return exc.result()
-        if task.subscription_id:
-            # A new attempt only restores paths in the original input snapshot.
-            snapshot = {Path(ref).expanduser().resolve() for ref in task.input_refs}
-            registrations = [source for source in registrations if source.path in snapshot]
         if not registrations:
             return None
         latest = await self._repos.tasks.get(lease.scope_id, lease.task_id)
@@ -733,13 +741,13 @@ class ToolGateway:
             ))
         return await data.restore(lease, call, registrations)
 
-    async def _recorded_read(self, task: Task, action: Action) -> tuple[dict[str, Any], ToolResult]:
+    async def _recorded_read_args(self, task: Task, action: Action) -> dict[str, Any]:
         connector = self._connectors.get(action.tool)
         if action.task_id != task.id or connector is None or not action.read_only:
             raise _ReadBlocked(ToolStatus.FAILED, ErrorCode.FORBIDDEN, "recorded read is unavailable")
         try:
-            if not action.args_ref or not action.result_ref:
-                raise ValueError("missing read record")
+            if not action.args_ref:
+                raise ValueError("missing read arguments")
             args = await self._read_json(task.scope_id, action.args_ref)
             if not isinstance(args, dict):
                 raise ValueError("invalid read arguments")
@@ -751,11 +759,24 @@ class ToolGateway:
             key = PATH_ARGS.get(action.tool)
             if _schema_problem(connector.spec, schema_args) or (key and not Path(args[key]).is_absolute()):
                 raise ValueError("invalid read arguments")
+        except (HarnessError, OSError, ValueError, TypeError, KeyError) as exc:
+            raise _ReadBlocked(ToolStatus.FAILED, ErrorCode.TOOL_ERROR, "could not verify a previously recorded read") from exc
+        return args
+
+    async def _recorded_read_result(self, task: Task, action: Action) -> ToolResult:
+        try:
+            if not action.result_ref:
+                raise ValueError("missing read result")
             result = ToolResult.model_validate(await self._read_json(task.scope_id, action.result_ref))
             if result.status is not ToolStatus.SUCCEEDED:
                 raise ValueError("invalid read result")
         except (HarnessError, OSError, ValueError, TypeError, KeyError) as exc:
             raise _ReadBlocked(ToolStatus.FAILED, ErrorCode.TOOL_ERROR, "could not verify a previously recorded read") from exc
+        return result
+
+    async def _recorded_read(self, task: Task, action: Action) -> tuple[dict[str, Any], ToolResult]:
+        args = await self._recorded_read_args(task, action)
+        result = await self._recorded_read_result(task, action)
         await self._read_access(task, action.tool, args, recorded=True)
         if action.tool == "artifacts.read" and "byte_cursor" in args:
             try:
@@ -791,17 +812,21 @@ class ToolGateway:
             raise _ReadBlocked(ToolStatus.FAILED, ErrorCode.TOOL_ERROR, "could not establish previous query sources")
         return [action for action in connections if sequence[action.id] < sequence[query.id]]
 
-    async def _query_sources(self, task: Task, query: Action | None, *, lease=None):
+    async def _connection_registrations(
+        self, task: Task, connections: list[Action], *, include: Callable[[Path, str | None], bool] | None = None,
+    ) -> list[DataRegistration]:
         from .connectors.data import DataRegistration
 
-        archived = query if lease is None else None
-        connections = await self._query_connections(task, archived)
         registrations = []
         for action in connections:
             try:
-                args, result = await self._recorded_read(task, action)
+                args = await self._recorded_read_args(task, action)
                 path = Path(args["path"]).resolve()
                 logical = args.get("logical_source")
+                if include is not None and not include(path, logical):
+                    continue
+                result = await self._recorded_read_result(task, action)
+                await self._read_access(task, action.tool, args, recorded=True)
                 data = result.data or {}
                 table, tables = data.get("table"), data.get("tables")
                 if not isinstance(table, str) or not table or (tables is not None and (
@@ -820,25 +845,59 @@ class ToolGateway:
                 raise _ReadBlocked(ToolStatus.FAILED, ErrorCode.FORBIDDEN, "a connected dataset is no longer current or authorized") from exc
             registrations.append(DataRegistration(path, table, tables, logical))
 
-        if archived is not None and not registrations:
-            raise _ReadBlocked(ToolStatus.FAILED, ErrorCode.TOOL_ERROR, "recorded query has no proven data connections")
-        if lease is not None and self._data_sessions is not None:
-            live = self._data_sessions.registered_sources(lease)
-            for source in live:
-                # Legacy connection receipts may omit the optional table map.
-                # The physical and logical source and primary table still bind
-                # each live registration to a previously authorized record.
-                if source not in registrations and DataRegistration(
-                    source.path, source.table, None, source.logical_source,
-                ) not in registrations:
-                    raise _ReadBlocked(ToolStatus.FAILED, ErrorCode.FORBIDDEN, "query catalog has an unauthorized source")
         return registrations
+
+    async def _check_live_query_sources(self, task: Task, lease) -> None:
+        from .connectors.data import DataRegistration
+
+        if self._data_sessions is None:
+            return
+        live = self._data_sessions.registered_sources(lease)
+        if not live:
+            return  # The connector retains its ordinary "connect first" error.
+        live_paths = {(source.path, source.logical_source) for source in live}
+        registrations = await self._connection_registrations(
+            task, await self._query_connections(task, None),
+            include=lambda path, logical: (path, logical) in live_paths,
+        )
+        for source in live:
+            # Old connection receipts may omit the optional table map.
+            if source not in registrations and DataRegistration(
+                source.path, source.table, None, source.logical_source,
+            ) not in registrations:
+                raise _ReadBlocked(ToolStatus.FAILED, ErrorCode.FORBIDDEN, "query catalog has an unauthorized source")
+
+    async def _check_recorded_query_sources(self, task: Task, query: Action, result: ToolResult) -> None:
+        from ..delivery.service import query_csv_sources
+
+        connections = await self._query_connections(task, query)
+        paths = None
+        for ref in result.artifact_refs:
+            try:
+                metadata = await self._repos.artifacts.get(task.scope_id, ref)
+            except NotFound:
+                continue
+            if metadata.task_id == task.id and f"action:{query.id}" in metadata.source_refs:
+                try:
+                    paths = query_csv_sources(metadata)
+                except (OSError, ValueError, RuntimeError) as exc:
+                    raise _ReadBlocked(ToolStatus.FAILED, ErrorCode.TOOL_ERROR, "could not verify query artifact sources") from exc
+                break
+        include = None
+        if paths:
+            include = lambda path, logical: path in paths and (logical is None or Path(logical).resolve() in paths)
+        registrations = await self._connection_registrations(task, connections, include=include)
+        proven = {path for source in registrations for path in (
+            source.path, Path(source.logical_source).resolve() if source.logical_source else source.path,
+        )}
+        if not registrations or (paths and proven != paths):
+            raise _ReadBlocked(ToolStatus.FAILED, ErrorCode.TOOL_ERROR, "recorded query has no proven data connections")
 
     async def checkpoint_read_allowed(self, task: Task, action: Action) -> bool:
         try:
-            await self._recorded_read(task, action)
+            _, result = await self._recorded_read(task, action)
             if action.tool == "data.query":
-                await self._query_sources(task, action)
+                await self._check_recorded_query_sources(task, action, result)
             return True
         except _ReadBlocked:
             return False
@@ -868,7 +927,7 @@ class ToolGateway:
             try:
                 _, result = await self._recorded_read(task, action)
                 if call.tool == "data.query":
-                    await self._query_sources(task, action)
+                    await self._check_recorded_query_sources(task, action, result)
             except _ReadBlocked as exc:
                 return exc.outcome.model_copy(update={"action_id": action.id})
             return ToolOutcome(
