@@ -927,6 +927,7 @@ class AuthorizedCall(_Model):
     task_id: str
     attempt_id: str
     scope_id: str
+    actor_id: str | None = None
     tool: str
     args: dict[str, Any] = Field(default_factory=dict)
     logical_key: str

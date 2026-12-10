@@ -163,6 +163,11 @@ class ProactiveController:
                                  *, expected_version: int | None = None) -> Subscription:
         sub = await self.repos.subscriptions.get(scope_id, subscription_id)
         now = self.clock()
+        await self.validate_preferences(sub, changes, now, expected_version=expected_version)
+        return await self.repos.subscriptions.preferences(scope_id, subscription_id, changes, now,
+                                                         expected_version=expected_version)
+
+    async def validate_preferences(self, sub, changes, now, *, expected_version=None):
         candidate = sub.revised(changes, now, expected_version=expected_version)
         _check_timing(candidate)
         if "watch" in changes:
@@ -170,8 +175,6 @@ class ProactiveController:
                 await self._check_analysis_subscription(candidate)
             elif candidate.watch is not None:
                 raise ValueError("watch is supported only by analysis_watch")
-        return await self.repos.subscriptions.preferences(scope_id, subscription_id, changes, now,
-                                                         expected_version=expected_version)
 
     async def _check_analysis_subscription(self, sub: Subscription) -> BaselineBody:
         if not sub.baseline_ref or not sub.watch:
@@ -273,7 +276,14 @@ class ProactiveController:
                 changes = await self.repos.subscriptions.changes(
                     event.scope_id, sub.subject_ref, window.since, window.until, source="mock_calendar")
             baseline = None
-            if sub.capability_ref == "analysis_watch@1":
+            dialogue_allowed = True
+            dialogue = getattr(self, "dialogue", None)
+            if dialogue is not None and sub.baseline_ref:
+                try:
+                    await dialogue.subscription_access(sub)
+                except NotFound:
+                    dialogue_allowed = False
+            if sub.capability_ref == "analysis_watch@1" and dialogue_allowed:
                 try:
                     baseline = await self._baseline(sub)
                 except (ValueError, NotFound):
@@ -304,6 +314,8 @@ class ProactiveController:
                     record = decide(current, event, tasks, records, usage, now, self.scope_limit,
                                     resources_allowed(current, self.policy))
                 task = None
+                if record.decision == "admit" and not dialogue_allowed:
+                    return record.model_copy(update={"decision": "skip", "reason": "resource_permission_revoked", "kind": None}), None
                 if record.decision == "admit" and paused:
                     return record.model_copy(update={"decision": "defer", "reason": "paused", "kind": None}), None
                 if record.decision == "admit":

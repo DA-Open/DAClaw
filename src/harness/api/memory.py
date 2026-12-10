@@ -26,6 +26,15 @@ class CreateMemory(BaseModel):
 def routes(system):
     router = APIRouter()
     service = system.memory
+    dialogue = getattr(system, "dialogue", None)
+
+    async def readable(actor, record):
+        try:
+            if dialogue:
+                await dialogue.memory_owner(actor, record)
+            return await system.delivery.memory_permitted(record)
+        except NotFound:
+            return False
 
     async def check_pin(scope_id, tags, previous_tags):
         if has_pinned_tag(tags) and not has_pinned_tag(previous_tags):
@@ -57,21 +66,22 @@ def routes(system):
     @router.get("/memories")
     async def listing(request: Request, kind: MemoryKind | None = None,
                       status: MemoryStatus | None = None, include_ended: bool = False):
-        scope = request.state.actor.scope_id
+        actor = request.state.actor
+        scope = actor.scope_id
         items = await service.memories.list(scope, now=service.clock(),
             kinds=[kind] if kind is not None else None, statuses=[status] if status is not None else None,
             include_ended=include_ended)
         candidates = await service.memories.list(scope, now=service.clock(),
             statuses=[MemoryStatus.CANDIDATE], limit=ALL_RECORDS)
-        allowed_items = [row for row in items if await system.delivery.memory_permitted(row)]
-        allowed_candidates = [row for row in candidates if await system.delivery.memory_permitted(row)]
+        allowed_items = [row for row in items if await readable(actor, row)]
+        allowed_candidates = [row for row in candidates if await readable(actor, row)]
         return {"items": allowed_items, "candidates": {"count": len(allowed_candidates), "limit": 10}}
 
     @router.get("/memories/{memory_id}")
     async def read(memory_id: str, request: Request):
         actor = request.state.actor
         source = await service.memories.get(actor.scope_id, memory_id)
-        if not await system.delivery.memory_permitted(source):
+        if not await readable(actor, source):
             raise NotFound("memory not found")
         record, text = await service.read(actor.scope_id, actor.actor_id, memory_id)
         return {"record": record, "text": text}
@@ -80,6 +90,8 @@ def routes(system):
     async def revise(memory_id: str, payload: MemoryRevision, request: Request):
         actor = request.state.actor
         old = await service.memories.get(actor.scope_id, memory_id)
+        if not await readable(actor, old):
+            raise NotFound("memory not found")
         if not is_current(old, service.clock()):
             raise InvalidTransition("memory is no longer current")
         await check_pin(actor.scope_id, payload.tags, old.tags)
@@ -90,14 +102,23 @@ def routes(system):
 
     @router.post("/memories/{memory_id}/confirm")
     async def confirm(memory_id: str, request: Request):
-        return await service.confirm(request.state.actor.scope_id, request.state.actor.actor_id, memory_id)
+        actor = request.state.actor
+        if dialogue:
+            await dialogue.memory_owner(actor, await service.memories.get(actor.scope_id, memory_id))
+        return await service.confirm(actor.scope_id, actor.actor_id, memory_id)
 
     @router.post("/memories/{memory_id}/reject")
     async def reject(memory_id: str, request: Request):
-        return await service.reject(request.state.actor.scope_id, request.state.actor.actor_id, memory_id)
+        actor = request.state.actor
+        if dialogue:
+            await dialogue.memory_owner(actor, await service.memories.get(actor.scope_id, memory_id))
+        return await service.reject(actor.scope_id, actor.actor_id, memory_id)
 
     @router.post("/memories/{memory_id}/forget")
     async def forget(memory_id: str, request: Request):
-        return await service.forget(request.state.actor.scope_id, request.state.actor.actor_id, memory_id)
+        actor = request.state.actor
+        if dialogue:
+            await dialogue.memory_owner(actor, await service.memories.get(actor.scope_id, memory_id))
+        return await service.forget(actor.scope_id, actor.actor_id, memory_id)
 
     return router

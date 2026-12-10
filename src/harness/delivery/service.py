@@ -139,11 +139,17 @@ class DeliveryService:
 
     async def task_permitted(self, task):
         """Recheck grants for a task or artifact, including frozen Watch inputs."""
-        if task.subscription_id:
-            try:
+        dialogue = getattr(self, "dialogue", None)
+        try:
+            if dialogue is not None:
+                await dialogue.check_task(Actor(scope_id=task.scope_id, actor_id=task.actor_id), task)
+            if task.subscription_id:
                 sub = await self.repos.subscriptions.get(task.scope_id, task.subscription_id)
-            except NotFound:
-                return False
+                if dialogue is not None:
+                    await dialogue.subscription_access(sub)
+        except NotFound:
+            return False
+        if task.subscription_id:
             return (self._subject_permitted(sub, task.subject_ref, self.clock())
                     and await result_sources_allowed(self.repos, self.policy, task)
                     and await self._registered_paths_permitted(task.scope_id, sub.resources, task.agent_role))
@@ -188,7 +194,13 @@ class DeliveryService:
             AgentRole.MAIN,
         )
 
-    async def memory_permitted(self, record):
+    async def memory_permitted(self, record, *, actor=None):
+        dialogue = getattr(self, "dialogue", None)
+        if actor is not None and dialogue is not None:
+            try:
+                await dialogue.memory_owner(actor, record)
+            except NotFound:
+                return False
         if not record.source_ref.startswith("task:"):
             return True
         if record.kind is MemoryKind.EPISODE:
@@ -227,6 +239,12 @@ class DeliveryService:
         if now is None:
             now = self.clock()
         sub = await self.repos.subscriptions.get(scope_id, item.subscription_id)
+        dialogue = getattr(self, "dialogue", None)
+        if dialogue is not None:
+            try:
+                await dialogue.subscription_access(sub)
+            except NotFound:
+                return False
         if not self.item_permitted(sub, item, now):
             return False
         if not await self._registered_paths_permitted(scope_id, sub.resources, AgentRole.MAIN):

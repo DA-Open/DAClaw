@@ -160,6 +160,7 @@ def create_app(
     if poll_interval_sec <= 0 or max_poll_interval_sec < poll_interval_sec or keepalive_sec <= 0:
         raise ValueError("poll intervals must be positive and ordered; keepalive_sec must be positive")
     active_streams: dict[str, int] = {}
+    dialogue = getattr(system, "dialogue", None)
 
     class LimitedEventStream(StreamingResponse):
         async def __call__(self, scope, receive, send):
@@ -219,7 +220,10 @@ def create_app(
 
     async def own_task(who: Actor, task_id: str) -> Task:
         try:
-            return await system.tasks.get(who.scope_id, task_id)
+            task = await system.tasks.get(who.scope_id, task_id)
+            if dialogue:
+                await dialogue.check_task(who, task)
+            return task
         except NotFound:
             raise ApiError(404, ErrorCode.NOT_FOUND, f"task {task_id} not found") from None
 
@@ -263,6 +267,9 @@ def create_app(
         who = actor(request)
         if not idempotency_key or not idempotency_key.strip() or len(idempotency_key) > 200:
             raise ApiError(400, ErrorCode.INVALID_REQUEST, "Idempotency-Key header is required (1-200 characters)")
+        if (idempotency_key.strip().startswith("dialogue:") or payload.capability_ref == "dialogue_text@1"
+                or (payload.conversation_id or "").startswith("conv_")):
+            raise ApiError(400, ErrorCode.INVALID_REQUEST, "use the conversation message endpoint")
         check_inputs(who, payload.input_refs)
         try:
             task_request = TaskRequest(
@@ -333,6 +340,8 @@ def create_app(
         task = await own_task(who, task_id)
         if task.actor_id != who.actor_id:
             raise ApiError(403, ErrorCode.FORBIDDEN, "only the task actor may resume it")
+        if task.request_key.startswith("dialogue:") and payload.input_refs:
+            raise ApiError(400, ErrorCode.INVALID_REQUEST, "submit a new project turn to change sources")
         check_inputs(who, payload.input_refs)
         resumed = await system.tasks.resume(
             who.scope_id, task_id, expected_version=payload.expected_version, input_refs=payload.input_refs
@@ -360,6 +369,14 @@ def create_app(
         except ValueError:
             raise ApiError(400, ErrorCode.INVALID_REQUEST, "Last-Event-ID must be an event id from this stream") from None
 
+        async def permitted(task):
+            try:
+                if dialogue:
+                    await dialogue.check_task(who, task)
+                return await system.delivery.task_permitted(task)
+            except NotFound:
+                return False
+
         async def stream() -> AsyncIterator[str]:
             cursor = after
             idle = 0.0
@@ -367,11 +384,11 @@ def create_app(
             while True:
                 if await request.is_disconnected():
                     return  # a dropped client does not cancel the task (spec 5.1)
-                if not await system.delivery.task_permitted(observed):
+                if not await permitted(observed):
                     return
                 events = await system.repos.events.list(who.scope_id, task_id=task_id, after_seq=cursor, limit=200)
                 for e in events:
-                    if not await system.delivery.task_permitted(observed):
+                    if not await permitted(observed):
                         return
                     cursor = e.seq
                     yield _sse(e.seq, "progress", {"type": str(e.type), **e.payload, "occurred_at": e.occurred_at.isoformat()})
@@ -385,7 +402,7 @@ def create_app(
                 if task.status in STOPPED:
                     tail = await system.repos.events.list(who.scope_id, task_id=task_id, after_seq=cursor, limit=1)
                     if not tail:
-                        if not await system.delivery.task_permitted(task):
+                        if not await permitted(task):
                             return
                         yield _sse(None, "final", task_view(task))
                         return
@@ -395,7 +412,7 @@ def create_app(
                 idle += wait
                 delay = min(delay * 2, max_poll_interval_sec)
                 if idle >= keepalive_sec:
-                    if not await system.delivery.task_permitted(observed):
+                    if not await permitted(observed):
                         return
                     idle = 0.0
                     yield ": keep-alive\n\n"
@@ -420,6 +437,8 @@ def create_app(
             metadata = await system.repos.artifacts.get(who.scope_id, artifact_id)
         except NotFound:
             raise ApiError(404, ErrorCode.NOT_FOUND, f"artifact {artifact_id} not found") from None
+        if dialogue:
+            await dialogue.artifact_owner(who, metadata)
         if not await system.delivery.artifact_permitted(metadata):
             raise ApiError(404, ErrorCode.NOT_FOUND, f"artifact {artifact_id} not found")
         size = metadata.size_bytes
@@ -453,6 +472,8 @@ def create_app(
             raise ApiError(404, ErrorCode.NOT_FOUND, f"artifact {artifact_id} not found") from None
         if not await system.delivery.artifact_permitted(metadata):
             raise ApiError(404, ErrorCode.NOT_FOUND, f"artifact {artifact_id} not found")
+        if dialogue:
+            await dialogue.artifact_owner(who, metadata)
         ref = content.ref
         headers = {
             "X-Artifact-Id": ref.id,
@@ -479,6 +500,9 @@ def create_app(
     app.include_router(memory_routes(system))
     app.include_router(transform_router(system))
     app.include_router(suggestion_routes(system))
+    if dialogue:
+        from .dialogue import routes as dialogue_routes
+        app.include_router(dialogue_routes(system))
     return app
 
 

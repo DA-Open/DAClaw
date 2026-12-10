@@ -1,0 +1,170 @@
+{
+  "base": "2915601062fae05d88180c3c8f3eef915418f785",
+  "candidate_code_diff_sha256": "e3b7f73e7ec9595851788bb07774a56495a905d29749be0769e30a8a75d649fd",
+  "code_diff_excludes": [
+    "docs/plans/2026-12-09-dara-dialogue-backend.md",
+    "docs/plans/2026-12-09-dara-dialogue-backend-evidence.json"
+  ],
+  "full_suites": {
+    "memory": {
+      "tests": 1274,
+      "failure": 0,
+      "error": 0,
+      "skipped": 0,
+      "passed": 1274,
+      "dialogue_cases": 8,
+      "inventory_matches_ci_selection": true,
+      "exit_codes": [
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    "pg16": {
+      "tests": 600,
+      "failure": 0,
+      "error": 0,
+      "skipped": 0,
+      "passed": 600,
+      "dialogue_cases": 8,
+      "inventory_matches_ci_selection": true,
+      "exit_codes": [
+        0,
+        0,
+        0,
+        0
+      ]
+    }
+  },
+  "pg16_migration": {
+    "from_empty": "0007",
+    "historical_source": "0006",
+    "historical_target": "0007",
+    "existing_table_counts_and_content_digests_equal": true,
+    "preserved_rows_by_table": {
+      "actions": 25,
+      "approvals": 0,
+      "artifacts": 231,
+      "attempts": 12,
+      "delivery_counters": 0,
+      "events": 173,
+      "inbox_items": 5,
+      "memories": 10,
+      "subscription_events": 7,
+      "subscriptions": 3,
+      "suggestions": 0,
+      "tasks": 12,
+      "usage_reservations": 62,
+      "verifications": 11
+    }
+  },
+  "feishu_delivery_event_counts": {
+    "fixture": 0,
+    "two_turn": 0,
+    "rolling_summary": 0
+  },
+  "compose_fixture_http": {
+    "mode": "fixture",
+    "server": "production Compose services and Nginx",
+    "external_sends": 0,
+    "distinct_dara_owners": true,
+    "old_entry_404": true,
+    "allowlist_404": true,
+    "migration": "0007",
+    "authorized_analysis_artifacts": true,
+    "confirmed_preferences_replay": true,
+    "project_source_discovery_upload": true,
+    "revisions": [
+      1,
+      31
+    ],
+    "numbers": [
+      107,
+      207
+    ],
+    "watch_and_dara": true,
+    "no_preview_ack": true,
+    "cross_actor_isolated": true,
+    "revoke_hides_followup": true,
+    "same_notice_id": true,
+    "passed": true
+  },
+  "compose_real_model_rolling_summary_http": {
+    "mode": "summary",
+    "server": "production Compose services and Nginx",
+    "external_sends": 0,
+    "distinct_dara_owners": true,
+    "old_entry_404": true,
+    "allowlist_404": true,
+    "migration": "0007",
+    "scope_paused_while_chatting": true,
+    "turns": 12,
+    "uses_summary_without_reply_to": true,
+    "summary_json_characters": 216,
+    "summary_char_limit": 4000,
+    "first_turn_matched_at_turn_12": true,
+    "marker_absent_in_followup_and_recent_history": true,
+    "model": "gpt-6.2-sol",
+    "passed": true,
+    "usage": {
+      "input_tokens": 9291,
+      "output_tokens": 219,
+      "total_tokens": 9510
+    }
+  },
+  "compose_real_model_http": {
+    "mode": "model",
+    "server": "production Compose services and Nginx",
+    "external_sends": 0,
+    "distinct_dara_owners": true,
+    "old_entry_404": true,
+    "allowlist_404": true,
+    "migration": "0007",
+    "scope_paused_while_chatting": true,
+    "ordinary": {
+      "first": {
+        "model_calls": 1,
+        "tool_calls": 0,
+        "input_tokens": 568,
+        "output_tokens": 39,
+        "total_tokens": 607
+      },
+      "second": {
+        "model_calls": 1,
+        "tool_calls": 0,
+        "input_tokens": 633,
+        "output_tokens": 22,
+        "total_tokens": 655
+      },
+      "continued_after_reopen": true
+    },
+    "dara": {
+      "first": {
+        "model_calls": 1,
+        "tool_calls": 0,
+        "input_tokens": 567,
+        "output_tokens": 35,
+        "total_tokens": 602
+      },
+      "second": {
+        "model_calls": 1,
+        "tool_calls": 0,
+        "input_tokens": 627,
+        "output_tokens": 21,
+        "total_tokens": 648
+      },
+      "continued_after_reopen": true
+    },
+    "passed": true,
+    "model": "gpt-6.2-sol",
+    "successful_calls": 4,
+    "usage": {
+      "input_tokens": 2395,
+      "output_tokens": 117,
+      "total_tokens": 2512
+    },
+    "continuation_answer_only_in_legitimate_prior_turn": true,
+    "no_cross_conversation_marker": true
+  }
+}

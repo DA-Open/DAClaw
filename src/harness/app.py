@@ -199,6 +199,7 @@ class HarnessSystem:
     habits: HabitDetector
     _data: DataConnector
     transform: TransformService
+    dialogue: object | None = None
     _features: dict[str, FeatureFlags] = field(default_factory=dict, repr=False)
     _owned_pg: PgRepositories | None = field(default=None, repr=False)
     clock: Callable[[], datetime] = utcnow
@@ -363,8 +364,15 @@ def build_system(
         after_commit=[baseline_writer, WatchAfterCommit(memory, artifacts)],
     )
     tasks.transform = transform
+    from .dialogue import Dialogue, DialogueContext
+    dialogue = Dialogue(repos, tasks, delivery, transform, clock) if repos.dialogue else None
+    if dialogue is not None:
+        builder = DialogueContext(builder, dialogue)
+        gateway.dialogue = tasks.dialogue = runner.dialogue = delivery.dialogue = dialogue
     proactive = ProactiveController(repos, tasks, policy, memories=memory, versions=versions,
                                     scope_limit=config.background_scope_limit, clock=clock)
+    if dialogue is not None:
+        proactive.dialogue = dialogue
     if versions:
         versions.transform_status = proactive.transform_status
     delivery.transform_status = proactive.transform_status
@@ -403,6 +411,7 @@ def build_system(
         habits=habits,
         _data=connect,
         transform=transform,
+        dialogue=dialogue,
         _features=features,
         _owned_pg=owned_pg,
         clock=clock,

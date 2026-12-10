@@ -6,6 +6,13 @@ from ..contracts import Event, EventType, ReservationStatus, Usage
 CONTROL_SCOPE = "harness:operations"
 PAUSE_SOURCE = "harness:pause"
 GLOBAL = "global"
+PREFERENCE_CONFIRMATION_SOURCE = "harness:dialogue-preference"
+
+
+def preference_confirmation(updated, action_id, now):
+    return Event(scope_id=updated.scope_id, type=EventType.RUNTIME_CONTROL_CHANGED,
+                 source=PREFERENCE_CONFIRMATION_SOURCE, source_event_id=action_id, subject_ref=updated.id,
+                 payload={"subscription": updated.model_dump(mode="json")}, occurred_at=now, received_at=now)
 
 
 def pause_keys(scope_id, subscription_id=None):
@@ -13,6 +20,13 @@ def pause_keys(scope_id, subscription_id=None):
     if subscription_id:
         keys.append(f"subscription:{subscription_id}")
     return keys
+
+
+def execution_pause_keys(task):
+    # Scope pause controls proactive work. Interactive managed turns still run.
+    if task.request_key.startswith("dialogue:"):
+        return {GLOBAL}
+    return pause_keys(task.scope_id, task.subscription_id)
 
 
 def pause_event(key, paused, now):

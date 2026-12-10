@@ -283,3 +283,8 @@ __all__ = [
     "usage_reservations",
     "verifications",
 ]
+
+
+from .dialogue_schema import tables as build_dialogue_tables
+
+dialogue_tables = build_dialogue_tables(metadata)

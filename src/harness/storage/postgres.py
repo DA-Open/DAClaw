@@ -165,7 +165,7 @@ def _reservation_result(row: RowMapping) -> ReservationResult:
 # -- shared helpers (run inside the caller's transaction) -----------------------------
 
 
-from .runtime_controls import CONTROL_SCOPE, GLOBAL, PAUSE_SOURCE, day_start, model_exceeded, pause_event, pause_keys
+from .runtime_controls import CONTROL_SCOPE, GLOBAL, PAUSE_SOURCE, day_start, execution_pause_keys, model_exceeded, pause_event, pause_keys
 
 
 def _latest_event_seqs(*filters):
@@ -331,7 +331,8 @@ class _Db:
         exceeded = projected.exceeded(task.limits)
         if kind == UsageKind.MODEL:
             await self.lock_model_calls(conn)
-            if (await self.pauses(conn)).intersection(pause_keys(task.scope_id, task.subscription_id)):
+            keys = execution_pause_keys(task)
+            if (await self.pauses(conn)).intersection(keys):
                 exceeded.append("paused")
             if model_limits and any((model_limits.max_concurrent_calls, model_limits.scope_daily_tokens,
                                      model_limits.global_daily_tokens)):
@@ -406,45 +407,48 @@ class PgTaskRepository:
 
     async def create(self, task: Task) -> CreateResult:
         async with self._db.engine.begin() as conn:
-            inserted = (
+            return await self._create(conn, task)
+
+    async def _create(self, conn, task):
+        inserted = (
+            await conn.execute(
+                pg_insert(s.tasks)
+                .values(**_task_row(task))
+                .on_conflict_do_nothing(index_elements=["scope_id", "request_key"])
+                .returning(*s.tasks.c)
+            )
+        ).mappings().first()
+        if inserted is None:
+            existing = (
                 await conn.execute(
-                    pg_insert(s.tasks)
-                    .values(**_task_row(task))
-                    .on_conflict_do_nothing(index_elements=["scope_id", "request_key"])
-                    .returning(*s.tasks.c)
+                    select(s.tasks).where(
+                        s.tasks.c.scope_id == task.scope_id, s.tasks.c.request_key == task.request_key
+                    )
                 )
             ).mappings().first()
-            if inserted is None:
-                existing = (
-                    await conn.execute(
-                        select(s.tasks).where(
-                            s.tasks.c.scope_id == task.scope_id, s.tasks.c.request_key == task.request_key
-                        )
-                    )
-                ).mappings().first()
-                if existing is None:  # the id itself collided
-                    raise HarnessError(f"task id {task.id} already exists")
-                stored = _task(existing)
-                if stored.request_hash != task.request_hash:
-                    raise IdempotencyConflict("request_key already used with different content", task_id=stored.id)
-                return CreateResult(task=stored, created=False)
-            stored = _task(inserted)
-            await self._db.append_event(
-                conn,
-                Event(
-                    scope_id=stored.scope_id,
-                    task_id=stored.id,
-                    type=EventType.TASK_CREATED,
-                    payload={
-                        "agent_role": str(stored.agent_role),
-                        "run_lane": str(stored.run_lane),
-                        "status": str(stored.status),
-                    },
-                    occurred_at=stored.updated_at,
-                    received_at=stored.updated_at,
-                ),
-            )
-            return CreateResult(task=stored, created=True)
+            if existing is None:  # the id itself collided
+                raise HarnessError(f"task id {task.id} already exists")
+            stored = _task(existing)
+            if stored.request_hash != task.request_hash:
+                raise IdempotencyConflict("request_key already used with different content", task_id=stored.id)
+            return CreateResult(task=stored, created=False)
+        stored = _task(inserted)
+        await self._db.append_event(
+            conn,
+            Event(
+                scope_id=stored.scope_id,
+                task_id=stored.id,
+                type=EventType.TASK_CREATED,
+                payload={
+                    "agent_role": str(stored.agent_role),
+                    "run_lane": str(stored.run_lane),
+                    "status": str(stored.status),
+                },
+                occurred_at=stored.updated_at,
+                received_at=stored.updated_at,
+            ),
+        )
+        return CreateResult(task=stored, created=True)
 
     async def recent_subscription_tasks(self, scope_id, subscription_id, *, terminal, limit):
         task = s.tasks.c
@@ -480,13 +484,16 @@ class PgTaskRepository:
             running = s.tasks.alias("running")
             scope_count = select(func.count()).where(running.c.scope_id == s.tasks.c.scope_id,
                 running.c.agent_role == "proactive", running.c.status.in_(_LEASED)).correlate(s.tasks).scalar_subquery()
+            from .dialogue_sessions import pg_ordered
+
             row = (
                 await conn.execute(
                     select(s.tasks)
                     .where(
                         s.tasks.c.status == TaskStatus.QUEUED.value,
+                        pg_ordered(),
                         s.tasks.c.run_lane.in_([RunLane(lane).value for lane in lanes]),
-                        s.tasks.c.scope_id.not_in(paused_scopes),
+                        or_(s.tasks.c.scope_id.not_in(paused_scopes), s.tasks.c.request_key.like("dialogue:%")),
                         or_(s.tasks.c.subscription_id.is_(None), s.tasks.c.subscription_id.not_in(paused_subs)),
                         or_(s.tasks.c.agent_role != "proactive", scope_count < background_scope_limit),
                     )
@@ -699,6 +706,11 @@ class PgTaskRepository:
                         "error": TaskError(code=ErrorCode.CANCELLED, message=task.cancel_reason or "cancel requested"),
                     }
                 )
+            if outcome.status is TaskStatus.SUCCEEDED and task.request_key.startswith("dialogue:"):
+                from .dialogue_sessions import pg_publishable
+                from ..dialogue import revoked_outcome
+                if not await pg_publishable(conn, task):
+                    outcome, transform = revoked_outcome(), None
             assert_transition(task.status, outcome.status)
             if outcome.status is TaskStatus.SUCCEEDED:
                 verification = (
@@ -1130,10 +1142,36 @@ class PgEventRepository:
                 registered | preparing,
             ).limit(1))).scalar_one_or_none() is not None
 
-    async def set_pause(self, key, paused, now):
+    async def _pause_revision(self, conn, key):
+        rows = s.events.c
+        query = select(func.max(rows.seq)).where(
+            rows.scope_id == CONTROL_SCOPE, rows.source == PAUSE_SOURCE, rows.subject_ref == key)
+        return (await conn.execute(query)).scalar_one() or 0
+
+    async def pause_revision(self, key):
+        async with self._db.read() as conn:
+            return await self._pause_revision(conn, key)
+
+    async def set_pause(self, key, paused, now, *, expected_revision=None, action_id=None,
+                        owner=None, subscription_version=None):
         async with self._db.engine.begin() as conn:
+            if owner is not None:
+                subscription = (await conn.execute(select(s.subscriptions.c.body).where(
+                    s.subscriptions.c.id == key.removeprefix("subscription:"),
+                    s.subscriptions.c.scope_id == owner.scope_id).with_for_update())).scalar_one_or_none()
+                if not subscription or subscription["owner_id"] != owner.actor_id or subscription["status"] == "revoked":
+                    raise NotFound("subscription not found")
+                if subscription["version"] != subscription_version:
+                    raise InvalidTransition("subscription version changed")
             await self._db.lock_model_calls(conn)
-            await self._db.append_event(conn, pause_event(key, paused, now))
+            if action_id and (await conn.execute(select(s.events.c.id).where(
+                    s.events.c.scope_id == CONTROL_SCOPE, s.events.c.source == PAUSE_SOURCE,
+                    s.events.c.source_event_id == action_id))).scalar_one_or_none():
+                return
+            if expected_revision is not None and expected_revision != await self._pause_revision(conn, key):
+                raise InvalidTransition("pause version changed")
+            event = pause_event(key, paused, now).model_copy(update={"source_event_id": action_id})
+            await self._db.append_event(conn, event)
 
     async def append(self, event: Event) -> Event:
         async with self._db.engine.begin() as conn:
@@ -1483,8 +1521,11 @@ class PgRepositories(Repositories):
         from .postgres_proactive import PgSubscriptionRepository
         from .postgres_delivery import PgDeliveryRepository
         from .postgres_suggestions import PgSuggestionRepository
+        from .dialogue import DialogueRepository
+        from .dialogue_sessions import PgDialogue
+        task_repo = PgTaskRepository(db)
         super().__init__(
-            tasks=PgTaskRepository(db),
+            tasks=task_repo, dialogue=DialogueRepository(PgDialogue(db, task_repo)),
             events=PgEventRepository(db),
             actions=PgActionRepository(db),
             artifacts=PgArtifactRepository(db),
