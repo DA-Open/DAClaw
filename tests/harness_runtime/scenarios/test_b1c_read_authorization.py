@@ -273,7 +273,8 @@ async def test_main_only_shared_artifact_keeps_snapshot_across_file_update_or_de
     assert "new contents" not in page.summary
 
 
-async def test_dialogue_result_is_private_even_within_the_same_scope(read_system):
+@pytest.mark.parametrize("byte_mode", [False, True], ids=["lines", "bytes"])
+async def test_dialogue_result_is_private_even_within_the_same_scope(read_system, byte_mode):
     system, _ = read_system
     async with clients(system) as (api, peer, _):
         cid = (await response_json(api.get("/conversations/dara")))["id"]
@@ -284,7 +285,8 @@ async def test_dialogue_result_is_private_even_within_the_same_scope(read_system
         assert task.result_ref is not None
         assert (await peer.get(f"/artifacts/{task.result_ref}")).status_code == 404
 
-    call = _call("artifacts.read", "private", artifact_id=task.result_ref)
+    page = {"byte_cursor": "start"} if byte_mode else {}
+    call = _call("artifacts.read", "private", artifact_id=task.result_ref, **page)
     _, owner_execution = await _claim(system, "private-owner")
     owner_read = await system.gateway.invoke(owner_execution, call)
     assert owner_read.status == ToolStatus.SUCCEEDED and "Dialogue-only synthetic result" in owner_read.summary
@@ -294,14 +296,16 @@ async def test_dialogue_result_is_private_even_within_the_same_scope(read_system
     assert "Dialogue-only synthetic result" not in peer_read.summary
 
 
-async def test_subscription_result_is_private_even_within_the_same_scope(tmp_path, repos):
+@pytest.mark.parametrize("byte_mode", [False, True], ids=["lines", "bytes"])
+async def test_subscription_result_is_private_even_within_the_same_scope(tmp_path, repos, byte_mode):
     case, item = await d2_flow(tmp_path, repos)
     system = case.system
     async with system.lifespan():
         delivery = await repos.delivery.get(ACTOR.scope_id, item["id"])
         produced = await system.tasks.get(ACTOR.scope_id, delivery.task_id)
         assert produced.subscription_id == case.sub.id and produced.result_ref is not None
-        call = _call("artifacts.read", "subscription", artifact_id=produced.result_ref)
+        page = {"byte_cursor": "start"} if byte_mode else {}
+        call = _call("artifacts.read", "subscription", artifact_id=produced.result_ref, **page)
         _, owner_execution = await _claim(system, "subscription-owner", capability="data_analysis@2")
         owner_read = await system.gateway.invoke(owner_execution, call)
         assert owner_read.status == ToolStatus.SUCCEEDED

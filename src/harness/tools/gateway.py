@@ -757,6 +757,16 @@ class ToolGateway:
         except (HarnessError, OSError, ValueError, TypeError, KeyError) as exc:
             raise _ReadBlocked(ToolStatus.FAILED, ErrorCode.TOOL_ERROR, "could not verify a previously recorded read") from exc
         await self._read_access(task, action.tool, args, recorded=True)
+        if action.tool == "artifacts.read" and "byte_cursor" in args:
+            try:
+                content = await self._artifacts.read(args["artifact_id"], Actor(scope_id=task.scope_id, actor_id=task.actor_id))
+            except NotFound as exc:
+                raise _ReadBlocked(ToolStatus.FAILED, ErrorCode.NOT_FOUND, "result or artifact not found") from exc
+            except (HarnessError, OSError) as exc:
+                raise _ReadBlocked(ToolStatus.FAILED, ErrorCode.TOOL_ERROR, "could not verify the stored artifact") from exc
+            if not result.data or result.data.get("content_sha256") != content.ref.content_hash.removeprefix("sha256:"):
+                raise _ReadBlocked(ToolStatus.FAILED, ErrorCode.TOOL_ERROR, "recorded byte page is not from this artifact")
+            await self._read_access(task, action.tool, args, recorded=True)
         return args, result
 
     async def _query_connections(self, task: Task, query: Action | None) -> list[Action]:
