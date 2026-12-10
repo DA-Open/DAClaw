@@ -96,6 +96,7 @@ log = logging.getLogger(__name__)
 # Longest tool summary passed back to the model. Gateways should keep
 # summaries short and put full output in ArtifactStore; this is a backstop.
 MAX_TOOL_TEXT = 8000
+_REFERENCED_READ_TOOLS = frozenset({"files.read", "data.query", "data.profile"})
 
 
 @dataclass
@@ -476,7 +477,7 @@ class AgentRunner:
     async def _tools(
         self, task: Task, run: _Run, step: AssistantStep, wrap_up: bool, step_number: int, *, replay: bool = False
     ) -> TaskOutcome | None:
-        offered = {t.name for t in run.tools} if not wrap_up else set()
+        offered = {t.name: t for t in run.tools} if not wrap_up else {}
         invalid = _invalid_args(step)
         calls = step.tool_calls if replay else [
             call.model_copy(update={"logical_key": _logical_key(step_number, index)})
@@ -520,7 +521,7 @@ class AgentRunner:
                 msg.tool_result(
                     call_id,
                     call.tool,
-                    _tool_text(outcome),
+                    _tool_text(outcome, spec=offered[call.tool]),
                     is_error=outcome.status is not ToolStatus.SUCCEEDED,
                 )
             )
@@ -708,15 +709,34 @@ def _invalid_args(step: AssistantStep) -> dict[str | None, str]:
     return {c.id: c.invalid for c in parsed.tool_calls if c.invalid}
 
 
-def _tool_text(outcome: ToolOutcome) -> str:
-    parts = [f"status: {outcome.status}"]
-    if outcome.summary:
-        parts.append(outcome.summary)
-    if outcome.error is not None:
-        parts.append(f"error ({outcome.error.code}): {outcome.error.message}")
-    if outcome.artifact_refs:
-        parts.append("artifacts: " + ", ".join(outcome.artifact_refs))
-    if outcome.action_id:
-        parts.append(f"action: {outcome.action_id}")
-    text = "\n".join(parts)
-    return text if len(text) <= MAX_TOOL_TEXT else text[:MAX_TOOL_TEXT] + "\n[truncated]"
+def _tool_text(outcome: ToolOutcome, *, spec: ToolSpec | None = None) -> str:
+    status = f"status: {outcome.status}"
+    error = f"error ({outcome.error.code}): {outcome.error.message}" if outcome.error is not None else ""
+    artifacts = "artifacts: " + ", ".join(outcome.artifact_refs) if outcome.artifact_refs else ""
+    action = f"action: {outcome.action_id}" if outcome.action_id else ""
+    text = "\n".join(part for part in (status, outcome.summary, error, artifacts, action) if part)
+    if len(text) <= MAX_TOOL_TEXT:
+        return text
+
+    if spec is None or spec.name not in _REFERENCED_READ_TOOLS or not spec.read_only or spec.side_effects:
+        return text[:MAX_TOOL_TEXT] + "\n[truncated]"
+
+    receipt = f"receipt: {outcome.receipt_ref}" if outcome.receipt_ref else ""
+    tail = [part for part in (artifacts, action, receipt, "[truncated]") if part]
+    metadata = "\n".join((status, *tail))
+    if len(metadata) > MAX_TOOL_TEXT:
+        log.warning(
+            "model-visible %s reference metadata is %d characters (budget %d)",
+            spec.name, len(metadata), MAX_TOOL_TEXT,
+        )
+        return text[:MAX_TOOL_TEXT] + "\n[truncated]"
+
+    # MiniMax Code takeUtf8Start keeps the longest bounded Unicode prefix.
+    # Dara's existing bound is characters, so Python slicing is equivalent
+    # under this unit. Reserve the reference lines and notice first.
+    room = MAX_TOOL_TEXT - len(metadata)
+    error_preview = error[:max(0, room - 1)]
+    if error_preview:
+        room -= len(error_preview) + 1
+    summary_preview = outcome.summary[:max(0, room - 1)]
+    return "\n".join(part for part in (status, summary_preview, error_preview, *tail) if part)
