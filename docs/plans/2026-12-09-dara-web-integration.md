@@ -33,6 +33,13 @@ npm run build:harness
 
 PowerShell 启动前用 `$env:DARA_HARNESS_API_TARGET = 'http://127.0.0.1:8190'`。本地正式入口为 `http://127.0.0.1:5187/`。生产反向代理需分流 SPA 与 `/api/harness`。Harness 镜像保留独立的 `/harness.html`。旧实验前端的 `/api/da` 和 `/api/lb` 仍可经其独立部署访问。
 
+## 网页认证与信任边界
+
+- **手动输入 Harness 访问令牌。** 正式工作区验证通过后，把明文 Bearer 保存在当前同源标签页的 `sessionStorage`（`daraos-harness-session`），并由客户端放入同源 `/api/harness` 请求的 `Authorization` 头。刷新同一标签页会恢复令牌并重新向服务端验证。用「在新窗口中打开」时，前端也会把当前 Bearer 复制到新窗口自己的 `sessionStorage`，网址不含令牌。退出成功会清除当前标签的令牌，恢复连接收到 401 时也会清除。网页退出不会撤销服务器已发的 Bearer，也不会清除其他窗口的副本。此认证按生效策略中的令牌摘要验证，网页没有单独的 Bearer 到期或撤销机制。需让已发令牌失效时，由部署方移除或轮换策略中的摘要并使新策略生效。独立 `/harness.html` 也有自己的同源标签页存储键 `daraos:harness:login`。 [正式工作区客户端](../../web/src/workspace/harnessClient.ts) · [登录与退出](../../web/src/workspace/HarnessWorkspace.tsx) · [Bearer 校验](../../src/harness/api/auth.py) · [独立 Harness 入口](../../web/src/harness/main.tsx)
+- **飞书 OAuth 登录。** 启用后，飞书访问令牌只在服务端回调中用于核验用户身份。浏览器收到随机的 DaraOS 会话 Cookie `dara_web_session`，属性为 `HttpOnly`、`SameSite=Lax`，路径为 `/api/harness`。HTTPS 部署设置 `Secure`，本机回环 HTTP 开发例外。服务端私有 SQLite 保存随机会话值的摘要、账号和到期时间，有效期为 30 天。飞书 Cookie 认证的写请求及退出均检查同源；成功退出删除服务端当前会话并清除 Cookie，过期会话也不再被接受。有显式 `Authorization` 头时，业务 API 按 Bearer 验证。 [OAuth 会话与退出](../../src/harness/api/feishu_login.py) · [请求认证](../../src/harness/api/app.py)
+- **记住本机配对。** 这条路径依赖部署显式接入本机回环预览的 `LoopbackPersonalSession`，由已核验本人会话生成 8 位、5 分钟内可用、限尝试的一次性配对码。兑换后浏览器持有 `HttpOnly`、`Secure`、`SameSite=Strict` 的 `dara_personal_session` Cookie，路径同为 `/api/harness`。本机 SQLite 保存会话摘要和到期时间，有效期为 90 天，成功从会话状态接口恢复时续期；退出时删除当前会话与 Cookie。浏览器不会收到中间件持有的本人 Bearer。现有显式 Bearer 请求优先，配对接口与依赖 Cookie 的写操作校验本机同源。 [本机配对实现](../../scripts/harness/local_personal_session.py)
+- **同源脚本。** 能在应用同源页面执行的脚本可读取该标签的 `sessionStorage`。XSS、被篡改的依赖或以脚本方式加载的第三方代码都可能读出并带走手动 Bearer，继而在其权限范围内重放。两种 `HttpOnly` Cookie 对页面脚本隐藏会话值，但恶意同源脚本仍可让浏览器代发认证请求。生产环境优先启用飞书登录，避免加载不受信任的脚本，并限制手动 Bearer 的权限和发放范围。
+
 ## 部署选项
 
 - Feishu OAuth 和机器人私聊投递各有独立配置。OAuth 需要所属应用、允许的回调地址和私有持久存储，兼容按管理员已核验的映射登录旧账号。机器人投递需 Scheduler 心跳、当前人的收件验证与派发授权。联调默认关闭外发。证据应区分 API 接受、站内消息和本人实际收件。 [登录、机器人与安全配置](../../src/harness/README.md)
