@@ -6,6 +6,7 @@ from hashlib import sha256
 import hmac
 import json
 from pathlib import Path
+import re
 from typing import Literal
 
 from fastapi import APIRouter, Header, Query, Request, Response
@@ -225,7 +226,7 @@ def routes(system):
         result = {"items": catalog(system.policy, _actor(request), MODES, vision_available=dialogue.vision_enabled),
                   "max_table_inputs": dialogue.max_table_inputs}
         if dialogue.transform.versions is not None:
-            result["foreground_tables"] = {"uploads": 1}
+            result["foreground_tables"] = {"uploads": 1, "versions": 1}
         return result
 
     @router.post("/projects", status_code=201)
@@ -284,6 +285,22 @@ def routes(system):
         tasks = await system.proactive.on_event(event)
         return {"revision": event.seq, "event_id": event.id, "tasks": tasks, "sha256": event.payload["sha256"]}
 
+    @router.put("/foreground/projects/{project_id}/sources/{source_id}/versions", status_code=202)
+    async def foreground_version(project_id: str, source_id: str, request: Request,
+                                 key: str | None = Header(None, alias="Idempotency-Key"),
+                                 expected_revision: str | None = Header(None, alias="Expected-Revision")):
+        from ..project_versions import publish_foreground_version
+
+        if not expected_revision or not re.fullmatch(r"[1-9][0-9]{0,18}", expected_revision):
+            raise InvalidRequest("Expected-Revision must be the positive revision from the project source")
+        actor = _actor(request)
+        receipt, event = await publish_foreground_version(
+            dialogue, actor, project_id, source_id, _idempotency(key), int(expected_revision), request.stream(),
+        )
+        if event is not None:
+            await system.proactive.on_event(event)
+        return receipt
+
     @router.post("/projects/{project_id}/sources", status_code=201)
     async def bind(project_id: str, payload: SourceIn, request: Request):
         actor = _actor(request)
@@ -302,7 +319,7 @@ def routes(system):
                 raise NotFound("private source is outside this project")
         existing = await system.repos.subscriptions.current_versions(actor.scope_id, [normalized])
         if existing:
-            await dialogue.source_version(actor, normalized, foreground=bool(parts))
+            await dialogue.source_version(actor, normalized, foreground=bool(parts), rebinding_project=project_id if parts else None)
         elif not dialogue.may_import(actor, Path(normalized)):
             raise NotFound("source is outside the import catalog")
         return await dialogue.source_view(actor, await store.add_source(actor, project_id, normalized))

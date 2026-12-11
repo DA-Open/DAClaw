@@ -18,7 +18,9 @@ _NAMES = (*_NAMES, "attachments")
 _TABLES.update(web_rules=schema.web_watch_rules, web_changes=schema.web_watch_changes)
 _TABLES.update(scheduled_rules=schema.scheduled_task_rules, scheduled_runs=schema.scheduled_task_runs)
 _TABLES.update(research_runs=schema.research_runs, research_run_exports=schema.research_run_exports)
-_NAMES = (*_NAMES, "web_rules", "web_changes", "scheduled_rules", "scheduled_runs", "research_runs", "research_run_exports")
+_TABLES["version_receipts"] = schema.dataset_version_receipts
+_NAMES = (*_NAMES, "web_rules", "web_changes", "scheduled_rules", "scheduled_runs", "research_runs", "research_run_exports",
+          "version_receipts")
 _KEY = {name: "task_id" if name == "runs" else "id" for name in _NAMES}
 _TERMINAL = ("succeeded", "failed", "cancelled")
 _RESOURCE_FIELDS = ("sources", "selected", "attachments", "images", "notices", "personal_refs")
@@ -288,6 +290,24 @@ class _Pg(_Owned):
 
         await lock_scope(self.conn, scope)
 
+    async def dataset_version(self, scope, path):
+        from .postgres_proactive import PgSubscriptionRepository
+
+        repo = PgSubscriptionRepository(self.tasks._db)
+        return (await repo._current_versions(self.conn, scope, [path])).get(path)
+
+    async def dataset_event(self, scope, event_id):
+        from .postgres import _event
+
+        table = schema.events
+        row = (await self.conn.execute(sa.select(table).where(
+            table.c.scope_id == scope, table.c.id == event_id,
+        ))).mappings().first()
+        return _event(row) if row else None
+
+    async def append_dataset_version(self, event):
+        return await self.tasks._db.append_event(self.conn, event)
+
     async def linked_subscriptions(self, actor, conversations):
         runs, entries, table = _TABLES["runs"], _TABLES["entries"], schema.subscriptions
         ids = set(await self.conn.scalars(sa.select(runs.c.task_id).join(entries, runs.c.entry_id == entries.c.id)
@@ -350,6 +370,18 @@ class PgDialogue:
 
 
 class _Memory(_Owned):
+    async def dataset_version(self, scope, path):
+        from .memory_proactive import current_versions
+
+        return current_versions(self.engine.store, scope, {path}).get(path)
+
+    async def dataset_event(self, scope, event_id):
+        return deepcopy(next((event for event in self.engine.store.events
+                              if event.scope_id == scope and event.id == event_id), None))
+
+    async def append_dataset_version(self, event):
+        return deepcopy(self.engine.store.append_event(event))
+
     async def remove_research_exports(self, run_id):
         for row in await self.rows("research_run_exports", {"run_id": run_id}):
             row_id = row["id"]
@@ -574,6 +606,9 @@ class MemoryDialogue:
                 for task in self.created_tasks:
                     self.store.tasks.pop(task.id)
                     self.store.task_keys.pop((task.scope_id, task.request_key))
+                for event in self.store.events[event_count:]:
+                    if event.source_event_id is not None:
+                        self.store.event_keys.pop((event.scope_id, event.source, event.source_event_id))
                 del self.store.events[event_count:]
                 raise
             finally:

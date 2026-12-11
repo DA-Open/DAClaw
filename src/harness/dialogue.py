@@ -61,22 +61,24 @@ class Dialogue:
     async def dara(self, actor):
         return await self.store.create("conversations", actor, {"kind": "dara", "title": "你的 Dara", "project_id": None}, self.clock())
 
-    async def source_version(self, actor, path, *, foreground=False):
+    async def source_version(self, actor, path, *, foreground=False, rebinding_project=None):
         versions = self.transform.versions
         if not versions:
             raise NotFound("dataset versioning is unavailable")
         event = (await self.repos.subscriptions.current_versions(actor.scope_id, [path])).get(path)
         if not event or event.source != VERSION_SOURCE:
             raise NotFound("registered project source is unavailable")
-        await self.check_source_version(actor, event, foreground=foreground)
+        await self.check_source_version(actor, event, foreground=foreground, rebinding_project=rebinding_project)
         return event
 
-    async def check_source_version(self, actor, event, *, foreground=False):
+    async def check_source_version(self, actor, event, *, foreground=False, rebinding_project=None):
         versions = self.transform.versions
         if event.source != VERSION_SOURCE:
             raise NotFound("registered project source is unavailable")
         roles = (AgentRole.MAIN, AgentRole.PROACTIVE)
-        if foreground and await uploads.foreground_table(versions, self.repos, actor, event.subject_ref):
+        if foreground and await uploads.foreground_table(
+            versions, self.repos, actor, event.subject_ref, rebinding_project=rebinding_project,
+        ):
             roles = (AgentRole.MAIN,)
         for role in roles:
             if (not versions.allowed(actor.scope_id, Path(event.payload["version_path"]), role)

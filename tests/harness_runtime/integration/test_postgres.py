@@ -302,7 +302,29 @@ async def test_approval_decision_is_atomic(pools):
 
 def test_one_migration_head():
     # Two people branching from the same revision give two heads; merge them.
-    assert heads() == ["0015"]
+    assert heads() == ["0016"]
+
+
+@pytest.mark.asyncio
+async def test_migration_0016_preserves_legacy_version_events(pools):
+    repo = pools[0]
+    engine = repo.engine
+    await run(engine, "downgrade", "0015")
+    try:
+        old = await repo.subscriptions.register_version(Event(
+            scope_id="workspace", source="dataset_versions", type=EventType.EXTERNAL,
+            subject_ref="/fixture/source.csv", source_event_id="legacy-version", occurred_at=T0, received_at=T0,
+            payload={"kind": "source_changed", "path": "/fixture/source.csv", "version_path": "/fixture/a.csv",
+                     "sha256": "a" * 64, "size_bytes": 4, "initial": False},
+        ))
+        async with engine.connect() as conn:
+            assert not await conn.run_sync(lambda sync: inspect(sync).has_table("dataset_version_receipts"))
+    finally:
+        await run(engine, "upgrade", "head")
+    async with engine.connect() as conn:
+        assert await conn.run_sync(lambda sync: inspect(sync).has_table("dataset_version_receipts"))
+    loaded = await repo.subscriptions.event("workspace", old.id)
+    assert loaded.seq == old.seq and loaded.payload == old.payload
 
 
 @pytest.mark.asyncio

@@ -60,16 +60,18 @@ async def check_private_refs(dialogue, actor, refs):
         await _check_upload_binding(dialogue.store, actor, row)
 
 
-async def _check_upload_binding(store, actor, row):
+async def _check_upload_binding(store, actor, row, *, rebinding_project=None):
     target = await store.get(row["target"], row["target_id"], actor)
     if row["target"] == "conversations":
         if target["cleared"] != row["cleared"]:
             raise NotFound("private source is unavailable")
-    elif not any(s["path"] == row["logical"] for s in await store.sources(actor, target["id"])):
+    elif target["id"] != rebinding_project and not any(
+        s["path"] == row["logical"] for s in await store.sources(actor, target["id"])
+    ):
         raise NotFound("private source is unavailable")
 
 
-async def foreground_table(versions, repos, actor, path):
+async def foreground_table(versions, repos, actor, path, *, rebinding_project=None):
     """Authorize the opt-in of the immutable upload that owns this private path."""
     from .personal.analysis_types import VERSION_SOURCE
 
@@ -84,7 +86,7 @@ async def foreground_table(versions, repos, actor, path):
     if (event.source != VERSION_SOURCE or event.subject_ref != row["logical"]
             or event.payload.get("foreground_upload") is not True):
         return False
-    await _check_upload_binding(repos.dialogue, actor, row)
+    await _check_upload_binding(repos.dialogue, actor, row, rebinding_project=rebinding_project)
     return True
 
 
@@ -191,13 +193,7 @@ async def replace_project_version(dialogue, actor, project_id, logical, key, chu
     row = await dialogue.store.lookup("attachments", parts[2])
     if not row or not row["ready"] or row["target"] != "projects" or row["target_id"] != project_id or row["logical"] != logical:
         raise NotFound("private source is unavailable")
-    content = bytearray()
-    async for chunk in chunks:
-        if len(content) + len(chunk) > TABLE_LIMIT:
-            raise InvalidRequest("attachment exceeds the upload limit")
-        content.extend(chunk)
-    if not content:
-        raise InvalidRequest("dataset body is empty")
+    content = await read_table_version(chunks)
     digest = sha256(content).hexdigest()
     source = Path(logical)
     dest = source.with_name(digest + source.suffix)
@@ -206,6 +202,17 @@ async def replace_project_version(dialogue, actor, project_id, logical, key, chu
     versions._authorize(actor.scope_id, dest)
     await to_thread(_write, dest, content)
     return await versions._register(actor.scope_id, source, dest, digest, len(content), key)
+
+
+async def read_table_version(chunks):
+    content = bytearray()
+    async for chunk in chunks:
+        if len(content) + len(chunk) > TABLE_LIMIT:
+            raise InvalidRequest("attachment exceeds the upload limit")
+        content.extend(chunk)
+    if not content:
+        raise InvalidRequest("dataset body is empty")
+    return content
 
 
 async def visible(dialogue, actor, conv, aid, *, pinned_event=None):

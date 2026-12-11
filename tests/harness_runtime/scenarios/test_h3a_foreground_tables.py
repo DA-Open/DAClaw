@@ -21,13 +21,14 @@ CSV = b"seats\n28\n39\n"
 UPLOAD = {"params": {"filename": "seats.csv"}, "headers": {"Idempotency-Key": "initial"}, "content": CSV}
 
 
-def analysis_steps(path):
+def analysis_steps(path, expected=67):
     def answer(context):
         refs = query_refs(context)
         assert len(refs) == 1, tool_texts(context)
         ref, = refs
-        assert query_rows(context, ref) == [["2030-04", "67"]]
-        return write("合计 " + annotated("67", outlet("seats", ref, "seats", 0, "2030-04")))
+        value = str(expected)
+        assert query_rows(context, ref) == [["2030-04", value]]
+        return write("合计 " + annotated(value, outlet("seats", ref, "seats", 0, "2030-04")))
 
     return [
         tool_step(("data.connect", {"path": str(path), "name": "capacity"})),

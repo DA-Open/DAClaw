@@ -285,18 +285,25 @@ class DatasetVersions:
     async def _register(self, scope_id, source, final, sha, size, key, *, initial=False, foreground=False):
         # The event row is the version registry. Its existing sequence is the
         # revision and its unique external key makes a retry idempotent.
-        now = self.clock()
         identity = f"{source}\0{initial}\0{key}"
-        payload = SourceChangedEvent(path=str(source), version_path=str(final), sha256=sha,
-                                     size_bytes=size, initial=initial, foreground_upload=True if foreground else None)
-        stored = await self.subscriptions.register_version(Event(
-            scope_id=scope_id, type=EventType.EXTERNAL, source=VERSION_SOURCE, subject_ref=str(source),
-            source_event_id=hashlib.sha256(identity.encode()).hexdigest(), payload=payload.model_dump(),
-            occurred_at=now, received_at=now,
-        ))
-        if not initial and stored.payload != payload.model_dump():
+        event = self.version_event(scope_id, source, final, sha, size, hashlib.sha256(identity.encode()).hexdigest(),
+                                   initial=initial, foreground=foreground)
+        stored = await self.subscriptions.register_version(event)
+        if not initial and stored.payload != event.payload:
             raise IdempotencyConflict("Idempotency-Key already registered different dataset bytes")
         return stored
+
+    def version_event(self, scope_id, source, final, sha, size, source_event_id, *,
+                      initial=False, foreground=False, parser_fingerprint=None):
+        now = self.clock()
+        payload = SourceChangedEvent(path=str(source), version_path=str(final), sha256=sha,
+                                     size_bytes=size, initial=initial, foreground_upload=True if foreground else None,
+                                     parser_fingerprint=parser_fingerprint)
+        return Event(
+            scope_id=scope_id, type=EventType.EXTERNAL, source=VERSION_SOURCE, subject_ref=str(source),
+            source_event_id=source_event_id, payload=payload.model_dump(),
+            occurred_at=now, received_at=now,
+        )
 
 
 def _own_directory(path):
