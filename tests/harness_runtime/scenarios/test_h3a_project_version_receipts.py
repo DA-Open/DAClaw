@@ -250,21 +250,42 @@ async def test_old_writer_stages_same_digest_while_foreground_publication_rolls_
 
         with monkeypatch.context() as pause:
             pause.setattr(dialogue_attachments, "to_thread", pause_legacy)
-            pause.setattr(project_versions, "_sync_directory", fail_after_link)
             legacy = asyncio.create_task(api.put(resource + "/versions", content=CHANGED,
                                                  headers={"Idempotency-Key": "legacy-in-flight"}))
             try:
                 await asyncio.wait_for(wrote_legacy.wait(), timeout=10)
-                assert (await put(api, resource, "foreground-aborts", source["revision"], CHANGED)).status_code == 500
+                with monkeypatch.context() as fail:
+                    fail.setattr(project_versions, "_sync_directory", fail_after_link)
+                    assert (await put(api, resource, "foreground-retry", source["revision"], CHANGED)).status_code == 500
+                assert not await receipts(repos, source["id"])
+                [initial] = await versions(repos, source["path"])
+                folder = Path(source["path"]).parent
+                staged_links = set(folder.iterdir()) - {Path(initial.payload["version_path"])}
+                assert len(staged_links) == 2 and all(path.read_bytes() == CHANGED for path in staged_links)
+                assert all(not path.name.startswith(".foreground-upload-") for path in folder.iterdir())
+
+                synced = []
+                sync_directory = project_versions._sync_directory
+
+                def record_sync(directory):
+                    sync_directory(directory)
+                    synced.append(directory)
+
+                with monkeypatch.context() as capture:
+                    capture.setattr(project_versions, "_sync_directory", record_sync)
+                    recovered = await response_json(put(api, resource, "foreground-retry", initial.seq, CHANGED))
+                assert recovered["outcome"] == "created" and not recovered["replayed"]
+                assert synced == [folder]
             finally:
                 continue_legacy.set()
             old_reply = await response_json(legacy)
-        assert not await receipts(repos, source["id"])
-        initial, published = await versions(repos, source["path"])
-        assert published.id == old_reply["event_id"]
-        file = Path(published.payload["version_path"])
-        assert file.read_bytes() == CHANGED
-        assert set(file.parent.iterdir()) == {file, Path(initial.payload["version_path"])}
+        [receipt] = await receipts(repos, source["id"])
+        assert receipt["event_id"] == recovered["event_id"]
+        initial, foreground, published = await versions(repos, source["path"])
+        assert foreground.id == recovered["event_id"] and published.id == old_reply["event_id"]
+        assert {Path(each.payload["version_path"]) for each in (foreground, published)} == staged_links
+        assert all(path.read_bytes() == CHANGED for path in staged_links)
+        assert set(folder.iterdir()) == staged_links | {Path(initial.payload["version_path"])}
 
 
 async def test_dispatch_recovers_once_after_response_loss_and_revocation_blocks_replay(repos, tmp_path, monkeypatch):
@@ -313,4 +334,3 @@ async def test_dispatch_recovers_once_after_response_loss_and_revocation_blocks_
 
         system.policy.users[ACTOR.scope_id].pop(AgentRole.MAIN)
         assert (await put(api, resource, "published", revision, CHANGED)).status_code == 404
-

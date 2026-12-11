@@ -156,4 +156,3 @@ async def test_main_only_project_transform_continuation_and_watch_boundary(repos
         grants.pop(AgentRole.PROACTIVE)
         assert (await api.post("/subscriptions", json=watch)).status_code in (403, 404)
         assert (await response_json(api.get(url)))["items"][0]["available"]
-

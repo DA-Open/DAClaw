@@ -69,8 +69,10 @@ def _link(staged, destination):
     try:
         os.link(staged, destination)
     except FileExistsError:
-        return False
-    return True
+        pass
+    # An earlier interrupted request may have linked these bytes without
+    # syncing the directory. Finish that step before publishing its event.
+    _sync_directory(destination.parent)
 
 
 def _sync_directory(directory):
@@ -103,8 +105,7 @@ async def publish_foreground_version(dialogue, actor, project_id, source_id, key
     content = await read_table_version(chunks)
     digest = sha256(content).hexdigest()
     source = Path(logical)
-    # The legacy endpoint links <digest>.<format> outside the scope lock.
-    # A separate content address lets this writer undo its own new link safely.
+    # Keep the earlier endpoint's content addresses and published paths stable.
     destination = source.with_name(digest + ".foreground" + source.suffix)
     if destination.resolve() != destination:
         raise NotFound("project source is unavailable")
@@ -156,26 +157,19 @@ async def publish_foreground_version(dialogue, actor, project_id, source_id, key
             if not same and staged is None:
                 return None
 
-            linked = False
-            try:
-                published = None if same else await tx.append_dataset_version(candidate)
-                version = published or current
-                receipt = await tx.insert("version_receipts", {
-                    "id": operation, "scope_id": actor.scope_id, "actor_id": actor.actor_id, "source_id": source_id,
-                    "key_hash": key_hash, "request_fingerprint": request, "outcome": "created" if published else "no_change",
-                    "event_id": version.id, "revision": version.seq, "sha256": version.payload["sha256"],
-                })
-                if published is not None:
-                    linked = _link(staged, destination)
-                    if linked:
-                        _sync_directory(destination.parent)
-                return _public(receipt, replayed=False), published
-            except BaseException:
-                # Scope lock is still held and this transaction did not commit.
-                # Only remove a link this operation created.
-                if linked:
-                    destination.unlink(missing_ok=True)
-                raise
+            published = None if same else await tx.append_dataset_version(candidate)
+            version = published or current
+            receipt = await tx.insert("version_receipts", {
+                "id": operation, "scope_id": actor.scope_id, "actor_id": actor.actor_id, "source_id": source_id,
+                "key_hash": key_hash, "request_fingerprint": request, "outcome": "created" if published else "no_change",
+                "event_id": version.id, "revision": version.seq, "sha256": version.payload["sha256"],
+            })
+            if published is not None:
+                # Link after the SQL writes, while they are still uncommitted.
+                # Keep the immutable link if syncing or committing raises. A
+                # later attempt can verify the operation and finish publishing.
+                _link(staged, destination)
+            return _public(receipt, replayed=False), published
 
     decided = await decide()
     if decided is not None:
@@ -194,4 +188,3 @@ async def publish_foreground_version(dialogue, actor, project_id, source_id, key
         return await decide(staged)
     finally:
         staged.unlink(missing_ok=True)
-
