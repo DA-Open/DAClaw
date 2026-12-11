@@ -7,6 +7,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import DBAPIError
 
 from ..contracts import ActionStatus, HarnessError, InvalidTransition, NotFound, Subscription, TaskStatus
+from ..workspace_evidence import consumed_evidence, consumed_evidence_matches
 from . import schema
 
 _NAMES = ("projects", "sources", "conversations", "entries", "runs")
@@ -20,12 +21,12 @@ _TABLES.update(scheduled_rules=schema.scheduled_task_rules, scheduled_runs=schem
 _TABLES.update(research_runs=schema.research_runs, research_run_exports=schema.research_run_exports)
 _TABLES["version_receipts"] = schema.dataset_version_receipts
 _TABLES.update(local_devices=schema.local_devices, device_pairings=schema.device_pairings,
-               workspace_bindings=schema.workspace_bindings)
+               workspace_bindings=schema.workspace_bindings, workspace_evidence=schema.workspace_evidence)
 _NAMES = (*_NAMES, "web_rules", "web_changes", "scheduled_rules", "scheduled_runs", "research_runs", "research_run_exports",
-          "version_receipts", "local_devices", "device_pairings", "workspace_bindings")
+          "version_receipts", "local_devices", "device_pairings", "workspace_bindings", "workspace_evidence")
 _KEY = {name: "task_id" if name == "runs" else "id" for name in _NAMES}
 _TERMINAL = ("succeeded", "failed", "cancelled")
-_RESOURCE_FIELDS = ("sources", "selected", "attachments", "images", "notices", "personal_refs")
+_RESOURCE_FIELDS = ("sources", "selected", "attachments", "images", "notices", "personal_refs", "workspace_evidence_id")
 
 
 class DeletionBusy(InvalidTransition):
@@ -104,6 +105,13 @@ class _Pg(_Owned):
     async def remove_web_watch(self, rule_id):
         table = schema.web_watch_rules
         await self.conn.execute(table.delete().where(table.c.id == rule_id))
+
+    async def clear_expired_workspace_evidence(self, now):
+        table = schema.workspace_evidence
+        expired = (sa.select(table.c.id).where(table.c.content_expires_at <= now)
+                   .order_by(table.c.content_expires_at).limit(100).with_for_update(skip_locked=True))
+        await self.conn.execute(table.update().where(table.c.id.in_(expired))
+                                .values(fragments=[], content_expires_at=None))
 
     def __init__(self, connection, tasks):
         self.conn, self.tasks = connection, tasks
@@ -244,7 +252,8 @@ class _Pg(_Owned):
                    entries.c.body["sources"].cast(sa.Text) != "[]",
                    entries.c.body["notices"].cast(sa.Text) != "[]",
                    entries.c.body["personal_refs"].astext.is_not(None),
-                   entries.c.body["memory_evidence"].astext.is_not(None)))
+                   entries.c.body["memory_evidence"].astext.is_not(None),
+                   entries.c.body["workspace_evidence_id"].astext.is_not(None)))
         return [dict(row) for row in (await self.conn.execute(query)).mappings()]
 
     async def unseen(self, conv):
@@ -372,6 +381,13 @@ class PgDialogue:
 
 
 class _Memory(_Owned):
+    async def clear_expired_workspace_evidence(self, now):
+        rows = self.engine.rows["workspace_evidence"].values()
+        expired = sorted((row for row in rows if row["content_expires_at"] is not None
+                          and row["content_expires_at"] <= now), key=lambda row: row["content_expires_at"])
+        for row in expired[:100]:
+            await self.update("workspace_evidence", row["id"], {"fragments": [], "content_expires_at": None})
+
     async def dataset_version(self, scope, path):
         from .memory_proactive import current_versions
 
@@ -502,6 +518,7 @@ class _Memory(_Owned):
         rows = await self.rows("entries", {"conversation_id": conv["id"]}, gt={"position": conv["cleared"]})
         return [row for row in rows if row["kind"] == "notice" or row["body"]["sources"] or row["body"]["notices"]
                 or row["body"].get("personal_refs") or row["body"].get("memory_evidence")
+                 or row["body"].get("workspace_evidence_id")
                 or row["projection"] != self.engine.store.tasks[row["task_id"]].status]
 
     async def unseen(self, conv):
@@ -616,12 +633,19 @@ class MemoryDialogue:
             finally:
                 self.created_tasks.clear()
 
-    def publishable(self, task):
+    def publishable(self, task, now):
         run = self.rows["runs"].get(task.id)
         if not run:
             return False
         entry = self.rows["entries"][run["entry_id"]]
         conv = self.rows["conversations"][entry["conversation_id"]]
+        if evidence_id := entry["body"].get("workspace_evidence_id"):
+            evidence = self.rows["workspace_evidence"].get(evidence_id)
+            if not evidence or not consumed_evidence_matches(
+                evidence, conv, self.rows["local_devices"].get(evidence["device_id"]),
+                self.rows["workspace_bindings"].get(evidence["binding_id"]), task.id, now,
+            ):
+                return False
         return (conv["deleted_at"] is None and entry["task_id"] == task.id and entry["position"] > conv["cleared"]
                 and all(self.rows["sources"][pin["id"]]["active"] for pin in entry["body"]["sources"]
                         if not pin["id"].startswith("att_")))
@@ -643,7 +667,7 @@ class MemoryDialogue:
                    for row in self.rows["entries"].values())
 
 
-async def pg_publishable(conn, task):
+async def pg_publishable(conn, task, now):
     runs, entries, conv, sources = (_TABLES[name] for name in ("runs", "entries", "conversations", "sources"))
     query = sa.select(entries.c.body, entries.c.position, conv.c.cleared, conv.c.deleted_at).select_from(
         runs.join(entries, runs.c.entry_id == entries.c.id).join(conv, entries.c.conversation_id == conv.c.id)
@@ -651,6 +675,16 @@ async def pg_publishable(conn, task):
     row = (await conn.execute(query)).one_or_none()
     if row is None or row.deleted_at is not None or row.position <= row.cleared:
         return False
+    if evidence_id := row.body.get("workspace_evidence_id"):
+        from ..contracts import Actor
+
+        tx = _Pg(conn, None)
+        actor = Actor(scope_id=task.scope_id, actor_id=task.actor_id)
+        conversation = await tx.get("conversations", task.conversation_id)
+        try:
+            await consumed_evidence(tx, actor, conversation, evidence_id, task.id, now, lock=True)
+        except NotFound:
+            return False
     ids = {pin["id"] for pin in row.body["sources"] if not pin["id"].startswith("att_")}
     if not ids:
         return True

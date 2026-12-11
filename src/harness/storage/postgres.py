@@ -716,7 +716,7 @@ class PgTaskRepository:
             if outcome.status is TaskStatus.SUCCEEDED and task.request_key.startswith("dialogue:"):
                 from .dialogue_sessions import pg_publishable
                 from ..dialogue import revoked_outcome
-                if not await pg_publishable(conn, task):
+                if not await pg_publishable(conn, task, now):
                     outcome, transform = revoked_outcome(), None
             assert_transition(task.status, outcome.status)
             if outcome.status is TaskStatus.SUCCEEDED:

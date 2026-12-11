@@ -1,6 +1,7 @@
 """Server-side enrollment records for the opt-in local devices pilot."""
 
 import sqlalchemy as sa
+from sqlalchemy.dialects.postgresql import JSONB
 
 
 def local_device_tables(metadata):
@@ -35,3 +36,26 @@ def local_device_tables(metadata):
     )
     sa.Index("ix_workspace_owner_project", bindings.c.scope_id, bindings.c.actor_id, bindings.c.project_id)
     return devices, pairings, bindings
+
+
+def workspace_evidence_table(metadata):
+    timestamp = sa.DateTime(timezone=True)
+    evidence = sa.Table(
+        "workspace_evidence", metadata,
+        sa.Column("id", sa.Text, primary_key=True),
+        sa.Column("scope_id", sa.Text, nullable=False), sa.Column("actor_id", sa.Text, nullable=False),
+        sa.Column("project_id", sa.Text, nullable=False), sa.Column("conversation_id", sa.Text, nullable=False),
+        sa.Column("device_id", sa.Text, nullable=False), sa.Column("binding_id", sa.Text, nullable=False),
+        sa.Column("device_generation", sa.Integer, nullable=False),
+        sa.Column("binding_generation", sa.Integer, nullable=False),
+        sa.Column("key_digest", sa.Text, nullable=False),
+        sa.Column("fingerprint", sa.Text, nullable=False),
+        sa.Column("question_sha256", sa.Text, nullable=False),
+        sa.Column("fragments", JSONB, nullable=False),
+        sa.Column("draft_expires_at", timestamp, nullable=False),
+        sa.Column("content_expires_at", timestamp), sa.Column("claimed_task_id", sa.Text),
+        sa.UniqueConstraint("device_id", "conversation_id", "key_digest", name="uq_workspace_evidence_key"),
+    )
+    sa.Index("ix_workspace_evidence_expiry", evidence.c.content_expires_at,
+             postgresql_where=evidence.c.content_expires_at.is_not(None))
+    return evidence

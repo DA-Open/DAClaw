@@ -1,9 +1,10 @@
-"""Pair a device and declare a selected local directory to Dara."""
+"""Pair a local device, register a directory, and ask a project question."""
 
 from __future__ import annotations
 
 import argparse
 import getpass
+from hashlib import sha256
 from ipaddress import ip_address
 import json
 import os
@@ -25,9 +26,14 @@ from .device_labels import DEVICE_CREDENTIAL, device_label
 
 _PAIRING_CODE = re.compile(r"dara-pair-[A-Za-z0-9_-]{43}")
 _DEVICE_TOKEN = re.compile(r"dara-device-[A-Za-z0-9_-]{43}")
+_ROUTE_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_REQUEST_KEY = re.compile(r"[A-Za-z0-9_.-]{1,200}")
 _MAX_STATE_BYTES = 1024 * 1024
+_MAX_QUESTION_CHARS = 8000
 _DEVICE_FIELDS = ("id", "name", "project_id", "generation", "status", "expires_at")
 _WORKSPACE_FIELDS = ("id", "directory_id", "alias", "device_id", "project_id", "generation", "status", "expires_at")
+_ACTIVE_WORKSPACE_FIELDS = ("binding_id", "directory_id", "project_id", "conversation_id", "generation", "expires_at")
+_MESSAGE_FIELDS = ("message_id", "reply_id", "task_id", "events_url")
 
 
 class DeviceError(Exception):
@@ -40,6 +46,7 @@ class _Selection(BaseModel):
     root: str
     alias: str
     directory_id: str
+    root_identity: str | None = None
 
 
 class _State(BaseModel):
@@ -69,16 +76,17 @@ def _server_url(raw: str) -> str:
     return url.geturl().rstrip("/")
 
 
+def _secret_input(label: str) -> str:
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            return getpass.getpass(label.capitalize() + ": ").strip()
+        except getpass.GetPassWarning:
+            raise DeviceError(f"Cannot read the {label} without echo on this terminal.") from None
+
+
 def _pairing_code() -> str:
-    if sys.stdin.isatty():
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", getpass.GetPassWarning)
-            try:
-                code = getpass.getpass("Pairing code: ").strip()
-            except getpass.GetPassWarning:
-                raise DeviceError("Cannot read the pairing code without echo on this terminal.") from None
-    else:
-        code = sys.stdin.readline(128).strip()
+    code = _secret_input("pairing code") if sys.stdin.isatty() else sys.stdin.readline(128).strip()
     if not _PAIRING_CODE.fullmatch(code):
         raise DeviceError("A valid one-time pairing code is required.")
     return code
@@ -109,7 +117,7 @@ def _load_state(path: Path) -> _State:
 
 def _save_state(path: Path, state: _State) -> None:
     path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-    values = state.model_dump(mode="json", exclude={"device_token"})
+    values = state.model_dump(mode="json", exclude={"device_token"}, exclude_none=True)
     # Persist the credential on the device so separate CLI invocations can
     # authenticate. NamedTemporaryFile is private on POSIX before it is renamed.
     values["device_token"] = state.device_token.get_secret_value()
@@ -129,12 +137,21 @@ def _save_state(path: Path, state: _State) -> None:
             temporary.unlink(missing_ok=True)
 
 
-def _request(server: str, method: str, suffix: str, token: str, *, body: dict | None = None) -> dict:
+def _request(
+    server: str,
+    method: str,
+    suffix: str,
+    token: str,
+    *,
+    body: dict | None = None,
+    idempotency_key: str | None = None,
+) -> dict:
+    headers = {"Authorization": "Bearer " + token}
+    if idempotency_key is not None:
+        headers["Idempotency-Key"] = idempotency_key
     try:
         with httpx.Client(timeout=10, verify=True, follow_redirects=False, trust_env=False) as client:
-            response = client.request(
-                method, server + suffix, headers={"Authorization": "Bearer " + token}, json=body,
-            )
+            response = client.request(method, server + suffix, headers=headers, json=body)
     except (httpx.HTTPError, httpx.InvalidURL, ValueError):
         raise DeviceError("Could not contact the device management server.") from None
     if not response.is_success:
@@ -188,6 +205,8 @@ def _pair(path: Path, raw_server: str) -> dict:
 
 
 def _register(path: Path, state: _State, selected: Path, alias: str, *, new_selection: bool) -> dict:
+    from .device_workspace import WorkspaceReadError, root_identity
+
     try:
         alias = device_label(alias)
     except ValueError as error:
@@ -195,13 +214,23 @@ def _register(path: Path, state: _State, selected: Path, alias: str, *, new_sele
     root = selected.expanduser().resolve(strict=True)
     if not root.is_dir():
         raise DeviceError("Select a local directory.")
+    try:
+        identity = root_identity(root)
+    except WorkspaceReadError as error:
+        raise DeviceError(str(error)) from None
+
     selection = None if new_selection else next(
         (item for item in reversed(state.selections) if Path(item.root) == root and item.alias == alias),
         None,
     )
+    needs_save = selection is None or selection.root_identity is None
     if selection is None:
         selection = _Selection(root=str(root), alias=alias, directory_id="dir_" + uuid4().hex)
         state.selections.append(selection)
+    if selection.root_identity is not None and selection.root_identity != identity:
+        raise DeviceError("The selected directory has been replaced. Register with --new-selection and confirm the new binding.")
+    if needs_save:
+        selection.root_identity = identity
         # Save before making the request, so a timeout or lost reply leaves the
         # same opaque ID available for an explicit retry.
         _save_state(path, state)
@@ -210,6 +239,95 @@ def _register(path: Path, state: _State, selected: Path, alias: str, *, new_sele
         body={"directory_id": selection.directory_id, "alias": selection.alias},
     )
     return _public_view(reply, _WORKSPACE_FIELDS)
+
+
+def _question() -> str:
+    if sys.stdin.isatty():
+        print("Question: ", end="", file=sys.stderr, flush=True)
+        line = sys.stdin.readline(_MAX_QUESTION_CHARS + 3)
+    elif (pipe := getattr(sys.stdin, "buffer", None)) is not None:
+        line = pipe.readline(4 * _MAX_QUESTION_CHARS + 3).decode("utf-8")
+    else:
+        line = sys.stdin.readline(_MAX_QUESTION_CHARS + 3)
+    if len(line.rstrip("\r\n")) > _MAX_QUESTION_CHARS or not line.strip():
+        raise DeviceError("Enter one question of 1–8000 characters.")
+    return line.strip()
+
+
+def _user_token() -> str:
+    token = (_secret_input("project user bearer token") if sys.stdin.isatty()
+             else os.environ.get("DARA_DEVICE_USER_TOKEN", "").strip())
+    if not re.fullmatch(r"[!-~]{1,4096}", token) or DEVICE_CREDENTIAL.search(token):
+        raise DeviceError("Provide a project user bearer token using the terminal prompt or DARA_DEVICE_USER_TOKEN.")
+    return token
+
+
+def _receipt(reply: dict, user_token: str) -> dict:
+    value = _public_view(reply, _MESSAGE_FIELDS)
+    entry_id, _, role = value["message_id"].partition(":")
+    task_id = value["task_id"]
+    if (not _ROUTE_ID.fullmatch(entry_id) or role != "user"
+            or value["reply_id"] != entry_id + ":assistant" or not _ROUTE_ID.fullmatch(task_id)
+            or value["events_url"] != f"/tasks/{task_id}/events"
+            or any(user_token in item for item in value.values())):
+        raise DeviceError("The server returned an invalid project message receipt.")
+    return value
+
+
+def _ask(state: _State, conversation: str, binding: str, key: str | None) -> dict:
+    from .device_workspace import WorkspaceReadError, find_evidence
+
+    if not _ROUTE_ID.fullmatch(conversation) or not _ROUTE_ID.fullmatch(binding):
+        raise DeviceError("Use a valid conversation and directory binding ID.")
+    key = key if key is not None else "device-ask-" + uuid4().hex
+    if not _REQUEST_KEY.fullmatch(key) or DEVICE_CREDENTIAL.search(key):
+        raise DeviceError("Use a request key with up to 200 letters, numbers, dots, dashes or underscores.")
+    question, user_token = _question(), _user_token()
+    device_token = state.device_token.get_secret_value()
+    if user_token in question or DEVICE_CREDENTIAL.search(question) or user_token in key:
+        raise DeviceError("Keep credentials separate from the question and request key.")
+
+    target = {"binding_id": binding, "conversation_id": conversation}
+    active = _public_view(_request(
+        state.server, "POST", "/device/v1/workspace-evidence/check", device_token, body=target,
+    ), _ACTIVE_WORKSPACE_FIELDS)
+    if (active["binding_id"] != binding or active["conversation_id"] != conversation
+            or not _ROUTE_ID.fullmatch(active["project_id"]) or active["generation"] < 1):
+        raise DeviceError("The server returned a different directory binding or conversation.")
+    selection = next((item for item in state.selections if item.directory_id == active["directory_id"]), None)
+    if selection is None:
+        raise DeviceError("This device has no local selection for the confirmed directory binding.")
+    if selection.root_identity is None:
+        raise DeviceError("Run register once with the original directory and alias to confirm its local identity.")
+    try:
+        fragments = find_evidence(Path(selection.root), question, expected_root_identity=selection.root_identity)
+    except WorkspaceReadError as error:
+        raise DeviceError(str(error)) from None
+    if not fragments:
+        raise DeviceError("No matching local text was found. Ask with a file name or a phrase from the material.")
+    if any(user_token in item or DEVICE_CREDENTIAL.search(item)
+           for fragment in fragments for item in (fragment["path"], fragment["text"])):
+        raise DeviceError("A matching fragment contains a credential, so the question was not sent.")
+
+    upload = target | {
+        "expected_generation": active["generation"],
+        "question_sha256": sha256(question.encode("utf-8")).hexdigest(),
+        "fragments": fragments,
+    }
+    try:
+        draft = _public_view(_request(
+            state.server, "POST", "/device/v1/workspace-evidence", device_token, body=upload, idempotency_key=key,
+        ), ("evidence_id", "expires_at"))
+        evidence_id = draft["evidence_id"]
+        if not _ROUTE_ID.fullmatch(evidence_id):
+            raise DeviceError("The server returned an invalid evidence reference.")
+        reply = _request(
+            state.server, "POST", f"/conversations/{conversation}/messages", user_token,
+            body={"text": question, "mode": "text", "workspace_evidence_id": evidence_id}, idempotency_key=key,
+        )
+        return _receipt(reply, user_token)
+    except DeviceError as error:
+        raise DeviceError(f"{error} For the same question, reuse --idempotency-key {key} when retrying.") from None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -223,6 +341,10 @@ def main(argv: list[str] | None = None) -> int:
     register.add_argument("--alias", required=True)
     register.add_argument("--new-selection", action="store_true", help="request a new grant after revocation or expiry")
     commands.add_parser("status", help="check the current device credential")
+    ask = commands.add_parser("ask", help="read relevant excerpts locally and submit one project message")
+    ask.add_argument("--conversation", required=True)
+    ask.add_argument("--binding", required=True)
+    ask.add_argument("--idempotency-key", help="reuse this key for an explicit retry of the same question")
     args = parser.parse_args(argv)
 
     try:
@@ -233,6 +355,8 @@ def main(argv: list[str] | None = None) -> int:
             state = _load_state(path)
             if args.command == "register":
                 result = _register(path, state, args.directory, args.alias, new_selection=args.new_selection)
+            elif args.command == "ask":
+                result = _ask(state, args.conversation, args.binding, args.idempotency_key)
             else:
                 reply = _request(state.server, "GET", "/device/v1/status", state.device_token.get_secret_value())
                 result = _public_view(reply.get("device"), _DEVICE_FIELDS)

@@ -74,6 +74,7 @@ class MessageIn(_Input):
     skills: list[Skill] | None = Field(default=None, max_length=4)
     attachment_ids: list[str] = Field(default_factory=list, max_length=12)
     source_ids: list[str] = Field(default_factory=list, max_length=12)
+    workspace_evidence_id: str | None = Field(default=None, pattern=r"^evidence_[a-f0-9]{32}$")
 
     @field_validator("text")
     @classmethod
@@ -88,6 +89,14 @@ class MessageIn(_Input):
         if len(set(ids)) != len(ids):
             raise ValueError("source IDs must be unique")
         return ids
+
+    @model_validator(mode="after")
+    def evidence_turn(self):
+        if self.workspace_evidence_id and (
+            self.mode != "text" or self.reply_to or self.source_ids or self.attachment_ids or self.skills is not None
+        ):
+            raise ValueError("workspace evidence requires a standalone project text message")
+        return self
 
 
 class BrowseIn(_Input):
@@ -166,6 +175,7 @@ def routes(system):
     router = APIRouter()
     dialogue, store = system.dialogue, system.dialogue.store
     local_devices = getattr(system, "local_devices", None)
+    workspace_evidence = getattr(dialogue, "workspace_evidence", None)
     from . import dialogue_attachments
     router.include_router(dialogue_attachments.routes(system))
     cursor = InboxCursor(system.config.artifact_root)
@@ -230,6 +240,8 @@ def routes(system):
             result["foreground_tables"] = {"uploads": 1, "versions": 1}
         if local_devices is not None and local_devices.enabled(_actor(request)):
             result["workspace_management"] = 1
+        if workspace_evidence is not None and workspace_evidence.enabled(_actor(request)):
+            result["workspace_evidence"] = 1
         return result
 
     @router.post("/projects", status_code=201)
@@ -474,6 +486,12 @@ def routes(system):
                    key: str | None = Header(None, alias="Idempotency-Key")):
         actor = _actor(request)
         key = _idempotency(key)
+        if payload.workspace_evidence_id:
+            if workspace_evidence is None or not workspace_evidence.enabled(actor):
+                raise NotFound("workspace evidence is unavailable")
+            entry = await dialogue.submit(actor, cid, key, payload.text, "text", [], None,
+                                          workspace_evidence_id=payload.workspace_evidence_id)
+            return _submission(entry)
         target, auto_report = payload.reply_to, False
         if payload.mode == "text" and not (payload.source_ids or payload.attachment_ids or payload.skills):
             from ..data_workflows import analysis_intent

@@ -212,7 +212,11 @@ class DialogueRepository:
             await tx.insert("attachments", row)
         return row["id"]
 
-    async def accept(self, actor, conversation_id, key, body, task, *, output_binding=None):
+    async def clear_expired_workspace_evidence(self, now):
+        async with self.transaction() as tx:
+            await tx.clear_expired_workspace_evidence(now)
+
+    async def accept(self, actor, conversation_id, key, body, task, *, output_binding=None, workspace_evidence=None):
         async with self.transaction() as tx:
             if output_binding and "project_id" in output_binding:
                 # Match the project-deletion lock order before locking its conversation.
@@ -238,6 +242,10 @@ class DialogueRepository:
                 await tx.update("workflows", flow["id"], {"phase": "analyzing", "source_id": pin["id"],
                                 "version_event": pin["event"], "analysis_task_id": task.id})
             await self._check_inputs(tx, conversation, body)
+            if evidence_id := body.get("workspace_evidence_id"):
+                if workspace_evidence is None:
+                    raise NotFound("workspace evidence is unavailable")
+                await workspace_evidence.claim(tx, actor, conversation, evidence_id, key, task)
             revision = await self.advance(tx, conversation, task.created_at)
             number = revision
             if "workflow" in body:
@@ -267,6 +275,8 @@ class DialogueRepository:
             if (not entry or entry["conversation_id"] != conversation_id
                     or entry["kind"] != "turn" or entry["position"] <= conversation["cleared"]):
                 raise NotFound("message not found")
+            if entry["body"].get("workspace_evidence_id"):
+                raise InvalidTransition("submit a new message with current workspace evidence")
             if entry["body"].get("workflow") or entry["body"].get("workflow_parent") != workflow_id:
                 raise InvalidTransition("restart the two-stage workflow with a new request key")
             recorded = entry["body"].get("retry_keys", {})
@@ -306,6 +316,8 @@ class DialogueRepository:
             entry = await tx.get("entries", entry_id)
             if entry["position"] <= conv["cleared"]:
                 raise NotFound("message not found")
+            if entry["body"].get("workspace_evidence_id"):
+                raise InvalidTransition("submit a new message with current workspace evidence")
             additions = entry["body"].get("supplements", {})
             if key in additions:
                 receipt = additions[key]

@@ -1,0 +1,226 @@
+"""The foreground ask command keeps device evidence and user messaging separate."""
+
+from hashlib import sha256
+import io
+import json
+import os
+
+import httpx
+import pytest
+
+from harness import device_cli, device_workspace
+
+from .test_device_cli import _TOKEN, _transport
+
+
+USER_TOKEN = "project-user-token-only-for-dialogue"
+QUESTION = "交接记录里待复核的箱数是多少？"
+ROOT_IDENTITY = "fixture-root-one"
+DIRECTORY_ID = "dir_" + "a" * 32
+PROJECT = "project_fixture"
+CONVERSATION = "conv_fixture"
+BINDING = "workspace_fixture"
+OPERATION = "ask-fixture-once"
+EVIDENCE_ID = "evidence_fixture"
+CHECK = "/device/v1/workspace-evidence/check"
+EVIDENCE = "/device/v1/workspace-evidence"
+MESSAGE = f"/conversations/{CONVERSATION}/messages"
+EXPIRY = "2027-01-01T00:00:00Z"
+ACTIVE = {
+    "binding_id": BINDING, "directory_id": DIRECTORY_ID, "project_id": PROJECT,
+    "conversation_id": CONVERSATION, "generation": 2, "expires_at": EXPIRY,
+}
+RECEIPT = {
+    "message_id": "msg_fixture:user", "reply_id": "msg_fixture:assistant",
+    "task_id": "task_fixture", "events_url": "/tasks/task_fixture/events",
+}
+FRAGMENT = {"path": "班组/交接.txt", "file_sha256": "a" * 64, "start_line": 3, "end_line": 3, "text": "待复核 23 箱"}
+
+
+@pytest.fixture
+def device_state(tmp_path, monkeypatch):
+    root = (tmp_path / "本机绝对目录").resolve()
+    root.mkdir()
+    state = tmp_path / "device.json"
+    state.write_text(json.dumps({
+        "server": "http://127.0.0.1",
+        "device_token": _TOKEN,
+        "selections": [{"root": str(root), "alias": "交接资料", "directory_id": DIRECTORY_ID,
+                        "root_identity": ROOT_IDENTITY}],
+    }, ensure_ascii=False), encoding="utf-8")
+    if os.name == "posix":
+        state.chmod(0o600)
+    monkeypatch.setenv("DARA_DEVICE_USER_TOKEN", USER_TOKEN)
+    monkeypatch.setattr(device_cli.sys, "stdin", io.StringIO("  " + QUESTION + " \n"))
+    return state, root
+
+
+def ask(state, *extra):
+    return device_cli.main(["--state", str(state), "ask", "--conversation", CONVERSATION,
+                            "--binding", BINDING, "--idempotency-key", OPERATION, *extra])
+
+
+def test_one_question_uses_independent_credentials_and_reuses_the_same_operation_key(
+    device_state, monkeypatch, capsys,
+):
+    state, root = device_state
+    before = state.read_bytes()
+    steps = []
+
+    def find_evidence(path, question, *, expected_root_identity):
+        assert path == root
+        assert question == QUESTION and expected_root_identity == ROOT_IDENTITY
+        assert steps[-1] == CHECK
+        steps.append("read")
+        return [FRAGMENT]
+
+    monkeypatch.setattr(device_workspace, "find_evidence", find_evidence)
+
+    def handle(request):
+        suffix = request.url.path
+        steps.append(suffix)
+        assert request.method == "POST"
+        assert _TOKEN.encode() not in request.content
+        assert USER_TOKEN.encode() not in request.content
+        body = json.loads(request.content)
+        assert str(root) not in json.dumps(body, ensure_ascii=False)
+        target = {"binding_id": BINDING, "conversation_id": CONVERSATION}
+        if suffix == CHECK:
+            assert request.headers["Authorization"] == "Bearer " + _TOKEN
+            assert "Idempotency-Key" not in request.headers and body == target
+            return httpx.Response(200, json=ACTIVE)
+        assert request.headers["Idempotency-Key"] == OPERATION
+        if suffix == EVIDENCE:
+            assert request.headers["Authorization"] == "Bearer " + _TOKEN
+            assert body == target | {
+                "expected_generation": 2, "question_sha256": sha256(QUESTION.encode()).hexdigest(),
+                "fragments": [FRAGMENT],
+            }
+            return httpx.Response(201, json={"evidence_id": EVIDENCE_ID, "expires_at": EXPIRY})
+        assert suffix == MESSAGE and request.headers["Authorization"] == "Bearer " + USER_TOKEN
+        assert body == {"text": QUESTION, "mode": "text", "workspace_evidence_id": EVIDENCE_ID}
+        return httpx.Response(202, json=RECEIPT | {"undisclosed": FRAGMENT | {"token": USER_TOKEN}})
+
+    _transport(monkeypatch, handle)
+    for _ in range(2):
+        monkeypatch.setattr(device_cli.sys, "stdin", io.StringIO("  " + QUESTION + " \n"))
+        assert ask(state) == 0
+        captured = capsys.readouterr()
+        assert json.loads(captured.out) == RECEIPT
+        assert not captured.err
+    assert steps == [CHECK, "read", EVIDENCE, MESSAGE] * 2
+    assert state.read_bytes() == before
+
+
+@pytest.mark.parametrize("failure", [
+    "offline", "revoked", "wrong_conversation", "unknown_directory", "no_match", "changed_root", "over_limit",
+])
+def test_ask_does_not_upload_or_queue_without_authorized_local_evidence(device_state, monkeypatch, capsys, failure):
+    state, root = device_state
+    calls = []
+    local_reads = []
+
+    def handle(request):
+        calls.append(request.url.path)
+        assert request.url.path == CHECK
+        if failure == "offline":
+            raise httpx.ConnectError("do not print " + _TOKEN, request=request)
+        if failure == "revoked":
+            return httpx.Response(404, text=USER_TOKEN)
+        reply = ACTIVE.copy()
+        if failure == "wrong_conversation":
+            reply["conversation_id"] = "conv_other"
+        if failure == "unknown_directory":
+            reply["directory_id"] = "dir_" + "b" * 32
+        return httpx.Response(200, json=reply)
+
+    def find_evidence(path, question, *, expected_root_identity):
+        local_reads.append((path, question, expected_root_identity))
+        if failure == "changed_root":
+            raise device_workspace.WorkspaceReadError("The selected local directory has changed. Confirm a new binding.")
+        if failure == "over_limit":
+            raise device_workspace.WorkspaceReadError("Local workspace search reached its byte limit.")
+        return []
+
+    _transport(monkeypatch, handle)
+    monkeypatch.setattr(device_workspace, "find_evidence", find_evidence)
+    assert ask(state) == 1
+    assert calls == [CHECK]
+    assert local_reads == (
+        [(root, QUESTION, ROOT_IDENTITY)] if failure in {"no_match", "changed_root", "over_limit"} else []
+    )
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert _TOKEN not in captured.err and USER_TOKEN not in captured.err and str(root) not in captured.err
+    if failure == "no_match":
+        assert "No matching local text" in captured.err
+    if failure == "over_limit":
+        assert "reached its byte limit" in captured.err
+
+
+def test_old_selection_requires_local_confirmation_and_retains_its_directory_id(device_state, monkeypatch, capsys):
+    state, root = device_state
+    values = json.loads(state.read_bytes())
+    values["selections"][0].pop("root_identity")
+    state.write_text(json.dumps(values, ensure_ascii=False), encoding="utf-8")
+    calls = []
+    root_id = ROOT_IDENTITY
+
+    def handle(request):
+        calls.append(request.url.path)
+        if request.url.path == CHECK:
+            return httpx.Response(200, json=ACTIVE)
+        assert request.url.path == "/device/v1/directories"
+        payload = json.loads(request.content)
+        assert set(payload) == {"directory_id", "alias"}
+        return httpx.Response(201, json=payload | {
+            "id": BINDING, "device_id": "device_fixture", "project_id": PROJECT,
+            "generation": 2, "status": "active", "expires_at": EXPIRY,
+        })
+
+    def no_read(*args, **kwargs):
+        pytest.fail("an unconfirmed legacy directory was read")
+
+    _transport(monkeypatch, handle)
+    monkeypatch.setattr(device_workspace, "find_evidence", no_read)
+    monkeypatch.setattr(device_workspace, "root_identity", lambda selected: root_id)
+    assert ask(state) == 1
+    assert "Run register once" in capsys.readouterr().err
+    assert calls == [CHECK]
+
+    args = ["--state", str(state), "register", str(root), "--alias", "交接资料"]
+    assert device_cli.main(args) == 0
+    assert json.loads(capsys.readouterr().out)["directory_id"] == DIRECTORY_ID
+    persisted = json.loads(state.read_bytes())["selections"]
+    assert persisted == [{"root": str(root), "alias": "交接资料", "directory_id": DIRECTORY_ID,
+                          "root_identity": ROOT_IDENTITY}]
+    root_id = "fixture-root-replaced"
+    assert device_cli.main(args) == 1
+    assert "confirm the new binding" in capsys.readouterr().err
+    assert calls == [CHECK, "/device/v1/directories"]
+    assert json.loads(state.read_bytes())["selections"] == persisted
+    assert device_cli.main(args + ["--new-selection"]) == 0
+    assert json.loads(capsys.readouterr().out)["directory_id"] != DIRECTORY_ID
+    assert json.loads(state.read_bytes())["selections"][-1]["root_identity"] == root_id
+
+
+def test_ask_preserves_the_retry_key_after_a_lost_message_response(device_state, monkeypatch, capsys):
+    state, root = device_state
+    monkeypatch.setattr(device_workspace, "find_evidence", lambda *args, **kwargs: [FRAGMENT])
+    calls = []
+
+    def handle(request):
+        calls.append(request.url.path)
+        if request.url.path == CHECK:
+            return httpx.Response(200, json=ACTIVE)
+        if request.url.path == EVIDENCE:
+            return httpx.Response(201, json={"evidence_id": EVIDENCE_ID, "expires_at": EXPIRY})
+        assert request.url.path == MESSAGE
+        raise httpx.ReadTimeout(str(root) + USER_TOKEN, request=request)
+
+    _transport(monkeypatch, handle)
+    assert ask(state) == 1
+    captured = capsys.readouterr()
+    assert not captured.out and f"--idempotency-key {OPERATION}" in captured.err
+    assert _TOKEN not in captured.err and USER_TOKEN not in captured.err and str(root) not in captured.err
+    assert calls == [CHECK, EVIDENCE, MESSAGE]

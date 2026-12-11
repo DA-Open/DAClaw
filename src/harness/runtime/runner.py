@@ -89,6 +89,7 @@ from ..personal.transform_types import TRANSFORM_CAPABILITY, TRANSFORM_TOOL
 from .budget import MIN_OUTPUT_TOKENS, BudgetReminders, ModelBudget, ModelReservation, ReminderState
 from .model_measurement import CallObservation, ModelCallStart, observe_call
 from ..storage.runtime_controls import execution_pause_keys
+from ..workspace_evidence import WORKSPACE_DATA_KIND
 from .models.base import ModelAdapter, ModelError
 
 log = logging.getLogger(__name__)
@@ -365,6 +366,12 @@ class AgentRunner:
         if (await self._repos.events.pauses()).intersection(execution_pause_keys(task)):
             await self._budget.release(reservation.call_id, self._clock())
             return self._failed(run, ErrorCode.BUDGET_EXHAUSTED, "model calls are paused")
+        if dialogue is not None and any(message.get("kind") == WORKSPACE_DATA_KIND for message in context.messages):
+            try:
+                await dialogue.task_guard(task)
+            except NotFound:
+                await self._budget.release(reservation.call_id, self._clock())
+                return self._failed(run, ErrorCode.FORBIDDEN, "dialogue source is no longer available")
         if images:
             wire_messages = list(context.messages)
             wire_messages[1] = wire_messages[1] | {"images": images}
