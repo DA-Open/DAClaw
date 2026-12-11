@@ -165,8 +165,19 @@ async def test_device_evidence_claim_is_bound_to_message_once_and_expires(repos,
         assert (await _draft(api, token, "invalid-role", with_role)).status_code == 400
 
         key = "idempotent-project-evidence"
+        async def check_replay(question, operation_key=key, device_token=token):
+            return await api.post(CHECK, headers=_bearer(device_token) | {"Idempotency-Key": operation_key},
+                                  json=target | {"question_sha256": sha256(question.encode()).hexdigest()})
+
+        fresh = await check_replay(QUESTION)
+        assert fresh.status_code == 200 and "evidence_id" not in fresh.json()
         first, second = await asyncio.gather(*(_stage(api, token, key, body) for _ in range(2)))
         assert first == second
+        replay = await check_replay(QUESTION)
+        assert replay.status_code == 200 and replay.json() == fresh.json() | {"evidence_id": first["evidence_id"]}
+        _assert_redacted(replay, sample, token)
+        assert (await check_replay("不同问题")).status_code == 409
+        assert (await check_replay(QUESTION, device_token=another_device)).status_code == 404
         replacement = _upload_body(cid, binding, QUESTION, sample + " revised")
         assert (await _draft(api, token, key, replacement)).status_code == 409
         assert (await _claim(peer, cid, key, first)).status_code == 404
@@ -288,6 +299,13 @@ async def test_evidence_runs_in_original_project_turn_and_is_not_reused_as_histo
         assert (await _claim(api, cid, "issued-before-revocation", staged)).status_code == 404
         repeated = await _claim(api, cid, first_key, first, first_question)
         assert repeated.status_code == 202 and repeated.json() == turn
+        check_revoked = await api.post(
+            CHECK, headers=_bearer(token) | {"Idempotency-Key": first_key},
+            json={"binding_id": binding["id"], "conversation_id": cid,
+                  "question_sha256": sha256(first_question.encode()).hexdigest()},
+        )
+        assert check_revoked.status_code == 404
+        _assert_redacted(check_revoked, first["evidence_id"], first_value, token)
         changed = await _claim(api, cid, first_key, first, first_question + "？")
         assert changed.status_code == 409
         for url in protected:

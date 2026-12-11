@@ -87,7 +87,8 @@ def test_one_question_uses_independent_credentials_and_reuses_the_same_operation
         target = {"binding_id": BINDING, "conversation_id": CONVERSATION}
         if suffix == CHECK:
             assert request.headers["Authorization"] == "Bearer " + _TOKEN
-            assert "Idempotency-Key" not in request.headers and body == target
+            assert request.headers["Idempotency-Key"] == OPERATION
+            assert body == target | {"question_sha256": sha256(QUESTION.encode()).hexdigest()}
             return httpx.Response(200, json=ACTIVE)
         assert request.headers["Idempotency-Key"] == OPERATION
         if suffix == EVIDENCE:
@@ -204,19 +205,38 @@ def test_old_selection_requires_local_confirmation_and_retains_its_directory_id(
     assert json.loads(state.read_bytes())["selections"][-1]["root_identity"] == root_id
 
 
-def test_ask_preserves_the_retry_key_after_a_lost_message_response(device_state, monkeypatch, capsys):
+@pytest.mark.parametrize("root_replaced", [False, True])
+def test_ask_reuses_evidence_after_a_lost_message_response(device_state, monkeypatch, capsys, root_replaced):
     state, root = device_state
-    monkeypatch.setattr(device_workspace, "find_evidence", lambda *args, **kwargs: [FRAGMENT])
+    edited = root / "changed.txt"
+    edited.write_text(FRAGMENT["text"], encoding="utf-8")
     calls = []
+    selected_bytes = []
+    staged = False
+
+    def find_evidence(path, question, *, expected_root_identity):
+        assert not staged, "a replay reopened source content"
+        assert path == root and question == QUESTION and expected_root_identity == ROOT_IDENTITY
+        selected_bytes.append(edited.read_bytes())
+        return [FRAGMENT]
+
+    monkeypatch.setattr(device_workspace, "find_evidence", find_evidence)
+    monkeypatch.setattr(device_workspace, "root_identity", lambda _: "new-root" if root_replaced else ROOT_IDENTITY)
 
     def handle(request):
+        nonlocal staged
         calls.append(request.url.path)
         if request.url.path == CHECK:
-            return httpx.Response(200, json=ACTIVE)
+            return httpx.Response(200, json=ACTIVE | ({"evidence_id": EVIDENCE_ID} if staged else {}))
         if request.url.path == EVIDENCE:
+            staged = True
             return httpx.Response(201, json={"evidence_id": EVIDENCE_ID, "expires_at": EXPIRY})
         assert request.url.path == MESSAGE
-        raise httpx.ReadTimeout(str(root) + USER_TOKEN, request=request)
+        assert request.headers["Idempotency-Key"] == OPERATION
+        if calls.count(MESSAGE) == 1:
+            raise httpx.ReadTimeout(str(root) + USER_TOKEN, request=request)
+        assert json.loads(request.content)["workspace_evidence_id"] == EVIDENCE_ID
+        return httpx.Response(202, json=RECEIPT)
 
     _transport(monkeypatch, handle)
     assert ask(state) == 1
@@ -224,3 +244,14 @@ def test_ask_preserves_the_retry_key_after_a_lost_message_response(device_state,
     assert not captured.out and f"--idempotency-key {OPERATION}" in captured.err
     assert _TOKEN not in captured.err and USER_TOKEN not in captured.err and str(root) not in captured.err
     assert calls == [CHECK, EVIDENCE, MESSAGE]
+    edited.write_text("新版本 41 箱", encoding="utf-8")
+    monkeypatch.setattr(device_cli.sys, "stdin", io.StringIO(QUESTION + "\n"))
+    assert ask(state) == int(root_replaced)
+    assert selected_bytes == [FRAGMENT["text"].encode()]
+    captured = capsys.readouterr()
+    if root_replaced:
+        assert calls == [CHECK, EVIDENCE, MESSAGE, CHECK]
+        assert "directory has changed" in captured.err and not captured.out
+    else:
+        assert calls == [CHECK, EVIDENCE, MESSAGE, CHECK, MESSAGE]
+        assert json.loads(captured.out) == RECEIPT and not captured.err

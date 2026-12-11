@@ -275,7 +275,7 @@ def _receipt(reply: dict, user_token: str) -> dict:
 
 
 def _ask(state: _State, conversation: str, binding: str, key: str | None) -> dict:
-    from .device_workspace import WorkspaceReadError, find_evidence
+    from .device_workspace import WorkspaceReadError, find_evidence, root_identity
 
     if not _ROUTE_ID.fullmatch(conversation) or not _ROUTE_ID.fullmatch(binding):
         raise DeviceError("Use a valid conversation and directory binding ID.")
@@ -288,9 +288,10 @@ def _ask(state: _State, conversation: str, binding: str, key: str | None) -> dic
         raise DeviceError("Keep credentials separate from the question and request key.")
 
     target = {"binding_id": binding, "conversation_id": conversation}
-    active = _public_view(_request(
-        state.server, "POST", "/device/v1/workspace-evidence/check", device_token, body=target,
-    ), _ACTIVE_WORKSPACE_FIELDS)
+    question_sha256 = sha256(question.encode("utf-8")).hexdigest()
+    checked = _request(state.server, "POST", "/device/v1/workspace-evidence/check", device_token,
+                       body=target | {"question_sha256": question_sha256}, idempotency_key=key)
+    active = _public_view(checked, _ACTIVE_WORKSPACE_FIELDS)
     if (active["binding_id"] != binding or active["conversation_id"] != conversation
             or not _ROUTE_ID.fullmatch(active["project_id"]) or active["generation"] < 1):
         raise DeviceError("The server returned a different directory binding or conversation.")
@@ -299,25 +300,29 @@ def _ask(state: _State, conversation: str, binding: str, key: str | None) -> dic
         raise DeviceError("This device has no local selection for the confirmed directory binding.")
     if selection.root_identity is None:
         raise DeviceError("Run register once with the original directory and alias to confirm its local identity.")
+    reuse = "evidence_id" in checked
     try:
-        fragments = find_evidence(Path(selection.root), question, expected_root_identity=selection.root_identity)
+        if reuse:
+            draft = _public_view(checked, ("evidence_id",))
+            if root_identity(Path(selection.root)) != selection.root_identity:
+                raise WorkspaceReadError("The selected local directory has changed. Confirm a new binding.")
+        else:
+            fragments = find_evidence(Path(selection.root), question, expected_root_identity=selection.root_identity)
     except WorkspaceReadError as error:
         raise DeviceError(str(error)) from None
-    if not fragments:
-        raise DeviceError("No matching local text was found. Ask with a file name or a phrase from the material.")
-    if any(user_token in item or DEVICE_CREDENTIAL.search(item)
-           for fragment in fragments for item in (fragment["path"], fragment["text"])):
-        raise DeviceError("A matching fragment contains a credential, so the question was not sent.")
-
-    upload = target | {
-        "expected_generation": active["generation"],
-        "question_sha256": sha256(question.encode("utf-8")).hexdigest(),
-        "fragments": fragments,
-    }
+    if not reuse:
+        if not fragments:
+            raise DeviceError("No matching local text was found. Ask with a file name or a phrase from the material.")
+        if any(user_token in item or DEVICE_CREDENTIAL.search(item)
+               for fragment in fragments for item in (fragment["path"], fragment["text"])):
+            raise DeviceError("A matching fragment contains a credential, so the question was not sent.")
     try:
-        draft = _public_view(_request(
-            state.server, "POST", "/device/v1/workspace-evidence", device_token, body=upload, idempotency_key=key,
-        ), ("evidence_id", "expires_at"))
+        if not reuse:
+            upload = target | {"expected_generation": active["generation"], "question_sha256": question_sha256,
+                               "fragments": fragments}
+            draft = _public_view(_request(
+                state.server, "POST", "/device/v1/workspace-evidence", device_token, body=upload, idempotency_key=key,
+            ), ("evidence_id", "expires_at"))
         evidence_id = draft["evidence_id"]
         if not _ROUTE_ID.fullmatch(evidence_id):
             raise DeviceError("The server returned an invalid evidence reference.")

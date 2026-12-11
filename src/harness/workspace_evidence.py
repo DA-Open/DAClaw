@@ -79,12 +79,34 @@ class WorkspaceEvidence:
             raise NotFound("workspace evidence is unavailable")
         return conversation, device, binding, now
 
-    async def check(self, authenticated, binding_id, conversation_id):
+    @staticmethod
+    async def _prior(tx, where):
+        rows = await tx.rows("workspace_evidence", where)
+        return rows[0] if rows else None
+
+    @staticmethod
+    def _require_replay(row, device, binding, now):
+        if (row["content_expires_at"] is None or row["content_expires_at"] <= now
+                or not row["fragments"]
+                or row["binding_generation"] != binding["generation"]
+                or row["device_generation"] != device["generation"]):
+            raise NotFound("workspace evidence is unavailable")
+
+    async def check(self, authenticated, binding_id, conversation_id, *, key=None, question_sha256=None):
         async with self.store.transaction() as tx:
-            _, device, binding, _ = await self._target(tx, authenticated, binding_id, conversation_id, lock=False)
-        return {"binding_id": binding_id, "directory_id": binding["directory_id"],
-                "project_id": binding["project_id"], "conversation_id": conversation_id,
-                "generation": binding["generation"], "expires_at": min(device["expires_at"], binding["expires_at"])}
+            _, device, binding, now = await self._target(tx, authenticated, binding_id, conversation_id, lock=key is not None)
+            result = {"binding_id": binding_id, "directory_id": binding["directory_id"],
+                      "project_id": binding["project_id"], "conversation_id": conversation_id,
+                      "generation": binding["generation"], "expires_at": min(device["expires_at"], binding["expires_at"])}
+            if key is not None:
+                prior = await self._prior(tx, {"device_id": device["id"], "conversation_id": conversation_id,
+                                               "key_digest": text_digest(key)})
+                if prior:
+                    if prior["binding_id"] != binding_id or prior["question_sha256"] != question_sha256:
+                        raise IdempotencyConflict("workspace evidence key already used with different input")
+                    self._require_replay(prior, device, binding, now)
+                    result["evidence_id"] = prior["id"]
+        return result
 
     async def upload(self, authenticated, key, *, binding_id, conversation_id, expected_generation,
                      question_sha256, fragments):
@@ -95,15 +117,11 @@ class WorkspaceEvidence:
             if expected_generation != binding["generation"]:
                 raise IdempotencyConflict("workspace binding generation changed")
             where = {"device_id": device["id"], "conversation_id": conv["id"], "key_digest": key_digest}
-            existing = await tx.rows("workspace_evidence", where)
-            if existing:
-                row = existing[0]
+            row = await self._prior(tx, where)
+            if row:
                 if row["fingerprint"] != fingerprint:
                     raise IdempotencyConflict("workspace evidence key already used with different input")
-                if (row["content_expires_at"] is None or row["content_expires_at"] <= now
-                        or row["binding_generation"] != binding["generation"]
-                        or row["device_generation"] != device["generation"]):
-                    raise NotFound("workspace evidence is unavailable")
+                self._require_replay(row, device, binding, now)
             else:
                 expires_at = min(now + DRAFT_TTL, device["expires_at"], binding["expires_at"])
                 row = await tx.insert("workspace_evidence", where | {

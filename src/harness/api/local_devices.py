@@ -72,6 +72,10 @@ class EvidenceTarget(BaseModel):
     conversation_id: str = Field(pattern=r"^conv_[a-f0-9]{32}$")
 
 
+class EvidenceCheckIn(EvidenceTarget):
+    question_sha256: str | None = Field(default=None, pattern=_SHA256)
+
+
 class EvidenceFragment(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -121,6 +125,12 @@ async def _evidence_body(request, model, limit):
         raise InvalidRequest("invalid workspace evidence request") from None
 
 
+def _evidence_key(raw):
+    if not raw or not raw.strip() or len(raw) > 200:
+        raise InvalidRequest("a valid Idempotency-Key is required")
+    return raw.strip()
+
+
 def routes(devices, evidence=None):
     router = APIRouter()
 
@@ -164,17 +174,21 @@ def routes(devices, evidence=None):
 
     if evidence is not None:
         @router.post(EVIDENCE_CHECK)
-        async def check(request: Request):
-            payload = await _evidence_body(request, EvidenceTarget, 1024)
-            return await evidence.check(request.state.local_device, payload.binding_id, payload.conversation_id)
+        async def check(request: Request, response: Response):
+            payload = await _evidence_body(request, EvidenceCheckIn, 1024)
+            key = request.headers.get("idempotency-key")
+            if (key is None) != (payload.question_sha256 is None):
+                raise InvalidRequest("provide the Idempotency-Key together with the question digest")
+            key = _evidence_key(key) if key is not None else None
+            response.headers["Cache-Control"] = "no-store"
+            return await evidence.check(request.state.local_device, payload.binding_id, payload.conversation_id,
+                                        key=key, question_sha256=payload.question_sha256)
 
         @router.post(EVIDENCE_UPLOAD, status_code=201)
         async def upload(request: Request, response: Response):
-            key = request.headers.get("idempotency-key", "")
-            if not key.strip() or len(key) > 200:
-                raise InvalidRequest("a valid Idempotency-Key is required")
+            key = _evidence_key(request.headers.get("idempotency-key"))
             payload = await _evidence_body(request, EvidenceIn, 32768)
             response.headers["Cache-Control"] = "no-store"
-            return await evidence.upload(request.state.local_device, key.strip(), **payload.model_dump())
+            return await evidence.upload(request.state.local_device, key, **payload.model_dump())
 
     return router
