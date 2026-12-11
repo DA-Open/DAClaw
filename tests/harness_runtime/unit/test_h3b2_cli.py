@@ -77,6 +77,7 @@ def test_interactive_resume_can_decline_before_reading_or_before_sending(
             return True
 
     monkeypatch.setattr(device_cli.sys, "stdin", Terminal(responses))
+    monkeypatch.setattr(device_cli, "_interactive_stdin", lambda: True)
     monkeypatch.setattr(device_cli, "_secret_input", lambda _: USER_TOKEN)
 
     def handle(request):
