@@ -222,8 +222,11 @@ def routes(system):
 
     @router.get("/dialogue/skills")
     async def skills_catalog(request: Request):
-        return {"items": catalog(system.policy, _actor(request), MODES, vision_available=dialogue.vision_enabled),
-                "max_table_inputs": dialogue.max_table_inputs}
+        result = {"items": catalog(system.policy, _actor(request), MODES, vision_available=dialogue.vision_enabled),
+                  "max_table_inputs": dialogue.max_table_inputs}
+        if dialogue.transform.versions is not None:
+            result["foreground_tables"] = {"uploads": 1}
+        return result
 
     @router.post("/projects", status_code=201)
     async def project(payload: ProjectIn, request: Request):
@@ -299,7 +302,7 @@ def routes(system):
                 raise NotFound("private source is outside this project")
         existing = await system.repos.subscriptions.current_versions(actor.scope_id, [normalized])
         if existing:
-            await dialogue.source_version(actor, normalized)
+            await dialogue.source_version(actor, normalized, foreground=bool(parts))
         elif not dialogue.may_import(actor, Path(normalized)):
             raise NotFound("source is outside the import catalog")
         return await dialogue.source_view(actor, await store.add_source(actor, project_id, normalized))

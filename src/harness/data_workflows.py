@@ -287,11 +287,11 @@ class DataWorkflows:
             except ValueError as exc:
                 raise InvalidTransition("the verified transformation receipt is unavailable") from exc
             logical = receipt.subject_ref
-            event = await self.dialogue.source_version(actor, logical)
+            event = await self.dialogue.source_version(actor, logical, foreground=True)
             if (event.payload.get("lineage", {}).get("run_key") != receipt.payload["lineage"]["run_key"]
                     or event.payload["sha256"] != receipt.payload["output"]["sha256"]):
                 raise InvalidTransition("the published transformation has been superseded")
-            if await self.dialogue.delivery.transform_status(actor.scope_id, [logical]):
+            if await self.dialogue.foreground_transform_status(actor, logical):
                 raise InvalidTransition("the selected source has an unresolved upstream transformation")
             private = any(pin["id"].startswith("att_") for pin in parent["body"]["selected"])
             output = self.output_binding(actor, conversation, event, task, private)

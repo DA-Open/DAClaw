@@ -57,12 +57,35 @@ async def check_private_refs(dialogue, actor, refs):
         row = await dialogue.store.lookup("attachments", parts[2])
         if not row or not row["ready"]:
             raise NotFound("private source is unavailable")
-        target = await dialogue.store.get(row["target"], row["target_id"], actor)
-        if row["target"] == "conversations":
-            if target["cleared"] != row["cleared"]:
-                raise NotFound("private source is unavailable")
-        elif not any(s["path"] == row["logical"] for s in await dialogue.store.sources(actor, target["id"])):
+        await _check_upload_binding(dialogue.store, actor, row)
+
+
+async def _check_upload_binding(store, actor, row):
+    target = await store.get(row["target"], row["target_id"], actor)
+    if row["target"] == "conversations":
+        if target["cleared"] != row["cleared"]:
             raise NotFound("private source is unavailable")
+    elif not any(s["path"] == row["logical"] for s in await store.sources(actor, target["id"])):
+        raise NotFound("private source is unavailable")
+
+
+async def foreground_table(versions, repos, actor, path):
+    """Authorize the opt-in of the immutable upload that owns this private path."""
+    from .personal.analysis_types import VERSION_SOURCE
+
+    parts = private_parts(versions, path)
+    if not owner_matches(parts, actor):
+        return False
+    row = await repos.dialogue.lookup("attachments", parts[2])
+    if (not row or not row["ready"] or row["media"] != "table"
+            or (row["scope_id"], row["actor_id"]) != (actor.scope_id, actor.actor_id)):
+        return False
+    event = await repos.subscriptions.event(actor.scope_id, row["event"])
+    if (event.source != VERSION_SOURCE or event.subject_ref != row["logical"]
+            or event.payload.get("foreground_upload") is not True):
+        return False
+    await _check_upload_binding(repos.dialogue, actor, row)
+    return True
 
 
 def _validate_image(data, media):
@@ -89,7 +112,7 @@ def _write(path, content):
             stage.unlink(missing_ok=True)
 
 
-async def upload(dialogue, actor, target, target_id, filename, key, chunks):
+async def upload(dialogue, actor, target, target_id, filename, key, chunks, *, foreground=False):
     owner = await dialogue.store.get(target, target_id, actor)
     versions = dialogue.transform.versions
     if versions is None:
@@ -99,6 +122,8 @@ async def upload(dialogue, actor, target, target_id, filename, key, chunks):
     suffix = Path(filename).suffix.lower()
     if suffix not in TABLES and suffix not in MEDIA:
         raise InvalidRequest("unsupported attachment format")
+    if foreground and suffix not in TABLES:
+        raise InvalidRequest("the foreground endpoint accepts table uploads only")
     if target == "projects" and suffix in MEDIA:
         raise InvalidRequest("upload a screenshot inside a conversation")
     content = bytearray()
@@ -112,7 +137,10 @@ async def upload(dialogue, actor, target, target_id, filename, key, chunks):
     if suffix in MEDIA:
         await to_thread(_validate_image, content, MEDIA[suffix])
     digest = sha256(content).hexdigest()
-    aid = "att_" + _hash("\0".join([actor.scope_id, actor.actor_id, target, target_id, key]))
+    identity = [actor.scope_id, actor.actor_id, target, target_id, key]
+    if foreground:
+        identity.insert(0, "foreground-v1")
+    aid = "att_" + _hash("\0".join(identity))
     folder = versions.scope_root(actor.scope_id) / NAMESPACE / _hash(actor.actor_id) / aid
     # Use generated file identities only; the original filename is display metadata.
     logical = folder / ("source" + suffix)
@@ -136,7 +164,7 @@ async def upload(dialogue, actor, target, target_id, filename, key, chunks):
             logical, path = Path(previous["logical"]), Path(previous["physical"])
         if path.resolve() != path or not versions.allowed(actor.scope_id, path, AgentRole.MAIN):
             raise NotFound("attachment storage is outside the configured grant")
-        if suffix in TABLES and not versions.allowed(actor.scope_id, path, AgentRole.PROACTIVE):
+        if suffix in TABLES and not foreground and not versions.allowed(actor.scope_id, path, AgentRole.PROACTIVE):
             raise NotFound("dataset storage is outside the configured grant")
         if previous and previous["ready"]:
             return previous
@@ -145,7 +173,8 @@ async def upload(dialogue, actor, target, target_id, filename, key, chunks):
     await to_thread(_write, path, content)
     event = None
     if suffix in TABLES:
-        event = await versions._register(actor.scope_id, logical, path, digest, len(content), key)
+        event = await versions._register(actor.scope_id, logical, path, digest, len(content), key,
+                                         foreground=foreground)
     async with dialogue.store.transaction() as tx:
         current = await tx.owned(target, target_id, actor, lock=True)
         if current.get("cleared", 0) != row["cleared"]:
@@ -179,7 +208,7 @@ async def replace_project_version(dialogue, actor, project_id, logical, key, chu
     return await versions._register(actor.scope_id, source, dest, digest, len(content), key)
 
 
-async def visible(dialogue, actor, conv, aid):
+async def visible(dialogue, actor, conv, aid, *, pinned_event=None):
     row = await dialogue.store.lookup("attachments", aid)
     if not row or not row["ready"] or (row["scope_id"], row["actor_id"]) != (actor.scope_id, actor.actor_id):
         raise NotFound("attachment is unavailable")
@@ -193,7 +222,13 @@ async def visible(dialogue, actor, conv, aid):
     if row["target"] == "projects" and row["media"] == "table":
         # The immutable upload key keeps its original digest. The version registry
         # is the sole authority on the currently bound project table.
-        event = await dialogue.source_version(actor, row["logical"])
+        if pinned_event is None:
+            event = await dialogue.source_version(actor, row["logical"], foreground=True)
+        else:
+            if pinned_event.subject_ref != row["logical"]:
+                raise NotFound("attachment version is unavailable")
+            await dialogue.check_source_version(actor, pinned_event, foreground=True)
+            event = pinned_event
         row = row | {"physical": event.payload["version_path"], "digest": event.payload["sha256"],
                      "size": event.payload["size_bytes"], "revision": event.seq, "event": event.id}
     path = Path(row["physical"])

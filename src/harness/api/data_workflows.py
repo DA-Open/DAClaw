@@ -116,7 +116,7 @@ def routes(system):
                       "revision": version["revision"], "upstream": [],
                       "sample": manifest["output"].get("source_samples", {}).get(alias)}
             if path in known_inputs:
-                latest = await dialogue.source_version(actor, path)
+                latest = await dialogue.source_version(actor, path, foreground=True)
                 if latest.seq == version["revision"]:
                     source["preview_url"] = known_inputs[path]
             result["nodes"].append(source)

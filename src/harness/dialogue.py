@@ -61,19 +61,31 @@ class Dialogue:
     async def dara(self, actor):
         return await self.store.create("conversations", actor, {"kind": "dara", "title": "你的 Dara", "project_id": None}, self.clock())
 
-    async def source_version(self, actor, path):
+    async def source_version(self, actor, path, *, foreground=False):
         versions = self.transform.versions
         if not versions:
             raise NotFound("dataset versioning is unavailable")
         event = (await self.repos.subscriptions.current_versions(actor.scope_id, [path])).get(path)
         if not event or event.source != VERSION_SOURCE:
             raise NotFound("registered project source is unavailable")
-        for role in (AgentRole.MAIN, AgentRole.PROACTIVE):
+        await self.check_source_version(actor, event, foreground=foreground)
+        return event
+
+    async def check_source_version(self, actor, event, *, foreground=False):
+        versions = self.transform.versions
+        if event.source != VERSION_SOURCE:
+            raise NotFound("registered project source is unavailable")
+        roles = (AgentRole.MAIN, AgentRole.PROACTIVE)
+        if foreground and await uploads.foreground_table(versions, self.repos, actor, event.subject_ref):
+            roles = (AgentRole.MAIN,)
+        for role in roles:
             if (not versions.allowed(actor.scope_id, Path(event.payload["version_path"]), role)
                     or not await versions.derived_allowed(actor.scope_id, event, role)):
                 raise NotFound("registered project source is unavailable")
         await self.version_owner(actor, event)
-        return event
+
+    async def foreground_transform_status(self, actor, path):
+        return await self.delivery.transform_status(actor.scope_id, [path], foreground_actor=actor)
 
     async def version_owner(self, actor, event):
         parts = uploads.private_parts(self.transform.versions, event.subject_ref)
@@ -126,7 +138,7 @@ class Dialogue:
             row = {"path": path, "name": Path(path).name}
             if path in registered:
                 try:
-                    event = await self.source_version(actor, path)
+                    event = await self.source_version(actor, path, foreground=True)
                 except NotFound:
                     continue
                 items.append(row | {"revision": event.seq, "derived": bool(event.payload.get("lineage"))})
@@ -138,7 +150,7 @@ class Dialogue:
 
     async def source_view(self, actor, row):
         try:
-            event = await self.source_version(actor, row["path"])
+            event = await self.source_version(actor, row["path"], foreground=True)
         except NotFound:
             path = Path(row["path"])
             previous = await self.repos.subscriptions.current_versions(actor.scope_id, [row["path"]])
@@ -146,7 +158,7 @@ class Dialogue:
                 return {"id": row["id"], "path": str(path), "name": path.name, "available": False,
                         "revision": None, "awaiting_upload": True}
             return {"id": row["id"], "available": False}
-        upstream = await self.delivery.transform_status(actor.scope_id, [row["path"]])
+        upstream = await self.foreground_transform_status(actor, row["path"])
         name = Path(row["path"]).name
         parts = uploads.private_parts(self.transform.versions, row["path"])
         if parts and name.startswith("source."):
@@ -167,7 +179,7 @@ class Dialogue:
             visible = await self.source_view(actor, row)
             if not visible["available"]:
                 raise InvalidTransition("the selected source has an unresolved upstream transformation")
-            event = await self.source_version(actor, row["path"])
+            event = await self.source_version(actor, row["path"], foreground=True)
             pins.append({"id": source_id, "name": visible["name"], "logical": row["path"], "physical": event.payload["version_path"],
                          "event": event.id, "revision": event.seq})
         return pins
@@ -429,12 +441,17 @@ class Dialogue:
         for source in body["sources"]:
             if source["id"].startswith("att_"):
                 try:
-                    attachment = await uploads.visible(self, actor, conversation, source["id"])
                     event = await self.repos.subscriptions.event(actor.scope_id, source["event"])
+                    attachment = await uploads.visible(
+                        self, actor, conversation, source["id"],
+                        pinned_event=None if source["id"] in selected_ids else event,
+                    )
                     if event.payload.get("lineage"):
                         await self.transform._check_source(actor.scope_id, event, AgentRole.MAIN)
                         await self.version_owner(actor, event)
-                        if source["id"] in selected_ids and (await self.source_version(actor, source["logical"])).id != event.id:
+                        if source["id"] in selected_ids and (
+                            await self.source_version(actor, source["logical"], foreground=True)
+                        ).id != event.id:
                             return False
                 except (NotFound, PermissionError):
                     return False
@@ -442,15 +459,16 @@ class Dialogue:
                     return False
             else:
                 binding = await self.store.lookup("sources", source["id"])
-                if not binding or not binding["active"] or binding["project_id"] != conversation["project_id"]:
+                if (not binding or not binding["active"] or binding["project_id"] != conversation["project_id"]
+                        or binding["path"] != source["logical"]):
                     return False
             try:
                 event = await self.repos.subscriptions.event(actor.scope_id, source["event"])
                 await self.transform._check_source(actor.scope_id, event, AgentRole.MAIN)
                 await self.version_owner(actor, event)
                 if source["id"] in selected_ids:
-                    latest = await self.source_version(actor, source["logical"])
-                    if latest.id != event.id or await self.delivery.transform_status(actor.scope_id, [source["logical"]]):
+                    latest = await self.source_version(actor, source["logical"], foreground=True)
+                    if latest.id != event.id or await self.foreground_transform_status(actor, source["logical"]):
                         return False
             except (NotFound, PermissionError):
                 return False

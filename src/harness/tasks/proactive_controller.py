@@ -442,10 +442,10 @@ class ProactiveController:
         await self._catch_up_transform(stored)
         return stored
 
-    async def transform_status(self, scope_id, paths):
-        return await self._transform_status(scope_id, paths, frozenset())
+    async def transform_status(self, scope_id, paths, *, foreground_actor=None):
+        return await self._transform_status(scope_id, paths, frozenset(), foreground_actor)
 
-    async def _transform_status(self, scope_id, paths, visited):
+    async def _transform_status(self, scope_id, paths, visited, foreground_actor=None):
         if self.versions is None:
             return None
         versions = await self.repos.subscriptions.current_versions(scope_id, list(paths))
@@ -454,7 +454,7 @@ class ProactiveController:
             lineage = event.payload.get("lineage")
             if not lineage:
                 continue
-            state = await self._transform_state(scope_id, logical, event, lineage, visited)
+            state = await self._transform_state(scope_id, logical, event, lineage, visited, foreground_actor)
             if state is None:
                 continue
             if state["reason"] == "forbidden":
@@ -464,13 +464,34 @@ class ProactiveController:
                 selected = state
         return selected
 
-    async def _transform_state(self, scope_id, logical, event, lineage, visited):
-        if logical in visited or not await self._transform_source_allowed(scope_id, event):
+    async def _transform_state(self, scope_id, logical, event, lineage, visited, foreground_actor=None):
+        if logical in visited:
             return {"reason": "forbidden"}
         try:
             sub = await self.repos.subscriptions.get(scope_id, chain_identity(scope_id, logical))
         except NotFound:
-            return None  # An unregistered output is a fixed snapshot.
+            # A private foreground publication is a fixed snapshot. A registered
+            # chain below always keeps the independent background checks.
+            dialogue = getattr(self, "dialogue", None)
+            if foreground_actor is not None and foreground_actor.scope_id == scope_id:
+                try:
+                    if dialogue is not None:
+                        await dialogue.check_source_version(foreground_actor, event, foreground=True)
+                        return None
+                    # The isolated parser has the same persisted admission and
+                    # version records, but does not instantiate Dialogue.
+                    from ..dialogue_attachments import foreground_table
+
+                    if await foreground_table(self.versions, self.repos, foreground_actor, event.subject_ref):
+                        if await self._transform_source_allowed(scope_id, event, roles=(AgentRole.MAIN,)):
+                            return None
+                        return {"reason": "forbidden"}
+                except NotFound:
+                    return {"reason": "forbidden"}
+            return None if await self._transform_source_allowed(scope_id, event) else {"reason": "forbidden"}
+
+        if not await self._transform_source_allowed(scope_id, event):
+            return {"reason": "forbidden"}
 
         inputs = await self.repos.subscriptions.current_versions(scope_id, sub.resources)
         for version in inputs.values():
@@ -502,9 +523,9 @@ class ProactiveController:
                          failure_event_id=failure.id, error_code=failure.payload["error_code"])
         return state
 
-    async def _transform_source_allowed(self, scope_id, event):
+    async def _transform_source_allowed(self, scope_id, event, *, roles=(AgentRole.MAIN, AgentRole.PROACTIVE)):
         physical = Path(event.payload["version_path"])
-        for role in (AgentRole.MAIN, AgentRole.PROACTIVE):
+        for role in roles:
             if (not self.versions.allowed(scope_id, physical, role)
                     or not await self.versions.derived_allowed(scope_id, event, role)):
                 return False

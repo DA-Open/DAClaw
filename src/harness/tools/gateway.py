@@ -685,12 +685,12 @@ class ToolGateway:
                     # version root still need a registered, authorized lineage.
                     if pinned is not None and pinned != path:
                         raise PermissionError
-                    await self.versions.resolve_read(task.scope_id, path, task.agent_role)
+                    await self.versions.resolve_task_read(task, path)
                     if source != path:
-                        await self.versions.resolve_read(task.scope_id, source, task.agent_role)
+                        await self.versions.resolve_task_read(task, source)
                     resolved = path
                 else:
-                    resolved = pinned or await self.versions.resolve_read(task.scope_id, path, task.agent_role)
+                    resolved = pinned or await self.versions.resolve_task_read(task, path)
                     if self.transform and task.capability_ref == TRANSFORM_CAPABILITY:
                         frozen = await self.transform.frozen_versions(task)
                         if pin := frozen.get(str(source)):
@@ -835,7 +835,7 @@ class ToolGateway:
                     raise _ReadBlocked(ToolStatus.FAILED, ErrorCode.TOOL_ERROR, "invalid recorded data connection")
                 if self.versions is not None:
                     source = path if task.capability_ref == TRANSFORM_CAPABILITY else logical or path
-                    if await self.versions.resolve_read(task.scope_id, source, task.agent_role) != path:
+                    if await self.versions.resolve_task_read(task, source) != path:
                         raise PermissionError
             except _ReadBlocked as exc:
                 if exc.outcome.error and exc.outcome.error.code is ErrorCode.FORBIDDEN:
