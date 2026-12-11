@@ -413,6 +413,9 @@ def build_system(
                      if dialogue is not None and any(flags.local_devices for flags in features.values()) else None)
     if local_devices is not None and any(flags.local_devices and flags.workspace_evidence for flags in features.values()):
         dialogue.workspace_evidence = WorkspaceEvidence(local_devices)
+    if local_devices is not None and any(flags.local_devices and flags.table_sync for flags in features.values()):
+        from .device_table_sync import DeviceTableSync
+        dialogue.table_syncs = DeviceTableSync(dialogue, local_devices)
     if dialogue is not None:
         dialogue.workspace_waits = WorkspaceWaits(dialogue, dialogue.workspace_evidence, runtime_clock)
     if dialogue is not None and config.actor_model_key:

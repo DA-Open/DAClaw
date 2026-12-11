@@ -250,6 +250,9 @@ def routes(system):
             result["workspace_evidence"] = 1
         if workspace_waits is not None and workspace_waits.enabled(_actor(request)):
             result["workspace_wait"] = 1
+        table_syncs = getattr(dialogue, "table_syncs", None)
+        if table_syncs is not None and table_syncs.enabled(_actor(request)):
+            result["table_sync"] = 1
         return result
 
     @router.post("/projects", status_code=201)

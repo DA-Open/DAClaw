@@ -59,3 +59,25 @@ def workspace_evidence_table(metadata):
     sa.Index("ix_workspace_evidence_expiry", evidence.c.content_expires_at,
              postgresql_where=evidence.c.content_expires_at.is_not(None))
     return evidence
+
+
+def table_sync_table(metadata):
+    table = sa.Table(
+        "device_table_syncs", metadata,
+        sa.Column("id", sa.Text, primary_key=True),
+        sa.Column("scope_id", sa.Text, nullable=False), sa.Column("actor_id", sa.Text, nullable=False),
+        sa.Column("project_id", sa.Text, nullable=False), sa.Column("source_id", sa.Text, nullable=False),
+        sa.Column("workspace_binding_id", sa.Text, nullable=False), sa.Column("workspace_generation", sa.Integer, nullable=False),
+        sa.Column("device_id", sa.Text, nullable=False), sa.Column("device_generation", sa.Integer, nullable=False),
+        sa.Column("selection_id", sa.Text, nullable=False), sa.Column("format", sa.Text, nullable=False),
+        sa.Column("sequence", sa.BigInteger, nullable=False),
+        sa.Column("initial_revision", sa.BigInteger, nullable=False), sa.Column("revision", sa.BigInteger, nullable=False),
+        sa.Column("sha256", sa.Text, nullable=False),
+        sa.Column("synced_at", sa.DateTime(timezone=True)), sa.Column("revoked_at", sa.DateTime(timezone=True)),
+        sa.UniqueConstraint("device_id", "selection_id", name="uq_device_table_sync_selection"),
+        sa.CheckConstraint("format IN ('csv', 'xlsx')", name="ck_device_table_sync_format"),
+    )
+    sa.Index("uq_device_table_sync_active_source", table.c.source_id, unique=True,
+             postgresql_where=table.c.revoked_at.is_(None))
+    sa.Index("ix_device_table_sync_owner_project", table.c.scope_id, table.c.actor_id, table.c.project_id)
+    return table

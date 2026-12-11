@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import getpass
 from hashlib import sha256
 from ipaddress import ip_address
@@ -13,6 +14,7 @@ import re
 import stat
 import sys
 from tempfile import NamedTemporaryFile
+from time import sleep
 from urllib.parse import urlsplit
 from uuid import uuid4
 import warnings
@@ -40,6 +42,16 @@ _MESSAGE_FIELDS = ("message_id", "reply_id", "task_id", "events_url")
 
 class DeviceError(Exception):
     """An error whose message is suitable for the device's terminal."""
+
+
+class _DeviceRequestError(DeviceError):
+    def __init__(self, message: str, *, retryable: bool):
+        super().__init__(message)
+        self.retryable = retryable
+
+
+class _TableReadPending(DeviceError):
+    """The file may still be changing at its authorized name."""
 
 
 class _Selection(BaseModel):
@@ -96,19 +108,23 @@ def _pairing_code() -> str:
     return code
 
 
+def _read_private_state(path: Path) -> bytes:
+    if path.is_symlink():
+        raise DeviceError("The device state must be a regular private file.")
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    with os.fdopen(descriptor, "rb") as stream:
+        mode = os.fstat(stream.fileno()).st_mode
+        if not stat.S_ISREG(mode) or (os.name == "posix" and stat.S_IMODE(mode) & 0o077):
+            raise DeviceError("The device state must be a regular private file.")
+        raw = stream.read(_MAX_STATE_BYTES + 1)
+    if len(raw) > _MAX_STATE_BYTES:
+        raise DeviceError("The device state exceeds its size limit.")
+    return raw
+
+
 def _load_state(path: Path) -> _State:
     try:
-        if path.is_symlink():
-            raise DeviceError("The device state must be a regular private file.")
-        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
-        with os.fdopen(descriptor, "rb") as stream:
-            mode = os.fstat(stream.fileno()).st_mode
-            if not stat.S_ISREG(mode) or (os.name == "posix" and stat.S_IMODE(mode) & 0o077):
-                raise DeviceError("The device state must be a regular private file.")
-            raw = stream.read(_MAX_STATE_BYTES + 1)
-        if len(raw) > _MAX_STATE_BYTES:
-            raise DeviceError("The device state exceeds its size limit.")
-        state = _State.model_validate_json(raw)
+        state = _State.model_validate_json(_read_private_state(path))
     except FileNotFoundError:
         raise DeviceError("Pair this device first.") from None
     except (OSError, ValidationError):
@@ -127,11 +143,15 @@ def _load_state(path: Path) -> _State:
 
 
 def _save_state(path: Path, state: _State) -> None:
-    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
     values = state.model_dump(mode="json", exclude={"device_token"}, exclude_none=True)
     # Persist the credential on the device so separate CLI invocations can
     # authenticate. NamedTemporaryFile is private on POSIX before it is renamed.
     values["device_token"] = state.device_token.get_secret_value()
+    _write_private_state(path, values)
+
+
+def _write_private_state(path: Path, values: dict) -> None:
+    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
     payload = json.dumps(values, ensure_ascii=False).encode("utf-8")
     if len(payload) > _MAX_STATE_BYTES:
         raise DeviceError("The device state exceeds its size limit.")
@@ -223,20 +243,33 @@ def _request(
     body: dict | None = None,
     idempotency_key: str | None = None,
     project_user_token: str | None = None,
+    content: bytes | None = None,
+    sync_id: str | None = None,
+    expected_revision: int | None = None,
 ) -> dict:
     headers = {"Authorization": "Bearer " + token}
     if idempotency_key is not None:
         headers["Idempotency-Key"] = idempotency_key
     if project_user_token is not None:
         headers["X-Dara-User-Authorization"] = "Bearer " + project_user_token
+    if sync_id is not None:
+        headers["X-Dara-Sync-ID"] = sync_id
+    if expected_revision is not None:
+        headers["Expected-Revision"] = str(expected_revision)
     try:
         with httpx.Client(timeout=10, verify=True, follow_redirects=False, trust_env=False) as client:
-            response = client.request(method, server + suffix, headers=headers, json=body)
-    except (httpx.HTTPError, httpx.InvalidURL, ValueError):
+            extra = {"content": content} if content is not None else {"json": body}
+            response = client.request(method, server + suffix, headers=headers, **extra)
+    except httpx.HTTPError:
+        raise _DeviceRequestError("Could not contact the device management server.", retryable=True) from None
+    except (httpx.InvalidURL, ValueError):
         raise DeviceError("Could not contact the device management server.") from None
     if not response.is_success:
         # The server may have echoed request details. Report only the status.
-        raise DeviceError(f"The device management server rejected the request (HTTP {response.status_code}).")
+        raise _DeviceRequestError(
+            f"The device management server rejected the request (HTTP {response.status_code}).",
+            retryable=response.status_code >= 500,
+        )
     try:
         value = response.json()
     except ValueError:
@@ -419,11 +452,11 @@ def _ask(path: Path, state: _State, conversation: str, binding: str, key: str | 
         raise DeviceError(f"{error} For the same question, reuse --idempotency-key {key} when retrying.") from None
 
 
-def _confirmed(label, confirmed):
+def _confirmed(label, confirmed, *, declined="Local continuation was cancelled. The original question is still waiting."):
     if not confirmed:
         print(label + " [y/N] ", end="", file=sys.stderr, flush=True)
         if sys.stdin.readline(16).strip().casefold() not in {"y", "yes"}:
-            raise DeviceError("Local continuation was cancelled. The original question is still waiting.")
+            raise DeviceError(declined)
 
 
 def _wait_receipt(reply, wait_id, user_token, *, pending=False):
@@ -478,6 +511,257 @@ def _resume_wait(path: Path, state: _State, wait_id: str, *, confirmed: bool) ->
     return _wait_receipt(reply, wait_id, user_token)
 
 
+_SYNC_ROUTE = "/device/v1/table-syncs"
+_SOURCE_ID = re.compile(r"source_[a-f0-9]{32}")
+_SYNC_ID = re.compile(r"sync_[a-f0-9]{32}")
+_SHA256 = re.compile(r"[a-f0-9]{64}")
+
+
+class _PendingTable(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    sequence: int
+    revision: int
+    sha256: str
+
+
+class _TableBinding(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    project: str
+    source: str
+    workspace: str
+    selection_id: str
+    directory_id: str
+    filename: str
+    parent_identity: str
+    initial_revision: int
+    sync_id: str | None = None
+    sequence: int = 0
+    revision: int | None = None
+    sha256: str | None = None
+    pending: _PendingTable | None = None
+
+
+@contextmanager
+def _sync_state(path: Path, source: str):
+    if not _SOURCE_ID.fullmatch(source):
+        raise DeviceError("Select a valid project source ID.")
+    directory = path.with_name(path.name + ".table-sync")
+    directory.mkdir(mode=0o700, exist_ok=True)
+    if directory.is_symlink() or (os.name == "posix" and stat.S_IMODE(directory.stat().st_mode) & 0o077):
+        raise DeviceError("Table sync requires a private local state directory.")
+    file = directory / (source + ".json")
+    lock = file.with_suffix(".lock")
+    if lock.is_symlink():
+        raise DeviceError("The table sync lock must be a private file.")
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    descriptor = os.open(lock, flags, 0o600)
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or (os.name == "posix" and stat.S_IMODE(info.st_mode) & 0o077):
+            raise DeviceError("The table sync lock must be a private file.")
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise DeviceError("Another foreground process is using this table sync.") from None
+        yield file
+    finally:
+        os.close(descriptor)
+
+
+def _saved_table(file):
+    try:
+        return _TableBinding.model_validate_json(_read_private_state(file))
+    except FileNotFoundError:
+        return None
+    except ValidationError:
+        raise DeviceError("Cannot read the local table sync state.") from None
+
+
+def _sync_request(state, user_token, method, operation, **kwargs):
+    return _request(state.server, method, _SYNC_ROUTE + "/" + operation, state.device_token.get_secret_value(),
+                    project_user_token=user_token, **kwargs)
+
+
+def _read_sync_bytes(path, state, binding, *, require_parent=True):
+    from .device_workspace import TableReadPending, WorkspaceReadError, read_selected_table
+    from .dialogue_attachments import TABLE_LIMIT
+
+    root, identity = _selected_root(path, state, binding.directory_id)
+    try:
+        return read_selected_table(root, Path(binding.filename), expected_root=identity,
+                                   expected_parent=binding.parent_identity if require_parent else None, limit=TABLE_LIMIT)
+    except TableReadPending as exc:
+        raise _TableReadPending(str(exc)) from None
+    except WorkspaceReadError as exc:
+        raise DeviceError(str(exc)) from None
+
+
+def _verify_table_view(view, binding):
+    if (view.get("source_id") != binding.source or view.get("workspace_binding_id") != binding.workspace
+            or view.get("selection_id") != binding.selection_id or view.get("project_id") != binding.project
+            or not _SYNC_ID.fullmatch(str(view.get("id"))) or binding.sync_id not in (None, view["id"])
+            or type(view.get("revision")) is not int or view["revision"] < 1
+            or type(view.get("sequence")) is not int or view["sequence"] < 0
+            or not _SHA256.fullmatch(str(view.get("sha256")))):
+        raise DeviceError("The server returned an invalid table sync binding.")
+    return view
+
+
+def _bind_table(path, file, state, args):
+    if (not re.fullmatch(r"project_[a-f0-9]{32}", args.project)
+            or not re.fullmatch(r"workspace_[a-f0-9]{32}", args.workspace) or not 0 < args.expected_revision < 10**19):
+        raise DeviceError("Select a valid project, workspace, and current project revision.")
+    target = args.filename.expanduser().absolute()
+    suffix = target.suffix.lower()[1:]
+    if suffix not in {"csv", "xlsx"}:
+        raise DeviceError("Select a CSV or XLSX file.")
+    options = [item for item in reversed(state.selections)
+               if target.is_relative_to(Path(item.root)) and item.directory_id == (args.directory_id or item.directory_id)]
+    selected = max(options, key=lambda item: len(Path(item.root).parts), default=None)
+    if selected is None:
+        raise DeviceError("Choose the file inside the registered local directory.")
+    if not args.confirm and not sys.stdin.isatty():
+        raise DeviceError("Confirm the local file in a terminal, or preapprove it with --confirm.")
+    print(f"Upload future versions of {_display_line(str(target))} to {_display_line(args.source)}?", file=sys.stderr)
+    _confirmed("Authorize this file and project source?", args.confirm, declined="Table sync was not authorized.")
+    actor = _user_token()
+    existing = _saved_table(file)
+    proposal_file = file.with_suffix(".pending.json")
+    proposal = _saved_table(proposal_file)
+    selected_target = (args.project, args.source, args.workspace, selected.directory_id, str(target), args.expected_revision)
+    binding = proposal or (existing if not args.new_selection else None)
+    if binding:
+        prior_target = (binding.project, binding.source, binding.workspace, binding.directory_id,
+                        binding.filename, binding.initial_revision)
+        if selected_target != prior_target:
+            raise DeviceError("Revoke the previous sync and use --new-selection to bind this file.")
+        _read_sync_bytes(path, state, binding)
+    else:
+        binding = _TableBinding(
+            project=args.project, source=args.source, workspace=args.workspace, directory_id=selected.directory_id,
+            initial_revision=args.expected_revision, selection_id="selection_" + uuid4().hex, filename=str(target),
+            parent_identity="",
+        )
+        _, binding.parent_identity = _read_sync_bytes(path, state, binding, require_parent=False)
+        _write_private_state(proposal_file, binding.model_dump(mode="json"))
+    try:
+        reply = _verify_table_view(_sync_request(state, actor, "POST", "register", body={
+            "project_id": binding.project, "source_id": binding.source, "workspace_binding_id": binding.workspace,
+            "directory_id": binding.directory_id, "selection_id": binding.selection_id,
+            "format": suffix, "expected_revision": binding.initial_revision,
+        }), binding)
+    except _DeviceRequestError as exc:
+        if not exc.retryable:
+            proposal_file.unlink(missing_ok=True)
+        raise
+    if binding.sync_id is None:
+        if reply["sequence"] != 0 or reply["revision"] != binding.initial_revision:
+            raise DeviceError("The server returned a different table sync baseline.")
+        binding.sync_id, binding.revision, binding.sha256 = reply["id"], reply["revision"], reply["sha256"]
+        _write_private_state(file, binding.model_dump(mode="json"))
+        proposal_file.unlink(missing_ok=True)
+    return reply
+
+
+def _accept_table_receipt(file, binding, receipt):
+    pending = binding.pending
+    if (not isinstance(receipt, dict) or receipt.get("source_id") != binding.source
+            or receipt.get("sha256") != pending.sha256 or type(receipt.get("revision")) is not int
+            or receipt["revision"] < pending.revision or receipt.get("outcome") not in {"created", "no_change"}):
+        raise DeviceError("The server returned an invalid table version receipt.")
+    binding.sequence, binding.revision, binding.sha256 = pending.sequence, receipt["revision"], pending.sha256
+    binding.pending = None
+    _write_private_state(file, binding.model_dump(mode="json"))
+    return receipt
+
+
+def _check_table(state, actor, binding, *, retire=False):
+    body = {"sync_id": binding.sync_id}
+    if binding.pending:
+        body.update(pending_sequence=binding.pending.sequence, retire_uncommitted=retire)
+    return _verify_table_view(_sync_request(state, actor, "POST", "check", body=body), binding)
+
+
+def _watch_table(path, file, state, args):
+    if not 0.2 <= args.interval <= 60:
+        raise DeviceError("Use a watch interval between 0.2 and 60 seconds.")
+    binding = _saved_table(file)
+    if binding is None or binding.sync_id is None:
+        raise DeviceError("Bind a single local table to this source first.")
+    actor = _user_token()
+    changed = None
+    failures = 0
+    unstable = 0
+    while True:
+        try:
+            view = _check_table(state, actor, binding)
+            recovered = None
+            if binding.pending and view.get("pending_receipt") is not None:
+                recovered = _accept_table_receipt(file, binding, view["pending_receipt"])
+            elif binding.pending and view["sequence"] == binding.pending.sequence:
+                # The response to a previous retirement may itself be lost.
+                binding.sequence, binding.pending = binding.pending.sequence, None
+                _write_private_state(file, binding.model_dump(mode="json"))
+            if view["current_revision"] != binding.revision:
+                raise DeviceError("Table sync paused: the project source revision changed. Revoke and explicitly rebind to resume.")
+            content, _ = _read_sync_bytes(path, state, binding)
+            unstable = 0
+            digest = sha256(content).hexdigest()
+            if binding.pending and digest != binding.pending.sha256:
+                sequence = binding.pending.sequence
+                view = _check_table(state, actor, binding, retire=True)
+                if view.get("pending_receipt") is not None:
+                    recovered = _accept_table_receipt(file, binding, view["pending_receipt"])
+                elif view["sequence"] == sequence:
+                    binding.sequence, binding.pending = sequence, None
+                    _write_private_state(file, binding.model_dump(mode="json"))
+                if view["current_revision"] != binding.revision:
+                    raise DeviceError("Table sync paused: the project source revision changed. Revoke and explicitly rebind to resume.")
+            if recovered is not None and not args.once:
+                print(json.dumps(recovered), flush=True)
+            if view["sequence"] != binding.sequence:
+                raise DeviceError("Table sync paused: another client changed this binding.")
+            if digest == binding.sha256 and binding.pending is None:
+                changed = None
+                if args.once:
+                    return recovered or {"status": "unchanged", "source_id": binding.source,
+                                         "revision": binding.revision, "sha256": binding.sha256}
+            elif changed == digest or binding.pending is not None:
+                if binding.pending is None:
+                    binding.pending = _PendingTable(sequence=binding.sequence + 1, revision=binding.revision, sha256=digest)
+                    _write_private_state(file, binding.model_dump(mode="json"))
+                receipt = _sync_request(state, actor, "PUT", "versions", sync_id=binding.sync_id,
+                                        idempotency_key=str(binding.pending.sequence),
+                                        expected_revision=binding.pending.revision, content=content)
+                accepted = _accept_table_receipt(file, binding, receipt)
+                if args.once:
+                    return accepted
+                print(json.dumps(accepted), flush=True)
+                changed = None
+            else:
+                changed = digest
+            failures = 0
+        except _DeviceRequestError as exc:
+            failures += 1
+            if not exc.retryable or failures >= 3:
+                raise
+            sleep(min(2**failures, 8))
+            continue
+        except _TableReadPending:
+            unstable += 1
+            changed = None
+            if unstable >= 3:
+                raise
+        sleep(args.interval)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state", type=Path, default=get_daclaw_home() / "state" / "harness-device.json")
@@ -496,6 +780,21 @@ def main(argv: list[str] | None = None) -> int:
     resume = commands.add_parser("resume-wait", help="review and continue one waiting project question")
     resume.add_argument("--wait", required=True)
     resume.add_argument("--confirm", action="store_true", help="preapprove this question and its bounded local excerpts")
+    sync = commands.add_parser("sync", help="publish updates to one locally selected project table")
+    sync_commands = sync.add_subparsers(dest="sync_command", required=True)
+    bind = sync_commands.add_parser("bind", help="authorize one file to publish versions of a project source")
+    bind.add_argument("filename", type=Path)
+    bind.add_argument("--project", required=True)
+    bind.add_argument("--workspace", required=True)
+    bind.add_argument("--directory-id", help="choose a prior registration when the same directory was registered again")
+    bind.add_argument("--source", required=True)
+    bind.add_argument("--expected-revision", required=True, type=int)
+    bind.add_argument("--confirm", action="store_true")
+    bind.add_argument("--new-selection", action="store_true")
+    watch = sync_commands.add_parser("watch", help="sync this source while the foreground process is running")
+    watch.add_argument("--source", required=True)
+    watch.add_argument("--interval", type=float, default=2)
+    watch.add_argument("--once", action="store_true")
     args = parser.parse_args(argv)
 
     try:
@@ -510,6 +809,15 @@ def main(argv: list[str] | None = None) -> int:
                 result = _ask(path, state, args.conversation, args.binding, args.idempotency_key)
             elif args.command == "resume-wait":
                 result = _resume_wait(path, state, args.wait, confirmed=args.confirm)
+            elif args.command == "sync":
+                with _sync_state(path, args.source) as file:
+                    if args.sync_command == "bind":
+                        result = _bind_table(path, file, state, args)
+                    else:
+                        try:
+                            result = _watch_table(path, file, state, args)
+                        except KeyboardInterrupt:
+                            return 0
             else:
                 reply = _request(state.server, "GET", "/device/v1/status", state.device_token.get_secret_value())
                 result = _public_view(reply.get("device"), _DEVICE_FIELDS)

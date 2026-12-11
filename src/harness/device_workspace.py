@@ -48,6 +48,10 @@ class WorkspaceReadError(RuntimeError):
     """A path-safe user-facing error raised by local workspace reading."""
 
 
+class TableReadPending(WorkspaceReadError):
+    """The selected name is not currently readable as a stable regular table."""
+
+
 def _safe_component(name: str) -> bool:
     return bool(
         name and name not in {".", ".."} and not name.endswith((".", " "))
@@ -64,9 +68,9 @@ def _visible_name(name: str) -> bool:
 
 
 class _Budget:
-    def __init__(self):
+    def __init__(self, bytes_limit=None):
         self.entries = 0
-        self.remaining = MAX_SCAN_BYTES
+        self.remaining = MAX_SCAN_BYTES if bytes_limit is None else bytes_limit
         self.deadline = time.monotonic() + MAX_SCAN_SECONDS
 
     def check_time(self):
@@ -228,6 +232,31 @@ def root_identity(root: Path) -> str:
         return tree.identity
 
 
+def read_selected_table(root: Path, target: Path, *, expected_root: str,
+                        expected_parent: str | None, limit: int) -> tuple[bytes, str]:
+    """Read only one explicitly selected name under its original directories."""
+    if (not target.is_relative_to(root) or target.suffix.lower() not in {".csv", ".xlsx"}
+            or not all(_visible_name(part) for part in target.relative_to(root).parts)):
+        raise WorkspaceReadError("Select one regular CSV or XLSX within the confirmed workspace.")
+    with _tree(root) as workspace:
+        if workspace.identity != expected_root:
+            raise WorkspaceReadError("The confirmed workspace directory has changed.")
+        # Check each ancestor for the same filesystem/volume as the workspace.
+        relative_parent = target.relative_to(root).parts[:-1]
+        with workspace.directory(relative_parent), _tree(target.parent) as parent:
+            if expected_parent is not None and parent.identity != expected_parent:
+                raise WorkspaceReadError("The selected table's parent directory has changed.")
+            try:
+                data = parent.read((target.name,), _Budget(limit), max_bytes=limit)
+            except OSError:
+                data = None
+            if not data:
+                raise TableReadPending("The selected table is empty, unsafe, unstable, or exceeds its size limit.")
+            parent.verify_root()
+        workspace.verify_root()
+    return data, parent.identity
+
+
 def find_evidence(root: Path, question: str, *, expected_root_identity: str | None = None) -> list[dict]:
     """Search the current local text, returning only bounded, matched evidence excerpts."""
     if not question.strip() or len(question) > 8000:
@@ -305,13 +334,14 @@ class _PosixTree:
                     raise OSError("outside workspace filesystem")
             yield current
 
-    def read(self, parts, budget):
+    def read(self, parts, budget, *, max_bytes=None):
+        limit = MAX_FILE_BYTES if max_bytes is None else max_bytes
         with self.directory(parts[:-1]) as directory, ExitStack() as handles:
             fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
             handles.callback(os.close, fd)
             before = os.fstat(fd)
             if (not stat.S_ISREG(before.st_mode) or before.st_dev != self.device or before.st_nlink != 1
-                    or before.st_size > MAX_FILE_BYTES or self._version(before) != self._current_version(parts)):
+                    or before.st_size > limit or self._version(before) != self._current_version(parts)):
                 return None
             data = budget.read(before.st_size, lambda size: os.read(fd, size))
             after = os.fstat(fd)
@@ -463,10 +493,11 @@ if os.name == "nt":
                         raise OSError("outside workspace volume")
                 yield _WIN_PATH_PREFIX + str(path)
 
-        def read(self, parts, budget):
+        def read(self, parts, budget, *, max_bytes=None):
+            limit = MAX_FILE_BYTES if max_bytes is None else max_bytes
             path = self.root.joinpath(*parts)
             with self.directory(parts[:-1]), _win_open(path, directory=False, hide=True) as (handle, before):
-                if before.volume != self.volume or before.links != 1 or before.size > MAX_FILE_BYTES:
+                if before.volume != self.volume or before.links != 1 or before.size > limit:
                     return None
                 content = budget.read(before.size, lambda amount: _win_read(handle, amount))
                 after = _win_checked(handle, path, directory=False, hide=True)
