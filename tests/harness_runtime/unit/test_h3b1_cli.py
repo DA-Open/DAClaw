@@ -45,11 +45,11 @@ def device_state(tmp_path, monkeypatch):
     state.write_text(json.dumps({
         "server": "http://127.0.0.1",
         "device_token": _TOKEN,
-        "selections": [{"root": str(root), "alias": "交接资料", "directory_id": DIRECTORY_ID,
-                        "root_identity": ROOT_IDENTITY}],
+        "selections": [{"root": str(root), "alias": "交接资料", "directory_id": DIRECTORY_ID}],
     }, ensure_ascii=False), encoding="utf-8")
     if os.name == "posix":
         state.chmod(0o600)
+    device_cli._remember_root(state, DIRECTORY_ID, ROOT_IDENTITY)
     monkeypatch.setenv("DARA_DEVICE_USER_TOKEN", USER_TOKEN)
     monkeypatch.setattr(device_cli.sys, "stdin", io.StringIO("  " + QUESTION + " \n"))
     return state, root
@@ -161,9 +161,7 @@ def test_ask_does_not_upload_or_queue_without_authorized_local_evidence(device_s
 
 def test_old_selection_requires_local_confirmation_and_retains_its_directory_id(device_state, monkeypatch, capsys):
     state, root = device_state
-    values = json.loads(state.read_bytes())
-    values["selections"][0].pop("root_identity")
-    state.write_text(json.dumps(values, ensure_ascii=False), encoding="utf-8")
+    device_cli._root_path(state, DIRECTORY_ID).unlink()
     calls = []
     root_id = ROOT_IDENTITY
 
@@ -193,16 +191,70 @@ def test_old_selection_requires_local_confirmation_and_retains_its_directory_id(
     assert device_cli.main(args) == 0
     assert json.loads(capsys.readouterr().out)["directory_id"] == DIRECTORY_ID
     persisted = json.loads(state.read_bytes())["selections"]
-    assert persisted == [{"root": str(root), "alias": "交接资料", "directory_id": DIRECTORY_ID,
-                          "root_identity": ROOT_IDENTITY}]
+    assert persisted == [{"root": str(root), "alias": "交接资料", "directory_id": DIRECTORY_ID}]
+    assert device_cli._load_root(state, DIRECTORY_ID) == ROOT_IDENTITY
     root_id = "fixture-root-replaced"
-    assert device_cli.main(args) == 1
-    assert "confirm the new binding" in capsys.readouterr().err
-    assert calls == [CHECK, "/device/v1/directories"]
+    assert device_cli.main(args) == 0
+    assert json.loads(capsys.readouterr().out)["directory_id"] == DIRECTORY_ID
+    assert calls == [CHECK, "/device/v1/directories", "/device/v1/directories"]
     assert json.loads(state.read_bytes())["selections"] == persisted
+    assert device_cli._load_root(state, DIRECTORY_ID) == ROOT_IDENTITY
     assert device_cli.main(args + ["--new-selection"]) == 0
-    assert json.loads(capsys.readouterr().out)["directory_id"] != DIRECTORY_ID
-    assert json.loads(state.read_bytes())["selections"][-1]["root_identity"] == root_id
+    new_id = json.loads(capsys.readouterr().out)["directory_id"]
+    assert new_id != DIRECTORY_ID and device_cli._load_root(state, new_id) == root_id
+
+
+def test_inline_candidate_is_migrated_to_a_separate_pin_without_repairing_the_device(device_state, monkeypatch, capsys):
+    state, root = device_state
+    device_cli._root_path(state, DIRECTORY_ID).unlink()
+    values = json.loads(state.read_bytes())
+    values["selections"][0]["root_identity"] = ROOT_IDENTITY
+    state.write_text(json.dumps(values, ensure_ascii=False), encoding="utf-8")
+
+    def handle(request):
+        assert request.method == "GET" and request.url.path == "/device/v1/status"
+        assert request.headers["Authorization"] == "Bearer " + _TOKEN
+        return httpx.Response(200, json={"device": {
+            "id": "device_fixture", "name": "Sample", "project_id": PROJECT, "generation": 1,
+            "status": "active", "expires_at": EXPIRY,
+        }})
+
+    _transport(monkeypatch, handle)
+    assert device_cli.main(["--state", str(state), "status"]) == 0
+    assert json.loads(capsys.readouterr().out)["id"] == "device_fixture"
+    del values["selections"][0]["root_identity"]
+    assert json.loads(state.read_bytes()) == values
+    assert device_cli._load_root(state, DIRECTORY_ID) == ROOT_IDENTITY
+
+
+def test_read_perimeter_does_not_limit_directory_registration(device_state, monkeypatch, capsys):
+    state, root = device_state
+    device_cli._root_path(state, DIRECTORY_ID).unlink()
+    calls = []
+
+    def handle(request):
+        calls.append(request.url.path)
+        if request.url.path == CHECK:
+            return httpx.Response(200, json=ACTIVE)
+        assert request.url.path == "/device/v1/directories"
+        return httpx.Response(201, json=json.loads(request.content) | {
+            "id": BINDING, "device_id": "device_fixture", "project_id": PROJECT,
+            "generation": 2, "status": "active", "expires_at": EXPIRY,
+        })
+
+    def unavailable(_):
+        raise device_workspace.WorkspaceReadError("The selected local directory is unavailable.")
+
+    _transport(monkeypatch, handle)
+    monkeypatch.setattr(device_workspace, "root_identity", unavailable)
+    args = ["--state", str(state), "register", str(root), "--alias", "交接资料"]
+    assert device_cli.main(args) == 0
+    assert json.loads(capsys.readouterr().out)["directory_id"] == DIRECTORY_ID
+    assert device_cli._load_root(state, DIRECTORY_ID) is None
+    assert ask(state) == 1
+    cap = capsys.readouterr()
+    assert not cap.out and "Only supported local roots can be read" in cap.err
+    assert calls == ["/device/v1/directories", CHECK]
 
 
 @pytest.mark.parametrize("root_replaced", [False, True])

@@ -87,7 +87,9 @@ def test_device_cli_pairs_and_reuses_local_selection_after_lost_response(tmp_pat
     succeeded = capsys.readouterr()
     assert _PAIR not in succeeded.out and _TOKEN not in succeeded.out and str(root) not in succeeded.out
     assert declarations[2]["directory_id"] != declarations[1]["directory_id"]
-    assert len(list(state_path.parent.iterdir())) == 1
+    assert [path for path in state_path.parent.iterdir() if path.is_file()] == [state_path]
+    assert all(set(selection) == {"root", "alias", "directory_id"}
+               for selection in json.loads(state_path.read_bytes())["selections"])
 
     persisted = state_path.read_bytes()
     new_code = io.StringIO(_PAIR + "\n")

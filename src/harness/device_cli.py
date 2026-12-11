@@ -18,7 +18,7 @@ from uuid import uuid4
 import warnings
 
 import httpx
-from pydantic import BaseModel, ConfigDict, SecretStr, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
 from daclaw_constants import get_daclaw_home
 
@@ -26,6 +26,8 @@ from .device_labels import DEVICE_CREDENTIAL, device_label
 
 _PAIRING_CODE = re.compile(r"dara-pair-[A-Za-z0-9_-]{43}")
 _DEVICE_TOKEN = re.compile(r"dara-device-[A-Za-z0-9_-]{43}")
+_DIRECTORY_ID = re.compile(r"dir_[a-f0-9]{32}")
+_ROOT_IDENTITY = re.compile(r"[A-Za-z0-9:_-]{1,128}")
 _ROUTE_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _REQUEST_KEY = re.compile(r"[A-Za-z0-9_.-]{1,200}")
 _MAX_STATE_BYTES = 1024 * 1024
@@ -46,7 +48,9 @@ class _Selection(BaseModel):
     root: str
     alias: str
     directory_id: str
-    root_identity: str | None = None
+    # Read snapshots from the initial H3b-1 candidate, but keep the state
+    # file writable by the H3b-0 CLI after migration.
+    root_identity: str | None = Field(default=None, exclude=True)
 
 
 class _State(BaseModel):
@@ -112,6 +116,13 @@ def _load_state(path: Path) -> _State:
     state.server = _server_url(state.server)
     if not _DEVICE_TOKEN.fullmatch(state.device_token.get_secret_value()):
         raise DeviceError("The saved device credential is invalid. Pair using a new --state file.")
+    inline_pins = [selection for selection in state.selections if selection.root_identity is not None]
+    if inline_pins:
+        for selection in inline_pins:
+            _remember_root(path, selection.directory_id, selection.root_identity)
+            if _load_root(path, selection.directory_id) != selection.root_identity:
+                raise DeviceError("The saved directory identity conflicts with the local directory record.")
+        _save_state(path, state)
     return state
 
 
@@ -135,6 +146,72 @@ def _save_state(path: Path, state: _State) -> None:
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+
+
+def _root_path(state: Path, directory_id: str) -> Path:
+    if not _DIRECTORY_ID.fullmatch(directory_id):
+        raise DeviceError("The saved directory ID is invalid.")
+    folder = state.with_name(state.name + ".roots")
+    try:
+        info = folder.lstat()
+    except FileNotFoundError:
+        return folder / directory_id
+    if (not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400
+            or (os.name == "posix" and info.st_mode & 0o022)):
+        raise DeviceError("The directory identity store must be local and private.")
+    return folder / directory_id
+
+
+def _load_root(state: Path, directory_id: str) -> str | None:
+    path = _root_path(state, directory_id)
+    try:
+        if path.is_symlink():
+            raise DeviceError("The saved directory identity is invalid.")
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(descriptor, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400
+                    or (os.name == "posix" and info.st_mode & 0o077)):
+                raise DeviceError("The saved directory identity is invalid.")
+            identity = stream.read(129).decode("ascii")
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError):
+        raise DeviceError("Cannot read the saved directory identity.") from None
+    if not _ROOT_IDENTITY.fullmatch(identity):
+        raise DeviceError("The saved directory identity is invalid.")
+    return identity
+
+
+def _remember_root(state: Path, directory_id: str, identity: str) -> None:
+    if not _ROOT_IDENTITY.fullmatch(identity):
+        raise DeviceError("The saved directory identity is invalid.")
+    path = _root_path(state, directory_id)
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    try:
+        descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        return
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(identity.encode("ascii"))
+            stream.flush()
+            os.fsync(stream.fileno())
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+
+
+def _try_remember_root(state: Path, selection: _Selection, root: Path) -> None:
+    from .device_workspace import WorkspaceReadError, root_identity
+
+    try:
+        if _load_root(state, selection.directory_id) is None:
+            _remember_root(state, selection.directory_id, root_identity(root))
+    except (DeviceError, OSError, WorkspaceReadError):
+        # Registration also supports directories the reader cannot safely open.
+        # Only an ask requires a valid pin, and an existing pin is immutable.
+        return
 
 
 def _request(
@@ -205,8 +282,6 @@ def _pair(path: Path, raw_server: str) -> dict:
 
 
 def _register(path: Path, state: _State, selected: Path, alias: str, *, new_selection: bool) -> dict:
-    from .device_workspace import WorkspaceReadError, root_identity
-
     try:
         alias = device_label(alias)
     except ValueError as error:
@@ -214,26 +289,17 @@ def _register(path: Path, state: _State, selected: Path, alias: str, *, new_sele
     root = selected.expanduser().resolve(strict=True)
     if not root.is_dir():
         raise DeviceError("Select a local directory.")
-    try:
-        identity = root_identity(root)
-    except WorkspaceReadError as error:
-        raise DeviceError(str(error)) from None
-
     selection = None if new_selection else next(
         (item for item in reversed(state.selections) if Path(item.root) == root and item.alias == alias),
         None,
     )
-    needs_save = selection is None or selection.root_identity is None
     if selection is None:
         selection = _Selection(root=str(root), alias=alias, directory_id="dir_" + uuid4().hex)
         state.selections.append(selection)
-    if selection.root_identity is not None and selection.root_identity != identity:
-        raise DeviceError("The selected directory has been replaced. Register with --new-selection and confirm the new binding.")
-    if needs_save:
-        selection.root_identity = identity
         # Save before making the request, so a timeout or lost reply leaves the
         # same opaque ID available for an explicit retry.
         _save_state(path, state)
+    _try_remember_root(path, selection, root)
     reply = _request(
         state.server, "POST", "/device/v1/directories", state.device_token.get_secret_value(),
         body={"directory_id": selection.directory_id, "alias": selection.alias},
@@ -274,7 +340,7 @@ def _receipt(reply: dict, user_token: str) -> dict:
     return value
 
 
-def _ask(state: _State, conversation: str, binding: str, key: str | None) -> dict:
+def _ask(path: Path, state: _State, conversation: str, binding: str, key: str | None) -> dict:
     from .device_workspace import WorkspaceReadError, find_evidence, root_identity
 
     if not _ROUTE_ID.fullmatch(conversation) or not _ROUTE_ID.fullmatch(binding):
@@ -298,16 +364,17 @@ def _ask(state: _State, conversation: str, binding: str, key: str | None) -> dic
     selection = next((item for item in state.selections if item.directory_id == active["directory_id"]), None)
     if selection is None:
         raise DeviceError("This device has no local selection for the confirmed directory binding.")
-    if selection.root_identity is None:
-        raise DeviceError("Run register once with the original directory and alias to confirm its local identity.")
+    identity = _load_root(path, selection.directory_id)
+    if identity is None:
+        raise DeviceError("Run register once with the original directory and alias to confirm its local identity. Only supported local roots can be read.")
     reuse = "evidence_id" in checked
     try:
         if reuse:
             draft = _public_view(checked, ("evidence_id",))
-            if root_identity(Path(selection.root)) != selection.root_identity:
+            if root_identity(Path(selection.root)) != identity:
                 raise WorkspaceReadError("The selected local directory has changed. Confirm a new binding.")
         else:
-            fragments = find_evidence(Path(selection.root), question, expected_root_identity=selection.root_identity)
+            fragments = find_evidence(Path(selection.root), question, expected_root_identity=identity)
     except WorkspaceReadError as error:
         raise DeviceError(str(error)) from None
     if not reuse:
@@ -361,7 +428,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.command == "register":
                 result = _register(path, state, args.directory, args.alias, new_selection=args.new_selection)
             elif args.command == "ask":
-                result = _ask(state, args.conversation, args.binding, args.idempotency_key)
+                result = _ask(path, state, args.conversation, args.binding, args.idempotency_key)
             else:
                 reply = _request(state.server, "GET", "/device/v1/status", state.device_token.get_secret_value())
                 result = _public_view(reply.get("device"), _DEVICE_FIELDS)
