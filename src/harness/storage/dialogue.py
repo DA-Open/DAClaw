@@ -233,7 +233,10 @@ class DialogueRepository:
                 return existing
             if conversation["archived"]:
                 raise InvalidTransition("conversation is archived")
-            if workspace_waits is not None and conversation["kind"] == "project" and not body.get("workflow_parent"):
+            if (workspace_waits is not None and conversation["kind"] == "project"
+                    and not body.get("workflow_parent") and workspace_waits.enabled(actor)):
+                # Disabled scopes can append without a wait lookup. A later
+                # turn invalidates an older wait if the feature is re-enabled.
                 await workspace_waits.ensure_no_wait(tx, actor, conversation)
             if body.get("workflow_parent"):
                 flow = await tx.get("workflows", body["workflow_parent"], lock=True)

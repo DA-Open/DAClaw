@@ -158,7 +158,7 @@ async def test_finished_wait_does_not_restart_or_block_other_dialogue(repos, tmp
         ]
 
 
-async def test_default_off_rejects_wait_without_changing_normal_messages(repos, tmp_path):
+async def test_default_off_rejects_wait_without_changing_normal_messages(repos, tmp_path, monkeypatch):
     system = _system(tmp_path, repos, Clock(), ScriptedModelAdapter([result_step("Old behavior.")]), enabled=False)
     async with system.lifespan(), clients(system) as (api, _, _):
         _, cid, device, binding = await _paired_conversation(api)
@@ -168,9 +168,45 @@ async def test_default_off_rejects_wait_without_changing_normal_messages(repos, 
         assert failed.status_code == 404
         assert await system.worker().run_once() is None
         assert (await api.post(DETAIL, headers=_device(device), json={"wait_id": "msg_" + "0" * 32})).status_code in {401, 404}
-        response = await send(api, cid, "An existing client", "normal-or-wait")
+        async with system.dialogue.store.transaction() as tx:
+            tx_type = type(tx)
+
+        async def unexpected_wait_lookup(*_):
+            pytest.fail("a regular message in a disabled scope must not query pending waits")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(tx_type, "pending_workspace_wait", unexpected_wait_lookup)
+            response = await send(api, cid, "An existing client", "normal-or-wait")
+        assert response.status_code == 202
         assert set(response.json()) == {"message_id", "reply_id", "task_id", "events_url"}
         assert (await system.worker().run_once()).status is TaskStatus.SUCCEEDED
+
+
+async def test_off_to_on_refuses_wait_crossed_by_a_normal_turn(repos, tmp_path):
+    clock = Clock()
+    model = ScriptedModelAdapter([result_step("The newer message completed.")])
+    system = _system(tmp_path, repos, clock, model)
+    async with system.lifespan(), clients(system) as (api, _, _):
+        _, cid, device, binding = await _paired_conversation(api)
+        wait = await _leave(api, cid, binding, "before-off")
+
+    disabled = _system(tmp_path, repos, clock, model, enabled=False)
+    async with disabled.lifespan(), clients(disabled) as (api, _, _):
+        ordinary = await send(api, cid, "Question while the flag is off", "after-off")
+        assert ordinary.status_code == 202
+        assert (await disabled.worker().run_once()).task_id == ordinary.json()["task_id"]
+        assert QUESTION not in str(model.calls[-1].messages)
+
+    enabled = _system(tmp_path, repos, clock, model)
+    async with enabled.lifespan(), clients(enabled) as (api, _, _):
+        # Attempt submission before reading the list or status, while the
+        # stored wait still has its original phase.
+        submitted = await api.post(SUBMIT, headers=_device(device),
+                                   json=_submission(wait, cid, binding, token_hex(8)))
+        assert submitted.status_code == 409
+        retired = (await api.get(_wait_route(cid, wait))).json()
+        assert retired["workspace_wait"]["status"] == "revoked" and retired["task_id"] is None
+        assert await enabled.worker().run_once() is None and len(model.calls) == 1
 
 
 @pytest.mark.parametrize("winner", ["cancel", "submit"])
