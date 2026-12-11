@@ -255,6 +255,9 @@ def routes(system):
             result["workspace_wait"] = 1
         if workspace_pages is not None and workspace_pages.enabled(_actor(request)):
             result["workspace_pages"] = 1
+        device_exports = getattr(dialogue, "device_exports", None)
+        if device_exports is not None and device_exports.enabled(_actor(request)):
+            result["device_export"] = 1
         table_syncs = getattr(dialogue, "table_syncs", None)
         if table_syncs is not None and table_syncs.enabled(_actor(request)):
             result["table_sync"] = 1
