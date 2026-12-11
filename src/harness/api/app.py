@@ -64,6 +64,7 @@ from . import errors
 from .auth import TokenAuth, bearer_token
 from .local_devices import DEVICE_CALLS, EVIDENCE_CALLS, PAIR_CALL, WAIT_CALLS, require_device_transport, routes as local_device_routes
 from .table_sync import SYNC_CALLS, routes as table_sync_routes
+from .workspace_pages import SNAPSHOT_CALLS, routes as workspace_snapshot_routes
 from .feishu_login import FeishuLogin, PUBLIC as LOGIN_PATHS
 from .errors import ApiError
 from .ranges import byte_range
@@ -170,6 +171,8 @@ def create_app(
     workspace_waits = getattr(dialogue, "workspace_waits", None)
     waits_configured = workspace_waits is not None and workspace_waits.configured()
     table_syncs = getattr(dialogue, "table_syncs", None)
+    workspace_pages = getattr(dialogue, "workspace_pages", None)
+    pages_configured = workspace_pages is not None and workspace_pages.configured()
 
     class LimitedEventStream(StreamingResponse):
         async def __call__(self, scope, receive, send):
@@ -210,6 +213,8 @@ def create_app(
         app.include_router(local_device_routes(local_devices, workspace_evidence, workspace_waits))
     if table_syncs is not None:
         app.include_router(table_sync_routes(system, table_syncs))
+    if pages_configured:
+        app.include_router(workspace_snapshot_routes(workspace_pages))
 
     @app.middleware("http")
     async def _request_id(request: Request, call_next):
@@ -220,7 +225,8 @@ def create_app(
                 authorization = request.headers.get("authorization")
                 operation = request.method, request.url.path
                 dual_auth = (waits_configured and operation in WAIT_CALLS
-                             or table_syncs is not None and operation in SYNC_CALLS)
+                             or table_syncs is not None and operation in SYNC_CALLS
+                             or pages_configured and operation in SNAPSHOT_CALLS)
                 device_call = (dual_auth or operation in DEVICE_CALLS
                                or (workspace_evidence is not None and operation in EVIDENCE_CALLS))
                 if local_devices is not None and (operation == PAIR_CALL or device_call):

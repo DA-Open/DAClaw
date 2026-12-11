@@ -972,6 +972,7 @@ class FeatureFlags(_Model):
     workspace_evidence: StrictBool = Field(default=False, exclude_if=lambda value: not value)
     workspace_wait: StrictBool = Field(default=False, exclude_if=lambda value: not value)
     table_sync: StrictBool = Field(default=False, exclude_if=lambda value: not value)
+    workspace_pages: StrictBool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class ContextBuiltRecord(_Model):

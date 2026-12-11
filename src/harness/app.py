@@ -314,7 +314,8 @@ def build_system(
             repos = owned_pg
         else:
             repos = InMemoryRepositories()
-    artifacts = FileArtifactStore(config.artifact_root, repos.artifacts)
+    from .results.workspace_artifacts import WorkspaceArtifactStore
+    artifacts = WorkspaceArtifactStore(config.artifact_root, repos.artifacts)
     memory = MemoryService(repos.memories, artifacts, clock)
     controller: list = []
     suggestions = SuggestionService(repos, memory, controller=lambda: controller[0], clock=clock,
@@ -344,6 +345,9 @@ def build_system(
         MemoryReadConnector(memory, delivery, main_memories),
         *dialogue_connectors(lambda: getattr(gateway, "dialogue", None)),
     ]
+    if any(flags.local_devices and flags.workspace_pages for flags in features.values()):
+        from .tools.connectors.workspace_pages import WorkspacePageConnector
+        connectors.append(WorkspacePageConnector(lambda: gateway.dialogue.workspace_pages))
     bindings = actor_recipient_bindings(spec["tokens"]) if "tokens" in spec else None
     gateway = ToolGateway(
         repos,
@@ -418,6 +422,8 @@ def build_system(
         dialogue.table_syncs = DeviceTableSync(dialogue, local_devices)
     if dialogue is not None:
         dialogue.workspace_waits = WorkspaceWaits(dialogue, dialogue.workspace_evidence, runtime_clock)
+        from .workspace_pages import WorkspacePages
+        dialogue.workspace_pages = artifacts.pages = WorkspacePages(dialogue, local_devices, runtime_clock)
     if dialogue is not None and config.actor_model_key:
         from .runtime.models.personal import PersonalModels
         runner.personal_models = PersonalModels(dialogue.store, config.actor_model_key, config.actor_model_test_endpoint)

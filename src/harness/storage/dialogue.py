@@ -121,6 +121,7 @@ class DialogueRepository:
                 cid = conversation["id"]
                 if conversation["deleted_at"] is None:
                     await tx.update("conversations", cid, {"pinned": False, "deleted_at": now, "summary": {}})
+                    await tx.revoke_workspace_snapshots(conversation_id=cid)
                 for flow in await tx.rows("workflows", {"conversation_id": cid}, order="id"):
                     current = await tx.get("workflows", flow["id"], lock=True)
                     if current["phase"] in {"transforming", "analyzing"}:
@@ -219,7 +220,7 @@ class DialogueRepository:
             await tx.clear_expired_workspace_evidence(now)
 
     async def accept(self, actor, conversation_id, key, body, task, *, output_binding=None, workspace_evidence=None,
-                     workspace_waits=None):
+                     workspace_waits=None, workspace_pages=None):
         async with self.transaction() as tx:
             if output_binding and "project_id" in output_binding:
                 # Match the project-deletion lock order before locking its conversation.
@@ -254,6 +255,10 @@ class DialogueRepository:
                 if workspace_evidence is None:
                     raise NotFound("workspace evidence is unavailable")
                 await workspace_evidence.claim(tx, actor, conversation, evidence_id, key, task)
+            if snapshot_id := body.get("workspace_snapshot_id"):
+                if workspace_pages is None:
+                    raise NotFound("workspace snapshot is unavailable")
+                await workspace_pages.claim(tx, actor, conversation, snapshot_id, key, task)
             revision = await self.advance(tx, conversation, task.created_at)
             number = revision
             if "workflow" in body:
@@ -283,7 +288,7 @@ class DialogueRepository:
             if (not entry or entry["conversation_id"] != conversation_id
                     or entry["kind"] != "turn" or entry["position"] <= conversation["cleared"]):
                 raise NotFound("message not found")
-            if entry["body"].get("workspace_evidence_id") or entry["body"].get("workspace_wait"):
+            if any(entry["body"].get(key) for key in ("workspace_evidence_id", "workspace_wait", "workspace_snapshot_id")):
                 raise InvalidTransition("submit a new message with current workspace evidence")
             if entry["body"].get("workflow") or entry["body"].get("workflow_parent") != workflow_id:
                 raise InvalidTransition("restart the two-stage workflow with a new request key")
@@ -328,7 +333,7 @@ class DialogueRepository:
             entry = await tx.get("entries", entry_id)
             if entry["position"] <= conv["cleared"]:
                 raise NotFound("message not found")
-            if entry["body"].get("workspace_evidence_id"):
+            if entry["body"].get("workspace_evidence_id") or entry["body"].get("workspace_snapshot_id"):
                 raise InvalidTransition("submit a new message with current workspace evidence")
             additions = entry["body"].get("supplements", {})
             if key in additions:
@@ -486,6 +491,8 @@ class DialogueRepository:
                     raise InvalidTransition("Dara cannot be archived")
                 if archived and workspace_waits is not None and conversation["kind"] == "project":
                     await workspace_waits.revoke_pending(tx, conversation)
+                if archived and conversation["kind"] == "project":
+                    await tx.revoke_workspace_snapshots(conversation_id=cid)
                 changes["archived"] = archived
             if title is not None:
                 if conversation["kind"] == "dara" and len(title) > 48:

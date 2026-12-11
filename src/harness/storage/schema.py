@@ -307,7 +307,7 @@ from .web_watch_schema import web_watch_tables
 from .scheduled_task_schema import scheduled_task_tables
 from .research_schema import research_tables
 from .version_receipt_schema import version_receipt_table
-from .local_device_schema import local_device_tables, table_sync_table, workspace_evidence_table
+from .local_device_schema import local_device_tables, table_sync_table, workspace_evidence_table, workspace_snapshot_tables
 
 web_watch_rules, web_watch_changes = web_watch_tables(metadata)
 scheduled_task_rules, scheduled_task_runs = scheduled_task_tables(metadata)
@@ -316,3 +316,4 @@ dataset_version_receipts = version_receipt_table(metadata)
 local_devices, device_pairings, workspace_bindings = local_device_tables(metadata)
 workspace_evidence = workspace_evidence_table(metadata)
 device_table_syncs = table_sync_table(metadata)
+workspace_snapshots, workspace_sealed_artifacts = workspace_snapshot_tables(metadata)

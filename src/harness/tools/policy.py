@@ -102,6 +102,8 @@ class WhitelistPolicy:
         tools = self.role_tools(tool_policy_ref)
         if tool_policy_ref == "main_tools@1" and role == AgentRole.MAIN and capability_ref == ANALYSIS_V5:
             tools |= MAIN_MEMORY_TOOLS
+        if tool_policy_ref == "main_tools@1" and role == AgentRole.MAIN and capability_ref == "dialogue_text@1":
+            tools |= frozenset({"workspace.read_page"})
         if tool_policy_ref == "main_tools@1" and role == AgentRole.MAIN and capability_ref == "dialogue_text@2":
             tools |= frozenset({"dialogue.search_history", "dialogue.read_history", "dialogue.search_facts",
                                 "dialogue.read_fact", "dialogue.read_preference", "public.search_papers",

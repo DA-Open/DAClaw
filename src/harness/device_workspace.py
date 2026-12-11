@@ -232,6 +232,31 @@ def root_identity(root: Path) -> str:
         return tree.identity
 
 
+def list_text_files(root: Path, *, expected_root: str, match: str = "") -> list[str]:
+    with _tree(root) as tree:
+        if tree.identity != expected_root:
+            raise WorkspaceReadError("The confirmed workspace directory has changed.")
+        matches = []
+        _catalog(tree, (), _Budget(), matches)
+        tree.verify_root()
+    return sorted(path for parts in matches if match.casefold() in (path := "/".join(parts)).casefold())
+
+
+def read_selected_text(root: Path, relative: str, *, expected_root: str, limit: int) -> bytes:
+    parts = tuple(relative.split("/"))
+    if (not all(_visible_name(part) for part in parts) or not relative.lower().endswith((".txt", ".md"))
+            or len(relative.encode("utf-8")) > MAX_PATH_BYTES):
+        raise WorkspaceReadError("Select one visible text file inside the confirmed workspace.")
+    with _tree(root) as tree:
+        if tree.identity != expected_root:
+            raise WorkspaceReadError("The confirmed workspace directory has changed.")
+        data = tree.read(parts, _Budget(limit), max_bytes=limit)
+        if not data:
+            raise WorkspaceReadError("The selected text is empty, unsafe, unstable, or exceeds its size limit.")
+        tree.verify_root()
+        return data
+
+
 def read_selected_table(root: Path, target: Path, *, expected_root: str,
                         expected_parent: str | None, limit: int) -> tuple[bytes, str]:
     """Read only one explicitly selected name under its original directories."""

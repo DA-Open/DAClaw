@@ -212,9 +212,11 @@ class LocalDevices:
     async def _revoke_binding(tx, row):
         if row["status"] == "revoked":
             return row
-        return await tx.update("workspace_bindings", row["id"], {
+        bound = await tx.update("workspace_bindings", row["id"], {
             "status": "revoked", "generation": row["generation"] + 1,
         })
+        await tx.revoke_workspace_snapshots(binding_id=row["id"])
+        return bound
 
     async def revoke_device(self, actor, device_id):
         async with self.store.transaction() as tx:

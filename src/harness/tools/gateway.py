@@ -84,7 +84,7 @@ log = logging.getLogger(__name__)
 TOOL_CALL = Usage(tool_calls=1)
 # Tools whose arguments name a file the policy must check (P0: files.read).
 PATH_ARGS = {"files.read": "path", "data.connect": "path", "data.profile": "path"}
-READ_TOOLS = frozenset({*PATH_ARGS, "data.query", "artifacts.read"})
+READ_TOOLS = frozenset({*PATH_ARGS, "data.query", "artifacts.read", "workspace.read_page"})
 RECIPIENT_ARGS = {"feishu.send_message": ("receive_id_type", "receive_id")}
 REPLAY_RECONCILE_TOOLS = frozenset({"feishu.send_message"})
 # Tools that are handed the directories the user allows, so they can list them.
@@ -600,11 +600,14 @@ class ToolGateway:
     ) -> None:
         from ..delivery.service import result_sources_allowed, verified_result
         from ..tasks.proactive_controller import active, resources_allowed
+        from ..workspace_pages import PRIVATE_URI
 
         try:
             artifact = await self._repos.artifacts.get(task.scope_id, artifact_id)
         except NotFound as exc:
             raise _ReadBlocked(ToolStatus.FAILED, ErrorCode.NOT_FOUND, "result or artifact not found") from exc
+        if artifact.uri == PRIVATE_URI and (not checkpoint or artifact.task_id != task.id):
+            raise _ReadBlocked(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "workspace artifacts cannot be imported into another turn")
         dialogue = getattr(self, "dialogue", None)
         if dialogue is not None:
             try:
@@ -662,6 +665,15 @@ class ToolGateway:
         path = Path(args[key]).expanduser().resolve() if key else None
         source = Path(args["logical_source"]).expanduser().resolve() if recorded and args.get("logical_source") else path
         dialogue = getattr(self, "dialogue", None)
+        if tool == "workspace.read_page":
+            try:
+                pages = dialogue.workspace_pages if dialogue else None
+                if pages is None:
+                    raise NotFound("workspace snapshot is unavailable")
+                await pages.authorize_tool(task, args["snapshot_id"])
+            except (NotFound, KeyError) as exc:
+                raise _ReadBlocked(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "workspace snapshot is unavailable") from exc
+            return args, decision
         pinned = None
         try:
             if dialogue is not None:

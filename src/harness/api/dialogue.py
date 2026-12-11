@@ -77,6 +77,7 @@ class MessageIn(_Input):
     source_ids: list[str] = Field(default_factory=list, max_length=12)
     workspace_evidence_id: str | None = Field(default=None, pattern=r"^evidence_[a-f0-9]{32}$")
     workspace_binding_id: str | None = Field(default=None, pattern=r"^workspace_[a-f0-9]{32}$")
+    workspace_snapshot_id: str | None = Field(default=None, pattern=r"^snapshot_[a-f0-9]{32}$")
 
     @field_validator("text")
     @classmethod
@@ -94,9 +95,10 @@ class MessageIn(_Input):
 
     @model_validator(mode="after")
     def evidence_turn(self):
-        if (self.workspace_evidence_id or self.workspace_binding_id) and (
+        workspace_inputs = (self.workspace_evidence_id, self.workspace_binding_id, self.workspace_snapshot_id)
+        if any(workspace_inputs) and (
             self.mode != "text" or self.reply_to or self.source_ids or self.attachment_ids or self.skills is not None
-            or (self.workspace_evidence_id and self.workspace_binding_id)
+            or sum(value is not None for value in workspace_inputs) != 1
         ):
             raise ValueError("workspace evidence requires a standalone project text message")
         return self
@@ -182,6 +184,7 @@ def routes(system):
     local_devices = getattr(system, "local_devices", None)
     workspace_evidence = getattr(dialogue, "workspace_evidence", None)
     workspace_waits = getattr(dialogue, "workspace_waits", None)
+    workspace_pages = getattr(dialogue, "workspace_pages", None)
     from . import dialogue_attachments
     router.include_router(dialogue_attachments.routes(system))
     cursor = InboxCursor(system.config.artifact_root)
@@ -250,6 +253,8 @@ def routes(system):
             result["workspace_evidence"] = 1
         if workspace_waits is not None and workspace_waits.enabled(_actor(request)):
             result["workspace_wait"] = 1
+        if workspace_pages is not None and workspace_pages.enabled(_actor(request)):
+            result["workspace_pages"] = 1
         table_syncs = getattr(dialogue, "table_syncs", None)
         if table_syncs is not None and table_syncs.enabled(_actor(request)):
             result["table_sync"] = 1
@@ -458,7 +463,7 @@ def routes(system):
         conv, rows = await store.page(actor, cid, limit=25)
         sections = []
         for row in reversed(rows[:25]):
-            if row["kind"] != "turn":
+            if row["kind"] != "turn" or row["body"].get("workspace_snapshot_id"):
                 continue
             question, answer = await dialogue.render(actor, conv, row)
             if answer["status"] == "unavailable":
@@ -503,6 +508,11 @@ def routes(system):
             if workspace_waits is None:
                 raise NotFound("local workspace questions are unavailable")
             return _submission(await workspace_waits.begin(actor, cid, key, payload.text, payload.workspace_binding_id))
+        if payload.workspace_snapshot_id:
+            if workspace_pages is None or not workspace_pages.enabled(actor):
+                raise NotFound("workspace snapshots are unavailable")
+            return _submission(await dialogue.submit(actor, cid, key, payload.text, "text", [], None,
+                                                      workspace_snapshot_id=payload.workspace_snapshot_id))
         if payload.workspace_evidence_id:
             if workspace_evidence is None or not workspace_evidence.enabled(actor):
                 raise NotFound("workspace evidence is unavailable")
@@ -570,7 +580,7 @@ def routes(system):
         key = _idempotency(key)
         conv = await store.get("conversations", cid, actor)
         row = await dialogue.parent(actor, conv, message_id)
-        if row["body"].get("workspace_wait"):
+        if row["body"].get("workspace_wait") or row["body"].get("workspace_snapshot_id"):
             raise InvalidTransition("send a new local workspace question")
         if row["kind"] != "turn":
             raise NotFound("message not found")

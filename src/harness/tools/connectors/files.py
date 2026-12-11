@@ -103,12 +103,8 @@ def _byte_request(args: dict[str, Any]) -> tuple[dict[str, Any] | None, int]:
     return value, size
 
 
-def _byte_page(content: ArtifactContent, cursor: dict[str, Any] | None, size: int) -> ToolResult:
-    ref, data = content.ref, content.content
-    digest = ref.content_hash.removeprefix("sha256:")
-    start = cursor["offset"] if cursor is not None else 0
-    if cursor is not None and (cursor["ref"] != ref.id or cursor["sha256"] != digest or start > len(data)):
-        raise ValueError("byte_cursor does not match this artifact or byte range")
+def utf8_page(data: bytes, start: int, size: int) -> tuple[str, int]:
+    """Return whole code points and the next byte offset of valid UTF-8."""
     if start < len(data) and data[start] & 0xC0 == 0x80:
         raise ValueError("byte_cursor must point to a UTF-8 character boundary")
     try:
@@ -120,7 +116,16 @@ def _byte_page(content: ArtifactContent, cursor: dict[str, Any] | None, size: in
         text, used = codecs.utf_8_decode(data[start:start + size], "strict", False)
     except UnicodeDecodeError:
         raise ValueError("artifact content is not valid UTF-8") from None
-    end = start + used
+    return text, start + used
+
+
+def _byte_page(content: ArtifactContent, cursor: dict[str, Any] | None, size: int) -> ToolResult:
+    ref, data = content.ref, content.content
+    digest = ref.content_hash.removeprefix("sha256:")
+    start = cursor["offset"] if cursor is not None else 0
+    if cursor is not None and (cursor["ref"] != ref.id or cursor["sha256"] != digest or start > len(data)):
+        raise ValueError("byte_cursor does not match this artifact or byte range")
+    text, end = utf8_page(data, start, size)
     eof = end == len(data)
     header = {
         "start_byte": start,

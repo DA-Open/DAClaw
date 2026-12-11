@@ -8,6 +8,7 @@ from sqlalchemy.exc import DBAPIError
 
 from ..contracts import ActionStatus, HarnessError, InvalidTransition, NotFound, Subscription, TaskStatus
 from ..workspace_evidence import consumed_evidence, consumed_evidence_matches
+from ..workspace_pages import consumed_snapshot, snapshot_matches
 from ..workspace_waits import WAIT_ENTRY, WAITING_LOCAL
 from . import schema
 
@@ -24,11 +25,14 @@ _TABLES["version_receipts"] = schema.dataset_version_receipts
 _TABLES.update(local_devices=schema.local_devices, device_pairings=schema.device_pairings,
                workspace_bindings=schema.workspace_bindings, workspace_evidence=schema.workspace_evidence)
 _TABLES["device_table_syncs"] = schema.device_table_syncs
+_TABLES.update(workspace_snapshots=schema.workspace_snapshots, workspace_sealed_artifacts=schema.workspace_sealed_artifacts)
 _NAMES = (*_NAMES, "web_rules", "web_changes", "scheduled_rules", "scheduled_runs", "research_runs", "research_run_exports",
-          "version_receipts", "local_devices", "device_pairings", "workspace_bindings", "workspace_evidence", "device_table_syncs")
+          "version_receipts", "local_devices", "device_pairings", "workspace_bindings", "workspace_evidence", "device_table_syncs",
+          "workspace_snapshots", "workspace_sealed_artifacts")
 _KEY = {name: "task_id" if name == "runs" else "id" for name in _NAMES}
 _TERMINAL = ("succeeded", "failed", "cancelled")
-_RESOURCE_FIELDS = ("sources", "selected", "attachments", "images", "notices", "personal_refs", "workspace_evidence_id")
+_RESOURCE_FIELDS = ("sources", "selected", "attachments", "images", "notices", "personal_refs", "workspace_evidence_id",
+                    "workspace_snapshot_id")
 
 
 class DeletionBusy(InvalidTransition):
@@ -114,6 +118,22 @@ class _Pg(_Owned):
                    .order_by(table.c.content_expires_at).limit(100).with_for_update(skip_locked=True))
         await self.conn.execute(table.update().where(table.c.id.in_(expired))
                                 .values(fragments=[], content_expires_at=None))
+        snapshots = schema.workspace_snapshots
+        await self.erase_workspace_snapshots(snapshots.c.expires_at <= now, limit=100)
+
+    async def revoke_workspace_snapshots(self, **where):
+        table = schema.workspace_snapshots
+        await self.erase_workspace_snapshots(sa.and_(*(table.c[field] == value for field, value in where.items())))
+
+    async def erase_workspace_snapshots(self, condition, *, limit=None):
+        snapshots, bodies = schema.workspace_snapshots, schema.workspace_sealed_artifacts
+        query = sa.select(snapshots.c.id).where(condition, snapshots.c.seal_key.is_not(None))
+        if limit is not None:
+            query = query.order_by(snapshots.c.expires_at).limit(limit).with_for_update(skip_locked=True)
+        ids = (await self.conn.execute(snapshots.update().where(snapshots.c.id.in_(query))
+                                      .values(seal_key=None, payload=None, pages={}).returning(snapshots.c.id))).scalars().all()
+        if ids:
+            await self.conn.execute(bodies.delete().where(bodies.c.snapshot_id.in_(ids)))
 
     def __init__(self, connection, tasks):
         self.conn, self.tasks = connection, tasks
@@ -273,7 +293,8 @@ class _Pg(_Owned):
                    entries.c.body["notices"].cast(sa.Text) != "[]",
                    entries.c.body["personal_refs"].astext.is_not(None),
                    entries.c.body["memory_evidence"].astext.is_not(None),
-                   entries.c.body["workspace_evidence_id"].astext.is_not(None)))
+                   entries.c.body["workspace_evidence_id"].astext.is_not(None),
+                   entries.c.body["workspace_snapshot_id"].astext.is_not(None)))
         return [dict(row) for row in (await self.conn.execute(query)).mappings()]
 
     async def unseen(self, conv):
@@ -408,6 +429,20 @@ class _Memory(_Owned):
                           and row["content_expires_at"] <= now), key=lambda row: row["content_expires_at"])
         for row in expired[:100]:
             await self.update("workspace_evidence", row["id"], {"fragments": [], "content_expires_at": None})
+        expired = await self.rows("workspace_snapshots", {}, lt={"expires_at": now}, order="expires_at")
+        await self.erase_workspace_snapshots(expired)
+
+    async def revoke_workspace_snapshots(self, **where):
+        await self.erase_workspace_snapshots(await self.rows("workspace_snapshots", where))
+
+    async def erase_workspace_snapshots(self, rows):
+        for row in rows:
+            if row["seal_key"] is None:
+                continue
+            await self.update("workspace_snapshots", row["id"], {"seal_key": None, "payload": None, "pages": {}})
+            for body in await self.rows("workspace_sealed_artifacts", {"snapshot_id": row["id"]}):
+                key = body["id"]
+                self.undo.append(("workspace_sealed_artifacts", key, self.engine.rows["workspace_sealed_artifacts"].pop(key)))
 
     async def dataset_version(self, scope, path):
         from .memory_proactive import current_versions
@@ -551,6 +586,7 @@ class _Memory(_Owned):
                 or (row["task_id"] is not None and (
                     row["body"]["sources"] or row["body"]["notices"] or row["body"].get("personal_refs")
                     or row["body"].get("memory_evidence") or row["body"].get("workspace_evidence_id")
+                    or row["body"].get("workspace_snapshot_id")
                     or row["projection"] != self.engine.store.tasks[row["task_id"]].status))]
 
     async def unseen(self, conv):
@@ -679,6 +715,13 @@ class MemoryDialogue:
                 self.rows["workspace_bindings"].get(evidence["binding_id"]), task.id, now,
             ):
                 return False
+        if snapshot_id := entry["body"].get("workspace_snapshot_id"):
+            snapshot = self.rows["workspace_snapshots"].get(snapshot_id)
+            if not snapshot or not snapshot_matches(
+                snapshot, conv, self.rows["local_devices"].get(snapshot["device_id"]),
+                self.rows["workspace_bindings"].get(snapshot["binding_id"]), task.id, now,
+            ):
+                return False
         return (conv["deleted_at"] is None and entry["task_id"] == task.id and entry["position"] > conv["cleared"]
                 and all(self.rows["sources"][pin["id"]]["active"] for pin in entry["body"]["sources"]
                         if not pin["id"].startswith("att_")))
@@ -716,6 +759,16 @@ async def pg_publishable(conn, task, now):
         conversation = await tx.get("conversations", task.conversation_id)
         try:
             await consumed_evidence(tx, actor, conversation, evidence_id, task.id, now, lock=True)
+        except NotFound:
+            return False
+    if snapshot_id := row.body.get("workspace_snapshot_id"):
+        from ..contracts import Actor
+
+        tx = _Pg(conn, None)
+        actor = Actor(scope_id=task.scope_id, actor_id=task.actor_id)
+        conversation = await tx.get("conversations", task.conversation_id)
+        try:
+            await consumed_snapshot(tx, actor, conversation, snapshot_id, task.id, now, lock=True)
         except NotFound:
             return False
     ids = {pin["id"] for pin in row.body["sources"] if not pin["id"].startswith("att_")}

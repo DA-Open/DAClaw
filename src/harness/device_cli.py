@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from base64 import b64encode
 from contextlib import contextmanager
 import getpass
 from hashlib import sha256
@@ -780,6 +781,71 @@ def _watch_table(path, file, state, args):
         sleep(args.interval)
 
 
+def _workspace_pages_command(path, state, args):
+    from .device_workspace import WorkspaceReadError, list_text_files, read_selected_text
+    from .workspace_pages import MAX_SNAPSHOT, visible_text_path
+
+    actor = _user_token()
+    c = args.conversation
+    binding = args.binding
+    if not re.fullmatch(r"conv_[a-f0-9]{32}", c) or not re.fullmatch(r"workspace_[a-f0-9]{32}", binding):
+        raise DeviceError("Select a valid project conversation and workspace binding.")
+    checks = {"conversation_id": c, "binding_id": binding}
+    question, key, chosen = None, None, None
+    if args.workspace_command == "ask-long":
+        chosen = args.file.replace("\\", "/")
+        if not visible_text_path(chosen):
+            raise DeviceError("Choose one relative workspace text file.")
+        if not args.confirm and not _interactive_stdin():
+            raise DeviceError("Confirm the file in a terminal, or preapprove it with --confirm.")
+        question = _question()
+        key = args.idempotency_key or "device-snapshot-" + uuid4().hex
+        if not _REQUEST_KEY.fullmatch(key) or actor in key or actor in question or DEVICE_CREDENTIAL.search(question + key):
+            raise DeviceError("Enter a valid request key and keep credentials separate from the question.")
+        checks["question_sha256"] = sha256(question.encode()).hexdigest()
+    device_token = state.device_token.get_secret_value()
+    endpoint = "/device/v1/workspace-snapshots"
+    found = _request(state.server, "POST", endpoint + "/check", device_token, project_user_token=actor,
+                     idempotency_key=key, body=checks)
+    view = _public_view(found, _ACTIVE_WORKSPACE_FIELDS)
+    if (view["binding_id"] != binding or view["conversation_id"] != c
+            or any(actor in item for item in view.values() if isinstance(item, str))):
+        raise DeviceError("The server returned a different workspace scope.")
+    root, identity = _selected_root(path, state, view["directory_id"])
+    try:
+        if args.workspace_command == "list":
+            if len(args.match) > 128:
+                raise DeviceError("Use a name filter of up to 128 characters.")
+            return {"items": list_text_files(root, expected_root=identity, match=args.match)}
+        if found.get("snapshot_id"):
+            if found.get("relative_path") != chosen:
+                raise DeviceError("This request key belongs to a different file selection.")
+            snapshot = found
+        else:
+            data = read_selected_text(root, chosen, expected_root=identity, limit=MAX_SNAPSHOT)
+            text = data.decode("utf-8", "strict")
+            if actor in text or DEVICE_CREDENTIAL.search(text):
+                raise DeviceError("The selected file contains a credential and was not uploaded.")
+            print(f"Upload one snapshot of {_display_line(chosen)} ({len(data)} UTF-8 bytes) for this question?",
+                  file=sys.stderr, flush=True)
+            _confirmed("Authorize this snapshot?", args.confirm, declined="The workspace snapshot was not uploaded.")
+            snapshot = _request(state.server, "POST", endpoint, device_token, project_user_token=actor,
+                                idempotency_key=key,
+                                body=checks | {"expected_generation": view["generation"], "relative_path": chosen,
+                                               "file_sha256": sha256(data).hexdigest(),
+                                               "content_base64": b64encode(data).decode("ascii")})
+    except WorkspaceReadError as exc:
+        raise DeviceError(str(exc)) from None
+    except UnicodeDecodeError:
+        raise DeviceError("Select a valid UTF-8 text file.") from None
+    snapshot_id = snapshot.get("snapshot_id")
+    if (not isinstance(snapshot_id, str) or not re.fullmatch(r"snapshot_[a-f0-9]{32}", snapshot_id)
+            or actor in snapshot_id or snapshot.get("relative_path") != chosen):
+        raise DeviceError("The server returned an invalid workspace snapshot receipt.")
+    return _receipt(_request(state.server, "POST", f"/conversations/{c}/messages", actor, idempotency_key=key,
+                             body={"mode": "text", "text": question, "workspace_snapshot_id": snapshot_id}), actor)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state", type=Path, default=get_daclaw_home() / "state" / "harness-device.json")
@@ -798,6 +864,17 @@ def main(argv: list[str] | None = None) -> int:
     resume = commands.add_parser("resume-wait", help="review and continue one waiting project question")
     resume.add_argument("--wait", required=True)
     resume.add_argument("--confirm", action="store_true", help="preapprove this question and its bounded local excerpts")
+    workspace = commands.add_parser("workspace", help="choose one text file for paged reading")
+    workspace_commands = workspace.add_subparsers(dest="workspace_command", required=True)
+    listing = workspace_commands.add_parser("list", help="locally list visible authorized text names")
+    listing.add_argument("--match", default="", help="filter by a literal part of the relative name")
+    long = workspace_commands.add_parser("ask-long", help="submit a project question with one explicitly selected text snapshot")
+    long.add_argument("--file", required=True, help="relative name from workspace list")
+    long.add_argument("--idempotency-key")
+    long.add_argument("--confirm", action="store_true", help="preapprove uploading this single text snapshot")
+    for workspace_command in (listing, long):
+        workspace_command.add_argument("--conversation", required=True)
+        workspace_command.add_argument("--binding", required=True)
     sync = commands.add_parser("sync", help="publish updates to one locally selected project table")
     sync_commands = sync.add_subparsers(dest="sync_command", required=True)
     bind = sync_commands.add_parser("bind", help="authorize one file to publish versions of a project source")
@@ -827,6 +904,8 @@ def main(argv: list[str] | None = None) -> int:
                 result = _ask(path, state, args.conversation, args.binding, args.idempotency_key)
             elif args.command == "resume-wait":
                 result = _resume_wait(path, state, args.wait, confirmed=args.confirm)
+            elif args.command == "workspace":
+                result = _workspace_pages_command(path, state, args)
             elif args.command == "sync":
                 with _sync_state(path, args.source) as file:
                     if args.sync_command == "bind":
