@@ -10,19 +10,26 @@ from .local_devices import _evidence_body, _evidence_key
 
 PREFIX = "/device/v1/exports"
 EXPORT_CALLS = frozenset(("POST", PREFIX + "/" + name) for name in (
-    "prepare", "decision", "content", "begin-write", "receipt", "status",
+    "prepare", "prepare-revision", "decision", "content", "begin-write", "receipt", "status",
 ))
 _DIGEST = r"^[a-f0-9]{64}$"
 
 
-class Prepare(BaseModel):
+class Target(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     conversation_id: str = Field(pattern=r"^conv_[a-f0-9]{32}$")
     message_id: str = Field(pattern=r"^msg_[a-f0-9]{32}:assistant$")
-    artifact_id: str = Field(pattern=r"^art_[a-f0-9]{32}$")
     binding_id: str = Field(pattern=r"^workspace_[a-f0-9]{32}$")
     destination_digest: str = Field(pattern=_DIGEST)
+
+
+class Prepare(Target):
+    artifact_id: str = Field(pattern=r"^art_[a-f0-9]{32}$")
+
+
+class PrepareRevision(Target):
+    base_sha256: str = Field(pattern=_DIGEST)
 
 
 class Intent(BaseModel):
@@ -60,6 +67,16 @@ def routes(exports):
         body = await _evidence_body(request, Prepare, 4096)
         response.headers["Cache-Control"] = "no-store"
         return await exports.prepare(request.state.actor, request.state.local_device, _evidence_key(key), **body.model_dump())
+
+    @router.post(PREFIX + "/prepare-revision", status_code=201)
+    async def prepare_revision(
+        request: Request, response: Response, key: str | None = Header(None, alias="Idempotency-Key"),
+    ):
+        body = await _evidence_body(request, PrepareRevision, 4096)
+        response.headers["Cache-Control"] = "no-store"
+        return await exports.prepare_revision(
+            request.state.actor, request.state.local_device, _evidence_key(key), **body.model_dump(),
+        )
 
     @router.post(PREFIX + "/decision")
     async def decision(request: Request, response: Response):
