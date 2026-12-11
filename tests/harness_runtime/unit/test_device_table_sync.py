@@ -1,4 +1,7 @@
+import os
 from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
@@ -64,3 +67,12 @@ def test_csv_and_xlsx_share_the_same_safe_exact_name_reader(tmp_path):
     assert data == xlsx.read_bytes() and identity
     with pytest.raises(WorkspaceReadError, match="within the confirmed workspace"):
         _read(root, Path(tmp_path) / "another.xlsx")
+
+
+def test_redirected_null_input_uses_the_noninteractive_user_credential():
+    script = ("import os; from harness.device_cli import _interactive_stdin, _user_token; "
+              "assert not _interactive_stdin(); assert _user_token() == os.environ['DARA_DEVICE_USER_TOKEN']")
+    child = subprocess.run([sys.executable, "-c", script], stdin=subprocess.DEVNULL,
+                           env=os.environ | {"DARA_DEVICE_USER_TOKEN": "synthetic-user-token"},
+                           text=True, capture_output=True, timeout=8)
+    assert child.returncode == 0, child.stderr

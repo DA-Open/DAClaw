@@ -101,8 +101,26 @@ def _secret_input(label: str) -> str:
             raise DeviceError(f"Cannot read the {label} without echo on this terminal.") from None
 
 
+def _interactive_stdin() -> bool:
+    if not sys.stdin.isatty():
+        return False
+    if os.name != "nt":
+        return True
+    # Windows CRT isatty also accepts NUL, which cannot answer a getpass prompt.
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    try:
+        handle = msvcrt.get_osfhandle(sys.stdin.fileno())
+    except (OSError, ValueError):
+        return False
+    mode = wintypes.DWORD()
+    return bool(ctypes.windll.kernel32.GetConsoleMode(wintypes.HANDLE(handle), ctypes.byref(mode)))
+
+
 def _pairing_code() -> str:
-    code = _secret_input("pairing code") if sys.stdin.isatty() else sys.stdin.readline(128).strip()
+    code = _secret_input("pairing code") if _interactive_stdin() else sys.stdin.readline(128).strip()
     if not _PAIRING_CODE.fullmatch(code):
         raise DeviceError("A valid one-time pairing code is required.")
     return code
@@ -344,7 +362,7 @@ def _register(path: Path, state: _State, selected: Path, alias: str, *, new_sele
 
 
 def _question() -> str:
-    if sys.stdin.isatty():
+    if _interactive_stdin():
         print("Question: ", end="", file=sys.stderr, flush=True)
         line = sys.stdin.readline(_MAX_QUESTION_CHARS + 3)
     elif (pipe := getattr(sys.stdin, "buffer", None)) is not None:
@@ -357,7 +375,7 @@ def _question() -> str:
 
 
 def _user_token() -> str:
-    token = (_secret_input("project user bearer token") if sys.stdin.isatty()
+    token = (_secret_input("project user bearer token") if _interactive_stdin()
              else os.environ.get("DARA_DEVICE_USER_TOKEN", "").strip())
     if not re.fullmatch(r"[!-~]{1,4096}", token) or DEVICE_CREDENTIAL.search(token):
         raise DeviceError("Provide a project user bearer token using the terminal prompt or DARA_DEVICE_USER_TOKEN.")
@@ -482,7 +500,7 @@ def _display_line(value):
 def _resume_wait(path: Path, state: _State, wait_id: str, *, confirmed: bool) -> dict:
     if not _ROUTE_ID.fullmatch(wait_id):
         raise DeviceError("Use a valid local question ID.")
-    if not confirmed and not sys.stdin.isatty():
+    if not confirmed and not _interactive_stdin():
         raise DeviceError("Use the local terminal to confirm the question, or pass --confirm to preapprove.")
     user_token = _user_token()
     device_token = state.device_token.get_secret_value()
@@ -627,7 +645,7 @@ def _bind_table(path, file, state, args):
     selected = max(options, key=lambda item: len(Path(item.root).parts), default=None)
     if selected is None:
         raise DeviceError("Choose the file inside the registered local directory.")
-    if not args.confirm and not sys.stdin.isatty():
+    if not args.confirm and not _interactive_stdin():
         raise DeviceError("Confirm the local file in a terminal, or preapprove it with --confirm.")
     print(f"Upload future versions of {_display_line(str(target))} to {_display_line(args.source)}?", file=sys.stderr)
     _confirmed("Authorize this file and project source?", args.confirm, declined="Table sync was not authorized.")
