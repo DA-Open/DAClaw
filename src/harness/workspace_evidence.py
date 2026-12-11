@@ -110,28 +110,32 @@ class WorkspaceEvidence:
 
     async def upload(self, authenticated, key, *, binding_id, conversation_id, expected_generation,
                      question_sha256, fragments):
-        key_digest = text_digest(key)
-        fingerprint = text_digest(canonical_json([binding_id, expected_generation, question_sha256, fragments]))
         async with self.store.transaction() as tx:
             conv, device, binding, now = await self._target(tx, authenticated, binding_id, conversation_id, lock=True)
             if expected_generation != binding["generation"]:
                 raise IdempotencyConflict("workspace binding generation changed")
-            where = {"device_id": device["id"], "conversation_id": conv["id"], "key_digest": key_digest}
-            row = await self._prior(tx, where)
-            if row:
-                if row["fingerprint"] != fingerprint:
-                    raise IdempotencyConflict("workspace evidence key already used with different input")
-                self._require_replay(row, device, binding, now)
-            else:
-                expires_at = min(now + DRAFT_TTL, device["expires_at"], binding["expires_at"])
-                row = await tx.insert("workspace_evidence", where | {
-                    "id": new_id("evidence"), "scope_id": device["scope_id"], "actor_id": device["actor_id"],
-                    "project_id": device["project_id"], "binding_id": binding["id"],
-                    "binding_generation": binding["generation"], "device_generation": device["generation"],
-                    "fingerprint": fingerprint, "question_sha256": question_sha256, "fragments": fragments,
-                    "draft_expires_at": expires_at, "content_expires_at": expires_at, "claimed_task_id": None,
-                })
+            row = await self.stage(tx, conv, device, binding, now, key, question_sha256, fragments)
         return {"evidence_id": row["id"], "expires_at": row["draft_expires_at"]}
+
+    async def stage(self, tx, conversation, device, binding, now, key, question_sha256, fragments):
+        """Stage a bounded excerpt after the caller has locked and verified the target."""
+        key_digest = text_digest(key)
+        fingerprint = text_digest(canonical_json([binding["id"], binding["generation"], question_sha256, fragments]))
+        where = {"device_id": device["id"], "conversation_id": conversation["id"], "key_digest": key_digest}
+        row = await self._prior(tx, where)
+        if row:
+            if row["fingerprint"] != fingerprint:
+                raise IdempotencyConflict("workspace evidence key already used with different input")
+            self._require_replay(row, device, binding, now)
+            return row
+        expires_at = min(now + DRAFT_TTL, device["expires_at"], binding["expires_at"])
+        return await tx.insert("workspace_evidence", where | {
+            "id": new_id("evidence"), "scope_id": device["scope_id"], "actor_id": device["actor_id"],
+            "project_id": device["project_id"], "binding_id": binding["id"],
+            "binding_generation": binding["generation"], "device_generation": device["generation"],
+            "fingerprint": fingerprint, "question_sha256": question_sha256, "fragments": fragments,
+            "draft_expires_at": expires_at, "content_expires_at": expires_at, "claimed_task_id": None,
+        })
 
     async def claim(self, tx, actor, conversation, evidence_id, key, task):
         self._require(actor)

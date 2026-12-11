@@ -61,7 +61,7 @@ class DialogueRepository:
                 raise InvalidTransition("Dara already has a permanent entry")
             return await tx.update(name, key, {"pinned": pinned})
 
-    async def move_conversation(self, actor, cid, project_id):
+    async def move_conversation(self, actor, cid, project_id, *, workspace_waits=None):
         async with self.transaction() as tx:
             await tx.owned("conversations", cid, actor)
             # Match project deletion's scope-before-row ordering. Turn and upload
@@ -76,6 +76,8 @@ class DialogueRepository:
                 return conversation
             if conversation["archived"]:
                 raise InvalidTransition("请先恢复已归档的对话，再移动项目。")
+            if workspace_waits is not None and conversation["kind"] == "project":
+                await workspace_waits.ensure_no_wait(tx, actor, conversation)
             if await tx.has_active_conversation_task(actor, cid):
                 raise InvalidTransition("请等待此对话的任务结束，再移动项目。")
             if (await tx.rows("attachments", {"target": "conversations", "target_id": cid}, limit=1)
@@ -216,20 +218,23 @@ class DialogueRepository:
         async with self.transaction() as tx:
             await tx.clear_expired_workspace_evidence(now)
 
-    async def accept(self, actor, conversation_id, key, body, task, *, output_binding=None, workspace_evidence=None):
+    async def accept(self, actor, conversation_id, key, body, task, *, output_binding=None, workspace_evidence=None,
+                     workspace_waits=None):
         async with self.transaction() as tx:
             if output_binding and "project_id" in output_binding:
                 # Match the project-deletion lock order before locking its conversation.
                 await tx.owned("projects", output_binding["project_id"], actor, lock=True)
             conversation = await tx.owned("conversations", conversation_id, actor, lock=True)
             where = {"conversation_id": conversation_id, "kind": "turn", "key": key}
-            existing = await tx.rows("entries", where)
+            existing = await tx.message_by_key(conversation_id, key)
             if existing:
-                if existing[0]["body"]["request_hash"] != body["request_hash"]:
+                if existing["body"]["request_hash"] != body["request_hash"]:
                     raise IdempotencyConflict("message key already used with different input")
-                return existing[0]
+                return existing
             if conversation["archived"]:
                 raise InvalidTransition("conversation is archived")
+            if workspace_waits is not None and conversation["kind"] == "project" and not body.get("workflow_parent"):
+                await workspace_waits.ensure_no_wait(tx, actor, conversation)
             if body.get("workflow_parent"):
                 flow = await tx.get("workflows", body["workflow_parent"], lock=True)
                 if flow is None or flow["phase"] != "transforming":
@@ -275,7 +280,7 @@ class DialogueRepository:
             if (not entry or entry["conversation_id"] != conversation_id
                     or entry["kind"] != "turn" or entry["position"] <= conversation["cleared"]):
                 raise NotFound("message not found")
-            if entry["body"].get("workspace_evidence_id"):
+            if entry["body"].get("workspace_evidence_id") or entry["body"].get("workspace_wait"):
                 raise InvalidTransition("submit a new message with current workspace evidence")
             if entry["body"].get("workflow") or entry["body"].get("workflow_parent") != workflow_id:
                 raise InvalidTransition("restart the two-stage workflow with a new request key")
@@ -309,7 +314,11 @@ class DialogueRepository:
         async with self.transaction() as tx:
             await tx.owned("conversations", cid, actor)
             entry = await tx.get("entries", entry_id)
-            if not entry or entry["conversation_id"] != cid or entry["kind"] != "turn":
+            if not entry or entry["conversation_id"] != cid:
+                raise NotFound("message not found")
+            if entry["body"].get("workspace_wait"):
+                raise InvalidTransition("submit a new message with current workspace evidence")
+            if entry["kind"] != "turn":
                 raise NotFound("message not found")
             task = await tx.task(actor.scope_id, entry["task_id"], lock=True)
             conv = await tx.owned("conversations", cid, actor, lock=True)
@@ -464,13 +473,16 @@ class DialogueRepository:
             old_count = min(len(older), max((limit - 1) // 2, limit - 1 - len(newer)))
             return conversation, [*reversed(older[:old_count]), row, *newer[:limit - 1 - old_count]], len(older) > old_count
 
-    async def mark(self, actor, cid, *, seen=None, clear=False, clear_at=None, archived=None, title=None, unread=None):
+    async def mark(self, actor, cid, *, seen=None, clear=False, clear_at=None, archived=None, title=None, unread=None,
+                   workspace_waits=None):
         async with self.transaction() as tx:
             conversation = await tx.owned("conversations", cid, actor, lock=True)
             changes = {}
             if archived is not None:
                 if conversation["kind"] == "dara":
                     raise InvalidTransition("Dara cannot be archived")
+                if archived and workspace_waits is not None and conversation["kind"] == "project":
+                    await workspace_waits.revoke_pending(tx, conversation)
                 changes["archived"] = archived
             if title is not None:
                 if conversation["kind"] == "dara" and len(title) > 48:

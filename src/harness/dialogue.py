@@ -17,6 +17,7 @@ from .personal.dialogue_profile import PreferenceCompactor, authorized_preferenc
 from .results.checkers.analysis_time import allowed_time_intents
 from .storage.dialogue import SCHEDULED_NOTICE_PREFIX, notice_is_after_clear
 from .workspace_evidence import WORKSPACE_DATA_KIND
+from .workspace_waits import WAIT_ENTRY, wait_view
 from . import dialogue_attachments as uploads
 from . import dialogue_context as continuity
 from .dialogue_presentation import HIDDEN, analysis_text, projected_sql, redact_text, safe_generated_html, secret_field
@@ -59,6 +60,7 @@ class Dialogue:
         self.vision_enabled = False
         self.web_watches = self.scheduled_tasks = None
         self.workspace_evidence = None
+        self.workspace_waits = None
 
     async def dara(self, actor):
         return await self.store.create("conversations", actor, {"kind": "dara", "title": "你的 Dara", "project_id": None}, self.clock())
@@ -384,8 +386,10 @@ class Dialogue:
     async def reaction(self, actor, cid, mid, emoji):
         conversation = await self.store.get("conversations", cid, actor)
         row = await self.parent(actor, conversation, mid)
+        if row["kind"] == WAIT_ENTRY:
+            raise NotFound("message is unavailable")
         if row["kind"] == "turn":
-            if mid != message_ids(row)[1]:
+            if mid != message_ids(row)[1] or not row["task_id"]:
                 raise NotFound("message is unavailable")
             task = await self.tasks.get(actor.scope_id, row["task_id"])
             if task.status is not TaskStatus.SUCCEEDED:
@@ -607,17 +611,17 @@ class Dialogue:
             identity.append("historical-report")
         request_hash = digest(identity)
         async with self.store.transaction() as tx:
-            existing = await tx.rows("entries", {"conversation_id": cid, "kind": "turn", "key": key})
+            existing = await tx.message_by_key(cid, key)
         if existing:
-            if existing[0]["body"]["request_hash"] != request_hash:
+            if existing["body"]["request_hash"] != request_hash:
                 raise IdempotencyConflict("message key already used with different input")
-            return existing[0]
+            return existing
         if conversation["kind"] == "dara":
             await self.refresh(actor, conversation)
         comparison = mode == "analysis" and (
             _EXPLICIT_COMPARISON.search(text) or allowed_time_intents(text) == {"compare"})
         parent = await self.parent(actor, conversation, reply_to)
-        if parent and parent["body"].get("workspace_evidence_id"):
+        if parent and (parent["body"].get("workspace_evidence_id") or parent["body"].get("workspace_wait")):
             raise NotFound("reply target is unavailable")
         if comparison:
             if not parent or parent["kind"] != "turn" or reply_to != message_ids(parent)[1]:
@@ -674,13 +678,17 @@ class Dialogue:
         if workspace_evidence_id:
             body["workspace_evidence_id"] = workspace_evidence_id
         task = await self.prepare(actor, conversation, "dialogue:" + digest([cid, key]), body)
-        return await self.store.accept(actor, cid, key, body, task, workspace_evidence=self.workspace_evidence)
+        return await self.store.accept(actor, cid, key, body, task, workspace_evidence=self.workspace_evidence,
+                                       workspace_waits=self.workspace_waits)
 
     async def refresh(self, actor, conversation, *, scheduled_anchor=None):
         rows = await self.store.refresh_rows(actor, conversation["id"])
         notices = await self.notice_views(actor, conversation, scheduled_anchor=scheduled_anchor) if conversation["kind"] == "dara" else {}
         changed = []
         for row in rows:
+            if row["kind"] == WAIT_ENTRY:
+                await self.workspace_waits.get(actor, conversation["id"], row["id"])
+                continue
             if row["kind"] == "notice":
                 notice = notices.get(row["key"])
                 if notice is None and row["key"].startswith(SCHEDULED_NOTICE_PREFIX) and self.scheduled_tasks is not None:
@@ -759,7 +767,7 @@ class Dialogue:
     async def published_artifacts(self, actor, conversation, message_id, *, evidence_view=None):
         from .delivery.service import verified_result
         row = await self.parent(actor, conversation, message_id)
-        if row["kind"] != "turn":
+        if row["kind"] != "turn" or not row["task_id"]:
             raise NotFound("published result not found")
         task = await self.tasks.get(actor.scope_id, row["task_id"])
         await self.check_task(actor, task)
@@ -797,7 +805,7 @@ class Dialogue:
 
     async def artifact_view(self, actor, conversation, mid, ref):
         row = await self.parent(actor, conversation, mid)
-        if row["kind"] != "turn" or mid != message_ids(row)[1]:
+        if row["kind"] != "turn" or not row["task_id"] or mid != message_ids(row)[1]:
             raise NotFound("published result not found")
         task = await self.tasks.get(actor.scope_id, row["task_id"])
         await self.check_task(actor, task)
@@ -863,6 +871,11 @@ class Dialogue:
         text = body.get("reuse_text") or body.get("workflow", {}).get("goal", body["text"])
         user = base | {"skills": body.get("skills"), "id": ids[0], "kind": "user", "text": text, "reply_to": body["reply_to"], "mode": body["mode"]}
         assistant = base | {"id": ids[1], "kind": "assistant", "reply_to": ids[0], "status": UNAVAILABLE}
+        if wait := body.get("workspace_wait"):
+            user["created_at"] = wait["created_at"]
+            assistant["workspace_wait"] = wait_view(row)
+            if row["task_id"] is None:
+                return [user, assistant | {"status": wait["status"]}]
         if row["projection"] != UNAVAILABLE and (body.get("workflow") or body.get("workflow_parent")):
             user["workflow_id"] = body.get("workflow_parent") or row["task_id"]
         if row["projection"] == UNAVAILABLE:
@@ -916,7 +929,7 @@ class Dialogue:
             user["quote"] = quote
         if task.status == TaskStatus.QUEUED:
             assistant["queue_position"] = await self.store.queue_position(conversation["id"], row["position"])
-        return [user | {"created_at": task.created_at}, assistant]
+        return [user if wait else user | {"created_at": task.created_at}, assistant]
 
     async def rolling_summary(self, actor, conversation, cutoff):
         """Advance once over the completed prefix. Keep earliest notes and a recent window."""

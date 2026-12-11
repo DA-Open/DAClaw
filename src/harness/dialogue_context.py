@@ -124,7 +124,7 @@ def plain_history_row(row):
     return (
         row["kind"] == "turn" and body["mode"] == "text"
         and not any(body.get(key) for key in (
-            "sources", "notices", "attachments", "images", "memory_evidence", "workspace_evidence_id",
+            "sources", "notices", "attachments", "images", "memory_evidence", "workspace_evidence_id", "workspace_wait",
         ))
         and not public_requested(body["text"], body.get("skills", ()))
     )

@@ -970,6 +970,7 @@ class FeatureFlags(_Model):
     main_memory_lookup: StrictBool = False
     local_devices: StrictBool = Field(default=False, exclude_if=lambda value: not value)
     workspace_evidence: StrictBool = Field(default=False, exclude_if=lambda value: not value)
+    workspace_wait: StrictBool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class ContextBuiltRecord(_Model):

@@ -216,7 +216,7 @@ class DataWorkflows:
         frozen = {ref.removeprefix("dataset-version:") for ref in task.input_refs if ref.startswith("dataset-version:")}
         if frozen != {pin["event"] for pin in pins}:
             raise InvalidTransition("原分析数据的版本在提交时变化，请重新选择当前可读的表格。")
-        return await self.store.accept(actor, cid, key, body, task)
+        return await self.store.accept(actor, cid, key, body, task, workspace_waits=self.dialogue.workspace_waits)
 
     async def report_reference(self, actor, cid, key):
         async with self.store.transaction() as tx:

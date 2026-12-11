@@ -11,6 +11,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Header, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from ..workspace_waits import message_receipt
 
 from ..contracts import FeedbackState, InvalidRequest, InvalidTransition, NotFound, canonical_json
 from ..dialogue import MODES, message_ids
@@ -75,6 +76,7 @@ class MessageIn(_Input):
     attachment_ids: list[str] = Field(default_factory=list, max_length=12)
     source_ids: list[str] = Field(default_factory=list, max_length=12)
     workspace_evidence_id: str | None = Field(default=None, pattern=r"^evidence_[a-f0-9]{32}$")
+    workspace_binding_id: str | None = Field(default=None, pattern=r"^workspace_[a-f0-9]{32}$")
 
     @field_validator("text")
     @classmethod
@@ -92,8 +94,9 @@ class MessageIn(_Input):
 
     @model_validator(mode="after")
     def evidence_turn(self):
-        if self.workspace_evidence_id and (
+        if (self.workspace_evidence_id or self.workspace_binding_id) and (
             self.mode != "text" or self.reply_to or self.source_ids or self.attachment_ids or self.skills is not None
+            or (self.workspace_evidence_id and self.workspace_binding_id)
         ):
             raise ValueError("workspace evidence requires a standalone project text message")
         return self
@@ -166,6 +169,8 @@ def _list_view(rows, limit):
 
 
 def _submission(entry):
+    if entry["body"].get("workspace_wait"):
+        return message_receipt(entry)
     user, assistant = message_ids(entry)
     return {"message_id": user, "reply_id": assistant, "task_id": entry["task_id"],
             "events_url": "/tasks/" + entry["task_id"] + "/events"}
@@ -176,6 +181,7 @@ def routes(system):
     dialogue, store = system.dialogue, system.dialogue.store
     local_devices = getattr(system, "local_devices", None)
     workspace_evidence = getattr(dialogue, "workspace_evidence", None)
+    workspace_waits = getattr(dialogue, "workspace_waits", None)
     from . import dialogue_attachments
     router.include_router(dialogue_attachments.routes(system))
     cursor = InboxCursor(system.config.artifact_root)
@@ -242,6 +248,8 @@ def routes(system):
             result["workspace_management"] = 1
         if workspace_evidence is not None and workspace_evidence.enabled(_actor(request)):
             result["workspace_evidence"] = 1
+        if workspace_waits is not None and workspace_waits.enabled(_actor(request)):
+            result["workspace_wait"] = 1
         return result
 
     @router.post("/projects", status_code=201)
@@ -375,7 +383,8 @@ def routes(system):
 
     @router.patch("/conversations/{cid}")
     async def update_conversation(cid: str, payload: ConversationPatch, request: Request):
-        return _conversation(await store.mark(_actor(request), cid, archived=payload.archived, title=payload.title))
+        return _conversation(await store.mark(_actor(request), cid, archived=payload.archived, title=payload.title,
+                                               workspace_waits=workspace_waits))
 
     @router.put("/conversations/{cid}/unread")
     async def set_conversation_unread(cid: str, payload: ConversationUnread, request: Request):
@@ -383,7 +392,8 @@ def routes(system):
 
     @router.put("/conversations/{cid}/project")
     async def move_conversation(cid: str, payload: ConversationProject, request: Request):
-        return _conversation(await store.move_conversation(_actor(request), cid, payload.project_id))
+        return _conversation(await store.move_conversation(_actor(request), cid, payload.project_id,
+                                                            workspace_waits=workspace_waits))
 
     @router.post("/conversations/{cid}/clear")
     async def clear(cid: str, request: Request):
@@ -486,6 +496,10 @@ def routes(system):
                    key: str | None = Header(None, alias="Idempotency-Key")):
         actor = _actor(request)
         key = _idempotency(key)
+        if payload.workspace_binding_id:
+            if workspace_waits is None:
+                raise NotFound("local workspace questions are unavailable")
+            return _submission(await workspace_waits.begin(actor, cid, key, payload.text, payload.workspace_binding_id))
         if payload.workspace_evidence_id:
             if workspace_evidence is None or not workspace_evidence.enabled(actor):
                 raise NotFound("workspace evidence is unavailable")
@@ -537,6 +551,15 @@ def routes(system):
                 pass  # The accepted turn keeps its ID when a reminder is removed concurrently.
         return response
 
+    if workspace_waits is not None and workspace_waits.configured():
+        @router.get("/conversations/{cid}/workspace-waits/{wait_id}")
+        async def get_workspace_wait(cid: str, wait_id: str, request: Request):
+            return _submission(await workspace_waits.get(_actor(request), cid, wait_id))
+
+        @router.delete("/conversations/{cid}/workspace-waits/{wait_id}")
+        async def cancel_workspace_wait(cid: str, wait_id: str, request: Request):
+            return _submission(await workspace_waits.get(_actor(request), cid, wait_id, cancel=True))
+
     @router.post("/conversations/{cid}/messages/{message_id}/retry", status_code=202)
     async def retry(cid: str, message_id: str, request: Request,
                     key: str | None = Header(None, alias="Idempotency-Key")):
@@ -544,6 +567,8 @@ def routes(system):
         key = _idempotency(key)
         conv = await store.get("conversations", cid, actor)
         row = await dialogue.parent(actor, conv, message_id)
+        if row["body"].get("workspace_wait"):
+            raise InvalidTransition("send a new local workspace question")
         if row["kind"] != "turn":
             raise NotFound("message not found")
         prior_run = row["body"].get("retry_keys", {}).get(key)

@@ -8,6 +8,7 @@ from sqlalchemy.exc import DBAPIError
 
 from ..contracts import ActionStatus, HarnessError, InvalidTransition, NotFound, Subscription, TaskStatus
 from ..workspace_evidence import consumed_evidence, consumed_evidence_matches
+from ..workspace_waits import WAIT_ENTRY, WAITING_LOCAL
 from . import schema
 
 _NAMES = ("projects", "sources", "conversations", "entries", "runs")
@@ -121,6 +122,23 @@ class _Pg(_Owned):
         query = sa.select(table).where(table.c[_KEY[name]] == key)
         if lock:
             query = query.with_for_update()
+        row = (await self.conn.execute(query)).mappings().first()
+        return dict(row) if row else None
+
+    async def message_by_key(self, cid, key, *, preferred="turn"):
+        table = _TABLES["entries"]
+        # The previous API can accept an ordinary turn matching a wait's key.
+        # After re-upgrade, allow both original requests to retrieve their rows.
+        query = sa.select(table).where(table.c.conversation_id == cid, table.c.key == key,
+                                       table.c.kind.in_(("turn", WAIT_ENTRY))).order_by(
+                                           (table.c.kind == preferred).desc(), table.c.position).limit(1)
+        row = (await self.conn.execute(query)).mappings().first()
+        return dict(row) if row else None
+
+    async def pending_workspace_wait(self, cid):
+        table = _TABLES["entries"]
+        query = sa.select(table).where(table.c.conversation_id == cid, table.c.kind == WAIT_ENTRY,
+                                       table.c.body["workspace_wait"]["status"].astext == WAITING_LOCAL).limit(1)
         row = (await self.conn.execute(query)).mappings().first()
         return dict(row) if row else None
 
@@ -249,6 +267,7 @@ class _Pg(_Owned):
         query = sa.select(entries).outerjoin(task, entries.c.task_id == task.c.id).where(
             entries.c.conversation_id == conv["id"], entries.c.position > conv["cleared"],
             sa.or_(entries.c.kind == "notice", entries.c.projection != task.c.status,
+                   sa.and_(entries.c.kind == WAIT_ENTRY, entries.c.body["workspace_wait"]["status"].astext == WAITING_LOCAL),
                    entries.c.body["sources"].cast(sa.Text) != "[]",
                    entries.c.body["notices"].cast(sa.Text) != "[]",
                    entries.c.body["personal_refs"].astext.is_not(None),
@@ -276,7 +295,8 @@ class _Pg(_Owned):
         body = table.c.body
         query = sa.select(table.c.id).where(
             table.c.conversation_id == cid,
-            sa.or_(table.c.kind != "turn", body["mode"].astext.is_distinct_from("text"),
+            sa.or_(table.c.kind.not_in(("turn", WAIT_ENTRY)), body["workspace_wait"]["status"].astext == WAITING_LOCAL,
+                   body["mode"].astext.is_distinct_from("text"),
                    *(sa.func.coalesce(body[field].astext, "[]") != "[]" for field in _RESOURCE_FIELDS)),
         )
         return await self.conn.scalar(sa.select(query.exists()))
@@ -417,6 +437,15 @@ class _Memory(_Owned):
     async def get(self, name, key, *, lock=False):
         return deepcopy(self.engine.rows[name].get(key))
 
+    async def message_by_key(self, cid, key, *, preferred="turn"):
+        rows = await self.rows("entries", {"conversation_id": cid, "key": key})
+        messages = [row for row in rows if row["kind"] in {"turn", WAIT_ENTRY}]
+        return min(messages, key=lambda row: (row["kind"] != preferred, row["position"]), default=None)
+
+    async def pending_workspace_wait(self, cid):
+        rows = await self.rows("entries", {"conversation_id": cid, "kind": WAIT_ENTRY})
+        return next((row for row in rows if row["body"]["workspace_wait"]["status"] == WAITING_LOCAL), None)
+
     async def rows(self, name, where, *, gt=None, lt=None, order=None, descending=False, limit=None):
         rows = [row for row in self.engine.rows[name].values()
                 if all(row[k] == v for k, v in where.items())
@@ -516,10 +545,12 @@ class _Memory(_Owned):
 
     async def refresh_rows(self, conv):
         rows = await self.rows("entries", {"conversation_id": conv["id"]}, gt={"position": conv["cleared"]})
-        return [row for row in rows if row["kind"] == "notice" or row["body"]["sources"] or row["body"]["notices"]
-                or row["body"].get("personal_refs") or row["body"].get("memory_evidence")
-                 or row["body"].get("workspace_evidence_id")
-                or row["projection"] != self.engine.store.tasks[row["task_id"]].status]
+        return [row for row in rows if row["kind"] == "notice"
+                or (row["kind"] == WAIT_ENTRY and row["body"]["workspace_wait"]["status"] == WAITING_LOCAL)
+                or (row["task_id"] is not None and (
+                    row["body"]["sources"] or row["body"]["notices"] or row["body"].get("personal_refs")
+                    or row["body"].get("memory_evidence") or row["body"].get("workspace_evidence_id")
+                    or row["projection"] != self.engine.store.tasks[row["task_id"]].status))]
 
     async def unseen(self, conv):
         rows = await self.rows("entries", {"conversation_id": conv["id"], "kind": "notice"},
@@ -536,7 +567,8 @@ class _Memory(_Owned):
     async def has_resource_bound_turn(self, cid):
         return any(
             row["conversation_id"] == cid
-            and (row["kind"] != "turn" or row["body"].get("mode") != "text"
+            and (row["kind"] not in {"turn", WAIT_ENTRY} or row["body"].get("workspace_wait", {}).get("status") == WAITING_LOCAL
+                 or row["body"].get("mode") != "text"
                  or any(row["body"].get(field) for field in _RESOURCE_FIELDS))
             for row in self.engine.rows["entries"].values()
         )
@@ -544,7 +576,7 @@ class _Memory(_Owned):
 
     async def turns_ahead(self, cid, position):
         rows = await self.rows("entries", {"conversation_id": cid, "kind": "turn"}, lt={"position": position})
-        earlier_tasks = {row["task_id"]: self.engine.store.tasks[row["task_id"]].status for row in rows}
+        earlier_tasks = {row["task_id"]: self.engine.store.tasks[row["task_id"]].status for row in rows if row["task_id"]}
         reserved = await self.rows("workflows", {"conversation_id": cid, "phase": "transforming"})
         return (sum(not status.terminal for status in earlier_tasks.values())
                 + sum(flow["id"] in earlier_tasks and earlier_tasks[flow["id"]] not in ("failed", "cancelled")
@@ -663,7 +695,7 @@ class MemoryDialogue:
                 if parent.status not in ("failed", "cancelled") and parent.trigger_ref < task.trigger_ref:
                     return False
         return all(row["conversation_id"] != conversation_id or row["position"] >= entry["position"]
-                   or row["kind"] != "turn" or self.store.tasks[row["task_id"]].status.terminal
+                   or row["kind"] != "turn" or row["task_id"] is None or self.store.tasks[row["task_id"]].status.terminal
                    for row in self.rows["entries"].values())
 
 

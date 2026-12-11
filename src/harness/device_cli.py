@@ -222,10 +222,13 @@ def _request(
     *,
     body: dict | None = None,
     idempotency_key: str | None = None,
+    project_user_token: str | None = None,
 ) -> dict:
     headers = {"Authorization": "Bearer " + token}
     if idempotency_key is not None:
         headers["Idempotency-Key"] = idempotency_key
+    if project_user_token is not None:
+        headers["X-Dara-User-Authorization"] = "Bearer " + project_user_token
     try:
         with httpx.Client(timeout=10, verify=True, follow_redirects=False, trust_env=False) as client:
             response = client.request(method, server + suffix, headers=headers, json=body)
@@ -340,8 +343,33 @@ def _receipt(reply: dict, user_token: str) -> dict:
     return value
 
 
+def _selected_root(path: Path, state: _State, directory_id: str) -> tuple[Path, str]:
+    selection = next((item for item in state.selections if item.directory_id == directory_id), None)
+    if selection is None:
+        raise DeviceError("This device has no local selection for the confirmed directory binding.")
+    identity = _load_root(path, selection.directory_id)
+    if identity is None:
+        raise DeviceError("Run register once with the original directory and alias to confirm its local identity. Only supported local roots can be read.")
+    return Path(selection.root), identity
+
+
+def _local_fragments(root, identity, question, user_token):
+    from .device_workspace import WorkspaceReadError, find_evidence
+
+    try:
+        fragments = find_evidence(root, question, expected_root_identity=identity)
+    except WorkspaceReadError as error:
+        raise DeviceError(str(error)) from None
+    if not fragments:
+        raise DeviceError("No matching local text was found. Ask with a file name or a phrase from the material.")
+    if any(user_token in item or DEVICE_CREDENTIAL.search(item)
+           for fragment in fragments for item in (fragment["path"], fragment["text"])):
+        raise DeviceError("A matching fragment contains a credential, so the question was not sent.")
+    return fragments
+
+
 def _ask(path: Path, state: _State, conversation: str, binding: str, key: str | None) -> dict:
-    from .device_workspace import WorkspaceReadError, find_evidence, root_identity
+    from .device_workspace import WorkspaceReadError, root_identity
 
     if not _ROUTE_ID.fullmatch(conversation) or not _ROUTE_ID.fullmatch(binding):
         raise DeviceError("Use a valid conversation and directory binding ID.")
@@ -361,28 +389,17 @@ def _ask(path: Path, state: _State, conversation: str, binding: str, key: str | 
     if (active["binding_id"] != binding or active["conversation_id"] != conversation
             or not _ROUTE_ID.fullmatch(active["project_id"]) or active["generation"] < 1):
         raise DeviceError("The server returned a different directory binding or conversation.")
-    selection = next((item for item in state.selections if item.directory_id == active["directory_id"]), None)
-    if selection is None:
-        raise DeviceError("This device has no local selection for the confirmed directory binding.")
-    identity = _load_root(path, selection.directory_id)
-    if identity is None:
-        raise DeviceError("Run register once with the original directory and alias to confirm its local identity. Only supported local roots can be read.")
+    root, identity = _selected_root(path, state, active["directory_id"])
     reuse = "evidence_id" in checked
     try:
         if reuse:
             draft = _public_view(checked, ("evidence_id",))
-            if root_identity(Path(selection.root)) != identity:
+            if root_identity(root) != identity:
                 raise WorkspaceReadError("The selected local directory has changed. Confirm a new binding.")
         else:
-            fragments = find_evidence(Path(selection.root), question, expected_root_identity=identity)
+            fragments = _local_fragments(root, identity, question, user_token)
     except WorkspaceReadError as error:
         raise DeviceError(str(error)) from None
-    if not reuse:
-        if not fragments:
-            raise DeviceError("No matching local text was found. Ask with a file name or a phrase from the material.")
-        if any(user_token in item or DEVICE_CREDENTIAL.search(item)
-               for fragment in fragments for item in (fragment["path"], fragment["text"])):
-            raise DeviceError("A matching fragment contains a credential, so the question was not sent.")
     try:
         if not reuse:
             upload = target | {"expected_generation": active["generation"], "question_sha256": question_sha256,
@@ -402,6 +419,65 @@ def _ask(path: Path, state: _State, conversation: str, binding: str, key: str | 
         raise DeviceError(f"{error} For the same question, reuse --idempotency-key {key} when retrying.") from None
 
 
+def _confirmed(label, confirmed):
+    if not confirmed:
+        print(label + " [y/N] ", end="", file=sys.stderr, flush=True)
+        if sys.stdin.readline(16).strip().casefold() not in {"y", "yes"}:
+            raise DeviceError("Local continuation was cancelled. The original question is still waiting.")
+
+
+def _wait_receipt(reply, wait_id, user_token, *, pending=False):
+    if not isinstance(reply, dict):
+        raise DeviceError("The server returned an invalid local question receipt.")
+    wait = _public_view(reply.get("workspace_wait"), ("id", "status", "expires_at", "binding_id", "alias"))
+    if (wait["id"] != wait_id or reply.get("message_id") != f"{wait_id}:user"
+            or reply.get("reply_id") != f"{wait_id}:assistant"
+            or any(user_token in value for value in wait.values())):
+        raise DeviceError("The server returned a different local question.")
+    if wait["status"] == "submitted":
+        return _receipt(reply, user_token) | {"workspace_wait": wait}
+    if (pending and wait["status"] == "waiting_local"
+            and reply.get("task_id") is None and reply.get("events_url") is None):
+        return wait
+    raise DeviceError("The local question is no longer waiting.")
+
+
+def _display_line(value):
+    return "".join(character if character.isprintable() else " " for character in value)
+
+
+def _resume_wait(path: Path, state: _State, wait_id: str, *, confirmed: bool) -> dict:
+    if not _ROUTE_ID.fullmatch(wait_id):
+        raise DeviceError("Use a valid local question ID.")
+    if not confirmed and not sys.stdin.isatty():
+        raise DeviceError("Use the local terminal to confirm the question, or pass --confirm to preapprove.")
+    user_token = _user_token()
+    device_token = state.device_token.get_secret_value()
+    base = "/device/v1/workspace-waits"
+    detail = _request(state.server, "POST", base + "/detail", device_token, body={"wait_id": wait_id},
+                      project_user_token=user_token)
+    receipt = _wait_receipt(detail.get("receipt"), wait_id, user_token, pending=True)
+    if "task_id" in receipt:
+        return receipt
+    target = _public_view(detail, ("project_id", "project_name", "conversation_id", "conversation_title",
+                                   "binding_id", "directory_id", "alias", "question"))
+    if (receipt["binding_id"] != target["binding_id"] or receipt["alias"] != target["alias"]
+            or any(user_token in value for value in target.values())):
+        raise DeviceError("The server returned a different local question.")
+    for label, value in (("Project", target["project_name"]), ("Conversation", target["conversation_title"]),
+                         ("Directory", target["alias"]), ("Question", target["question"])):
+        print(label + " " + _display_line(value), file=sys.stderr)
+    _confirmed("Read within this directory?", confirmed)
+    root, identity = _selected_root(path, state, target["directory_id"])
+    fragments = _local_fragments(root, identity, target["question"], user_token)
+    for fragment in fragments:
+        print(f"{fragment['path']} ({fragment['start_line']}–{fragment['end_line']})", file=sys.stderr)
+    _confirmed("Send only these excerpts to the original conversation?", confirmed)
+    reply = _request(state.server, "POST", base + "/submit", device_token,
+                     body={"wait_id": wait_id, "fragments": fragments}, project_user_token=user_token)
+    return _wait_receipt(reply, wait_id, user_token)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state", type=Path, default=get_daclaw_home() / "state" / "harness-device.json")
@@ -417,6 +493,9 @@ def main(argv: list[str] | None = None) -> int:
     ask.add_argument("--conversation", required=True)
     ask.add_argument("--binding", required=True)
     ask.add_argument("--idempotency-key", help="reuse this key for an explicit retry of the same question")
+    resume = commands.add_parser("resume-wait", help="review and continue one waiting project question")
+    resume.add_argument("--wait", required=True)
+    resume.add_argument("--confirm", action="store_true", help="preapprove this question and its bounded local excerpts")
     args = parser.parse_args(argv)
 
     try:
@@ -429,6 +508,8 @@ def main(argv: list[str] | None = None) -> int:
                 result = _register(path, state, args.directory, args.alias, new_selection=args.new_selection)
             elif args.command == "ask":
                 result = _ask(path, state, args.conversation, args.binding, args.idempotency_key)
+            elif args.command == "resume-wait":
+                result = _resume_wait(path, state, args.wait, confirmed=args.confirm)
             else:
                 reply = _request(state.server, "GET", "/device/v1/status", state.device_token.get_secret_value())
                 result = _public_view(reply.get("device"), _DEVICE_FIELDS)

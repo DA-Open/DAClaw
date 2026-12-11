@@ -48,6 +48,7 @@ from .contracts import AgentRole, FeatureFlags, RunLane, utcnow
 from .interfaces import ModelAdapter
 from .local_devices import LocalDevices
 from .workspace_evidence import WorkspaceEvidence
+from .workspace_waits import WorkspaceWaits
 from .results import CapabilityVerifier, FileArtifactStore
 from .runtime.runner import AgentRunner
 from .storage.memory import InMemoryRepositories
@@ -412,6 +413,8 @@ def build_system(
                      if dialogue is not None and any(flags.local_devices for flags in features.values()) else None)
     if local_devices is not None and any(flags.local_devices and flags.workspace_evidence for flags in features.values()):
         dialogue.workspace_evidence = WorkspaceEvidence(local_devices)
+    if dialogue is not None:
+        dialogue.workspace_waits = WorkspaceWaits(dialogue, dialogue.workspace_evidence, runtime_clock)
     if dialogue is not None and config.actor_model_key:
         from .runtime.models.personal import PersonalModels
         runner.personal_models = PersonalModels(dialogue.store, config.actor_model_key, config.actor_model_test_endpoint)

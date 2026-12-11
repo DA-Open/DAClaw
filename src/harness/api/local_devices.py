@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError, f
 
 from ..contracts import ErrorCode, HarnessError, InvalidRequest
 from ..device_labels import MAX_DEVICE_LABEL_LENGTH, device_label
+from ..workspace_waits import message_receipt
 from .auth import bearer_token
 
 
@@ -17,6 +18,9 @@ DEVICE_CALLS = frozenset({("GET", "/device/v1/status"), ("POST", "/device/v1/dir
 EVIDENCE_CHECK = "/device/v1/workspace-evidence/check"
 EVIDENCE_UPLOAD = "/device/v1/workspace-evidence"
 EVIDENCE_CALLS = frozenset({("POST", EVIDENCE_CHECK), ("POST", EVIDENCE_UPLOAD)})
+WAIT_DETAIL = "/device/v1/workspace-waits/detail"
+WAIT_SUBMIT = "/device/v1/workspace-waits/submit"
+WAIT_CALLS = frozenset({("POST", WAIT_DETAIL), ("POST", WAIT_SUBMIT)})
 
 _SHA256 = r"^[0-9a-f]{64}$"
 _WINDOWS_DEVICE = re.compile(r"(?:con|prn|aux|nul|conin\$|conout\$|clock\$|com[1-9¹²³]|lpt[1-9¹²³])", re.I)
@@ -101,9 +105,9 @@ class EvidenceFragment(BaseModel):
         return self
 
 
-class EvidenceIn(EvidenceTarget):
-    expected_generation: StrictInt = Field(ge=1, le=2**31 - 1)
-    question_sha256: str = Field(pattern=_SHA256)
+class EvidenceExcerpts(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     fragments: list[EvidenceFragment] = Field(min_length=1, max_length=4)
 
     @model_validator(mode="after")
@@ -111,6 +115,21 @@ class EvidenceIn(EvidenceTarget):
         if sum(len(fragment.text.encode("utf-8")) for fragment in self.fragments) > 4096:
             raise ValueError("workspace evidence exceeds the text limit")
         return self
+
+
+class EvidenceIn(EvidenceTarget, EvidenceExcerpts):
+    expected_generation: StrictInt = Field(ge=1, le=2**31 - 1)
+    question_sha256: str = Field(pattern=_SHA256)
+
+
+class WaitTarget(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    wait_id: str = Field(pattern=r"^msg_[a-f0-9]{32}$")
+
+
+class WaitSubmission(WaitTarget, EvidenceExcerpts):
+    pass
 
 
 async def _evidence_body(request, model, limit):
@@ -131,7 +150,7 @@ def _evidence_key(raw):
     return raw.strip()
 
 
-def routes(devices, evidence=None):
+def routes(devices, evidence=None, waits=None):
     router = APIRouter()
 
     @router.post("/me/devices/pairings", status_code=201)
@@ -190,5 +209,20 @@ def routes(devices, evidence=None):
             payload = await _evidence_body(request, EvidenceIn, 32768)
             response.headers["Cache-Control"] = "no-store"
             return await evidence.upload(request.state.local_device, key, **payload.model_dump())
+
+    if waits is not None and waits.configured():
+        @router.post(WAIT_DETAIL)
+        async def local_wait_detail(request: Request, response: Response):
+            payload = await _evidence_body(request, WaitTarget, 1024)
+            response.headers["Cache-Control"] = "no-store"
+            return await waits.detail(request.state.actor, request.state.local_device, payload.wait_id)
+
+        @router.post(WAIT_SUBMIT)
+        async def local_wait_submit(request: Request, response: Response):
+            payload = await _evidence_body(request, WaitSubmission, 32768)
+            response.headers["Cache-Control"] = "no-store"
+            row = await waits.submit(request.state.actor, request.state.local_device, payload.wait_id,
+                                     [fragment.model_dump() for fragment in payload.fragments])
+            return message_receipt(row)
 
     return router
