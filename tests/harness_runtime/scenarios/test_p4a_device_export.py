@@ -97,6 +97,42 @@ async def _approved(api, device, prepared):
     return response.json()
 
 
+@pytest.mark.integration
+async def test_export_approval_does_not_lock_device_ahead_of_workspace_conversation(pg_dsn, tmp_path, monkeypatch):
+    from harness.storage.postgres import PgRepositories
+
+    repositories = PgRepositories.from_dsn(pg_dsn)
+    system = _system(tmp_path, repositories, Clock())
+    try:
+        async with system.lifespan(), clients(system) as (api, _, _):
+            _, cid, device, binding = await _paired_conversation(api)
+            original, artifact = await _original_result(system, api, cid)
+            prepared = await _prepare(api, device, _target(cid, original, artifact, binding))
+            entered = asyncio.Event()
+            grant = system.dialogue.device_exports._grant
+
+            async def observed_grant(*args):
+                entered.set()
+                return await grant(*args)
+
+            monkeypatch.setattr(system.dialogue.device_exports, "_grant", observed_grant)
+            decision = None
+            try:
+                async with system.dialogue.store.transaction() as tx:
+                    await tx.owned("conversations", cid, ACTOR, lock=True)
+                    decision = asyncio.create_task(_approved(api, device, prepared))
+                    await asyncio.wait_for(entered.wait(), timeout=6)
+                    # A workspace page or evidence claim follows this order.
+                    # Approving the export must not already hold the device
+                    # while waiting for the original conversation.
+                    await asyncio.wait_for(tx.get("local_devices", binding["device_id"], lock=True), timeout=3)
+            finally:
+                if decision is not None:
+                    await asyncio.wait_for(decision, timeout=6)
+    finally:
+        await repositories.close()
+
+
 async def test_verified_project_export_is_bound_to_destination_and_single_receipt(repos, tmp_path):
     system = _system(tmp_path, repos, Clock())
     async with system.lifespan(), clients(system) as (api, same, other):

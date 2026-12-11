@@ -233,7 +233,10 @@ class DeviceExports:
         self.require(actor)
         row = await tx.owned(EXPORTS, export_id, actor, lock=lock)
         self._same_device(row, authenticated, request_hash)
-        device = await tx.owned("local_devices", authenticated["id"], actor, lock=lock)
+        # Mutating callers hold the same scope lock as device revocation.
+        # Leave the row unlocked here; _grant takes it after the conversation,
+        # in the same order as workspace pagination and evidence publication.
+        device = await tx.owned("local_devices", authenticated["id"], actor)
         await self.devices._check_device(tx, device, self.clock())
         if device["generation"] != authenticated["generation"]:
             raise NotFound("device export is unavailable")
