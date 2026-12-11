@@ -164,6 +164,7 @@ def create_app(
         raise ValueError("poll intervals must be positive and ordered; keepalive_sec must be positive")
     active_streams: dict[str, int] = {}
     dialogue = getattr(system, "dialogue", None)
+    local_devices = getattr(system, "local_devices", None)
 
     class LimitedEventStream(StreamingResponse):
         async def __call__(self, scope, receive, send):
@@ -200,7 +201,6 @@ def create_app(
         app.include_router(web_login.router())
     app.include_router(approval_router(system))
     app.include_router(reconciliation_router(system))
-    local_devices = system.local_devices
     if local_devices is not None:
         app.include_router(local_device_routes(local_devices))
 

@@ -165,6 +165,7 @@ def _submission(entry):
 def routes(system):
     router = APIRouter()
     dialogue, store = system.dialogue, system.dialogue.store
+    local_devices = getattr(system, "local_devices", None)
     from . import dialogue_attachments
     router.include_router(dialogue_attachments.routes(system))
     cursor = InboxCursor(system.config.artifact_root)
@@ -227,7 +228,7 @@ def routes(system):
                   "max_table_inputs": dialogue.max_table_inputs}
         if dialogue.transform.versions is not None:
             result["foreground_tables"] = {"uploads": 1, "versions": 1}
-        if system.local_devices is not None and system.local_devices.enabled(_actor(request)):
+        if local_devices is not None and local_devices.enabled(_actor(request)):
             result["workspace_management"] = 1
         return result
 
