@@ -61,7 +61,8 @@ from ..trace import build_trace
 from ..tasks.recovery import needs_manual_confirmation
 from ..tools.gateway import reconciliation_history
 from . import errors
-from .auth import TokenAuth
+from .auth import TokenAuth, bearer_token
+from .local_devices import DEVICE_CALLS, PAIR_CALL, require_device_transport, routes as local_device_routes
 from .feishu_login import FeishuLogin, PUBLIC as LOGIN_PATHS
 from .errors import ApiError
 from .ranges import byte_range
@@ -199,6 +200,9 @@ def create_app(
         app.include_router(web_login.router())
     app.include_router(approval_router(system))
     app.include_router(reconciliation_router(system))
+    local_devices = system.local_devices
+    if local_devices is not None:
+        app.include_router(local_device_routes(local_devices))
 
     @app.middleware("http")
     async def _request_id(request: Request, call_next):
@@ -207,11 +211,17 @@ def create_app(
         if request.url.path != "/healthz" and not (web_login and request.url.path in LOGIN_PATHS):
             try:
                 authorization = request.headers.get("authorization")
-                browser_actor = web_login.actor(request) if web_login and not authorization else None
-                if browser_actor and request.method not in {"GET", "HEAD", "OPTIONS"} and request.headers.get("origin") != web_login.origin:
-                    return JSONResponse({"message": "请从当前网站操作。"}, status_code=403)
-                request.state.actor = browser_actor or auth.actor(authorization)
-                request.state.login_method = "feishu" if browser_actor else request.scope.get("dara.login_method", "bearer")
+                operation = request.method, request.url.path
+                if local_devices is not None and (operation == PAIR_CALL or operation in DEVICE_CALLS):
+                    require_device_transport(request)
+                    if operation in DEVICE_CALLS:
+                        request.state.local_device = await local_devices.authenticate(bearer_token(authorization))
+                else:
+                    browser_actor = web_login.actor(request) if web_login and not authorization else None
+                    if browser_actor and request.method not in {"GET", "HEAD", "OPTIONS"} and request.headers.get("origin") != web_login.origin:
+                        return JSONResponse({"message": "请从当前网站操作。"}, status_code=403)
+                    request.state.actor = browser_actor or auth.actor(authorization)
+                    request.state.login_method = "feishu" if browser_actor else request.scope.get("dara.login_method", "bearer")
             except HarnessError as exc:
                 response = JSONResponse(errors.body(request, exc.code, exc.message), status_code=401)
                 response.headers["X-Request-ID"] = errors.request_id(request)

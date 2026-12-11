@@ -227,6 +227,8 @@ def routes(system):
                   "max_table_inputs": dialogue.max_table_inputs}
         if dialogue.transform.versions is not None:
             result["foreground_tables"] = {"uploads": 1, "versions": 1}
+        if system.local_devices is not None and system.local_devices.enabled(_actor(request)):
+            result["workspace_management"] = 1
         return result
 
     @router.post("/projects", status_code=201)

@@ -19,8 +19,10 @@ _TABLES.update(web_rules=schema.web_watch_rules, web_changes=schema.web_watch_ch
 _TABLES.update(scheduled_rules=schema.scheduled_task_rules, scheduled_runs=schema.scheduled_task_runs)
 _TABLES.update(research_runs=schema.research_runs, research_run_exports=schema.research_run_exports)
 _TABLES["version_receipts"] = schema.dataset_version_receipts
+_TABLES.update(local_devices=schema.local_devices, device_pairings=schema.device_pairings,
+               workspace_bindings=schema.workspace_bindings)
 _NAMES = (*_NAMES, "web_rules", "web_changes", "scheduled_rules", "scheduled_runs", "research_runs", "research_run_exports",
-          "version_receipts")
+          "version_receipts", "local_devices", "device_pairings", "workspace_bindings")
 _KEY = {name: "task_id" if name == "runs" else "id" for name in _NAMES}
 _TERMINAL = ("succeeded", "failed", "cancelled")
 _RESOURCE_FIELDS = ("sources", "selected", "attachments", "images", "notices", "personal_refs")

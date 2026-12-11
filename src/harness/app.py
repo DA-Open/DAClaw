@@ -46,6 +46,7 @@ from .context.builder import SimpleContextBuilder, WatchResumingContextBuilder
 from .context.resume import CheckpointReadGuard, ResumingContextBuilder
 from .contracts import AgentRole, FeatureFlags, RunLane, utcnow
 from .interfaces import ModelAdapter
+from .local_devices import LocalDevices
 from .results import CapabilityVerifier, FileArtifactStore
 from .runtime.runner import AgentRunner
 from .storage.memory import InMemoryRepositories
@@ -224,6 +225,7 @@ class HarnessSystem:
     web_watches: object | None = field(default=None, repr=False)
     scheduled_tasks: object | None = field(default=None, repr=False)
     research_archive: object | None = field(default=None, repr=False)
+    local_devices: LocalDevices | None = field(default=None, repr=False)
     _features: dict[str, FeatureFlags] = field(default_factory=dict, repr=False)
     _owned_pg: PgRepositories | None = field(default=None, repr=False)
     clock: Callable[[], datetime] = utcnow
@@ -518,6 +520,8 @@ def build_system(
         web_watches=web_watches,
         scheduled_tasks=scheduled_tasks,
         research_archive=research_archive,
+        local_devices=(LocalDevices(dialogue.store, policy, runtime_clock)
+                       if dialogue is not None and any(flags.local_devices for flags in features.values()) else None),
         _features=features,
         _owned_pg=owned_pg,
         clock=clock,
