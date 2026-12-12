@@ -134,9 +134,10 @@ def _run_fixed_job(request, spec, inputs):
     values = csv_column(_fixed_csv(path, source["sha256"]), plan.column)
     output = Path(request["output_path"])
     with _restricted_connection([], threads=1) as con:
-        con.register("_fixed_input", pyarrow.table({"value": pyarrow.array(values, type=pyarrow.string())}))
-        con.execute('CREATE TEMP TABLE _fixed_counts AS SELECT "value", count(*) AS "count" '
-                    'FROM _fixed_input GROUP BY "value"')
+        # Keep input binding in DuckDB. The Arrow scan can reserve more
+        # virtual address space than the parser permits for this small job.
+        con.execute('CREATE TEMP TABLE _fixed_counts AS SELECT v AS "value", count(*) AS "count" '
+                    'FROM UNNEST(?::VARCHAR[]) AS src(v) GROUP BY v', [values])
         rows = con.execute(f'SELECT "value", "count" FROM _fixed_counts LIMIT {MAX_GROUPS + 1}').fetchall()
         result = frequency_result(rows, len(values))
         if result != plan.result:
