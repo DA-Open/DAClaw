@@ -258,6 +258,8 @@ def routes(system):
         device_exports = getattr(dialogue, "device_exports", None)
         if device_exports is not None and device_exports.enabled(_actor(request)):
             result["device_export"] = 1
+            if device_exports.revisions_enabled(_actor(request)):
+                result["device_revision"] = 1
         table_syncs = getattr(dialogue, "table_syncs", None)
         if table_syncs is not None and table_syncs.enabled(_actor(request)):
             result["table_sync"] = 1

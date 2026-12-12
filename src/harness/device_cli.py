@@ -47,9 +47,10 @@ class DeviceError(Exception):
 
 
 class _DeviceRequestError(DeviceError):
-    def __init__(self, message: str, *, retryable: bool):
+    def __init__(self, message: str, *, retryable: bool, status_code: int | None = None):
         super().__init__(message)
         self.retryable = retryable
+        self.status_code = status_code
 
 
 class _TableReadPending(DeviceError):
@@ -289,6 +290,7 @@ def _request(
         raise _DeviceRequestError(
             f"The device management server rejected the request (HTTP {response.status_code}).",
             retryable=response.status_code >= 500,
+            status_code=response.status_code,
         )
     try:
         value = response.json()
@@ -788,24 +790,24 @@ def _watch_table(path, file, state, args):
         sleep(args.interval)
 
 
-def _workspace_pages_command(path, state, args):
+def _workspace_pages_command(path, state, args, *, revision=None, question=None, actor=None):
     from .device_workspace import WorkspaceReadError, list_text_files, read_selected_text
     from .workspace_pages import MAX_SNAPSHOT, visible_text_path
 
-    actor = _user_token()
+    actor = actor if actor is not None else _user_token()
     c = args.conversation
     binding = args.binding
     if not re.fullmatch(r"conv_[a-f0-9]{32}", c) or not re.fullmatch(r"workspace_[a-f0-9]{32}", binding):
         raise DeviceError("Select a valid project conversation and workspace binding.")
     checks = {"conversation_id": c, "binding_id": binding}
-    question, key, chosen = None, None, None
+    key, chosen = None, None
     if args.workspace_command == "ask-long":
         chosen = args.file.replace("\\", "/")
         if not visible_text_path(chosen):
             raise DeviceError("Choose one relative workspace text file.")
         if not args.confirm and not _interactive_stdin():
             raise DeviceError("Confirm the file in a terminal, or preapprove it with --confirm.")
-        question = _question()
+        question = question if question is not None else _question()
         key = args.idempotency_key or "device-snapshot-" + uuid4().hex
         if not _REQUEST_KEY.fullmatch(key) or actor in key or actor in question or DEVICE_CREDENTIAL.search(question + key):
             raise DeviceError("Enter a valid request key and keep credentials separate from the question.")
@@ -829,7 +831,8 @@ def _workspace_pages_command(path, state, args):
                 raise DeviceError("This request key belongs to a different file selection.")
             snapshot = found
         else:
-            data = read_selected_text(root, chosen, expected_root=identity, limit=MAX_SNAPSHOT)
+            data = (_read_revision(root, identity, revision) if revision is not None else
+                    read_selected_text(root, chosen, expected_root=identity, limit=MAX_SNAPSHOT))
             text = data.decode("utf-8", "strict")
             if actor in text or DEVICE_CREDENTIAL.search(text):
                 raise DeviceError("The selected file contains a credential and was not uploaded.")
@@ -849,6 +852,8 @@ def _workspace_pages_command(path, state, args):
     if (not isinstance(snapshot_id, str) or not re.fullmatch(r"snapshot_[a-f0-9]{32}", snapshot_id)
             or actor in snapshot_id or snapshot.get("relative_path") != chosen):
         raise DeviceError("The server returned an invalid workspace snapshot receipt.")
+    if revision is not None and snapshot.get("file_sha256") != revision.sha256:
+        raise DeviceError("The project suggestion is tied to a different original file version.")
     return _receipt(_request(state.server, "POST", f"/conversations/{c}/messages", actor, idempotency_key=key,
                              body={"mode": "text", "text": question, "workspace_snapshot_id": snapshot_id}), actor)
 
@@ -856,6 +861,37 @@ def _workspace_pages_command(path, state, args):
 _EXPORT_ID = re.compile(r"export_[a-f0-9]{32}")
 _EXPORT_ROUTE = "/device/v1/exports/"
 _EXPORT_TERMINAL = {"written", "cancelled", "conflict", "not_written", "expired", "revoked"}
+_PROPOSAL_ID = re.compile(r"revision_[a-f0-9]{32}")
+
+
+class _RevisionBase(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    relative_path: str
+    version: str
+    sha256: str
+
+
+class _RevisionProposal(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    base: _RevisionBase
+    conversation_id: str
+    binding_id: str
+    directory_id: str
+    root_identity: str
+    question_sha256: str
+    reply_id: str | None = None
+
+
+class _RevisionIntent(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    base: _RevisionBase
+    conversation_id: str
+    binding_id: str
+    message_id: str
+    key: str
 
 
 class _ExportJournal(BaseModel):
@@ -875,6 +911,7 @@ class _ExportJournal(BaseModel):
     staged_identity: str | None = None
     permit: str | None = None
     outcome: str | None = None
+    revision: _RevisionIntent | None = Field(default=None, exclude_if=lambda value: value is None)
 
     def intent(self):
         return {"export_id": self.export_id, "request_hash": self.request_hash}
@@ -935,7 +972,7 @@ def _prepare_export(path, state, actor, args):
             or not re.fullmatch(r"workspace_[a-f0-9]{32}", args.binding)
             or not re.fullmatch(r"msg_[a-f0-9]{32}:assistant", args.message)
             or not re.fullmatch(r"art_[a-f0-9]{32}", args.artifact)
-            or not valid_export_name(args.name)):
+            or not valid_export_name(args.name) or Path(args.name).suffix.lower() not in {".txt", ".csv"}):
         raise DeviceError("Select a project reply, one verified result and a safe TXT or CSV filename.")
     key = args.idempotency_key
     if not _REQUEST_KEY.fullmatch(key) or DEVICE_CREDENTIAL.search(key) or actor in key:
@@ -968,6 +1005,154 @@ def _prepare_export(path, state, actor, args):
         if preview and actor not in preview and not DEVICE_CREDENTIAL.search(preview):
             print("Result preview: " + _display_line(preview), file=sys.stderr)
         return reply
+
+
+def _read_revision(root, identity, base):
+    from .device_revision import MAX_BASE_BYTES
+    from .device_workspace import WorkspaceReadError, read_selected_text_version
+
+    try:
+        data, version = read_selected_text_version(root, base.relative_path, expected_root=identity, limit=MAX_BASE_BYTES)
+    except (OSError, WorkspaceReadError):
+        raise DeviceError("The original file is unavailable or has changed. Request a fresh revision.") from None
+    if version != base.version or sha256(data).hexdigest() != base.sha256:
+        raise DeviceError("The original file has changed. Request a fresh revision.")
+    return data
+
+
+def _propose_revision(path, state, actor, args):
+    from .device_revision import MAX_BASE_BYTES, REVISION_INSTRUCTION, RevisionConflict, validate_revision_base
+    from .device_workspace import read_selected_text_version
+    from .workspace_pages import visible_text_path
+
+    if _request(state.server, "GET", "/dialogue/skills", actor).get("device_revision") != 1:
+        raise DeviceError("Device revisions are not enabled for this project user.")
+    chosen = args.file.replace("\\", "/")
+    key = args.idempotency_key
+    if (not re.fullmatch(r"conv_[a-f0-9]{32}", args.conversation)
+            or not re.fullmatch(r"workspace_[a-f0-9]{32}", args.binding)
+            or not visible_text_path(chosen) or not _REQUEST_KEY.fullmatch(key)
+            or actor in key or DEVICE_CREDENTIAL.search(key)):
+        raise DeviceError("Select one relative project text file and a valid request key.")
+    if not args.confirm and not _interactive_stdin():
+        raise DeviceError("Confirm the selected original in a terminal, or use --confirm.")
+    question = REVISION_INSTRUCTION + _question()
+    if len(question) > _MAX_QUESTION_CHARS or actor in question or DEVICE_CREDENTIAL.search(question):
+        raise DeviceError("Enter a shorter revision request without credentials.")
+    question_hash = sha256(question.encode()).hexdigest()
+    identifier = "revision_" + sha256((args.conversation + ":" + key).encode()).hexdigest()[:32]
+    directory_id = _directory_for_export(state, actor, args.conversation, args.binding)
+    root, root_id = _selected_root(path, state, directory_id)
+    with _private_operation(path, ".revision-proposals", identifier) as file:
+        if file.exists():
+            saved = _RevisionProposal.model_validate_json(_read_private_state(file))
+            if (saved.base.relative_path, saved.binding_id, saved.question_sha256, saved.directory_id, saved.root_identity) != (
+                chosen, args.binding, question_hash, directory_id, root_id,
+            ):
+                raise DeviceError("This proposal key belongs to a different original selection or request.")
+        else:
+            data, version = read_selected_text_version(root, chosen, expected_root=root_id, limit=MAX_BASE_BYTES)
+            try:
+                validate_revision_base(data)
+            except RevisionConflict as exc:
+                raise DeviceError(str(exc)) from None
+            saved = _RevisionProposal(
+                base=_RevisionBase(relative_path=chosen, version=version, sha256=sha256(data).hexdigest()),
+                conversation_id=args.conversation, binding_id=args.binding, directory_id=directory_id,
+                root_identity=root_id, question_sha256=question_hash,
+            )
+            _write_private_state(file, saved.model_dump(mode="json"))
+        receipt = _workspace_pages_command(path, state, args, revision=saved.base, question=question, actor=actor)
+        if saved.reply_id is not None and receipt["reply_id"] != saved.reply_id:
+            raise DeviceError("The server returned a different project reply for this proposal.")
+        saved.reply_id = receipt["reply_id"]
+        _write_private_state(file, saved.model_dump(mode="json"))
+        return receipt | {"proposal_id": identifier, "conversation_id": args.conversation, "base_sha256": saved.base.sha256}
+
+
+def _revision_preview(state, actor, selection, directory_id, destination, original):
+    from .device_revision import RevisionConflict, apply_revision
+
+    try:
+        view = _export_call(state, actor, "prepare-revision", {
+            "conversation_id": selection.conversation_id, "message_id": selection.message_id,
+            "binding_id": selection.binding_id, "destination_digest": destination,
+            "base_sha256": selection.base.sha256,
+        }, key=selection.key)
+    except _DeviceRequestError as exc:
+        if exc.status_code == 409:
+            raise DeviceError("Revision conflict: check the original passage, file version, and request key.") from None
+        if exc.status_code == 400:
+            raise DeviceError("The project reply is not a valid single-file revision. Request a fresh suggestion.") from None
+        raise
+    if (view.get("operation") != "save_revision" or view.get("original_changed") is not False
+            or view["conversation_id"] != selection.conversation_id or view["message_id"] != selection.message_id
+            or view["binding_id"] != selection.binding_id or view["directory_id"] != directory_id
+            or view["base_sha256"] != selection.base.sha256 or view["destination_digest"] != destination
+            or view["format"] != Path(selection.base.relative_path).suffix.lower()[1:]
+            or not _EXPORT_ID.fullmatch(view["export_id"]) or not _SHA256.fullmatch(view["request_hash"])):
+        raise DeviceError("The server returned a different revision selection.")
+    patch = view.pop("proposal", None)
+    if view["status"] not in {"prepared", "approved"}:
+        return view, None
+    if not isinstance(patch, str) or actor in patch or DEVICE_CREDENTIAL.search(patch):
+        raise DeviceError("The server returned an invalid revision preview.")
+    try:
+        updated, diff = apply_revision(original, patch)
+    except RevisionConflict as exc:
+        raise DeviceError(str(exc)) from None
+    if (sha256(patch.encode()).hexdigest() != view["suggestion_sha256"] or
+            sha256(updated).hexdigest() != view["sha256"] or len(updated) != view["size_bytes"]):
+        raise DeviceError("The preview does not match the project revision.")
+    return view, diff
+
+
+def _show_revision(root, filename, base, view, diff):
+    from .device_export_workspace import OUTPUT_DIRECTORY
+
+    print(f"Original (kept): {_display_line(str(root / base.relative_path))} (SHA-256 {view['base_sha256']}).",
+          file=sys.stderr)
+    print(f"Save revised copy: {_display_line(str(root / OUTPUT_DIRECTORY / filename))} "
+          f"({view['size_bytes']} bytes, SHA-256 {view['sha256']}).", file=sys.stderr)
+    for line in diff.split("\n"):
+        print("".join(char if char.isprintable() else f"\\u{ord(char):04x}" for char in line), file=sys.stderr)
+
+
+def _prepare_revision(path, state, actor, args):
+    from .device_export_workspace import export_directory, valid_export_name
+
+    if (not _PROPOSAL_ID.fullmatch(args.proposal) or not _REQUEST_KEY.fullmatch(args.idempotency_key)
+            or actor in args.idempotency_key or DEVICE_CREDENTIAL.search(args.idempotency_key)
+            or not valid_export_name(args.name) or Path(args.name).suffix.lower() not in {".txt", ".md"}):
+        raise DeviceError("Select a saved proposal, a new TXT or Markdown filename, and a valid request key.")
+    with _private_operation(path, ".revision-proposals", args.proposal) as proposal_file:
+        if not proposal_file.exists():
+            raise DeviceError("This proposal has no local file selection. Run revision propose on the original device.")
+        proposal = _RevisionProposal.model_validate_json(_read_private_state(proposal_file))
+    if proposal.reply_id is None:
+        raise DeviceError("The project proposal was not submitted. Retry revision propose with its original key.")
+    if Path(args.name).suffix.lower() != Path(proposal.base.relative_path).suffix.lower():
+        raise DeviceError("Use the same file extension for the revised copy as the original.")
+    root, root_id = _selected_root(path, state, proposal.directory_id)
+    if root_id != proposal.root_identity:
+        raise DeviceError("The confirmed workspace directory has changed.")
+    original = _read_revision(root, root_id, proposal.base)
+    selection = _RevisionIntent(base=proposal.base, conversation_id=proposal.conversation_id,
+                                binding_id=proposal.binding_id, message_id=proposal.reply_id, key=args.idempotency_key)
+    with export_directory(root, root_id) as folder:
+        destination = _export_destination(selection.binding_id, proposal.directory_id, root_id, folder.identity, args.name)
+        view, diff = _revision_preview(state, actor, selection, proposal.directory_id, destination, original)
+        with _private_operation(path, ".exports", view["export_id"]) as file:
+            if not file.exists():
+                _save_export(file, _ExportJournal(
+                    export_id=view["export_id"], request_hash=view["request_hash"], directory_id=proposal.directory_id,
+                    root_identity=root_id, directory_identity=folder.identity, filename=args.name,
+                    destination_digest=destination, format=view["format"], sha256=view["sha256"], size_bytes=view["size_bytes"],
+                    revision=selection,
+                ))
+        if diff is not None:
+            _show_revision(root, args.name, selection.base, view, diff)
+        return view
 
 
 def _download_export(state, actor, journal):
@@ -1023,15 +1208,17 @@ def _reconcile_export(file, folder, state, actor, journal, view):
     return _export_receipt(state, actor, journal, journal.outcome)
 
 
-def _perform_export(path, file, state, actor, args):
+def _perform_export(path, file, state, actor, args, journal, *, revision=False):
     from .device_export_workspace import OUTPUT_DIRECTORY, export_directory
 
-    journal = _ExportJournal.model_validate_json(_read_private_state(file))
     if journal.export_id != args.export:
         raise DeviceError("The saved export does not match this operation.")
+    if bool(journal.revision) != revision:
+        raise DeviceError("Use the command for the original operation type.")
     view = _export_call(state, actor, "status", journal.intent())
     if (view["request_hash"] != journal.request_hash or view["destination_digest"] != journal.destination_digest
-            or view["sha256"] != journal.sha256 or view["size_bytes"] != journal.size_bytes):
+            or view["sha256"] != journal.sha256 or view["size_bytes"] != journal.size_bytes
+            or (view.get("operation") == "save_revision") != revision):
         raise DeviceError("The server returned a different export operation.")
     if args.export_command == "cancel":
         return _export_call(state, actor, "decision", journal.intent() | {"decision": "cancel"})
@@ -1051,13 +1238,27 @@ def _perform_export(path, file, state, actor, args):
             return view
         if not args.confirm and not _interactive_stdin():
             raise DeviceError("Confirm this single-file export in a terminal, or use --confirm to preapprove it.")
-        print(f"Export {_display_line(str(root / OUTPUT_DIRECTORY / journal.filename))} "
-              f"({journal.format}, {journal.size_bytes} bytes, SHA-256 {journal.sha256}).", file=sys.stderr)
+        if journal.revision:
+            original = _read_revision(root, identity, journal.revision.base)
+            preview, diff = _revision_preview(state, actor, journal.revision, journal.directory_id, destination, original)
+            if (preview["export_id"] != journal.export_id or preview["request_hash"] != journal.request_hash
+                    or preview["sha256"] != journal.sha256):
+                raise DeviceError("The original revision preview has changed.")
+            if diff is None:
+                return preview
+            _show_revision(root, journal.filename, journal.revision.base, preview, diff)
+        else:
+            print(f"Export {_display_line(str(root / OUTPUT_DIRECTORY / journal.filename))} "
+                  f"({journal.format}, {journal.size_bytes} bytes, SHA-256 {journal.sha256}).", file=sys.stderr)
         try:
-            _confirmed("Create this file without replacing an existing file?", args.confirm, declined="Export cancelled.")
+            prompt = ("Save this revised copy and keep the original?" if revision
+                      else "Create this file without replacing an existing file?")
+            _confirmed(prompt, args.confirm, declined="Revision cancelled." if revision else "Export cancelled.")
         except DeviceError:
             _export_call(state, actor, "decision", journal.intent() | {"decision": "cancel"})
             raise
+        if journal.revision:
+            _read_revision(root, identity, journal.revision.base)
         _export_call(state, actor, "decision", journal.intent() | {"decision": "approve"})
         if journal.stage is not None:
             folder.discard(journal.stage, journal.staged_identity)
@@ -1077,16 +1278,21 @@ def _perform_export(path, file, state, actor, args):
             raise DeviceError("The server returned an invalid write permit.")
         journal.permit = permit["permit"]
         _save_export(file, journal)
-        if datetime.fromisoformat(permit["write_expires_at"]) <= datetime.now(timezone.utc):
-            journal.outcome = "not_written"
-        else:
-            try:
+        try:
+            if journal.revision:
+                _read_revision(root, identity, journal.revision.base)
+            if datetime.fromisoformat(permit["write_expires_at"]) <= datetime.now(timezone.utc):
+                journal.outcome = "not_written"
+            else:
                 folder.publish(journal.stage, journal.filename, journal.staged_identity)
                 journal.outcome = "written"
-            except FileExistsError:
-                journal.outcome = "conflict"
-            except (OSError, RuntimeError):
-                journal.outcome = "unknown"
+        except DeviceError as exc:
+            print(exc, file=sys.stderr)
+            journal.outcome = "not_written"
+        except FileExistsError:
+            journal.outcome = "conflict"
+        except (OSError, RuntimeError):
+            journal.outcome = "unknown"
         _save_export(file, journal)
         _export_cleanup(folder, journal)
         return _export_receipt(state, actor, journal, journal.outcome)
@@ -1151,6 +1357,20 @@ def main(argv: list[str] | None = None) -> int:
     cancel_export = export_commands.add_parser("cancel", help="cancel an export that has no writing permit")
     for export_command in (run_export, status_export, cancel_export):
         export_command.add_argument("--export", required=True)
+    revision = commands.add_parser("revision", help="save a new revision of one explicitly selected text file")
+    revision_commands = revision.add_subparsers(dest="export_command", required=True)
+    propose = revision_commands.add_parser("propose", help="request a revision of one text file in the original project")
+    for field in ("conversation", "binding", "file", "idempotency-key"):
+        propose.add_argument("--" + field, required=True)
+    propose.add_argument("--confirm", action="store_true", help="preapprove uploading this one text snapshot")
+    propose.set_defaults(workspace_command="ask-long")
+    prepare_revision = revision_commands.add_parser("prepare", help="preview the exact revision without saving the file")
+    for field in ("proposal", "name", "idempotency-key"):
+        prepare_revision.add_argument("--" + field, required=True)
+    save = revision_commands.add_parser("save", help="confirm and save the revision alongside the preserved original")
+    save.add_argument("--confirm", action="store_true")
+    for command in (save, revision_commands.add_parser("status"), revision_commands.add_parser("cancel")):
+        command.add_argument("--export", required=True)
     args = parser.parse_args(argv)
 
     try:
@@ -1167,19 +1387,29 @@ def main(argv: list[str] | None = None) -> int:
                 result = _resume_wait(path, state, args.wait, confirmed=args.confirm)
             elif args.command == "workspace":
                 result = _workspace_pages_command(path, state, args)
-            elif args.command == "export":
+            elif args.command in {"export", "revision"}:
                 from .device_workspace import WorkspaceReadError
                 try:
                     actor = _user_token()
-                    if args.export_command == "init":
+                    if args.command == "revision" and args.export_command == "propose":
+                        result = _propose_revision(path, state, actor, args)
+                    elif args.export_command == "init":
                         result = _init_export(path, state, actor, args)
                     elif args.export_command == "prepare":
-                        result = _prepare_export(path, state, actor, args)
+                        prepare = _prepare_revision if args.command == "revision" else _prepare_export
+                        result = prepare(path, state, actor, args)
                     else:
                         if not _EXPORT_ID.fullmatch(args.export):
-                            raise DeviceError("Select a valid export ID.")
+                            raise DeviceError("Select a valid write operation ID.")
                         with _private_operation(path, ".exports", args.export) as file:
-                            result = _perform_export(path, file, state, actor, args)
+                            journal = _ExportJournal.model_validate_json(_read_private_state(file))
+                            result = _perform_export(path, file, state, actor, args, journal,
+                                                     revision=args.command == "revision")
+                            if journal.revision:
+                                from .device_export_workspace import OUTPUT_DIRECTORY
+
+                                result |= {"original_relative_path": journal.revision.base.relative_path,
+                                           "revision_relative_path": f"{OUTPUT_DIRECTORY}/{journal.filename}"}
                 except WorkspaceReadError as exc:
                     raise DeviceError(str(exc)) from None
             elif args.command == "sync":
@@ -1203,7 +1433,7 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         return 130
     print(json.dumps(result, ensure_ascii=False))
-    if args.command == "export" and args.export_command == "run" and result["status"] != "written":
+    if args.command in {"export", "revision"} and args.export_command in {"run", "save"} and result["status"] != "written":
         return 1
     return 0
 

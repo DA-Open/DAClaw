@@ -4,15 +4,17 @@ from datetime import timedelta
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 import hmac
+from pathlib import PurePosixPath
 from secrets import token_urlsafe
 
 from .contracts import IdempotencyConflict, InvalidRequest, InvalidTransition, NotFound, canonical_json, new_id
 from .delivery.service import verified_result
+from .device_labels import DEVICE_CREDENTIAL
 from .dialogue import ANALYSIS, CHAT_CAPABILITIES, message_ids
 from .dialogue_presentation import analysis_text, redact_text, secret_field
 from .results.checkers.analysis_evidence import ARCHIVE_QUERY_ERRORS, AnalysisEvidence
 from .workspace_evidence import _live, text_digest
-from .workspace_pages import PRIVATE_URI
+from .workspace_pages import PRIVATE_URI, consumed_snapshot
 
 EXPORTS = "device_exports"
 MAX_EXPORT_BYTES = 4 * 1024 * 1024
@@ -48,27 +50,33 @@ class DeviceExports:
         flags = self.dialogue.delivery.policy.features.get(actor.scope_id)
         return bool(flags and flags.device_export and self.devices and self.devices.enabled(actor))
 
+    def revisions_enabled(self, actor):
+        flags = self.dialogue.delivery.policy.features.get(actor.scope_id)
+        pages = getattr(self.dialogue, "workspace_pages", None)
+        return bool(flags and flags.device_revision and self.enabled(actor) and pages and pages.enabled(actor))
+
     def require(self, actor):
         if not self.enabled(actor):
             raise NotFound("device export is unavailable")
 
-    async def _verified_turn(self, actor, cid, mid):
+    async def _verified_turn(self, actor, cid, mid, *, revision=False):
         self.require(actor)
         dialogue = self.dialogue
         conversation = await self.store.get("conversations", cid, actor)
         row = await dialogue.parent(actor, conversation, mid)
         if (conversation["kind"] != "project" or conversation["archived"] or row["kind"] != "turn"
-                or not row["task_id"] or mid != message_ids(row)[1] or row["body"].get("workspace_snapshot_id")):
+                or not row["task_id"] or mid != message_ids(row)[1]
+                or bool(row["body"].get("workspace_snapshot_id")) != revision):
             raise NotFound("exportable result not found")
         task = await dialogue.tasks.get(actor.scope_id, row["task_id"])
         await dialogue.check_task(actor, task)
         verification = await verified_result(dialogue.repos, task, task.result_ref)
         if task.actor_id != actor.actor_id or not verification:
             raise NotFound("exportable result not found")
-        return conversation, task, verification
+        return conversation, task, verification, row
 
     async def _choices(self, actor, cid, mid):
-        conversation, task, verification = await self._verified_turn(actor, cid, mid)
+        conversation, task, verification, _ = await self._verified_turn(actor, cid, mid)
         if task.capability_ref not in {*CHAT_CAPABILITIES, ANALYSIS}:
             return conversation, task, {}
         choices = {task.result_ref: None}
@@ -137,6 +145,44 @@ class DeviceExports:
             raise NotFound("exportable result not found") from None
         return conversation, source | {"message_id": mid}, data
 
+    async def _revision_source(self, actor, cid, mid, binding_id, base_sha256):
+        from .device_revision import (
+            MAX_PATCH_BYTES, REVISION_INSTRUCTION, RevisionConflict, RevisionMatchConflict, apply_revision,
+        )
+
+        if not self.revisions_enabled(actor):
+            raise NotFound("device revision is unavailable")
+        conversation, task, _, entry = await self._verified_turn(actor, cid, mid, revision=True)
+        if task.capability_ref not in CHAT_CAPABILITIES or not task.goal.startswith(REVISION_INSTRUCTION):
+            raise NotFound("a verified project revision suggestion is unavailable")
+        snapshot_id = entry["body"]["workspace_snapshot_id"]
+        base, relative_path, digest, expires = await self.dialogue.workspace_pages.revision_base(task, snapshot_id, binding_id)
+        if digest != base_sha256:
+            raise IdempotencyConflict("the selected original differs from the task snapshot")
+        artifact = await self.dialogue.repos.artifacts.get(actor.scope_id, task.result_ref)
+        if (artifact.task_id != task.id or artifact.name != "reply" or artifact.uri != PRIVATE_URI
+                or not 0 < artifact.size_bytes <= MAX_PATCH_BYTES):
+            raise InvalidRequest("the project reply is not a bounded revision suggestion")
+        try:
+            proposal = (await self.dialogue.delivery.artifacts.read(artifact.id, actor)).content.decode("utf-8")
+            if DEVICE_CREDENTIAL.search(proposal):
+                raise RevisionConflict("The suggestion contains credential-like text.")
+            data, _ = apply_revision(base, proposal)
+        except RevisionMatchConflict as exc:
+            raise InvalidTransition(str(exc)) from None
+        except RevisionConflict as exc:
+            raise InvalidRequest(str(exc)) from None
+        except UnicodeError:
+            raise InvalidRequest("the revision suggestion is not UTF-8") from None
+        source = {
+            "task_id": task.id, "message_id": mid, "artifact_id": artifact.id, "source_hash": artifact.content_hash,
+            "snapshot_id": snapshot_id, "operation": "save_revision", "original_changed": False,
+            "base_sha256": digest, "suggestion_sha256": text_digest(proposal),
+            "sha256": sha256(data).hexdigest(), "size_bytes": len(data),
+            "format": PurePosixPath(relative_path).suffix.lower()[1:], "media_type": "text/plain",
+        }
+        return conversation, source, data, proposal, expires
+
     async def _grant(self, tx, actor, authenticated, row):
         conversation = await tx.owned("conversations", row["conversation_id"], actor, lock=True)
         device = await tx.owned("local_devices", authenticated["id"], actor, lock=True)
@@ -175,15 +221,29 @@ class DeviceExports:
                       destination_digest):
         conversation, source, data = await self._source(actor, conversation_id, message_id, artifact_id)
         preview = redact_text(data.decode("utf-8")[:160])
+        return await self._prepare(actor, authenticated, key, conversation, binding_id, destination_digest,
+                                   source, {"preview": preview})
+
+    async def prepare_revision(self, actor, authenticated, key, *, conversation_id, message_id, binding_id,
+                               destination_digest, base_sha256):
+        conversation, source, _, proposal, expires = await self._revision_source(
+            actor, conversation_id, message_id, binding_id, base_sha256,
+        )
+        return await self._prepare(actor, authenticated, key, conversation, binding_id, destination_digest,
+                                   source, {"proposal": proposal}, source_expires=expires)
+
+    async def _prepare(self, actor, authenticated, key, conversation, binding_id,
+                       destination_digest, source, preview, *, source_expires=None):
+        conversation_id = conversation["id"]
         async with self.store.transaction() as tx:
             await tx.lock_scope(actor.scope_id)
             scope = {"conversation_id": conversation_id, "project_id": conversation["project_id"], "binding_id": binding_id}
             device, binding = await self._grant(tx, actor, authenticated, scope)
             source["directory_id"] = binding["directory_id"]
-            await self._stable_turn(tx, actor, source, conversation_id)
+            await self._stable_turn(tx, actor, source, conversation_id, binding_id=binding_id)
             key_digest = text_digest(key)
             request_hash = text_digest(canonical_json([
-                "create-one-file", actor.scope_id, actor.actor_id, scope, device["id"], device["generation"],
+                source.get("operation", "create-one-file"), actor.scope_id, actor.actor_id, scope, device["id"], device["generation"],
                 binding["generation"], source, destination_digest,
             ]))
             rows = await tx.rows(EXPORTS, {"device_id": device["id"], "conversation_id": conversation_id,
@@ -191,19 +251,20 @@ class DeviceExports:
             if rows:
                 self._same_device(rows[0], device, request_hash)
                 view = self._view(rows[0])
-                return view | ({"preview": preview} if view["status"] in {"prepared", "approved"} else {})
+                return view | (preview if view["status"] in {"prepared", "approved"} else {})
             now = self.clock()
             row = await tx.insert(EXPORTS, scope | {
                 "id": new_id("export"), "scope_id": actor.scope_id, "actor_id": actor.actor_id, "device_id": device["id"],
                 "device_generation": device["generation"], "binding_generation": binding["generation"],
                 "key_digest": key_digest, "request_hash": request_hash, "source": source,
                 "destination_digest": destination_digest, "created_at": now,
-                "deadline": min(now + ACTION_TTL, device["expires_at"], binding["expires_at"]),
+                "deadline": min(now + ACTION_TTL, device["expires_at"], binding["expires_at"],
+                                source_expires or now + ACTION_TTL),
                 "status": "prepared", "permit": None, "write_expires_at": None, "receipt": None,
             })
-            return self._view(row) | {"preview": preview}
+            return self._view(row) | preview
 
-    async def _stable_turn(self, tx, actor, source, cid):
+    async def _stable_turn(self, tx, actor, source, cid, *, binding_id):
         # The source result is terminal; its Task and artifact are immutable.
         # Use the same durable dialogue entry and resources under the write gate.
         task_id = source["task_id"]
@@ -221,10 +282,23 @@ class DeviceExports:
             from .workspace_evidence import consumed_evidence
             conversation = await tx.owned("conversations", cid, actor)
             await consumed_evidence(tx, actor, conversation, evidence_id, task_id, self.clock(), lock=True)
+        if snapshot_id := source.get("snapshot_id"):
+            conversation = await tx.owned("conversations", cid, actor)
+            if (not self.revisions_enabled(actor) or entry["position"] <= conversation["cleared"]
+                    or entry["body"].get("workspace_snapshot_id") != snapshot_id):
+                raise NotFound("device revision is unavailable")
+            snapshot = await consumed_snapshot(tx, actor, conversation, snapshot_id, task_id, self.clock(), lock=True)
+            if snapshot["binding_id"] != binding_id or snapshot["file_sha256"] != source["base_sha256"]:
+                raise NotFound("the original revision snapshot is unavailable")
 
     async def _original(self, actor, row):
-        _, current, data = await self._source(actor, row["conversation_id"],
-                                              row["source"]["message_id"], row["source"]["artifact_id"])
+        source = row["source"]
+        if source.get("operation") == "save_revision":
+            _, current, data, _, _ = await self._revision_source(
+                actor, row["conversation_id"], source["message_id"], row["binding_id"], source["base_sha256"],
+            )
+        else:
+            _, current, data = await self._source(actor, row["conversation_id"], source["message_id"], source["artifact_id"])
         if current != {k: v for k, v in row["source"].items() if k != "directory_id"}:
             raise InvalidTransition("the original export representation changed")
         return data
@@ -253,7 +327,7 @@ class DeviceExports:
                 raise InvalidTransition("the export has already reached its write decision")
             if status == "approved":
                 await self._grant(tx, actor, authenticated, row)
-                await self._stable_turn(tx, actor, row["source"], row["conversation_id"])
+                await self._stable_turn(tx, actor, row["source"], row["conversation_id"], binding_id=row["binding_id"])
                 if row["deadline"] <= self.clock():
                     raise InvalidTransition("the export authorization expired")
             if row["status"] != status:
@@ -271,7 +345,7 @@ class DeviceExports:
             await tx.lock_scope(actor.scope_id)
             row = await self._device_row(tx, actor, authenticated, export_id, request_hash, lock=True)
             await self._grant(tx, actor, authenticated, row)
-            await self._stable_turn(tx, actor, row["source"], row["conversation_id"])
+            await self._stable_turn(tx, actor, row["source"], row["conversation_id"], binding_id=row["binding_id"])
             if row["status"] != "approved" or row["deadline"] <= self.clock():
                 raise InvalidTransition("the download authorization has ended")
         return data, row["source"]
@@ -284,7 +358,7 @@ class DeviceExports:
             await tx.lock_scope(actor.scope_id)
             row = await self._device_row(tx, actor, authenticated, export_id, request_hash, lock=True)
             await self._grant(tx, actor, authenticated, row)
-            await self._stable_turn(tx, actor, row["source"], row["conversation_id"])
+            await self._stable_turn(tx, actor, row["source"], row["conversation_id"], binding_id=row["binding_id"])
             now = self.clock()
             if row["status"] == "writing" and row["write_expires_at"] > now:
                 return self._view(row, permit=True)
@@ -333,4 +407,6 @@ class DeviceExports:
                            or not _live(conversation, device, binding, self.clock())
                            or device["generation"] != row["device_generation"]
                            or binding["generation"] != row["binding_generation"])
+            if row["source"].get("operation") == "save_revision":
+                unavailable = unavailable or not self.revisions_enabled(actor)
         return self._view(row, revoked=unavailable)
