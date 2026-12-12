@@ -777,7 +777,13 @@ async def pg_publishable(conn, task, now, *, task_repository=None):
         tx = _Pg(conn, task_repository)
         conversation = await tx.get("conversations", task.conversation_id)
         job = row.body.get("fixed_job")
-        if not job:
+        if not job or not conversation:
+            return False
+        # The output binding has a project foreign key. Take that business
+        # lock before the final lease/deadline check in the commit caller.
+        project = await tx.get("projects", conversation["project_id"], lock=True)
+        if (not project or project["deleted_at"] is not None
+                or (project["scope_id"], project["actor_id"]) != (task.scope_id, task.actor_id)):
             return False
         pin, = row.body["selected"]
         if not await job_live(tx, conversation, job, pin["logical"], now):
