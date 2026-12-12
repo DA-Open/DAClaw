@@ -1,5 +1,6 @@
 """AgentRunner loop (runtime/runner.py) with the scripted model and fakes."""
 
+import httpx
 import pytest
 
 from harness.config import BudgetReminderConfig
@@ -7,17 +8,21 @@ from harness.contracts import (
     ErrorCode,
     EventType,
     Limits,
+    ModelCallRecord,
+    ReservationStatus,
     StaleLease,
     TaskOutcome,
     TaskStatus,
     ToolOutcome,
     ToolStatus,
+    Usage,
     VerificationStatus,
     WaitCondition,
 )
 from harness.context.builder import SimpleContextBuilder, StaticInstructions, StaticToolCatalog
 from harness.runtime import messages as msg
 from harness.runtime.models import ModelError, ScriptedModelAdapter, result_step, tool_step
+from harness.runtime.models.personal import PersonalModel
 from harness.runtime.runner import AgentRunner
 from harness.storage.memory import InMemoryRepositories
 
@@ -27,7 +32,9 @@ pytestmark = pytest.mark.asyncio
 
 
 class Harness:
-    def __init__(self, script, *, limits=None, handlers=None, verify=None, reminders=None, model=None):
+    def __init__(
+        self, script, *, limits=None, handlers=None, verify=None, reminders=None, model=None, measure_model_calls=False,
+    ):
         self.repos = InMemoryRepositories()
         self.clock = Clock()
         self.store = MemoryArtifactStore(self.repos)
@@ -43,6 +50,7 @@ class Harness:
             self.store,
             reminders=reminders,
             clock=self.clock,
+            measure_model_calls=measure_model_calls,
         )
 
     async def run(self, **kw):
@@ -364,6 +372,122 @@ async def test_timeout_is_charged_at_the_reserved_amount():
     assert (await h.usage()).model_calls == 3
 
 
+async def test_model_measurement_is_opt_in_and_keeps_the_same_call_and_usage():
+    legacy = Harness([])
+    measured = Harness([], measure_model_calls=True)
+    for h in (legacy, measured):
+        h.model._script = [write_draft(), submit_draft(h)]
+        assert (await h.run()).status is TaskStatus.SUCCEEDED
+    old = (await legacy.events(EventType.MODEL_CALL))[0].payload
+    new = (await measured.events(EventType.MODEL_CALL))[0].payload
+    built = (await measured.events(EventType.CONTEXT_BUILT))[0].payload
+
+    legacy_fields = {"call_id", "model", "input_ref", "output_ref", "usage", "step_kind", "latency_ms"}
+    assert old.keys() == legacy_fields
+    assert ModelCallRecord.model_validate(old).model_dump(mode="json") == old
+    assert new.keys() == legacy_fields | {"measurement"}
+    assert new["usage"] == old["usage"]
+    assert measured.model.calls[0].tool_specs == legacy.model.calls[0].tool_specs
+    assert measured.model.calls[0].messages[0] == legacy.model.calls[0].messages[0]
+    assert measured.model.calls[0].remaining_budget == legacy.model.calls[0].remaining_budget
+    record = ModelCallRecord.model_validate(new)
+    assert record.model_dump(mode="json") == new
+    metrics = record.measurement
+    assert metrics.coverage == "runner_next_step"
+    assert metrics.logical.outcome == "succeeded"
+    assert metrics.logical.started_at.utcoffset().total_seconds() == 0
+    assert metrics.budget.status is ReservationStatus.SETTLED
+    assert metrics.budget.source == "adapter_usage"
+    assert metrics.budget.settled == record.usage
+    assert await measured.usage() == await legacy.usage()
+    assert metrics.estimate.context_input_tokens == built["sizes"]["est_tokens"]
+    assert metrics.budget.reserved.input_tokens == metrics.estimate.context_input_tokens
+    assert metrics.native_usage.status == metrics.transport == "unknown"
+
+
+@pytest.mark.parametrize(
+    ("details", "source", "budget_status"),
+    [
+        ({"responded": False}, "reserved_on_no_response", ReservationStatus.SETTLED),
+        ({"responded": True}, "released", ReservationStatus.RELEASED),
+        ({"usage": Usage(input_tokens=11, output_tokens=3)}, "adapter_usage", ReservationStatus.SETTLED),
+    ],
+)
+async def test_measurement_uses_the_ledger_disposition_for_model_errors(details, source, budget_status):
+    error = ModelError("private synthetic reason", **details)
+    h = Harness([error], measure_model_calls=True)
+    assert (await h.run()).status is TaskStatus.FAILED
+    event = (await h.events(EventType.MODEL_CALL))[0].payload
+    assert event["usage"] == (error.usage or Usage()).model_dump(mode="json")
+    assert "private synthetic reason" not in str(event["measurement"])
+
+    record = ModelCallRecord.model_validate({k: v for k, v in event.items() if k != "error"})
+    metrics = record.measurement
+    assert metrics.logical.outcome == "failed"
+    assert metrics.logical.error_class == "model_error"
+    assert metrics.budget.source == source
+    assert metrics.budget.status is budget_status
+    assert (metrics.budget.settled or Usage()) == await h.usage()
+    if source == "reserved_on_no_response":
+        assert metrics.budget.settled == metrics.budget.reserved
+        assert record.usage == Usage()
+    if source == "adapter_usage":
+        # The repository normalizes model_calls to 1, unlike legacy usage.
+        assert record.usage.model_calls == 0
+        assert metrics.budget.settled == Usage(model_calls=1, input_tokens=11, output_tokens=3)
+    if source == "released":
+        assert metrics.budget.settled is None
+    assert metrics.native_usage.status == metrics.transport == "unknown"
+
+
+async def test_personal_chat_timeout_keeps_releasing_with_measurement(monkeypatch):
+    endpoint = "http://127.0.0.1:54321/v1"
+    model = PersonalModel({"base_url": endpoint, "api_key": "test-key", "model": "test-chat"}, endpoint)
+
+    async def timeout(transport, request):
+        raise httpx.ReadTimeout("synthetic timeout", request=request)
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", timeout)
+    for enabled in (False, True):
+        h = Harness([], model=model, measure_model_calls=enabled)
+        outcome = await h.run()
+        assert outcome.status is TaskStatus.FAILED and outcome.error.code is ErrorCode.MODEL_ERROR
+        events = await h.events(EventType.MODEL_CALL)
+        assert len(events) == 3
+        assert await h.usage() == Usage()
+        if not enabled:
+            assert all("measurement" not in event.payload for event in events)
+            continue
+        for event in events:
+            metrics = event.payload["measurement"]
+            assert metrics["budget"]["status"] == "released"
+            assert metrics["budget"]["settled"] is None
+            assert metrics["native_usage"] == {"status": "unknown", "protocol": "openai_chat", "fields": {}}
+            assert metrics["native_usage_attribution"] == "unknown"
+            transport = metrics["transport"]
+            assert transport["status"] == "observed" and transport["kind"] == "personal"
+            assert transport["dispatch_count_lower_bound"] == 1
+            assert transport["attempts"][0]["response_status"] is None
+            assert transport["attempts"][0]["stream_error"] == "timeout"
+
+
+async def test_measurement_gap_does_not_change_legacy_result_or_charge():
+    class OpaqueModel(ScriptedModelAdapter):
+        @property
+        def protocol(self):
+            raise RuntimeError("private diagnostic detail")
+
+    h = Harness([], model=OpaqueModel(), measure_model_calls=True)
+    h.model._script = [write_draft(), submit_draft(h)]
+    assert (await h.run()).status is TaskStatus.SUCCEEDED
+    events = await h.events(EventType.MODEL_CALL)
+    expected = {
+        "version": 1, "coverage": "runner_next_step", "diagnostic_gap": "measurement_unavailable",
+    }
+    assert [event.payload["measurement"] for event in events] == [expected, expected]
+    assert (await h.usage()).model_calls == 2
+
+
 async def test_persistent_model_error_fails():
     err = ModelError("HTTP 400 bad request", retryable=False, status_code=400, responded=True)
     h = Harness([err])
@@ -478,11 +602,13 @@ async def test_unexpected_adapter_error_closes_its_reservation():
     assert len(calls) == 1 and "ValueError" in calls[0].payload["error"]
 
 
-async def test_stale_lease_from_adapter_closes_its_reservation():
-    h = Harness([StaleLease("lease gone")])
+@pytest.mark.parametrize("measure_model_calls", [False, True])
+async def test_stale_lease_from_adapter_closes_its_reservation(measure_model_calls):
+    h = Harness([StaleLease("lease gone")], measure_model_calls=measure_model_calls)
     with pytest.raises(StaleLease):
         await h.run()
     assert await h.repos.usage.open_reservations(h.task.id) == []
+    assert not await h.events(EventType.MODEL_CALL)
 
 
 async def test_reminders_and_wrap_up_show_in_context_sizes():

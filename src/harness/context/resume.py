@@ -2,14 +2,20 @@
 
 import json
 import re
+from collections.abc import Awaitable, Callable, Sequence, Set
+from dataclasses import dataclass
 
 from pydantic import BaseModel, ValidationError
 
-from ..contracts import Actor, AgentProfile, AttemptLease, Checkpoint, ContextBundle, HarnessError, NotFound, Task
+from ..contracts import (
+    Action, ActionStatus, Actor, AgentProfile, AttemptLease, Checkpoint, ContextBundle, HarnessError, NotFound, Task,
+    ToolCall,
+)
 from ..interfaces import ArtifactStore, ContextBuilder
 from ..personal.memory_lookup import ANALYSIS_V5, MAIN_MEMORY_TOOLS, MainMemoryLookup
 from ..personal.transform_types import TRANSFORM_CAPABILITY
 from ..runtime import messages as msg
+from ..storage.repositories import ActionRepository
 
 
 DISPLAY_PREFERENCES_BRIEF = "main_display_preferences"
@@ -25,12 +31,68 @@ class _SavedCheckpoint(BaseModel):
     messages: list[msg.Message]
 
 
+@dataclass(frozen=True)
+class CheckpointReadGuard:
+    actions: ActionRepository
+    read_tools: Set[str]
+    read_allowed: Callable[[Task, Action], Awaitable[bool]]
+    artifact_allowed: Callable[[Task, str], Awaitable[bool]]
+
+    async def check(self, task: Task, checkpoint: Checkpoint, messages: Sequence[msg.Message]) -> None:
+        """Authorize durable reads before restoring any part of their transcript."""
+        action_ids = set(checkpoint.completed_action_ids) | set(checkpoint.pending_action_ids)
+        pending = {call.logical_key: call for call in checkpoint.pending_calls if call.tool in self.read_tools}
+        receipts = _read_receipts(messages, self.read_tools)
+        if action_ids or pending or receipts:
+            actions = await self.actions.list_for_task(task.id)
+            selected = {action.id: action for action in actions if action.id in action_ids}
+            if selected.keys() != action_ids:
+                raise CheckpointUnreadable("checkpoint action records are unavailable")
+            for action in actions:
+                call = pending.get(action.logical_key)
+                if call is not None and call.request_hash() == action.request_hash:
+                    # The read may have succeeded after the pre-tool checkpoint
+                    # was saved. A different request still conflicts in Gateway.
+                    selected[action.id] = action
+            verified_calls = set()
+            for action in selected.values():
+                if action.tool not in self.read_tools or action.status is not ActionStatus.SUCCEEDED:
+                    continue
+                if not await self.read_allowed(task, action):
+                    raise CheckpointUnreadable("checkpoint read source is no longer accessible")
+                verified_calls.add(action.request_hash)
+            if not receipts <= verified_calls:
+                raise CheckpointUnreadable("checkpoint read receipt has no durable action record")
+
+        for ref in dict.fromkeys(checkpoint.artifact_refs):
+            if not await self.artifact_allowed(task, ref):
+                raise CheckpointUnreadable("checkpoint artifact source is no longer accessible")
+
+
+def _read_receipts(messages: Sequence[msg.Message], read_tools: Set[str]) -> set[str]:
+    """Use the tool-call envelope for coverage, without interpreting receipt text."""
+    proposals: dict[str, msg.ToolCallPart] = {}
+    receipts = set()
+    for message in messages:
+        if message.role == "assistant":
+            proposals = {call.id: call for call in message.tool_calls}
+        elif message.role == "tool" and not message.is_error:
+            call = proposals.get(message.tool_call_id or "")
+            if message.name not in read_tools and (call is None or call.name not in read_tools):
+                continue
+            if call is None or message.name not in (None, call.name) or call.invalid is not None:
+                raise CheckpointUnreadable("checkpoint read receipt has no matching tool call")
+            receipts.add(ToolCall(tool=call.name, args=call.args).request_hash())
+    return receipts
+
+
 class ResumingContextBuilder:
     def __init__(self, builder: ContextBuilder, artifacts: ArtifactStore, *,
-                 main_memories: MainMemoryLookup | None = None) -> None:
+                 main_memories: MainMemoryLookup | None = None, read_guard: CheckpointReadGuard | None = None) -> None:
         self._builder = builder
         self._artifacts = artifacts
         self._main_memories = main_memories
+        self._read_guard = read_guard
 
     async def build(self, task: Task, profile: AgentProfile, lease: AttemptLease) -> ContextBundle:
         context = await self._builder.build(task, profile, lease)
@@ -43,6 +105,8 @@ class ResumingContextBuilder:
             saved = _SavedCheckpoint.model_validate_json(artifact.content)
         except (NotFound, ValidationError) as exc:
             raise CheckpointUnreadable(f"checkpoint {task.checkpoint_ref}: {exc}") from exc
+        if self._read_guard is not None:
+            await self._read_guard.check(task, saved.checkpoint, saved.messages)
         messages = context.messages[:1] + [message.to_dict() for message in saved.messages[1:]]
         if len(messages) > 1 and len(context.messages) > 1:
             replayed, fresh = messages[1], context.messages[1]

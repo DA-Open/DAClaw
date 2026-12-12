@@ -17,9 +17,10 @@ import pytest
 from harness.api import TokenAuth, create_app, token_digest
 from harness.app import build_system
 from harness.config import DeploymentCaps, HarnessConfig
-from harness.contracts import RunLane, TaskStatus
+from harness.contracts import EventType, RunLane, TaskStatus
 from harness.runtime.models import ScriptedModelAdapter, result_step, tool_step
 
+from ..unit.test_repositories import repos
 from .test_worker import ACCEPTANCE, DRAFT, written_id
 
 pytestmark = pytest.mark.asyncio
@@ -38,7 +39,7 @@ def happy(material):
 
 
 class Api:
-    def __init__(self, tmp_path, script=happy, **config):
+    def __init__(self, tmp_path, script=happy, *, repositories=None, **config):
         self.material = tmp_path / "material"
         self.material.mkdir(exist_ok=True)
         (self.material / "brief.md").write_text("目标 P0；方案 harness；计划两周。", encoding="utf-8")
@@ -51,7 +52,7 @@ class Api:
                 {"sha256": token_digest(B_TOKEN), "scope_id": "s2", "actor_id": "bob"},
             ],
         }
-        self.system = build_system(cfg, ScriptedModelAdapter(script(self.material)), policy_spec=spec)
+        self.system = build_system(cfg, ScriptedModelAdapter(script(self.material)), repos=repositories, policy_spec=spec)
         self.app = create_app(self.system, TokenAuth(spec["tokens"]), poll_interval_sec=0.01, keepalive_sec=0.05)
         self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://harness")
 
@@ -84,8 +85,9 @@ def assert_error(resp, status, code):
 # -- the P0 chain through HTTP -------------------------------------------------------
 
 
-async def test_submit_run_and_read_the_result(tmp_path):
-    api = Api(tmp_path)
+@pytest.mark.parametrize("measurement_enabled", [False, True])
+async def test_submit_run_and_read_the_result(tmp_path, repos, measurement_enabled):
+    api = Api(tmp_path, repositories=repos, model_call_measurement=measurement_enabled)
     resp = await api.submit()
     assert resp.status_code == 202
     created = resp.json()
@@ -106,6 +108,15 @@ async def test_submit_run_and_read_the_result(tmp_path):
     trace = (await api.client.get(f"/tasks/{created['task_id']}/trace", headers=A)).json()
     assert trace["task"]["status"] == "succeeded"
     assert [s["tool"] for s in trace["steps"] if s["type"] == "tool_action"] == ["files.read", "artifacts.write"]
+    events = await api.system.repos.events.list("s1", task_id=created["task_id"], limit=100)
+    calls = [e for e in events if e.type is EventType.MODEL_CALL]
+    assert len(calls) == 3
+    assert all(("measurement" in e.payload) == measurement_enabled for e in calls)
+    if measurement_enabled:
+        budgets = [e.payload["measurement"]["budget"] for e in calls]
+        assert all(budget["status"] == "settled" for budget in budgets)
+        for token_kind in ("input_tokens", "output_tokens"):
+            assert sum(budget["settled"][token_kind] for budget in budgets) == got["usage"][token_kind]
 
 
 async def test_same_key_returns_the_same_task_and_other_content_conflicts(tmp_path):

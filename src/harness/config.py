@@ -134,6 +134,7 @@ class HarnessConfig:
     actor_model_key: str | None = field(default=None, repr=False)
     actor_model_test_endpoint: str | None = field(default=None, repr=False)
     public_web_origin: str | None = None
+    model_call_measurement: bool = False
 
     def __post_init__(self) -> None:
         if self.db_pool_size <= 0 or self.db_max_overflow < 0:
@@ -190,6 +191,7 @@ class HarnessConfig:
             "sse_max_connections_per_scope": self.sse_max_connections_per_scope,
             "background_scope_limit": self.background_scope_limit,
             "model_limits": {f.name: getattr(self.model_limits, f.name) for f in fields(self.model_limits)},
+            "model_call_measurement": self.model_call_measurement,
             "default_limits": self.default_limits.model_dump(),
             "caps": {f.name: getattr(self.caps, f.name) for f in fields(self.caps)},
             "budget_reminder": {
@@ -305,6 +307,7 @@ class HarnessConfig:
             approval_ttl_sec=get_int("APPROVAL_TTL_SEC", 86400),
             habit_suggestions=get_bool("HABIT_SUGGESTIONS", True),
             dialogue_history_prefetch=get_bool("DIALOGUE_HISTORY_PREFETCH", True),
+            model_call_measurement=get_bool("MODEL_CALL_MEASUREMENT", False),
             pilot_clock=pilot_clock,
             feishu_base_url=get("FEISHU_BASE_URL") or cls.feishu_base_url,
             feishu_app_id_env=get("FEISHU_APP_ID_ENV") or cls.feishu_app_id_env,

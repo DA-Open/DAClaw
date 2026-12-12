@@ -22,6 +22,7 @@ import openai
 
 from ...contracts import AssistantStep, ContextBundle, ToolSpec, Usage, new_id
 from ..messages import Message, ToolCallPart, native_for, parse
+from ..model_measurement import instrument_owned_sdk, observe_sdk
 from .base import (
     ModelError,
     ToolNames,
@@ -57,6 +58,7 @@ class OpenAIChatAdapter:
         self.config = config.resolved()
         self.model = self.config.model
         self.max_output_tokens = self.config.max_output_tokens
+        self._hook_owner = None
         if client is None:
             client = openai.AsyncOpenAI(
                 # Local servers take any key; the SDK refuses an empty one.
@@ -66,6 +68,7 @@ class OpenAIChatAdapter:
                 max_retries=self.config.max_retries,
                 default_headers=dict(self.config.extra_headers) or None,
             )
+            self._hook_owner = instrument_owned_sdk(client)
         self._client = client
 
     # -- request ----------------------------------------------------------
@@ -145,6 +148,7 @@ class OpenAIChatAdapter:
         self, context: ContextBundle, *, max_output_tokens: int | None = None
     ) -> AssistantStep:
         request, names = self._prepare(context, max_output_tokens)
+        observation = observe_sdk(self._hook_owner, PROTOCOL)
         try:
             response = await self._client.chat.completions.create(**request)
         except openai.APIStatusError as exc:
@@ -157,6 +161,8 @@ class OpenAIChatAdapter:
         except openai.APIConnectionError as exc:
             # Includes timeouts. The server may have run (and billed) the call.
             raise ModelError(f"model request got no response: {_short(exc)}", retryable=True, responded=False) from exc
+        if observation is not None:
+            observation.sdk_usage(response)
         return self.parse_response(response, request=request, names=names)
 
     def parse_response(

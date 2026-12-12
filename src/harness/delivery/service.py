@@ -4,7 +4,7 @@ from pathlib import Path
 import re
 
 from ..contracts import (
-    ActionStatus, Actor, AgentRole, ErrorCode, Event, EventType, InjectedMaterial, MemoryKind, NoticeReservation,
+    Action, ActionStatus, Actor, AgentRole, Artifact, ErrorCode, Event, EventType, HarnessError, InjectedMaterial, MemoryKind, NoticeReservation,
     NotFound, TaskStatus, utcnow,
 )
 from ..personal.analysis_types import BaselineBody
@@ -22,6 +22,7 @@ from ..tools.connectors.files import ArtifactsReadConnector, _failed
 
 _TASK_ARTIFACT = re.compile(r"^task_[0-9a-f]{32}/")
 _TRANSFORM_FAILURE = "transform_failure_"
+_READ_PRODUCERS = frozenset({"files.read", "data.profile", "data.query"})
 
 
 def source_task_id(source_ref: str) -> str:
@@ -37,6 +38,18 @@ def artifact_tasks(artifact):
     if artifact.name and _TASK_ARTIFACT.match(artifact.name):
         tasks.add(artifact.name.split("/", 1)[0])
     return tasks
+
+
+def _file_sources(refs) -> set[Path]:
+    return {Path(ref[5:].removeprefix("//")).expanduser().resolve() for ref in refs if ref.startswith("file:")}
+
+
+def query_csv_sources(artifact: Artifact) -> set[Path] | None:
+    """Sources of a connector query CSV. A recompute artifact has no sql: marker."""
+    if (artifact.media_type == "text/csv" and (artifact.name or "").startswith("query/")
+            and any(ref.startswith("sql:") for ref in artifact.source_refs)):
+        return _file_sources(artifact.source_refs)
+    return None
 
 
 class AuthorizedArtifactReadConnector(ArtifactsReadConnector):
@@ -138,7 +151,7 @@ class DeliveryService:
                 return False
         return True
 
-    async def task_permitted(self, task):
+    async def task_permitted(self, task, *, require_read_sources=False):
         """Recheck grants for a task or artifact, including frozen Watch inputs."""
         dialogue = getattr(self, "dialogue", None)
         try:
@@ -158,42 +171,131 @@ class DeliveryService:
                  for ref in task.input_refs if ref.startswith("file:")}
         actor = Actor(scope_id=task.scope_id, actor_id=task.actor_id)
         for action in await self.repos.actions.list_for_task(task.id):
-            if (action.tool in {"data.connect", "data.profile", "files.read"} and action.args_ref
-                    and action.status is ActionStatus.SUCCEEDED):
-                try:
-                    arguments = await self.artifacts.read(action.args_ref, actor)
-                except NotFound:
+            if action.tool not in {"data.connect", "data.profile", "files.read"} or action.status is not ActionStatus.SUCCEEDED:
+                continue
+            if not action.args_ref:
+                if require_read_sources:
                     return False
-                paths.add(json.loads(arguments.content)["path"])
+                continue
+            try:
+                arguments = await self.artifacts.read(action.args_ref, actor)
+                path = json.loads(arguments.content)["path"]
+                if require_read_sources and (not isinstance(path, str) or not Path(path).is_absolute()):
+                    return False
+                paths.add(path)
+            except NotFound:
+                return False
+            except (HarnessError, OSError, ValueError, TypeError, KeyError):
+                if require_read_sources:
+                    return False
+                raise
         return (all(self.policy.check_path(Path(path).expanduser().resolve(), scope_id=task.scope_id,
                                           role=task.agent_role).allowed for path in paths)
                 and await self._registered_paths_permitted(task.scope_id, paths, task.agent_role))
 
-    async def task_id_permitted(self, scope_id, task_id):
+    async def task_id_permitted(self, scope_id, task_id, *, require_read_sources=False):
         try:
             task = await self.repos.tasks.get(scope_id, task_id)
         except NotFound:
             return False
-        return await self.task_permitted(task)
+        return await self.task_permitted(task, require_read_sources=require_read_sources)
 
-    async def artifact_permitted(self, artifact):
+    async def _read_producers(self, artifact, source_refs) -> list[Action]:
+        if not artifact.task_id:
+            return []
+        producer_ids = {ref.removeprefix("action:") for ref in source_refs if ref.startswith("action:")}
+        profile = artifact.media_type == "application/json" and (artifact.name or "").startswith("data-result-act_")
+        legacy_profile_id = artifact.name.removeprefix("data-result-") if profile and not source_refs else None
+        if not producer_ids and legacy_profile_id is None:
+            return []
+        return [
+            action for action in await self.repos.actions.list_for_task(artifact.task_id)
+            if action.task_id == artifact.task_id and action.read_only
+            and (
+                (action.id in producer_ids and action.tool in _READ_PRODUCERS)
+                or (action.id == legacy_profile_id and action.tool == "data.profile")
+            )
+        ]
+
+    async def _subscription_query_sources_permitted(self, task, paths, *, complete: bool) -> bool:
+        try:
+            sub = await self.repos.subscriptions.get(task.scope_id, task.subscription_id)
+            if not paths or not complete:
+                # Legacy query CSVs did not record the complete catalog.
+                # Require all durable connections when its exact set is unknown.
+                actor = Actor(scope_id=task.scope_id, actor_id=task.actor_id)
+                paths = set(paths)
+                for action in await self.repos.actions.list_for_task(task.id):
+                    if action.tool != "data.connect" or action.status is not ActionStatus.SUCCEEDED:
+                        continue
+                    if not action.args_ref:
+                        return False
+                    stored = await self.artifacts.read(action.args_ref, actor)
+                    args = json.loads(stored.content)
+                    physical = Path(args["path"])
+                    if not physical.is_absolute():
+                        return False
+                    paths.add(physical.resolve())
+                    if logical := args.get("logical_source"):
+                        if not Path(logical).is_absolute():
+                            return False
+                        paths.add(Path(logical).resolve())
+                if not all(self.policy.check_path(path, scope_id=task.scope_id, role=task.agent_role).allowed
+                           for path in paths):
+                    return False
+                if not await self._registered_paths_permitted(task.scope_id, paths, task.agent_role):
+                    return False
+            resources = {Path(ref).expanduser().resolve() for ref in sub.resources}
+            for path in paths:
+                if path not in resources:
+                    logical = await self.repos.subscriptions.version_subject(task.scope_id, str(path))
+                    if not logical or Path(logical).resolve() not in resources:
+                        return False
+            return bool(paths) and active(sub, self.clock())
+        except (HarnessError, OSError, ValueError, RuntimeError, TypeError, KeyError):
+            return False
+
+    async def artifact_permitted(self, artifact, *, require_read_sources=False):
+        tasks = {}
         for task_id in artifact_tasks(artifact):
-            if not await self.task_id_permitted(artifact.scope_id, task_id):
-                return False
-        source_refs = artifact.source_refs
-        if (self.versions is not None and artifact.task_id and artifact.media_type == "application/json"
-                and artifact.name and artifact.name.startswith("query/") and len(source_refs) == 1):
             try:
-                table = await self.repos.artifacts.get(artifact.scope_id, source_refs[0])
+                task = await self.repos.tasks.get(artifact.scope_id, task_id)
+            except NotFound:
+                return False
+            if not await self.task_permitted(task, require_read_sources=require_read_sources):
+                return False
+            tasks[task_id] = task
+
+        source = artifact
+        if (artifact.task_id and artifact.media_type == "application/json"
+                and (artifact.name or "").startswith("query/") and len(artifact.source_refs) == 1
+                and artifact.source_refs[0].startswith("art_")):
+            try:
+                table = await self.repos.artifacts.get(artifact.scope_id, artifact.source_refs[0])
             except NotFound:
                 return False
             if table.task_id != artifact.task_id or table.media_type != "text/csv":
                 return False
-            source_refs = table.source_refs
-        return await self._registered_paths_permitted(
-            artifact.scope_id, (ref.removeprefix("file:") for ref in source_refs if ref.startswith("file:")),
-            AgentRole.MAIN,
-        )
+            source = table
+        producers = await self._read_producers(artifact, source.source_refs)
+        if any(action.status is not ActionStatus.SUCCEEDED for action in producers):
+            return False
+
+        owner = tasks.get(artifact.task_id)
+        if owner is None and len(tasks) == 1:
+            owner = next(iter(tasks.values()))
+        role = owner.agent_role if owner else AgentRole.MAIN
+        try:
+            paths = _file_sources(source.source_refs)
+            query_paths = query_csv_sources(source) if owner and owner.subscription_id else None
+        except (OSError, ValueError, RuntimeError):
+            return False
+        if query_paths is not None:
+            complete = any(action.tool == "data.query" for action in producers)
+            if not await self._subscription_query_sources_permitted(owner, query_paths, complete=complete):
+                return False
+        return (all(self.policy.check_path(path, scope_id=artifact.scope_id, role=role).allowed for path in paths)
+                and await self._registered_paths_permitted(artifact.scope_id, paths, role))
 
     async def memory_permitted(self, record, *, actor=None):
         dialogue = getattr(self, "dialogue", None)

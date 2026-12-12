@@ -1,12 +1,15 @@
 """A database failure must not publish half an admission or completion."""
 from datetime import timedelta
+import json
 
 import pytest
 import pytest_asyncio
 from sqlalchemy import select, text, func
 from sqlalchemy.exc import DBAPIError
 
-from harness.contracts import ExecutionContext, RunLane, ToolCall, Usage, utcnow
+from harness.context.resume import CheckpointUnreadable
+from harness.contracts import ArtifactInput, Checkpoint, ErrorCode, ExecutionContext, RunLane, ToolCall, Usage, utcnow
+from harness.runtime import messages as msg
 from harness.storage import schema as tables
 from ..scenarios.test_proactive import dataset, scripted, system, subscribe, event, ACTOR
 from ..fakes import Clock
@@ -125,12 +128,19 @@ async def test_completion_rolls_back_status_when_inbox_insert_fails(repos, tmp_p
     assert (await s.tasks.commit(lease, outcome)).status == "succeeded"
 
 
-async def test_recovery_restores_only_live_subscription_resources(repos, tmp_path):
+@pytest.mark.parametrize("legacy_query", [False, True], ids=["recorded-catalog", "legacy-catalog"])
+async def test_recovery_restores_only_live_subscription_resources(repos, tmp_path, monkeypatch, legacy_query):
     clock = Clock(utcnow())
     kept = tmp_path / "retained.csv"
     kept.write_text("id,amount\n1,10\n", encoding="utf-8")
     removed = tmp_path / "removed.csv"
     removed.write_text("id,amount\n2,99\n", encoding="utf-8")
+    old_query = ToolCall(
+        tool="data.query", args={"sql": "SELECT amount FROM removed_rows"}, logical_key="old-query",
+    )
+    kept_query = ToolCall(
+        tool="data.query", args={"sql": "SELECT amount FROM kept_rows"}, logical_key="query-kept",
+    )
     first = system(tmp_path, repos, clock=clock)
     async with first.lifespan():
         sub = await subscribe(first, kept, resources=[str(kept), str(removed)])
@@ -143,10 +153,37 @@ async def test_recovery_restores_only_live_subscription_resources(repos, tmp_pat
             ))
             assert connected.status == "succeeded", connected
 
+        put = first.artifacts.put
+
+        async def put_legacy_query_artifact(artifact):
+            if artifact.media_type == "text/csv":
+                legacy_sources = [ref for ref in artifact.source_refs if ref.startswith("sql:")]
+                artifact = artifact.model_copy(update={"source_refs": legacy_sources})
+            return await put(artifact)
+
+        with monkeypatch.context() as legacy:
+            if legacy_query:
+                legacy.setattr(first.artifacts, "put", put_legacy_query_artifact)
+            old = await first.gateway.invoke(ctx, old_query)
+        assert old.status == "succeeded" and "| 99 |" in old.summary and len(old.artifact_refs) == 2
+        original = await repos.actions.get(task_id, old_query.logical_key)
+        checkpoint = Checkpoint(
+            stage="tools_completed", step_id=f"{task_id}.step-3",
+            completed_action_ids=[old.action_id], artifact_refs=old.artifact_refs,
+        )
+        saved = await first.artifacts.put(ArtifactInput(
+            scope_id=ACTOR.scope_id, media_type="application/json",
+            content=json.dumps({"checkpoint": checkpoint.model_dump(mode="json"),
+                                "messages": [msg.system("Earlier task context")]}).encode(),
+        ))
+
         narrowed = sub.model_copy(update={"resources": [str(kept)], "version": sub.version + 1})
         async with repos.engine.begin() as connection:
             await connection.execute(tables.subscriptions.update().where(tables.subscriptions.c.id == sub.id)
                                      .values(body=narrowed.model_dump(mode="json")))
+        still_loaded = await first.gateway.invoke(ctx, kept_query.model_copy(update={"logical_key": "query-before-restart"}))
+        assert still_loaded.status == "failed" and still_loaded.error.code == ErrorCode.FORBIDDEN
+        assert not still_loaded.artifact_refs
         clock.advance(61)
         assert await first.scheduler.tick() == 1
 
@@ -155,10 +192,44 @@ async def test_recovery_restores_only_live_subscription_resources(repos, tmp_pat
         fresh = await restarted.tasks.claim("restarted", [RunLane.BACKGROUND])
         assert fresh.task_id == task_id and fresh.lease_epoch == 2
         ctx = ctx.model_copy(update={"lease": fresh})
-        allowed = await restarted.gateway.invoke(ctx, ToolCall(
-            tool="data.query", args={"sql": "SELECT amount FROM kept_rows"}, logical_key="query-kept",
-        ))
+        current = await restarted.tasks.get(ACTOR.scope_id, task_id)
+        profile = restarted.agents.resolve_ref(current.agent_profile_ref)
+        preserved = current.model_copy(update={"checkpoint_ref": saved.id})
+        with pytest.raises(CheckpointUnreadable):
+            await restarted.builder.build(preserved, profile, fresh)
+        spent = current.usage
+        expired = await restarted.gateway.invoke(ctx, old_query)
+        assert expired.status == "failed" and expired.error.code == ErrorCode.FORBIDDEN and not expired.summary
+        assert (await restarted.tasks.get(ACTOR.scope_id, task_id)).usage == spent
+        assert await repos.actions.get(task_id, old_query.logical_key) == original
+        for ref in old.artifact_refs:
+            metadata = await repos.artifacts.get(ACTOR.scope_id, ref)
+            assert not await restarted.delivery.artifact_permitted(metadata)
+            page = await restarted.gateway.invoke(ctx, ToolCall(
+                tool="artifacts.read", args={"artifact_id": ref, "byte_cursor": "start"}, logical_key=f"old-page-{ref}",
+            ))
+            assert page.status == "failed" and page.error.code == ErrorCode.NOT_FOUND and not page.summary
+
+        allowed = await restarted.gateway.invoke(ctx, kept_query)
         assert allowed.status == "succeeded" and "| 10 |" in allowed.summary, allowed
+        assert await restarted.gateway.invoke(ctx, kept_query) == allowed
+        new_action = await repos.actions.get(task_id, kept_query.logical_key)
+        assert await restarted.gateway.checkpoint_read_allowed(current, new_action)
+        for ref in allowed.artifact_refs:
+            page = await restarted.gateway.invoke(ctx, ToolCall(
+                tool="artifacts.read", args={"artifact_id": ref, "byte_cursor": "start"}, logical_key=f"read-{ref}",
+            ))
+            assert page.status == "succeeded"
+            _, _, body = page.summary.partition("\n")
+            metadata = await repos.artifacts.get(ACTOR.scope_id, ref)
+            if metadata.media_type == "text/csv":
+                assert body.splitlines() == ["amount", "10"]
+            else:
+                assert json.loads(body)["sql"] == kept_query.args["sql"]
+        renewed = await restarted.gateway.invoke(ctx, ToolCall(
+            tool="data.connect", args={"path": str(kept), "name": "kept_rows"}, logical_key="reconnect-kept",
+        ))
+        assert renewed.status == "succeeded"
         blocked = await restarted.gateway.invoke(ctx, ToolCall(
             tool="data.query", args={"sql": "SELECT amount FROM removed_rows"}, logical_key="query-removed",
         ))
@@ -166,4 +237,4 @@ async def test_recovery_restores_only_live_subscription_resources(repos, tmp_pat
         forbidden = await restarted.gateway.invoke(ctx, ToolCall(
             tool="data.connect", args={"path": str(removed)}, logical_key="reconnect-removed",
         ))
-        assert forbidden.status == "denied"
+        assert forbidden.status == "denied" and forbidden.error.code == ErrorCode.FORBIDDEN
