@@ -54,7 +54,7 @@ from ..interfaces import ArtifactStore
 from ..personal.dialogue_memory import propose_after_dialogue
 from ..personal.memory_lookup import ANALYSIS_V5, MainMemoryLookup, analysis_pack, effective_acceptance, verified_memory_refs
 from ..storage.repositories import TaskRepository
-from ..personal.transform_types import RERUN_CAPABILITY, TRANSFORM_CAPABILITIES, TRANSFORM_CAPABILITY
+from ..personal.transform_types import FIXED_JOB_CAPABILITY, RERUN_CAPABILITY, TRANSFORM_CAPABILITIES, TRANSFORM_CAPABILITY
 
 log = logging.getLogger(__name__)
 
@@ -110,6 +110,8 @@ class TaskService:
         return result.task
 
     async def prepare_for_storage(self, request: TaskRequest, actor: Actor, origin: TaskOrigin) -> Task:
+        if request.capability_ref == FIXED_JOB_CAPABILITY:
+            raise InvalidRequest("use the authenticated device fixed-job endpoint")
         task = self.prepare(request, actor, origin)
         if task.capability_ref == TRANSFORM_CAPABILITY:
             if self.transform is None:

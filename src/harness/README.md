@@ -451,6 +451,48 @@ remain visible to authorized users through the existing Inbox. The failure
 item uses the same persisted acknowledgement and feedback lifecycle as other
 Inbox results. See the [pilot API contract](../../docs/plans/harness-pilot-contract.md#转换下游分析与手动检查).
 
+### Paired-device CSV column counts
+
+Upgrade the foreground workers and any parser containers before enabling
+`features.<scope>.device_fixed_jobs`. It defaults to false. The scope also needs
+`local_devices`, `table_sync`, version storage, and its usual foreground
+`de.run_pipeline` grant.
+
+For a local trial, run the direct Harness API bound to loopback on the same
+machine as the device CLI. Pair against a literal loopback URL such as
+`http://127.0.0.1:8090`, confirm the workspace, and bind one CSV with the
+existing table sync commands.
+
+The existing Compose web ingress returns 404 for device listing and pairing
+management (`/me/devices`, `/me/devices/pairings`) and project workspace and
+sync management (`/projects/{id}/workspaces`, `/projects/{id}/table-syncs`).
+Its skills endpoint can still advertise the feature when enabled. Pairing
+through that web ingress and the remote workflow require a deployment
+integration that exposes and tests the management and device API routes
+together. The device CLI requires HTTPS with a valid, trusted certificate
+for any non-loopback server. See the [Compose deployment notes](../../docker/harness/README.md#设备固定作业试用入口).
+
+```bash
+python -m harness.device_cli fixed-job run --conversation CONV --source SOURCE --column Warehouse --idempotency-key inventory-1
+python -m harness.device_cli fixed-job status --conversation CONV --source SOURCE --idempotency-key inventory-1
+```
+
+Review the local count and confirm the submission. For a non-interactive
+device, use the existing project bearer environment variable and explicitly
+pass `--confirm`. The local bytes must match the current synced revision.
+The `column_counts@1` recipe accepts UTF-8 CSV (optional BOM), up to 1 MiB,
+10,000 records and 100 groups. Output retains exact text, including spacing
+and leading zeroes. An empty field has its own group. The device submits
+only the result, selected column and version coordinates.
+
+The worker independently recomputes the complete result from the synced
+server copy without a model call. The ordinary W7 attempt and verification
+publish one project data source and the original conversation result in a
+single commit. Query the original operation key after a lost response.
+For rollback, disable the feature before downgrading, drain or cancel queued
+fixed jobs, and remove the new feature field from a policy file read by an
+older binary. No new migration is required.
+
 ## Tasks and the worker
 
 `TaskService` (`tasks/service.py`) owns task submission and worker lifecycle. On

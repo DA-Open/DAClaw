@@ -171,7 +171,7 @@ def _save_state(path: Path, state: _State) -> None:
     _write_private_state(path, values)
 
 
-def _write_private_state(path: Path, values: dict) -> None:
+def _write_private_state(path: Path, values: dict, *, retry_locked=False) -> None:
     path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
     payload = json.dumps(values, ensure_ascii=False).encode("utf-8")
     if len(payload) > _MAX_STATE_BYTES:
@@ -183,6 +183,17 @@ def _write_private_state(path: Path, values: dict) -> None:
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
+        if retry_locked and os.name == "nt":
+            # A concurrent fixed job can briefly read the prior complete P2
+            # state. Windows refuses to rename over an open destination.
+            for delay in (0.005, 0.02, 0.05, 0.2):
+                try:
+                    os.replace(temporary, path)
+                    return
+                except PermissionError as error:
+                    if getattr(error, "winerror", None) not in {5, 32}:
+                        raise
+                    sleep(delay)
         os.replace(temporary, path)
     finally:
         if temporary is not None:
@@ -612,19 +623,24 @@ def _saved_table(file):
         raise DeviceError("Cannot read the local table sync state.") from None
 
 
+def _save_table(file, binding):
+    _write_private_state(file, binding.model_dump(mode="json"), retry_locked=True)
+
+
 def _sync_request(state, user_token, method, operation, **kwargs):
     return _request(state.server, method, _SYNC_ROUTE + "/" + operation, state.device_token.get_secret_value(),
                     project_user_token=user_token, **kwargs)
 
 
-def _read_sync_bytes(path, state, binding, *, require_parent=True):
+def _read_sync_bytes(path, state, binding, *, require_parent=True, limit=None):
     from .device_workspace import TableReadPending, WorkspaceReadError, read_selected_table
     from .dialogue_attachments import TABLE_LIMIT
 
     root, identity = _selected_root(path, state, binding.directory_id)
     try:
         return read_selected_table(root, Path(binding.filename), expected_root=identity,
-                                   expected_parent=binding.parent_identity if require_parent else None, limit=TABLE_LIMIT)
+                                   expected_parent=binding.parent_identity if require_parent else None,
+                                   limit=TABLE_LIMIT if limit is None else limit)
     except TableReadPending as exc:
         raise _TableReadPending(str(exc)) from None
     except WorkspaceReadError as exc:
@@ -678,7 +694,7 @@ def _bind_table(path, file, state, args):
             parent_identity="",
         )
         _, binding.parent_identity = _read_sync_bytes(path, state, binding, require_parent=False)
-        _write_private_state(proposal_file, binding.model_dump(mode="json"))
+        _save_table(proposal_file, binding)
     try:
         reply = _verify_table_view(_sync_request(state, actor, "POST", "register", body={
             "project_id": binding.project, "source_id": binding.source, "workspace_binding_id": binding.workspace,
@@ -693,7 +709,7 @@ def _bind_table(path, file, state, args):
         if reply["sequence"] != 0 or reply["revision"] != binding.initial_revision:
             raise DeviceError("The server returned a different table sync baseline.")
         binding.sync_id, binding.revision, binding.sha256 = reply["id"], reply["revision"], reply["sha256"]
-        _write_private_state(file, binding.model_dump(mode="json"))
+        _save_table(file, binding)
         proposal_file.unlink(missing_ok=True)
     return reply
 
@@ -706,7 +722,7 @@ def _accept_table_receipt(file, binding, receipt):
         raise DeviceError("The server returned an invalid table version receipt.")
     binding.sequence, binding.revision, binding.sha256 = pending.sequence, receipt["revision"], pending.sha256
     binding.pending = None
-    _write_private_state(file, binding.model_dump(mode="json"))
+    _save_table(file, binding)
     return receipt
 
 
@@ -736,7 +752,7 @@ def _watch_table(path, file, state, args):
             elif binding.pending and view["sequence"] == binding.pending.sequence:
                 # The response to a previous retirement may itself be lost.
                 binding.sequence, binding.pending = binding.pending.sequence, None
-                _write_private_state(file, binding.model_dump(mode="json"))
+                _save_table(file, binding)
             if view["current_revision"] != binding.revision:
                 raise DeviceError("Table sync paused: the project source revision changed. Revoke and explicitly rebind to resume.")
             content, _ = _read_sync_bytes(path, state, binding)
@@ -749,7 +765,7 @@ def _watch_table(path, file, state, args):
                     recovered = _accept_table_receipt(file, binding, view["pending_receipt"])
                 elif view["sequence"] == sequence:
                     binding.sequence, binding.pending = sequence, None
-                    _write_private_state(file, binding.model_dump(mode="json"))
+                    _save_table(file, binding)
                 if view["current_revision"] != binding.revision:
                     raise DeviceError("Table sync paused: the project source revision changed. Revoke and explicitly rebind to resume.")
             if recovered is not None and not args.once:
@@ -764,7 +780,7 @@ def _watch_table(path, file, state, args):
             elif changed == digest or binding.pending is not None:
                 if binding.pending is None:
                     binding.pending = _PendingTable(sequence=binding.sequence + 1, revision=binding.revision, sha256=digest)
-                    _write_private_state(file, binding.model_dump(mode="json"))
+                    _save_table(file, binding)
                 receipt = _sync_request(state, actor, "PUT", "versions", sync_id=binding.sync_id,
                                         idempotency_key=str(binding.pending.sequence),
                                         expected_revision=binding.pending.revision, content=content)
@@ -788,6 +804,129 @@ def _watch_table(path, file, state, args):
             if unstable >= 3:
                 raise
         sleep(args.interval)
+
+
+def _fixed_job_binding(path, source):
+    # P2 replaces this private JSON atomically. Do not wait for a foreground
+    # sync watcher to release its long-lived writer lock just to read the binding.
+    directory = path.with_name(path.name + ".table-sync")
+    try:
+        info = directory.lstat()
+    except FileNotFoundError:
+        raise DeviceError("Bind a single local table to this source first.") from None
+    if (not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400
+            or (os.name == "posix" and stat.S_IMODE(info.st_mode) & 0o077)):
+        raise DeviceError("The table sync state directory must be local and private.")
+    binding = _saved_table(directory / f"{source}.json")
+    if binding is None or not isinstance(binding.sync_id, str) or not _SYNC_ID.fullmatch(binding.sync_id):
+        raise DeviceError("Bind a single local table to this source first.")
+    if binding.source != source or not re.fullmatch(r"project_[a-f0-9]{32}", binding.project):
+        raise DeviceError("The saved table does not match the requested project source.")
+    return binding
+
+
+def _fixed_job_call(state, actor, operation, body, *, key=None):
+    return _request(state.server, "POST", f"/device/v1/fixed-jobs/{operation}", state.device_token.get_secret_value(),
+                    body=body, idempotency_key=key, project_user_token=actor)
+
+
+def _fixed_job_receipt(reply, actor, binding, conversation, recipe, *, input_version=None):
+    from .contracts import TaskStatus
+
+    receipt = _receipt(reply, actor)
+    fields = ("conversation_id", "source_id", "recipe", "column", "revision", "sha256", "status",
+              "verified", "published", "available", "output_source_id", "output_revision", "total_rows", "group_count")
+    data = {field: reply.get(field) for field in fields}
+    output = data["output_source_id"]
+    output_revision = data["output_revision"]
+    if (data["conversation_id"] != conversation or data["source_id"] != binding.source or data["recipe"] != recipe
+            or not isinstance(data["column"], str) or not data["column"]
+            or not isinstance(data["sha256"], str) or not _SHA256.fullmatch(data["sha256"])
+            or type(data["revision"]) is not int or data["revision"] < 1
+            or any(type(data[field]) is not bool for field in ("verified", "published", "available"))
+            or (data["available"] and not data["published"])
+            or not isinstance(data["status"], str) or data["status"] not in {status.value for status in TaskStatus}
+            or any(type(data[field]) is not int or data[field] < 1 for field in ("total_rows", "group_count"))
+            or data["group_count"] > data["total_rows"]
+            or any(actor in item or DEVICE_CREDENTIAL.search(item) for item in data.values() if isinstance(item, str))):
+        raise DeviceError("The server returned a different or invalid fixed-job receipt.")
+    if data["published"]:
+        if (not data["verified"] or data["status"] != TaskStatus.SUCCEEDED
+                or not isinstance(output, str) or not _SOURCE_ID.fullmatch(output)
+                or output == binding.source
+                or type(output_revision) is not int or output_revision < 1):
+            raise DeviceError("The server returned an invalid fixed-job publication.")
+    elif output is not None or output_revision is not None:
+        raise DeviceError("The server returned an invalid fixed-job publication.")
+    if input_version is not None and (data["column"], data["revision"], data["sha256"]) != input_version:
+        raise DeviceError("The server returned a different or invalid fixed-job receipt.")
+    return receipt | data
+
+
+def _fixed_job_preview(value):
+    raw = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    return "".join(char if char.isprintable() else json.dumps(char)[1:-1] for char in raw)
+
+
+def _fixed_job(path, state, args):
+    from .fixed_job_recipe import MAX_INPUT_BYTES, RECIPE, count_csv
+
+    conversation, key = args.conversation, args.idempotency_key
+    if (not _SOURCE_ID.fullmatch(args.source) or not re.fullmatch(r"conv_[a-f0-9]{32}", conversation)
+            or not _REQUEST_KEY.fullmatch(key) or DEVICE_CREDENTIAL.search(key)):
+        raise DeviceError("Use valid project conversation and source IDs and an operation key.")
+    actor = _user_token()
+    if actor in key:
+        raise DeviceError("Keep credentials separate from the operation key.")
+    if _request(state.server, "GET", "/dialogue/skills", actor).get("device_fixed_jobs") != 1:
+        raise DeviceError("Fixed data jobs are not enabled for this project user.")
+    binding = _fixed_job_binding(path, args.source)
+    target = {"conversation_id": conversation, "sync_id": binding.sync_id}
+    if args.fixed_job_command == "status":
+        reply = _fixed_job_call(state, actor, "status", target, key=key)
+        return _fixed_job_receipt(reply, actor, binding, conversation, RECIPE)
+
+    column = args.column
+    if actor in column or DEVICE_CREDENTIAL.search(column):
+        raise DeviceError("Keep credentials separate from the selected column.")
+    if Path(binding.filename).suffix.lower() != ".csv":
+        raise DeviceError("This recipe requires one synced CSV source.")
+    checked = _fixed_job_call(state, actor, "check", target)
+    revision, digest = checked.get("revision"), checked.get("sha256")
+    if (any(checked.get(field) != value for field, value in (target | {
+        "source_id": binding.source, "project_id": binding.project, "recipe": RECIPE,
+    }).items()) or type(revision) is not int or revision < 1
+            or not isinstance(digest, str) or not _SHA256.fullmatch(digest)):
+        raise DeviceError("The server returned a different fixed-job input version.")
+    content, _ = _read_sync_bytes(path, state, binding, limit=MAX_INPUT_BYTES)
+    if sha256(content).hexdigest() != digest:
+        raise DeviceError("The local CSV differs from the latest synced version. Sync the file before running this job.")
+    try:
+        result = count_csv(content, column)
+    except ValueError as exc:
+        raise DeviceError(str(exc)) from None
+    rendered = _fixed_job_preview(result)
+    if actor in rendered or DEVICE_CREDENTIAL.search(rendered):
+        raise DeviceError("The selected column contains device or project credentials and was not shared.")
+    print(f"Computed locally: {RECIPE}, source {binding.source}, revision {revision}, SHA-256 {digest}.",
+          file=sys.stderr)
+    print(f"Column: {_fixed_job_preview(column)}. Result: {rendered}", file=sys.stderr)
+    if not args.confirm and not _interactive_stdin():
+        raise DeviceError("Confirm in a terminal, or use --confirm to submit this result.")
+    _confirmed("Submit the displayed values, frequencies, and source version for independent verification?",
+               args.confirm, declined="The fixed data job was not submitted.")
+    current, _ = _read_sync_bytes(path, state, binding, limit=MAX_INPUT_BYTES)
+    if sha256(current).hexdigest() != digest:
+        raise DeviceError("The local CSV changed during confirmation. Sync the current version and start again.")
+    try:
+        reply = _fixed_job_call(state, actor, "submit", target | {
+            "recipe": RECIPE, "column": column, "revision": revision, "sha256": digest, "result": result,
+        }, key=key)
+    except _DeviceRequestError as exc:
+        if exc.retryable:
+            raise DeviceError(f"{exc} Check fixed-job status with the same operation key before retrying.") from None
+        raise
+    return _fixed_job_receipt(reply, actor, binding, conversation, RECIPE, input_version=(column, revision, digest))
 
 
 def _workspace_pages_command(path, state, args, *, revision=None, question=None, actor=None):
@@ -1342,6 +1481,15 @@ def main(argv: list[str] | None = None) -> int:
     watch.add_argument("--source", required=True)
     watch.add_argument("--interval", type=float, default=2)
     watch.add_argument("--once", action="store_true")
+    fixed_job = commands.add_parser("fixed-job", help="compute one fixed result from a synced local CSV")
+    job_commands = fixed_job.add_subparsers(dest="fixed_job_command", required=True)
+    run_job = job_commands.add_parser("run", help="preview and submit a complete column frequency table")
+    run_job.add_argument("--column", required=True)
+    run_job.add_argument("--confirm", action="store_true", help="preapprove submitting the computed result")
+    job_status = job_commands.add_parser("status", help="read status for a previously submitted operation")
+    for command in (run_job, job_status):
+        for field in ("conversation", "source", "idempotency-key"):
+            command.add_argument("--" + field, required=True)
     export = commands.add_parser("export", help="save one explicitly approved project result to this device")
     export_commands = export.add_subparsers(dest="export_command", required=True)
     init_export = export_commands.add_parser("init", help="explicitly initialize DaraExports in the approved local workspace")
@@ -1387,6 +1535,8 @@ def main(argv: list[str] | None = None) -> int:
                 result = _resume_wait(path, state, args.wait, confirmed=args.confirm)
             elif args.command == "workspace":
                 result = _workspace_pages_command(path, state, args)
+            elif args.command == "fixed-job":
+                result = _fixed_job(path, state, args)
             elif args.command in {"export", "revision"}:
                 from .device_workspace import WorkspaceReadError
                 try:
