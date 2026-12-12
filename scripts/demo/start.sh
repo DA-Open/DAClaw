@@ -130,7 +130,7 @@ echo "  backend  → http://127.0.0.1:$API_PORT  (pid $(cat "$RUN_DIR/api.pid"),
 
 # frontend Vite (hot-reload)
 ( cd "$WEB_DIR" && \
-  DACLAW_WEB_DEV_TOKEN="$DACLAW_WEB_DEV_TOKEN" \
+  DACLAW_WEB_DEV_TOKEN="$DACLAW_WEB_DEV_TOKEN" VITE_LEGACY_DATA_WORKSPACES=1 VITE_DARA_HARNESS=0 \
   npm run dev -- --port "$WEB_PORT" --strictPort \
 ) > "$RUN_DIR/web.log" 2>&1 &
 echo $! > "$RUN_DIR/web.pid"

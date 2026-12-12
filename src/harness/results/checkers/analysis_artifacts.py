@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass
-from typing import Literal
+from typing import Annotated, Literal
 
 from agent.data_agent import document, viz
 from agent.data_agent.artifacts import ResultTable
@@ -28,6 +28,8 @@ class ChartRequest(BaseModel, extra="forbid"):
     title: str = Field(min_length=1, max_length=500)
     subtitle: str = Field(default="", max_length=500)
     chart_type: ChartType | None = None
+    dimension: str | None = Field(default=None, max_length=160)
+    collapse_sql: bool = False
     number_refs: list[NumberReference] = Field(default_factory=list, max_length=30)
 
 
@@ -45,12 +47,16 @@ class ChartSection(BaseModel, extra="forbid"):
 class TableSection(BaseModel, extra="forbid"):
     type: Literal["table"]
     query_ref: str = Field(min_length=1)
+    columns: list[str] | None = Field(default=None, min_length=1, max_length=40)
+    headings: dict[str, Annotated[str, Field(min_length=1, max_length=120)]] | None = Field(default=None, max_length=40)
 
 
 class ReportRequest(BaseModel, extra="forbid"):
     title: str = Field(min_length=1, max_length=500)
     number_refs: list[NumberReference] = Field(default_factory=list, max_length=30)
     sections: list[NarrativeSection | ChartSection | TableSection] = Field(min_length=1, max_length=30)
+    layout: Literal["overview"] | None = None
+    language: Literal["zh", "en"] | None = None
 
 
 @dataclass(frozen=True)
@@ -70,12 +76,16 @@ def _number(value: str):
     return as_float
 
 
-def _result_table(query: QueryTable, *, chart: bool) -> ResultTable:
+def _result_table(query: QueryTable, *, chart: bool, projection: list[str] | None = None) -> ResultTable:
+    names = projection if projection is not None else query.columns
+    if projection is not None and (len(set(names)) != len(names) or any(name not in query.columns for name in names)):
+        raise AnalysisEvidenceError("the requested render columns are not unique columns in this query")
+    idx = [query.columns.index(name) for name in names] if projection is not None else range(len(names))
     numeric = set(query.record.series_numeric_columns)
     columns = [{"name": name, "type": "DOUBLE" if name in numeric else "DATE" if name == "period" else "VARCHAR"}
-               for name in query.columns]
-    rows = [[_number(value) if name in numeric else value for name, value in zip(query.columns, row)]
-            for row in query.rows] if chart else query.rows
+               for name in names]
+    rows = [[_number(row[i]) if chart and name in numeric else row[i] for name, i in zip(names, idx)]
+            for row in query.rows]
     return ResultTable(query.ref, "sql_result", columns, rows, query.record.row_count, query_ref=query.ref)
 
 
@@ -89,7 +99,12 @@ async def _chart_inputs(evidence: AnalysisEvidence, request: ChartRequest) -> tu
     _complete_table(query)
     if not query.rows or not query.record.series_numeric_columns or len(set(query.columns)) != len(query.columns):
         raise AnalysisEvidenceError("query a nonempty chart result with unique columns and numeric measures")
-    table = _result_table(query, chart=True)
+    projection = None
+    if request.dimension:
+        if request.dimension in query.record.series_numeric_columns:
+            raise AnalysisEvidenceError("a chart dimension must identify the output rows, not a numeric series")
+        projection = [request.dimension, *query.record.series_numeric_columns]
+    table = _result_table(query, chart=True, projection=projection)
     chart_type = request.chart_type or viz.select_chart_type(table)
     # Render numeric-looking text as a category or reject the shape. It cannot
     # silently become a measure when the executor identified it as SQL text.
@@ -148,7 +163,7 @@ def _check_chart_renderer_version(receipt: ToolResult) -> str | None:
 
 async def render_chart(evidence: AnalysisEvidence, request: ChartRequest) -> RenderedOutput:
     args, refs, subtitle = await _chart_inputs(evidence, request)
-    chart = viz.render_chart_html(**args, subtitle=subtitle, inline_echarts=True)
+    chart = viz.render_chart_html(**args, subtitle=subtitle, inline_echarts=True, source_open=not request.collapse_sql)
     return RenderedOutput(_script_safe_html(chart), refs, renderer_version=_chart_renderer_version())
 
 
@@ -167,7 +182,10 @@ async def render_report(evidence: AnalysisEvidence, request: ReportRequest, *,
             query = await evidence.table(section.query_ref)
             _complete_table(query)
             refs.append(query.ref)
-            sections.append({"type": section.type, "result": _result_table(query, chart=False),
+            table = _result_table(query, chart=False, projection=section.columns)
+            if section.headings and not set(section.headings).issubset(table.column_names):
+                raise AnalysisEvidenceError("report headings must refer to displayed query columns")
+            sections.append({"type": section.type, "result": table, "headings": section.headings or {},
                              "provenance": query.record.sql})
         else:
             returned = (await evidence.receipts("charts.render")).get(section.chart_ref)
@@ -181,8 +199,8 @@ async def render_report(evidence: AnalysisEvidence, request: ReportRequest, *,
             refs.append(section.chart_ref)
             refs.extend(sources)
             sections.append({"type": section.type, **args, "caption": subtitle})
-    return RenderedOutput(_script_safe_html(document.build_report_html(title, sections, inline_echarts=True)),
-                          list(dict.fromkeys(refs)))
+    return RenderedOutput(_script_safe_html(document.build_report_html(title, sections, inline_echarts=True,
+        overview=request.layout == "overview", language=request.language or "en")), list(dict.fromkeys(refs)))
 
 
 # The tool and verifier both use the same parsing errors, but a failed check

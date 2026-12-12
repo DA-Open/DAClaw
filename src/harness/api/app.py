@@ -62,6 +62,7 @@ from ..tasks.recovery import needs_manual_confirmation
 from ..tools.gateway import reconciliation_history
 from . import errors
 from .auth import TokenAuth
+from .feishu_login import FeishuLogin, PUBLIC as LOGIN_PATHS
 from .errors import ApiError
 from .ranges import byte_range
 from .approvals import approval_router
@@ -154,6 +155,7 @@ def create_app(
     max_poll_interval_sec: float = 5.0,
     keepalive_sec: float = 15.0,
     lifespan=None,
+    web_login: FeishuLogin | None = None,
 ) -> FastAPI:
     """``lifespan`` (an async context manager factory) runs around the
     server, e.g. to start a worker in this process."""
@@ -193,6 +195,8 @@ def create_app(
         title="DaraOS harness", version="0.1", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan
     )
     errors.install(app)
+    if web_login:
+        app.include_router(web_login.router())
     app.include_router(approval_router(system))
     app.include_router(reconciliation_router(system))
 
@@ -200,9 +204,14 @@ def create_app(
     async def _request_id(request: Request, call_next):
         # Authentication comes before body validation, so a caller without a
         # token learns nothing about the request format (401, not 400).
-        if request.url.path != "/healthz":
+        if request.url.path != "/healthz" and not (web_login and request.url.path in LOGIN_PATHS):
             try:
-                request.state.actor = auth.actor(request.headers.get("authorization"))
+                authorization = request.headers.get("authorization")
+                browser_actor = web_login.actor(request) if web_login and not authorization else None
+                if browser_actor and request.method not in {"GET", "HEAD", "OPTIONS"} and request.headers.get("origin") != web_login.origin:
+                    return JSONResponse({"message": "请从当前网站操作。"}, status_code=403)
+                request.state.actor = browser_actor or auth.actor(authorization)
+                request.state.login_method = "feishu" if browser_actor else request.scope.get("dara.login_method", "bearer")
             except HarnessError as exc:
                 response = JSONResponse(errors.body(request, exc.code, exc.message), status_code=401)
                 response.headers["X-Request-ID"] = errors.request_id(request)
@@ -272,7 +281,7 @@ def create_app(
         if not idempotency_key or not idempotency_key.strip() or len(idempotency_key) > 200:
             raise ApiError(400, ErrorCode.INVALID_REQUEST, "Idempotency-Key header is required (1-200 characters)")
         if (idempotency_key.strip().startswith(("dialogue:", "project-preview:"))
-                or payload.capability_ref in {"dialogue_text@1", "table_preview@1"}
+                or payload.capability_ref in {"dialogue_text@1", "dialogue_text@2", "table_preview@1"}
                 or (payload.conversation_id or "").startswith("conv_")):
             raise ApiError(400, ErrorCode.INVALID_REQUEST, "use the conversation message endpoint")
         check_inputs(who, payload.input_refs, subject=payload.subject_ref)
@@ -316,6 +325,9 @@ def create_app(
             actions = await system.repos.actions.list_for_task(task.id)
         unsettled = await system.repos.actions.list_unsettled(task.id)
         history = await reconciliation_history(system.repos.events, task)
+        by_action = {}
+        for event in history:
+            by_action.setdefault(event.payload["action_id"], []).append(event)
         return task_view(task) | {
             "pending_approvals": [{
                 "action_id": action.id, "tool": action.tool, "logical_key": action.logical_key,
@@ -324,9 +336,8 @@ def create_app(
             "cleanup": ("pending_reconciliation" if unsettled else "done") if task.status is TaskStatus.CANCELLED else None,
             "unsettled_actions": [{
                 "action_id": action.id, "tool": action.tool, "status": action.status.value,
-                "needs_manual_confirmation": needs_manual_confirmation([
-                    event for event in history if event.payload["action_id"] == action.id
-                ]),
+                "needs_manual_confirmation": needs_manual_confirmation(by_action.get(action.id, [])),
+                "reconciliation_ref": by_action[action.id][-1].id if action.id in by_action else None,
             } for action in unsettled],
         }
 
@@ -506,10 +517,24 @@ def create_app(
     app.include_router(transform_router(system))
     app.include_router(suggestion_routes(system))
     if dialogue:
+        from .account import routes as account_routes
         from .dialogue import routes as dialogue_routes
+        app.include_router(account_routes(system))
         app.include_router(dialogue_routes(system))
+        from .web_watches import routes as web_watch_routes
+        app.include_router(web_watch_routes(system))
+        if system.scheduled_tasks is not None:
+            from .scheduled_tasks import routes as scheduled_task_routes
+            app.include_router(scheduled_task_routes(system))
         from .data_workflows import routes as flow_routes
         app.include_router(flow_routes(system))
+        from .project_overviews import routes as project_overview_routes
+        app.include_router(project_overview_routes(system))
+        from .research import router as research_router
+        app.include_router(research_router)
+        if system.research_archive is not None:
+            from .research_history import routes as research_history_routes
+            app.include_router(research_history_routes(system))
     return app
 
 

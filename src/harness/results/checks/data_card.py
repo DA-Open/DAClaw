@@ -7,6 +7,7 @@ import duckdb
 from pydantic import BaseModel, ConfigDict, Field
 
 from ...contracts import ActionStatus, AuthorizedCall, CheckResult, VerificationStatus, canonical_json
+from ...personal.data_cards import card_trigger_data, versioned_card_event
 from ...tasks.proactive_controller import active, resources_allowed
 
 
@@ -51,7 +52,7 @@ class DataCardChecks:
         except ValueError as exc:
             return result(spec.id, False, str(exc))
         event = await self.repos.subscriptions.event(ctx.task.scope_id, ctx.task.trigger_ref)
-        ok = card.subject_ref == ctx.task.subject_ref and card.data_version == event.payload["data_version"]
+        ok = card.subject_ref == ctx.task.subject_ref and card.data_version == card_trigger_data(event).data_version
         return result(spec.id, ok, "card schema and source version checked")
 
     async def replay(self, spec, ctx):
@@ -62,16 +63,24 @@ class DataCardChecks:
         sub = await self.repos.subscriptions.get(ctx.task.scope_id, ctx.task.subscription_id)
         if not active(sub, self.clock()) or not resources_allowed(sub, self.policy):
             return result(spec.id, False, "subscription or resource permission revoked")
-        latest = await self.repos.subscriptions.latest_event(ctx.task.scope_id, ctx.task.subject_ref)
-        if latest is None or latest.payload["data_version"] != card.data_version:
-            return result(spec.id, False, "source version is no longer current")
+        event = await self.repos.subscriptions.event(ctx.task.scope_id, ctx.task.trigger_ref)
+        expected_path = ctx.task.subject_ref
+        if versioned_card_event(event):
+            latest = (await self.repos.subscriptions.current_versions(ctx.task.scope_id, [ctx.task.subject_ref])).get(ctx.task.subject_ref)
+            if latest is None or latest.id != event.id:
+                return result(spec.id, False, "source version is no longer current")
+            expected_path = event.payload["version_path"]
+        else:
+            latest = await self.repos.subscriptions.latest_event(ctx.task.scope_id, ctx.task.subject_ref)
+            if latest is None or latest.payload.get("data_version") != card.data_version:
+                return result(spec.id, False, "source version is no longer current")
         actions = await self.repos.actions.list_for_task(ctx.task.id)
         action = next((a for a in actions if a.id == card.profile_action_id), None)
         if action is None or action.tool != "data.profile" or not action.read_only or action.status != ActionStatus.SUCCEEDED:
             return result(spec.id, False, "profile must reference a successful read-only action of this task")
         args = json.loads((await ctx.artifacts.read(action.args_ref, ctx.actor)).content)
         stored = json.loads((await ctx.artifacts.read(action.result_ref, ctx.actor)).content)
-        if Path(args["path"]).resolve() != Path(ctx.task.subject_ref).resolve():
+        if not expected_path or Path(args["path"]).resolve() != Path(expected_path).resolve():
             return result(spec.id, False, "profile action read a different source")
         if canonical_json(stored["data"]["profile"]) != canonical_json(card.profile):
             return result(spec.id, False, "card statistics differ from the recorded action")

@@ -1,13 +1,40 @@
 """Durable continuation of a verified transformation into a project analysis."""
 import logging
+import re
 from pathlib import Path
 
 from . import dialogue_attachments as uploads
 from .contracts import Actor, IdempotencyConflict, InvalidRequest, InvalidTransition, NotFound, TaskStatus, new_id
 from .dialogue import digest, message_ids
+from .dialogue_presentation import redact_text
 
 
 logger = logging.getLogger(__name__)
+
+
+
+_DATA_CONTEXT = re.compile(r"(?:数据|表格?|报告|结果|data|table|analysis)", re.I)
+_REPEAT_ACTION = r"(?:重新分析|重跑分析|重做分析|再分析)(?:一下|一遍|一次|一轮)?"
+_REPEAT_TARGET = r"(?:(?:刚才|上次|上轮|上一轮|上一次|前一轮|原来)(?:的)?(?:数据|表格?|分析|那份数据|那张表)?)"
+_REUSE = re.compile(
+    r"^(?:(?:请|麻烦)(?:帮我)?)?(?:"
+    + _REPEAT_ACTION + r"(?:\s*" + _REPEAT_TARGET + r")?|(?:用|对|把)?" + _REPEAT_TARGET + r"\s*" + _REPEAT_ACTION
+    + r"|re[- ]?analy[sz]e(?: (?:the same|the previous) (?:data|table))?)$", re.I,
+)
+_PICK = re.compile(r"^(?:请)?(?:重新分析|再分析)(?:一下)?(?:之前|以前|历史)(?:的)?(?:某次|某一份|一份|某份|一条)(?:数据|分析|报告)$")
+_REPORT = re.compile(r"(?:上一[轮次]|上[轮次]|刚才|前一轮|前一次).{0,115}(?:多少|总数|平均|总额|总计|数值|比例|数目|几[行条个笔])", re.S)
+_NEW_ANALYSIS = re.compile(r"(?:重新|重跑|重算|再算|再跑|重做|当前|最新|更新后)")
+
+
+def analysis_intent(text):
+    phrase = text.strip().rstrip("。！!？?.").strip()
+    if _REUSE.fullmatch(phrase):
+        return "reuse"
+    if _PICK.fullmatch(phrase):
+        return "choose"
+    if _REPORT.search(phrase) and not _NEW_ANALYSIS.search(phrase):
+        return "report"
+    return None
 
 
 class DataWorkflows:
@@ -35,21 +62,185 @@ class DataWorkflows:
             raise NotFound("workflow not found")
         task = await self.dialogue.tasks.get(actor.scope_id, row["transform_task_id"])
         await self.dialogue.check_task(actor, task)
+        entry = await self.store.run_entry(task.id)
         result = {"id": row["id"], "phase": row["phase"], "transform_task_id": task.id,
+                  "analysis_goal": row["analysis_goal"],
                   "transform_status": task.status, "transform_result_ref": task.result_ref,
                   "analysis_task_id": row["analysis_task_id"], "source_id": row["source_id"],
                   "version_event": row["version_event"], "error": row["error"]}
+        if entry and entry["body"].get("reused_from_message_id"):
+            result["reused_from_message_id"] = entry["body"]["reused_from_message_id"]
+        if task.error:
+            result["transform_error"] = {"code": task.error.code, "message": redact_text(task.error.message)}
         if row["source_id"] and row["source_id"].startswith("att_"):
             result.update(attachment_id=row["source_id"], source_id=None)
         if result["analysis_task_id"]:
             child = await self.dialogue.tasks.get(actor.scope_id, result["analysis_task_id"])
             await self.dialogue.check_task(actor, child)
             result.update(analysis_status=child.status, analysis_result_ref=child.result_ref)
+            if child.error:
+                result["analysis_error"] = {"code": child.error.code, "message": redact_text(child.error.message)}
             if child.status.terminal:
                 result["phase"] = child.status
         elif task.status.terminal and task.status != TaskStatus.SUCCEEDED:
             result["phase"] = task.status
         return result
+
+    async def restart(self, actor, cid, flow_id, key, *, analysis_only=False):
+        status = await self.status(actor, cid, flow_id)
+        if analysis_only and status["analysis_task_id"]:
+            return await self.restart_analysis(actor, cid, flow_id, key, status)
+        if analysis_only:
+            raise InvalidTransition("整理尚未完成，请选择用原表重跑。")
+        if status["phase"] not in {"failed", "cancelled"}:
+            raise InvalidTransition("只有已经失败或取消的工作流可以重跑。")
+        conversation = await self.store.get("conversations", cid, actor)
+        entry = await self.store.run_entry(status["transform_task_id"])
+        if entry is None:
+            raise NotFound("original workflow input not found")
+        original = await self.dialogue.parent(actor, conversation, message_ids(entry)[0])
+        body = original["body"]
+        if not await self.dialogue.permitted(actor, conversation, body, current=True):
+            raise InvalidTransition("原输入已变化或不可用，请在对话中选择当前可读的表格。")
+        source_ids = [pin["id"] for pin in body["selected"] if not pin["id"].startswith("att_")]
+        restart_key = "workflow-restart:" + digest([flow_id, key])
+        if body.get("reuse_origin"):
+            entry = await self.reuse(actor, cid, restart_key, body["reuse_text"],
+                                     body["reused_from_message_id"], explicit=True)
+            return await self.status(actor, cid, entry["task_id"])
+        return await self.start(actor, cid, restart_key, source_ids, body["text"], body["workflow"]["goal"],
+                                body.get("skills"), body["workflow"].get("skills"), body.get("attachments", []))
+
+    async def restart_analysis(self, actor, cid, flow_id, key, status):
+        child = await self.store.run_entry(status["analysis_task_id"])
+        if not child or child["body"].get("workflow_parent") != flow_id:
+            raise NotFound("original workflow analysis not found")
+        retry_key = "workflow-analysis-retry:" + digest([flow_id, key])
+        if retry_key in child["body"].get("retry_keys", {}):
+            return status
+        if status["phase"] not in {"failed", "cancelled"}:
+            raise InvalidTransition("只有已经失败或取消的分析可以重跑。")
+        conversation = await self.store.get("conversations", cid, actor)
+        body = child["body"]
+        if not await self.dialogue.permitted(actor, conversation, body, current=True):
+            raise InvalidTransition("原输入已变化或不可用，请在对话中选择当前可读的表格。")
+        task = await self.dialogue.prepare(actor, conversation, "dialogue:" + retry_key, body)
+        await self.store.retry(actor, cid, child["id"], retry_key, task, workflow_id=flow_id)
+        return await self.status(actor, cid, flow_id)
+
+
+    async def _reuse_origin(self, actor, conversation, reply_to):
+        if reply_to:
+            row = await self.dialogue.parent(actor, conversation, reply_to)
+            if row["kind"] != "turn":
+                return None
+            if owner := row["body"].get("workflow_parent"):
+                original = await self.store.run_entry(owner)
+                if original is None:
+                    raise NotFound("原始分析输入已不可用。")
+                row = await self.dialogue.parent(actor, conversation, message_ids(original)[0])
+            body = row["body"]
+            if not body.get("selected") or (not body.get("workflow") and body["mode"] != "analysis"):
+                return None
+            return row
+        async with self.store.transaction() as tx:
+            latest = await tx.owned("conversations", conversation["id"], actor)
+            rows = await tx.analysis_inputs(latest, 1)
+        return rows[0] if rows else None
+
+    async def reuse_candidates(self, actor, cid):
+        async with self.store.transaction() as tx:
+            conversation = await tx.owned("conversations", cid, actor)
+            rows = await tx.analysis_inputs(conversation, 6)
+        results = []
+        for row in rows:
+            if not await self.dialogue.permitted(actor, conversation, row["body"], current=True):
+                continue
+            names = []
+            for pin in row["body"]["selected"]:
+                name = pin.get("name")
+                if not name and pin["id"].startswith("att_"):
+                    file = await self.store.lookup("attachments", pin["id"])
+                    name = file["name"] if file else None
+                names.append({"name": name or Path(pin["logical"]).name, "revision": pin["revision"]})
+            results.append({"message_id": message_ids(row)[0], "inputs": names})
+        return results
+
+    async def reuse(self, actor, cid, key, text, reply_to, *, explicit=False):
+        conversation = await self.store.get("conversations", cid, actor)
+        identity = digest(["reuse-analysis", text, reply_to])
+        async with self.store.transaction() as tx:
+            recorded = await tx.rows("entries", {"conversation_id": cid, "kind": "turn", "key": key}, limit=1)
+        if recorded:
+            row = recorded[0]
+            earlier = row["body"].get("reuse_request")
+            if earlier is None and not explicit:
+                return None
+            if earlier != identity:
+                raise IdempotencyConflict("此发送已用于另一条消息，请重新提交。")
+            await self.dialogue.parent(actor, conversation, message_ids(row)[0])
+            return row
+        try:
+            origin = await self._reuse_origin(actor, conversation, reply_to)
+        except NotFound:
+            raise InvalidTransition("原分析消息或数据不可用，请重新选择当前可读的表格。") from None
+        if origin is None:
+            if explicit or reply_to or _DATA_CONTEXT.search(text):
+                raise InvalidTransition("没有找到可复用的分析，请添加数据表或引用一条分析消息。")
+            return None
+        original = origin["body"]
+        if not await self.dialogue.permitted(actor, conversation, original, current=True):
+            raise InvalidTransition("原分析输入的版本已变化或已撤权，请重新选择当前可读的表格。")
+        if original.get("workflow"):
+            flow = await self.store.get("workflows", origin["task_id"], actor)
+            run = await self.dialogue.tasks.get(actor.scope_id, flow["analysis_task_id"] or origin["task_id"])
+            finished = run.status.terminal and (flow["analysis_task_id"] or run.status != TaskStatus.SUCCEEDED)
+            finished = finished or flow["phase"] in {"failed", "cancelled"}
+            transform, continuation = original["text"], original["workflow"]
+            skills = original.get("skills")
+        else:
+            previous = await self.dialogue.tasks.get(actor.scope_id, origin["task_id"])
+            finished = previous.status.terminal
+            transform = "按原分析问题整理这些已选数据表。保留所需字段和原始值，仅使用可核实的关系。分析问题：" + original["text"]
+            continuation = {"goal": original["text"], "skills": original.get("skills")}
+            skills = None
+        if not finished:
+            raise InvalidTransition("上一次分析仍在运行，请等待该轮完成后再重新分析。")
+        pins = original["selected"]
+        attachments = [pin["id"] for pin in pins if pin["id"].startswith("att_")]
+        body = {"text": transform, "mode": "transform", "reply_to": None, "sources": pins, "selected": pins,
+                "notices": [], "attachments": attachments, "workflow": continuation, "skills": skills,
+                "request_hash": identity, "reuse_request": identity, "reuse_origin": origin["id"], "reuse_text": text,
+                "reused_from_message_id": message_ids(origin)[0]}
+        task = await self.dialogue.prepare(actor, conversation, "dialogue:" + digest([cid, key]), body)
+        frozen = {ref.removeprefix("dataset-version:") for ref in task.input_refs if ref.startswith("dataset-version:")}
+        if frozen != {pin["event"] for pin in pins}:
+            raise InvalidTransition("原分析数据的版本在提交时变化，请重新选择当前可读的表格。")
+        return await self.store.accept(actor, cid, key, body, task)
+
+    async def report_reference(self, actor, cid, key):
+        async with self.store.transaction() as tx:
+            conversation = await tx.owned("conversations", cid, actor)
+            recorded = await tx.rows("entries", {"conversation_id": cid, "kind": "turn", "key": key}, limit=1)
+            if recorded:
+                body = recorded[0]["body"]
+                return body["reply_to"] if body.get("auto_report") else None
+            report = await tx.latest_analysis_report(conversation)
+            if report is None:
+                if await tx.analysis_inputs(conversation, 1):
+                    raise InvalidTransition("还没有可读取的已核验分析结果，可打开原任务查看状态。")
+                return None
+        message_id = message_ids(report)[1]
+        try:
+            await self.dialogue.parent(actor, conversation, message_id)
+            task = await self.dialogue.tasks.get(actor.scope_id, report["task_id"])
+            answer, _ = await self.dialogue.display_answer(actor, conversation, message_id, task)
+        except NotFound:
+            raise InvalidTransition("最近一份已核验分析已不可读取，请选择仍有权限的分析记录。") from None
+        if not answer:
+            raise InvalidTransition("最近一份已核验分析没有可读取的正文，可打开原任务查看状态。")
+        return message_id
+
 
     async def advance_ready(self):
         async with self.store.transaction() as tx:

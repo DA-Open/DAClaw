@@ -28,6 +28,11 @@ def routes(system):
     service = system.memory
     dialogue = getattr(system, "dialogue", None)
 
+    def invalidate_preferences(actor, record):
+        if dialogue and record.kind == MemoryKind.PREFERENCE:
+            dialogue.preference_compactor.prune(actor)
+        return record
+
     async def readable(actor, record):
         try:
             if dialogue:
@@ -36,9 +41,10 @@ def routes(system):
         except NotFound:
             return False
 
-    async def check_pin(scope_id, tags, previous_tags):
+    async def check_pin(actor, tags, previous_tags):
         if has_pinned_tag(tags) and not has_pinned_tag(previous_tags):
-            current = await service.memories.list(scope_id, now=service.clock(), limit=ALL_RECORDS)
+            current = await service.memories.list(actor.scope_id, now=service.clock(),
+                                                  source_ref=f"user:{actor.actor_id}", limit=ALL_RECORDS)
             if sum(has_pinned_tag(r.tags) for r in current) >= 5:
                 raise ApiError(400, ErrorCode.INVALID_REQUEST, "at most 5 current memories may be pinned")
 
@@ -48,7 +54,7 @@ def routes(system):
         tags = list(payload.tags)
         if payload.pinned and not has_pinned_tag(tags):
             tags.append("pinned")
-        await check_pin(actor.scope_id, tags, [])
+        await check_pin(actor, tags, [])
         project = None
         if payload.source_refs:
             if payload.kind != MemoryKind.FACT or any(not ref.startswith("file:") for ref in payload.source_refs):
@@ -98,18 +104,21 @@ def routes(system):
             raise NotFound("memory not found")
         if not is_current(old, service.clock()):
             raise InvalidTransition("memory is no longer current")
-        await check_pin(actor.scope_id, payload.tags, old.tags)
+        await check_pin(actor, payload.tags, old.tags)
         try:
-            return await service.revise(actor.scope_id, actor.actor_id, memory_id, payload)
+            artifact = await system.repos.artifacts.get(actor.scope_id, old.content_ref)
+            revised = await service.revise(actor.scope_id, actor.actor_id, memory_id, payload,
+                                           source_refs=artifact.source_refs)
+            return invalidate_preferences(actor, revised)
         except ValueError as exc:
             raise ApiError(400, ErrorCode.INVALID_REQUEST, str(exc)) from exc
 
     @router.post("/memories/{memory_id}/confirm")
     async def confirm(memory_id: str, request: Request):
         actor = request.state.actor
-        if dialogue:
-            await dialogue.memory_owner(actor, await service.memories.get(actor.scope_id, memory_id))
-        return await service.confirm(actor.scope_id, actor.actor_id, memory_id)
+        if not await readable(actor, await service.memories.get(actor.scope_id, memory_id)):
+            raise NotFound("memory not found")
+        return invalidate_preferences(actor, await service.confirm(actor.scope_id, actor.actor_id, memory_id))
 
     @router.post("/memories/{memory_id}/reject")
     async def reject(memory_id: str, request: Request):
@@ -123,6 +132,6 @@ def routes(system):
         actor = request.state.actor
         if dialogue:
             await dialogue.memory_owner(actor, await service.memories.get(actor.scope_id, memory_id))
-        return await service.forget(actor.scope_id, actor.actor_id, memory_id)
+        return invalidate_preferences(actor, await service.forget(actor.scope_id, actor.actor_id, memory_id))
 
     return router

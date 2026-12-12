@@ -161,6 +161,7 @@ class ToolGateway:
         main_memories: MainMemoryLookup | None = None,
     ) -> None:
         self._actor_bindings = actor_bindings
+        self.feishu_bots = None
         self._repos = repos
         self._artifacts = artifacts
         self._policy = policy
@@ -174,13 +175,20 @@ class ToolGateway:
         self._main_memories = main_memories
         self.versions = self.transform = None
 
-    def _feishu_route_allowed(self, task, recipient):
+    async def feishu_route_allowed(self, task, recipient):
         if not self._policy.check_recipient("feishu.send_message", recipient, scope_id=task.scope_id,
                                             role=task.agent_role).allowed:
             return False
         # Standalone, human-approved messages may target an explicitly granted group.
         if recipient.startswith("chat_id:"):
             return task.agent_role == "main" and task.capability_ref == "feishu_message@1" and not task.subscription_id
+        actor = Actor(scope_id=task.scope_id, actor_id=task.actor_id)
+        if self.feishu_bots is not None and self.feishu_bots.manages(actor):
+            # A separately approved tool call targets the deployment application
+            # and its recipient; never replay it through a different app.
+            selected = await self.feishu_bots.selected(actor)
+            if not selected or selected["id"] != "deployment":
+                return False
         allowed = self._policy.allowed_recipients.get("feishu.send_message", ())
         allowed = [target for target in allowed if self._policy.check_recipient(
             "feishu.send_message", target, scope_id=task.scope_id, role=task.agent_role).allowed]
@@ -208,7 +216,7 @@ class ToolGateway:
             return _refused(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "memory lookup is not granted")
         if call.tool in RECIPIENT_ARGS and connector is not None and not _schema_problem(connector.spec, call.args):
             type_arg, id_arg = RECIPIENT_ARGS[call.tool]
-            if not self._feishu_route_allowed(task, f"{call.args[type_arg]}:{call.args[id_arg]}"):
+            if not await self.feishu_route_allowed(task, f"{call.args[type_arg]}:{call.args[id_arg]}"):
                 return _refused(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "recipient is outside the actor route")
         artifact = None
         # Cached content must obey current permissions, including subscription
@@ -755,7 +763,7 @@ class ToolGateway:
                 recipient = f"{args[type_arg]}:{args[id_arg]}"
             except (HarnessError, OSError, ValueError, TypeError, KeyError):
                 return "args_unavailable"
-            if not self._feishu_route_allowed(task, recipient):
+            if not await self.feishu_route_allowed(task, recipient):
                 return "recipient_revoked"
         return None
 

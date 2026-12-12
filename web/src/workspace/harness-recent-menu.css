@@ -1,0 +1,57 @@
+.dara-recent-menu:popover-open {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  width: min(218px, calc(100vw - 16px));
+  max-height: calc(100dvh - 16px);
+  padding: 5px;
+  overflow: auto;
+  border: 1px solid var(--dara-line);
+  border-radius: 10px;
+  background: var(--dara-card);
+  color: var(--dara-ink);
+  box-shadow: var(--dara-shadow), 0 3px 10px #0002;
+  font: inherit;
+}
+.dara-recent-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 30px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: transparent;
+  text-align: left;
+  font-size: 13px;
+  line-height: 1.4;
+}
+.dara-recent-menu-item:not(:disabled):is(:hover, :focus-visible) {
+  background: var(--dara-hover);
+  outline: 0;
+}
+.dara-recent-menu-item:disabled { opacity: .55; }
+.dara-recent-menu-icon { display: grid; place-items: center; width: 17px; flex: none; color: var(--dara-muted); }
+.dara-recent-menu-text { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dara-recent-menu-note { margin: 4px 8px 6px; color: var(--dara-muted); font-size: 11px; }
+.dara-recent-menu-item kbd { margin-inline-start: auto; color: var(--dara-muted); font-size: 11px; }
+.dara-recent-menu-arrow { margin-inline-start: auto; color: var(--dara-muted); }
+.dara-recent-menu [role="separator"] { margin: 4px 3px; border-block-start: 1px solid var(--dara-line); }
+.dara-recent-menu-danger, .dara-recent-menu-danger .dara-recent-menu-icon, .dara-recent-menu-error { color: var(--dara-error); }
+.dara-recent-menu-error { margin: 5px 7px; font-size: 12px; overflow-wrap: anywhere; }
+.dara-conversation-unread {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  margin-inline-start: auto;
+  border-radius: 50%;
+  background: var(--dara-accent);
+}
+.dara-recent-rename { display: grid; gap: 12px; }
+.dara-recent-rename label { display: grid; gap: 6px; }
+.dara-recent-rename-actions { display: flex; justify-content: flex-end; gap: 8px; }
+@media (max-width: 760px) {
+  .dara-recent-menu-item { min-height: 36px; }
+  .dara-recent .dara-nav-item-actions { grid-template-columns: minmax(0, 1fr) 36px; }
+  .dara-recent .dara-nav-item-actions > .dara-icon { width: 36px; height: 36px; }
+}

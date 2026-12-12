@@ -1,0 +1,35 @@
+.dara-attention-page { flex: 1; min-height: 0; overflow: auto; }
+.dara-attention-inner { width: min(100%, 850px); margin: 0 auto; padding: 30px clamp(16px, 4vw, 52px) 56px; box-sizing: border-box; }
+.dara-attention-heading, .dara-web-controls, .dara-web-check { display: flex; align-items: center; gap: 8px; }
+.dara-attention-heading { justify-content: space-between; align-items: flex-start; margin-bottom: 20px; }
+.dara-attention-heading h2 { margin: 0 0 6px; font-size: 24px; letter-spacing: -.025em; }
+.dara-attention-heading p, .dara-attention-empty, .dara-web-check, .dara-attention-history small, .dara-web-watch-dialog small { color: var(--dara-muted); font-size: 13px; }
+.dara-attention-heading p { margin: 0; line-height: 1.6; }
+.dara-attention-heading button { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; }
+.dara-web-watches, .dara-transform-watches { margin-bottom: 32px; }
+.dara-transform-watch[data-selected] { scroll-margin-block: 12px; }
+.dara-transform-watch[data-selected]:focus-visible { outline: 1px solid var(--dara-accent); outline-offset: 4px; }
+.dara-transform-watch-source { margin: 0; color: var(--dara-muted); font-size: 13px; overflow-wrap: anywhere; }
+.dara-attention-empty { border: 1px solid var(--dara-line); border-radius: 10px; margin: 0; padding: 16px; }
+.dara-web-rule { border-top: 1px solid var(--dara-line); padding: 15px 0; }
+.dara-web-rule:last-child { border-bottom: 1px solid var(--dara-line); }
+.dara-web-rule-head { display: grid; grid-template-columns: auto minmax(0,1fr) auto; gap: 8px; align-items: start; }
+.dara-web-rule-head > svg { color: var(--dara-muted); margin-top: 2px; }
+.dara-web-rule-head h3 { margin: 0 0 3px; font-size: 15px; overflow-wrap: anywhere; }
+.dara-web-rule-head a, .dara-web-rule-head > span { font-size: 13px; color: var(--dara-muted); overflow-wrap: anywhere; }
+.dara-web-rule-head a:hover { text-decoration: underline; }
+.dara-web-check, .dara-web-controls { flex-wrap: wrap; margin-top: 12px; }
+.dara-web-check { gap: 3px 16px; }
+.dara-web-rule .dara-watch-report { overflow-wrap: anywhere; }
+.dara-web-watch-dialog { width: min(480px, 95vw); }
+.dara-attention-history { padding-inline-start: 1.3em; }
+.dara-attention-history li { margin-bottom: 14px; overflow-wrap: anywhere; }
+.dara-attention-history p { margin: 4px 0; white-space: pre-wrap; }
+.dara-workspace[data-route="watches"] :is(.dara-sidebar-scroll, .dara-rail) [aria-current="page"] { background: var(--dara-hover); color: var(--dara-ink); }
+.dara-attention-page :is(input, select) { color: var(--dara-ink); background: var(--dara-card); border: 1px solid var(--dara-line); border-radius: 7px; padding: 7px 9px; }
+@media (max-width: 520px) {
+  .dara-attention-inner { padding-top: 18px; }
+  .dara-attention-heading h2 { font-size: 21px; }
+  .dara-attention-page .dara-settings-row-main { grid-template-columns: minmax(0,1fr); gap: 7px; }
+  .dara-attention-page .dara-settings-row-controls { justify-content: flex-start; }
+}

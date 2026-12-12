@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Navigate, NavLink, Route, Routes } from "react-router-dom";
+import { Navigate, NavLink, Route, Routes, matchPath, useLocation } from "react-router-dom";
 import {
   Activity,
   BarChart3,
@@ -11,7 +11,6 @@ import {
   MessageSquare,
   Settings,
   Sparkles,
-  Trophy,
   X,
 } from "lucide-react";
 import StatusPage from "@/pages/StatusPage";
@@ -23,19 +22,18 @@ import AnalyticsPage from "@/pages/AnalyticsPage";
 import CronPage from "@/pages/CronPage";
 import SkillsPage from "@/pages/SkillsPage";
 import DataAgentPage from "@/pages/DataAgentPage";
-import LeaderboardPage from "@/pages/LeaderboardPage";
-import ResearchPage from "@/pages/ResearchPage";
-import SynthesisPage from "@/pages/SynthesisPage";
 import EtlPage from "@/pages/EtlPage";
 import { LanguageSwitcher } from "@/components/LanguageSwitcher";
 import { useI18n } from "@/i18n";
 import { useThemePreference } from "@/lib/theme";
+import { DaraWorkspace } from "@/workspace/DaraWorkspace";
+import { HarnessWorkspace } from "@/workspace/HarnessWorkspace";
 
-// Two primary destinations shown in the top bar.
-const PRIMARY_NAV = [
+const legacyDataPages = import.meta.env.VITE_LEGACY_DATA_WORKSPACES === "1";
+const connectedWorkspace = import.meta.env.VITE_DARA_HARNESS !== "0";
+const DEMO_NAV = [
   { path: "/data-agent", key: "dataAgent", icon: Sparkles },
   { path: "/etl", key: "etl", icon: Boxes },
-  { path: "/research", key: "research", icon: Trophy },
 ] as const;
 
 // Everything else lives under the "菜单 / Menu" dropdown.
@@ -71,6 +69,7 @@ const SHELL_LABELS = {
       keys: "Keys",
     },
     menu: "Menu",
+    chatHome: "DaraOS chat",
     more: "More",
     assistant: "Assistant",
     newChat: "New chat",
@@ -96,6 +95,7 @@ const SHELL_LABELS = {
       keys: "密钥",
     },
     menu: "菜单",
+    chatHome: "DaraOS 对话",
     more: "更多",
     assistant: "助手",
     newChat: "新会话",
@@ -132,6 +132,10 @@ function AppMenu({
           </button>
         </div>
         <nav className="grid p-2">
+          <NavLink to="/" onClick={onClose} className="flex items-center gap-3 px-3 py-2.5 text-sm font-medium text-muted-foreground hover:bg-secondary hover:text-foreground">
+            <Sparkles className="h-4 w-4" />
+            {labels.chatHome}
+          </NavLink>
           {MORE_NAV.map(({ path, key, icon: Icon }) => (
             <NavLink
               key={path}
@@ -154,6 +158,31 @@ function AppMenu({
 }
 
 export default function App() {
+  const { pathname } = useLocation();
+  const chatRoute = matchPath("/chat/:id", pathname);
+  const research = Boolean(matchPath("/research/*", pathname));
+  if (connectedWorkspace) {
+    const activeProject = matchPath("/projects/:id", pathname);
+    if (activeProject || matchPath("/projects", pathname)) {
+      return <HarnessWorkspace research={false} workspaceEntry={{ panel: "projects", projectId: activeProject?.params.id }} />;
+    }
+    if (matchPath("/skills", pathname)) return <HarnessWorkspace research={false} workspaceEntry={{ panel: "skills" }} />;
+    if (matchPath("/watches", pathname)) return <HarnessWorkspace research={false} workspaceEntry={{ panel: "watches" }} />;
+    if (matchPath("/scheduled", pathname)) return <HarnessWorkspace research={false} workspaceEntry={{ panel: "scheduled" }} />;
+    if (matchPath("/settings", pathname)) return <HarnessWorkspace research={false} workspaceEntry={{ panel: "settings" }} />;
+  }
+  if (pathname === "/" || chatRoute || research) {
+    const Workspace = connectedWorkspace ? HarnessWorkspace : DaraWorkspace;
+    return <Workspace id={chatRoute?.params.id} research={research} />;
+  }
+  if (matchPath("/leaderboard", pathname)) return <Navigate to="/research/leaderboard" replace />;
+  if (!legacyDataPages && (matchPath("/data-agent/*", pathname) || matchPath("/etl/*", pathname))) {
+    return <Navigate to="/?skill=data" replace />;
+  }
+  return <LegacyApp />;
+}
+
+function LegacyApp() {
   const { locale } = useI18n();
   useThemePreference();
   const labels = SHELL_LABELS[locale];
@@ -176,8 +205,8 @@ export default function App() {
             <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
           </button>
 
-          <div className="flex h-9 items-center overflow-hidden rounded-xl border border-white/7 bg-white/[0.025] p-0.5">
-            {PRIMARY_NAV.map(({ path, key, icon: Icon }) => (
+          {legacyDataPages && <div className="flex h-9 items-center overflow-hidden rounded-xl border border-white/7 bg-white/[0.025] p-0.5">
+            {DEMO_NAV.map(({ path, key, icon: Icon }) => (
               <NavLink
                 key={path}
                 to={path}
@@ -191,7 +220,7 @@ export default function App() {
                 <span className="hidden sm:inline">{labels.nav[key]}</span>
               </NavLink>
             ))}
-          </div>
+          </div>}
 
           <div className="min-w-0 flex-1" />
 
@@ -203,25 +232,20 @@ export default function App() {
 
       <main className="h-[calc(100vh-3rem)] w-full overflow-auto bg-[radial-gradient(circle_at_50%_-20%,rgba(53,119,255,.14),transparent_40%)]">
         <Routes>
-          <Route path="/" element={<Navigate to="/data-agent" replace />} />
-          <Route path="/data-agent" element={<DataAgentPage />} />
-          <Route path="/etl" element={<EtlPage />} />
-          <Route path="/research" element={<ResearchPage />}>
-            <Route index element={<Navigate to="/research/leaderboard" replace />} />
-            <Route path="leaderboard" element={<LeaderboardPage />} />
-            <Route path="synthesis" element={<SynthesisPage />} />
-          </Route>
-          {/* back-compat: old direct leaderboard link */}
-          <Route path="/leaderboard" element={<Navigate to="/research/leaderboard" replace />} />
+          {legacyDataPages && <>
+            <Route path="/data-agent" element={<DataAgentPage />} />
+            <Route path="/etl" element={<EtlPage />} />
+          </>}
           <Route path="/status" element={<StatusPage />} />
           <Route path="/sessions" element={<SessionsPage />} />
           <Route path="/analytics" element={<AnalyticsPage />} />
           <Route path="/logs" element={<LogsPage />} />
           <Route path="/cron" element={<CronPage />} />
           <Route path="/skills" element={<SkillsPage />} />
+          <Route path="/admin/skills" element={<SkillsPage />} />
           <Route path="/config" element={<ConfigPage />} />
           <Route path="/env" element={<EnvPage />} />
-          <Route path="*" element={<Navigate to="/data-agent" replace />} />
+          <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </main>
     </div>

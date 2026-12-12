@@ -1,0 +1,18 @@
+.dara-message-actions { display: inline-flex; align-items: center; align-self: center; flex: none; gap: 1px; color: var(--dara-muted); }
+.dara-message-actions .dara-icon { width: 30px; height: 30px; }
+.dara-message-copy-status { align-self: center; color: var(--dara-muted); font-size: .75rem; }
+.dara-emoji-panel {
+  position: fixed; inset: auto; margin: 0; max-width: calc(100vw - 16px); max-height: min(360px, calc(100dvh - 16px)); overflow-y: auto;
+  padding: 6px; border: 1px solid var(--dara-line); border-radius: 14px; background: var(--dara-card); color: var(--dara-ink); box-shadow: var(--dara-shadow);
+}
+.dara-emoji-quick, .dara-emoji-search { display: flex; align-items: center; gap: 2px; }
+.dara-emoji-panel button { display: inline-grid; place-items: center; width: 35px; height: 35px; border-radius: 8px; font-size: 21px; }
+.dara-emoji-panel button:hover, .dara-emoji-panel button[aria-pressed="true"] { background: var(--dara-hover); }
+.dara-emoji-search input { flex: 1; min-width: 0; padding: 6px 8px; background: transparent; color: inherit; border: 1px solid var(--dara-line); border-radius: 8px; }
+.dara-emoji-panel h3, .dara-emoji-panel p { margin: 8px 6px 3px; font-size: 12px; color: var(--dara-muted); }
+.dara-emoji-grid { display: grid; grid-template-columns: repeat(6, 35px); gap: 2px; }
+.dara-reply-draft { display: flex; align-items: center; gap: 6px; min-width: 0; padding: 2px 6px; border-inline-start: 2px solid var(--dara-line); }
+.dara-reply-draft span, .dara-reply-quote { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dara-muted); font-size: 13px; }
+.dara-reply-draft span { flex: 1; }
+.dara-reply-quote { display: block; max-width: 100%; margin-bottom: 4px; padding-inline-start: 8px; border-inline-start: 2px solid currentColor; text-align: start; }
+@media (pointer: coarse) { .dara-message-actions .dara-icon { width: 36px; height: 36px; } }

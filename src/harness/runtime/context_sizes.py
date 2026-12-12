@@ -33,6 +33,19 @@ def _tokens(chars: int) -> int:
     return chars // 3
 
 
+def _message_chars(message: dict[str, Any]) -> int:
+    # These adapters replay the native assistant output or regenerate it from the
+    # normalized transcript after a protocol change. They never send both.
+    native = message.get("native")
+    if isinstance(native, dict) and (
+        (native.get("protocol") == "openai_responses" and native.get("output"))
+        or (native.get("protocol") == "anthropic_messages" and native.get("content"))
+    ):
+        normalized = {key: value for key, value in message.items() if key not in {"native", "reasoning"}}
+        return max(len(canonical_json(normalized)), len(canonical_json(native)))
+    return len(canonical_json(message))
+
+
 def _section_of(index: int, message: dict[str, Any], brief_index: int | None) -> str:
     role = message.get("role")
     kind = message.get("kind")
@@ -59,7 +72,7 @@ def measure(messages: Sequence[dict[str, Any]], tools: Iterable[ToolSpec] = ()) 
     counts: dict[str, int] = {}
     for i, message in enumerate(messages):
         name = _section_of(i, message, brief_index)
-        chars[name] = chars.get(name, 0) + len(canonical_json(message))
+        chars[name] = chars.get(name, 0) + _message_chars(message)
         counts[name] = counts.get(name, 0) + 1
     tool_list = list(tools)
     if tool_list:
@@ -73,5 +86,5 @@ def measure(messages: Sequence[dict[str, Any]], tools: Iterable[ToolSpec] = ()) 
     ]
     # Wrapping the message list in a JSON array adds brackets and commas; the
     # budget estimate counts them, so the total does too.
-    total_chars = len(canonical_json(list(messages))) + chars.get(TOOL_SPECS, 0)
+    total_chars = sum(chars.values()) + 2 + max(0, len(messages) - 1)
     return ContextSizes(sections=sections, total_chars=total_chars, est_tokens=total_chars // 3 + 1)

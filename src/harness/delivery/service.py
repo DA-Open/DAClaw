@@ -14,6 +14,7 @@ from ..personal.memory import MemoryService
 from ..personal.observation import WATCH_CAPABILITIES, watch_keywords
 from ..personal.transform_types import FAILURE_SOURCE, RERUN_CAPABILITY
 from ..personal.watch_delivery import watch_item
+from ..personal.data_cards import card_binding, numeric_profile, summarize_profile
 from ..tasks.proactive_controller import active, resources_allowed
 from ..storage.runtime_controls import pause_keys
 from .rules import ATTEMPT_SOURCE, RESULT_SOURCE, ROUTING_SOURCE, auto_delivery_allowed, delivery_item, versions_are_current
@@ -88,7 +89,7 @@ class DeliveryService:
         if not task.subscription_id or outcome.status != TaskStatus.SUCCEEDED:
             return None
         sub = await self.repos.subscriptions.get(task.scope_id, task.subscription_id)
-        if (task.capability_ref == "analysis_watch@1" and self.transform_status
+        if (task.capability_ref in {"analysis_watch@1", "data_card@1"} and self.transform_status
                 and await self.transform_status(task.scope_id, sub.resources)):
             return None
         records = await self.repos.subscriptions.decisions(task.scope_id, sub.id)
@@ -201,6 +202,9 @@ class DeliveryService:
                 await dialogue.memory_owner(actor, record)
             except NotFound:
                 return False
+        if dialogue is not None and record.observations:
+            from ..personal.dialogue_memory import observations_available
+            return actor is not None or await observations_available(dialogue, record)
         if not record.source_ref.startswith("task:"):
             return True
         if record.kind is MemoryKind.EPISODE:
@@ -262,7 +266,9 @@ class DeliveryService:
             return False
         if explicit:
             return True
-        if (task.capability_ref == "analysis_watch@1" and self.transform_status
+        if card_binding(sub) and sub.delivery_mode == "silent":
+            return False
+        if (task.capability_ref in {"analysis_watch@1", "data_card@1"} and self.transform_status
                 and await self.transform_status(scope_id, sub.resources)):
             return False
         if item.valid_until <= now or task.result_expires_at is None or task.result_expires_at <= now:
@@ -276,7 +282,7 @@ class DeliveryService:
         latest = await self.repos.subscriptions.latest_event(scope_id, item.subject_ref)
         if task.capability_ref == "analysis_watch@1":
             return await self._analysis_current(item, latest)
-        return latest is not None and latest.payload["data_version"] == item.data_version
+        return latest is not None and latest.payload.get("data_version") == item.data_version
 
     async def _calendar_current(self, item, sub, evidence, now):
         # The verifier persisted the references it resolved from this particular decision.
@@ -368,6 +374,8 @@ class DeliveryService:
                 if reason is not None:
                     delivery["reason"] = reason
                 view["delivery"] = delivery
+                if delivery_history:
+                    view["delivery_event_at"] = event.occurred_at.isoformat()
             rows.append(view)
         if not delivery_history:
             rows.extend(await self._transform_failures(scope_id, self.clock() if now is None else now))
@@ -472,6 +480,10 @@ class DeliveryService:
         body = json.loads(content.content)
         if task.capability_ref in WATCH_CAPABILITIES:
             return {**result, "decision": body}
+        subscription = await self.repos.subscriptions.get(scope_id, item.subscription_id)
+        if binding := card_binding(subscription):
+            return {**result, "data_version": item.data_version, "overview": {
+                **binding, "tables": summarize_profile(body), "metrics": numeric_profile(body)}}
         return {**result, "data_version": item.data_version, "card": body}
 
     async def mention(self, scope_id, item_id, *, actor_id=None):

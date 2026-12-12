@@ -1,0 +1,12 @@
+.dara-project-overview {
+  display: grid;
+  gap: 9px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--dara-line);
+}
+.dara-project-overview :is(h4, p) { margin: 0; }
+.dara-project-overview-heading { justify-content: space-between; }
+.dara-project-overview details summary { cursor: pointer; }
+.dara-project-overview details ul { margin: 8px 0; padding-inline-start: 19px; }
+.dara-project-overview details li + li { margin-block-start: 5px; }

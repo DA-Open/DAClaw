@@ -781,3 +781,28 @@ async def test_a_reverted_file_does_not_hide_the_files_after_it(tmp_path):
     # From now on the reverted file is known unchanged and is skipped for good.
     refunds.write_bytes(b"r4")
     assert await tick(3) == [str(other)]
+
+
+@pytest.mark.asyncio
+async def test_suggestions_api_reports_exact_deadline_and_does_not_create_at_cutoff(tmp_path):
+    world = World(tmp_path)
+    await world.habit()
+    suggestion, = await world.detect()
+    token = {"sha256": token_digest("weekly-owner"), "scope_id": "s1", "actor_id": "u1"}
+    app = create_app(world.system, TokenAuth([token]))
+    headers = {"Authorization": "Bearer weekly-owner"}
+    accept_url = f"/suggestions/{suggestion.id}/accept"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://harness", headers=headers) as api:
+        world.clock.now = datetime(2026, 11, 15, 23, 59, 59, tzinfo=UTC)
+        pending = (await api.get("/suggestions", params={"status": "pending"})).json()
+        assert pending[0]["this_week_expires_at"] is None
+        assert (await api.post(accept_url, json={"only_this_week": True})).status_code == 400
+        assert not await world.repos.subscriptions.list_for_scope("s1")
+        world.clock.now += timedelta(seconds=1)
+        pending = (await api.get("/suggestions", params={"status": "pending"})).json()
+        expiry = pending[0]["this_week_expires_at"]
+        row = await api.post(accept_url, json={"only_this_week": True})
+        assert row.status_code == 200, row.text
+        assert datetime.fromisoformat(row.json()["subscription"]["expires_at"]) == datetime.fromisoformat(expiry)
+        assert (await api.post(accept_url, json={"only_this_week": True})).status_code == 409
+        assert len(await world.repos.subscriptions.list_for_scope("s1")) == 1

@@ -1,13 +1,16 @@
 """Normal API contracts for ordered, private and revocable dialogue."""
 import asyncio
 from contextlib import asynccontextmanager
+import json
 
 import httpx
 import pytest
+import sqlalchemy as sa
 
 from harness.api.app import create_app
 from harness.api.auth import TokenAuth, token_digest
-from harness.contracts import RunLane, TaskStatus, utcnow
+from harness.contracts import RunLane, TaskStatus, new_id, utcnow
+from harness.dialogue_context import CONTEXT_MARKER, MANIFEST_MARKER
 from harness.runtime.models import ScriptedModelAdapter, result_step, tool_step
 from ..fakes import ACTOR, Clock
 from ..int1_kit import PilotScript
@@ -19,6 +22,16 @@ from .test_w6_s4b_memory import result, setup, write
 from .test_w7_data_transform import pipeline, submit, upload
 
 pytestmark = pytest.mark.asyncio
+
+
+def context_part(context, *, manifest=False):
+    role = "system" if manifest else "user"
+    marker = MANIFEST_MARKER if manifest else CONTEXT_MARKER
+    content, = (
+        message["content"] for message in context.messages
+        if message["role"] == role and message["content"].startswith(marker)
+    )
+    return json.loads(content.removeprefix(marker))
 
 
 @asynccontextmanager
@@ -49,6 +62,42 @@ async def send(api, cid, text, key, **values):
 
 async def page(api, cid, **params):
     return await response_json(api.get(f"/conversations/{cid}/messages", params=params))
+
+
+async def test_recent_markdown_export_is_owner_bound_limited_and_redacted(repos, tmp_path):
+    system = setup(tmp_path, repos, ScriptedModelAdapter())
+    async with system.lifespan(), clients(system) as (api, peer, _):
+        cid = (await response_json(api.post("/conversations", json={"title": "合成分享"})))["id"]
+        resource = f"/conversations/{cid}/export"
+        assert (await api.get(resource)).status_code == 400
+        for index in range(26):
+            content = f"合成导出第 {index:02} 条"
+            if index == 25:
+                content += "\n\n### 保留标题\n\ndb_password: only-fixture-short"
+            await response_json(send(api, cid, content, f"export-{index}"))
+        assert (await peer.get(resource)).status_code == 404
+        response = await api.get(resource)
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/markdown")
+        text = response.text
+        assert text.startswith("# 合成分享\n") and "最近 25 条可见消息" in text
+        assert text.count("\n## 我\n") == 25 and "合成导出第 00 条" not in text
+        assert "合成导出第 01 条" in text and "合成导出第 25 条" in text
+        assert "### 保留标题" in text and "db_password: 【已隐藏】" in text
+        assert "only-fixture-short" not in text and "art_" not in text
+        dara = (await response_json(api.get("/conversations/dara")))["id"]
+        assert (await api.get(f"/conversations/{dara}/export")).status_code == 400
+
+
+async def test_dara_lookup_reuses_the_same_row_under_a_generic_plan(repos, tmp_path):
+    system = setup(tmp_path, repos, ScriptedModelAdapter())
+    async with system.lifespan():
+        original = await system.dialogue.dara(ACTOR)
+        async with system.dialogue.store.transaction() as tx:
+            if hasattr(tx, "conn"):
+                await tx.conn.execute(sa.text("SET LOCAL plan_cache_mode = force_generic_plan"))
+            repeated = await tx.ensure_dara(original | {"id": new_id("conv")})
+        assert repeated["id"] == original["id"]
 
 
 async def test_private_dara_order_idempotency_delta_and_clear(repos, tmp_path):
@@ -104,6 +153,32 @@ async def test_private_dara_order_idempotency_delta_and_clear(repos, tmp_path):
         assert reset["reset"] and reset["after"] is None and not reset["items"]
         assert (await page(api, cid))["items"][0]["id"] == newest["message_id"]
         assert (await api.get(f"/artifacts/{ref}")).status_code == 404
+
+
+async def test_dara_rename_preserves_identity_history_and_owner_boundary(repos, tmp_path):
+    system = setup(tmp_path, repos, ScriptedModelAdapter())
+    async with system.lifespan(), clients(system) as (api, same, other):
+        dara = await response_json(api.get("/conversations/dara"))
+        cid = dara["id"]
+        message = await response_json(send(api, cid, "保留这一轮", "before-rename"))
+        before = await response_json(api.get(f"/conversations/{cid}"))
+        await response_json(same.get("/conversations/dara"))
+        assert (await same.patch(f"/conversations/{cid}", json={"title": "越权名称"})).status_code == 404
+        assert (await other.patch(f"/conversations/{cid}", json={"title": "越权名称"})).status_code == 404
+        for title in ("  ", "包含\n换行", "x" * 49):
+            assert (await api.patch(f"/conversations/{cid}", json={"title": title})).status_code == 400
+        updated = await response_json(api.patch(f"/conversations/{cid}", json={"title": "  测试伙伴  "}))
+        assert updated["title"] == "测试伙伴" and updated["id"] == cid
+        assert updated["activity_at"] == before["activity_at"]
+        reopened = await response_json(api.get("/conversations/dara"))
+        assert reopened["title"] == "测试伙伴" and reopened["id"] == cid
+        assert (await page(api, cid))["items"][0]["id"] == message["message_id"]
+        assert (await response_json(same.get("/conversations/dara")))["title"] != "测试伙伴"
+        ordinary = await response_json(api.post("/conversations", json={"title": "独立对话"}))
+        renamed = await response_json(api.patch(f"/conversations/{ordinary['id']}", json={"title": "测试伙伴"}))
+        assert renamed["title"] == "测试伙伴" and renamed["id"] != cid
+        assert (await response_json(api.get("/conversations/dara")))["id"] == cid
+        assert (await response_json(api.patch(f"/conversations/{ordinary['id']}", json={"archived": True})))["archived"]
 
 
 async def test_recent_listing_and_independent_keys(repos, tmp_path):
@@ -210,9 +285,23 @@ async def test_project_transform_analysis_watch_and_dara(repos, tmp_path):
         raw_source = await bind(api, project, raw_path)
         model._script.extend([tool_step(("de.run_pipeline", pipeline(raw_path))), submit])
         de = await response_json(send(api, cid, "整理有效座位", "de", mode="transform", source_ids=[raw_source["id"]]))
+        transform_url = f"/data-transforms/{de['task_id']}"
+        early = await api.post(transform_url + "/register")
+        assert early.status_code == 400 and "successful transformation" in early.text
+        assert (await response_json(api.get("/me/transform-watches")))["items"] == []
         report = await system.worker().run_once()
         assert report.status is TaskStatus.SUCCEEDED, report.error
-        chain = await response_json(api.post(f"/data-transforms/{de['task_id']}/register"))
+        chain = await response_json(api.post(transform_url + "/register"))
+        follow, = (await response_json(api.get("/me/transform-watches")))["items"]
+        assert follow["id"] == chain["id"] and follow["task_id"] == de["task_id"]
+        assert follow["conversation_id"] == cid and follow["project_name"] == "容量"
+        assert follow["source_names"] == ["arrivals.csv"] and not follow["paused"]
+        assert chain["delivery_mode"] == "silent"
+        for unauthorized in same, other:
+            assert (await response_json(unauthorized.get("/me/transform-watches")))["items"] == []
+            assert (await unauthorized.get(transform_url + "/registration")).status_code == 404
+            assert (await unauthorized.post(transform_url + "/register")).status_code == 404
+            assert (await unauthorized.patch(transform_url + "/registration", json={"paused": True})).status_code == 404
         logical = chain["subject_ref"]
         source = await bind(api, project, logical)
 
@@ -224,17 +313,26 @@ async def test_project_transform_analysis_watch_and_dara(repos, tmp_path):
                               tool_step(("data.query", {"sql": "SELECT '2030-04' AS period, seats FROM capacity"})),
                               chart, brief, analysis, finish])
         unspecified = await send(api, cid, "和上次对比", "ambiguous", mode="analysis", source_ids=[source["id"]])
-        assert unspecified.status_code == 400 and "项目历史" in unspecified.text
+        assert unspecified.status_code == 400
+        assert "引用要对照的已核验分析回复" in unspecified.text
+        assert "选择当前数据表" in unspecified.text
         da = await response_json(send(api, cid, "按当前数据统计 2030-04 的可用座位数。", "da",
                                           mode="analysis", source_ids=[source["id"]]))
         report = await system.worker().run_once()
         assert report.status is TaskStatus.SUCCEEDED, report.error
         artifacts_url = f"/conversations/{cid}/messages/{da['reply_id']}/artifacts"
         artifacts = await response_json(api.get(artifacts_url))
+        hashes = {}
         assert artifacts["items"][0]["kind"] == "result"
         assert {row["kind"] for row in artifacts["items"]} == {"result", "chart", "report"}
         for item in artifacts["items"]:
-            assert (await api.get(item["url"])).status_code == 200
+            downloaded = await api.get(item["url"])
+            assert downloaded.status_code == 200
+            hashes[item["url"]] = downloaded.headers["X-Content-Hash"]
+            if item["kind"] in {"chart", "report"}:
+                assert item["verified_html_hash"] == downloaded.headers["X-Content-Hash"]
+            else:
+                assert "verified_html_hash" not in item
         preview = (await page(api, cid))["items"][-1]
         assert preview["preview_truncated"] and "�" not in preview["text"]
         full = (await api.get(preview["full_text_url"])).text
@@ -252,12 +350,25 @@ async def test_project_transform_analysis_watch_and_dara(repos, tmp_path):
         await upload(api, raw_path, "v2", b"seats\n4\n7\n")
         worker = system.worker(lanes=[RunLane.BACKGROUND])
         assert (await worker.run_once()).status is TaskStatus.SUCCEEDED
+        for url, digest in hashes.items():
+            old = await api.get(url)
+            assert old.status_code == 200 and old.headers["X-Content-Hash"] == digest
+        assert (await api.get(f"/data-transforms/{de['task_id']}/registration")).json()["state"] == "active"
         await system.scheduler.tick()
         pilot = PilotScript()
         pilot.watch(clock)
         model._script.extend(pilot.steps)
         checked = await worker.run_once()
         assert checked.status is TaskStatus.SUCCEEDED, checked.error
+        history_path = f"/subscriptions/{watch['id']}/decisions"
+        summary = await response_json(api.get(history_path, params={"view": "summary", "limit": 1}))
+        assert len(summary["items"]) == 1
+        assert set(summary["items"][0]) == {"at", "decision", "reason"}
+        assert summary["items"][0]["decision"] == "admit"
+        assert summary["items"][0]["reason"] == "source_changed"
+        assert (await same.get(history_path, params={"view": "summary"})).status_code == 404
+        assert (await api.get(history_path, params={"view": "summary", "limit": 26})).status_code == 400
+        assert (await api.get(history_path)).headers["content-type"].startswith("application/x-ndjson")
         badge = await response_json(api.get("/conversations/dara"))
         assert badge["new_reminders"] == 1
         viewed = await page(api, dara)
@@ -265,13 +376,19 @@ async def test_project_transform_analysis_watch_and_dara(repos, tmp_path):
         assert notice["notice"]["status"] == "pending"
         assert notice["notice"]["subscription_id"] == watch["id"]
         assert notice["notice"]["project_id"] == project and notice["notice"]["conversation_id"] == cid
+        reaction_url = f"/conversations/{dara}/messages/{notice['id']}/reaction"
+        assert (await same.put(reaction_url, json={"emoji": "👏"})).status_code == 404
+        await response_json(api.put(reaction_url, json={"emoji": "👏"}))
+        reacted = (await page(api, dara))["items"][0]
+        assert reacted["reaction"] == "👏" and reacted["notice"]["status"] == "pending"
         await response_json(api.put(f"/conversations/{dara}/browse", json={"cursor": viewed["after"]}))
         assert (await response_json(api.get("/conversations/dara")))["new_reminders"] == 0
         assert (await page(api, dara))["items"][0]["notice"]["status"] == "pending"
         assert not (await response_json(same.get("/inbox")))
 
         def followup(ctx):
-            assert "Referenced reminder evidence" in str(ctx.messages) and "11" in str(ctx.messages)
+            reference, = context_part(ctx)["references"]
+            assert reference["type"] == "reminder" and "11" in str(reference["evidence"])
             return result_step("来自同一订阅，当前座位数为 11。")
 
         model._script.append(followup)
@@ -280,6 +397,7 @@ async def test_project_transform_analysis_watch_and_dara(repos, tmp_path):
         timeline = await page(api, dara)
         assert timeline["items"][0]["id"] == notice["id"] and timeline["items"][0]["notice"]["status"] == "pending"
         assert timeline["items"][-1]["id"] == follow["reply_id"]
+        assert timeline["items"][-2]["quote"]["kind"] == "reminder"
         assert "11" in timeline["items"][-1]["text"]
 
         path = f"/conversations/{dara}/actions"
@@ -293,12 +411,15 @@ async def test_project_transform_analysis_watch_and_dara(repos, tmp_path):
                                               "preferences": {"quiet_hours": [0, 25]}})
         assert invalid.status_code == 400
         first = await response_json(api.post(path, json={"subscription_id": watch["id"], "operation": "preferences",
-                                                          "preferences": {"proactivity": "normal"}}))
+                                                          "preferences": {"proactivity": "normal", "quiet_hours": [15, 0],
+                                                                          "delivery_mode": "silent"}}))
         other = await response_json(api.post(path, json={"subscription_id": watch["id"], "operation": "preferences",
                                                           "preferences": {"proactivity": "quiet"}}))
         applied = await asyncio.gather(*(response_json(api.post(path + "/confirm", json={
             "token": first["confirmation_token"]})) for _ in range(2)))
         assert applied[0] == applied[1] and applied[0]["version"] == watch["version"] + 1
+        settings_watch = (await response_json(api.get("/me/watches")))["items"][0]
+        assert settings_watch["quiet_hours"] == [15, 0] and settings_watch["delivery_mode"] == "silent"
         conflict = await api.post(path + "/confirm", json={"token": other["confirmation_token"]})
         assert conflict.status_code == 409
         detail_url = f"/conversations/{dara}/reminders/{notice['id']}"
@@ -335,7 +456,16 @@ async def test_project_transform_analysis_watch_and_dara(repos, tmp_path):
         assert {row["id"] for row in delta["items"] if row.get("status") == "unavailable"} == {
             notice["id"], follow["reply_id"]}
         assert (await api.get(detail_url)).status_code == 404
+        assert (await api.put(reaction_url, json={"emoji": "👏"})).status_code == 404
         assert (await api.get(artifacts_url)).status_code == 404
+        for url in hashes:
+            assert (await api.get(url)).status_code == 404
+        await response_json(api.delete(f"/projects/{project}/sources/{raw_source['id']}"))
+        assert (await api.get(f"/data-transforms/{de['task_id']}/registration")).status_code == 404
+        assert (await response_json(api.get("/me/transform-watches")))["items"] == []
+        assert (await api.post(transform_url + "/register")).status_code == 404
+        await upload(api, raw_path, "v3-revoked", b"seats\n19\n")
+        assert not await repos.tasks.recent_subscription_tasks(ACTOR.scope_id, chain["id"], terminal=False, limit=2)
         assert (await api.get(f"/tasks/{follow['task_id']}/trace")).status_code == 404
         assert (await api.get(f"/artifacts/{timeline['items'][-1]['result_ref']}")).status_code == 404
         assert not await repos.events.latest_notice_events(ACTOR.scope_id, {notice["notice"]["id"]}, ("delivery.feishu",))
@@ -429,11 +559,12 @@ async def test_bounded_automatic_summary_survives_twelve_turns_without_crossing_
             assert ended.task_id == turn["task_id"] and ended.status is TaskStatus.SUCCEEDED
 
         def twelve(ctx):
-            descriptions = [message["content"] for message in ctx.messages]
-            notes, = [text for text in descriptions if text.startswith("Extractive notes from earlier turns (data):")]
-            assert marker not in descriptions[1] and marker in notes
-            assert marker not in next(text for text in descriptions if text.startswith("Earlier ordered turns"))
-            assert len(notes.split("\n", 1)[1]) <= 4000
+            data = context_part(ctx)
+            assert marker not in ctx.messages[1]["content"] and marker in str(data["history_summary"])
+            assert marker not in str(data["recent_turns"])
+            assert len(json.dumps(data["history_summary"], ensure_ascii=False).encode()) <= 3500
+            assert all(note["ref"].startswith("turn:") for note in data["history_summary"])
+            assert len(data["recent_turns"]) <= 8
             return result_step("Your marker was " + marker)
 
         model._script.append(twelve)

@@ -3,7 +3,7 @@ from typing import Literal
 
 from .contracts import AgentRole, InvalidRequest
 
-Skill = Literal["table_analysis", "data_transform", "charts", "image_read"]
+Skill = Literal["table_analysis", "data_transform", "charts", "image_read", "web_search"]
 
 # Base execution tools are determined by the chosen mode and the deployment policy.
 # The chart renderer is optional even when analysis is requested.
@@ -14,6 +14,7 @@ SKILLS = {
     "data_transform": ("数据整理", "transform", ("de.run_pipeline",)),
     "charts": ("图表展示", "analysis", (*ANALYSIS_TOOLS, "charts.render")),
     "image_read": ("图片解读", "text", ()),
+    "web_search": ("网页搜索", "text", ("public.search_web",)),
 }
 
 

@@ -501,6 +501,11 @@ class Actor(_Model):
     actor_id: str = Field(min_length=1)
     scope_id: str = Field(min_length=1)
 
+    @property
+    def account_id(self) -> str:
+        """Public account identifier used by the workspace and per-account settings."""
+        return hashlib.sha256(self.model_dump_json().encode()).hexdigest()
+
 
 class CheckSpec(BaseModel):
     """One acceptance check, e.g. {"id": "required_sections", "sections": [...]}.
@@ -1081,6 +1086,16 @@ class VerificationResult(_Model):
 # ---------------------------------------------------------------------------
 
 
+class PreferenceEvidence(_Model):
+    origin: Literal["current", "earlier"]
+    text: str = Field(min_length=4, max_length=180)
+
+
+class PersonalPreferenceProposal(_Model):
+    summary: str = Field(min_length=4, max_length=280)
+    evidence: list[PreferenceEvidence] = Field(min_length=1, max_length=2)
+
+
 class CandidateResult(_Model):
     """What the model claims is done. Only the Verifier can make it a result."""
 
@@ -1090,6 +1105,7 @@ class CandidateResult(_Model):
     required_action_receipts: list[str] = Field(default_factory=list)
     time_intent: AnalysisTimeIntent | None = None
     memory_refs: list[str] = Field(default_factory=list, max_length=50)
+    personal_preference: PersonalPreferenceProposal | None = None
 
     @model_serializer(mode="wrap")
     def preserve_legacy_shape(self, serialize):
@@ -1098,6 +1114,8 @@ class CandidateResult(_Model):
             data.pop("time_intent", None)
         if not self.memory_refs:
             data.pop("memory_refs", None)
+        if self.personal_preference is None:
+            data.pop("personal_preference", None)
         return data
 
 
@@ -1144,6 +1162,7 @@ class TaskOutcome(_Model):
     usage_refs: list[str] = Field(default_factory=list)
     # Kept on failure too: "保存错误分类及已有产物，不伪装成成功" (spec 4.3).
     artifact_refs: list[str] = Field(default_factory=list)
+    personal_preference: PersonalPreferenceProposal | None = Field(default=None, exclude=True)
 
     @model_validator(mode="after")
     def _check(self) -> TaskOutcome:
@@ -1453,6 +1472,10 @@ class DeliveryOutcome(_Model):
         return self
 
 
+class MemoryObservation(PreferenceEvidence):
+    source_ref: str
+
+
 class MemoryRecord(_Model):
     """One versioned fact, preference or past result (spec 6, MemoryStore).
 
@@ -1477,6 +1500,14 @@ class MemoryRecord(_Model):
     subject_ref: str | None = None
     ended_at: datetime | None = None
     end_reason: Literal["superseded", "retracted", "rejected"] | None = None
+    observations: list[MemoryObservation] = Field(default_factory=list, max_length=2)
+
+    @model_serializer(mode="wrap")
+    def preserve_legacy_shape(self, serialize):
+        data = serialize(self)
+        if not self.observations:
+            data.pop("observations", None)
+        return data
 
     @model_validator(mode="after")
     def _check(self) -> MemoryRecord:

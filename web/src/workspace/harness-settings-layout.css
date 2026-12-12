@@ -1,0 +1,82 @@
+.dara-account-settings .dara-settings-pane {
+  gap: 24px;
+  padding: clamp(21px, 4vw, 52px);
+}
+
+.dara-settings-page-title { display: grid; gap: 6px; }
+.dara-settings-page-title h2 { margin: 0; font-size: 26px; font-weight: 680; letter-spacing: -.025em; }
+.dara-settings-page-title p, .dara-settings-description { margin: 0; color: var(--dara-muted); font-size: 13px; line-height: 1.55; }
+
+.dara-settings-group { display: grid; gap: 8px; min-width: 0; }
+.dara-settings-group > h3 { margin: 0; font-size: 14px; }
+.dara-settings-group-items { min-width: 0; border-block: 1px solid var(--dara-line); }
+.dara-settings-group-items > p { margin: 0; padding: 12px 0; color: var(--dara-muted); font-size: 13px; }
+.dara-settings-group-items > .dara-settings-row + .dara-settings-row { border-top: 1px solid var(--dara-line); }
+
+.dara-settings-row { min-width: 0; padding: 13px 0; }
+.dara-settings-row-main {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, max-content);
+  align-items: center;
+  gap: 14px;
+  min-height: 30px;
+}
+.dara-settings-row-main > :only-child { grid-column: 1 / -1; }
+.dara-settings-row-copy { display: grid; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
+.dara-settings-row-title { font-size: 14px; font-weight: 600; }
+.dara-settings-row-controls, .dara-settings-form-actions, .dara-settings-archive-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 7px;
+}
+.dara-settings-row-controls { min-width: 0; max-width: clamp(125px, 36vw, 290px); color: var(--dara-muted); font-size: 13px; }
+.dara-settings-row-controls :is(input:not([type="file"]), select) { width: clamp(115px, 30vw, 245px); max-width: 100%; }
+.dara-settings-row-controls .dara-harness-profile-photo { justify-content: end; }
+.dara-settings-row-extra { min-width: 0; margin-top: 11px; }
+.dara-settings-row-extra:empty { display: none; }
+.dara-settings-row-extra > .dara-settings-row { padding-block: 7px; }
+.dara-settings-archive-actions { padding: 10px 0; }
+.dara-settings-memory-detail { white-space: pre-wrap; overflow-wrap: anywhere; }
+.dara-settings-runtime-entry { padding-block: 8px; margin-top: 8px; border-top: 1px solid var(--dara-line); }
+
+.dara-settings-inline-editor textarea {
+  min-height: 96px;
+  width: 100%;
+  padding: 9px 11px;
+  border: 1px solid var(--dara-line);
+  border-radius: 8px;
+  background: var(--dara-card);
+  color: var(--dara-ink);
+  resize: vertical;
+}
+
+.dara-settings-switch {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  width: 42px;
+  height: 24px;
+  padding: 3px;
+  border: 1px solid var(--dara-line);
+  border-radius: 99px;
+  background: var(--dara-hover);
+}
+.dara-settings-switch > span {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--dara-muted);
+}
+.dara-settings-switch[aria-checked="true"] { justify-content: flex-end; background: var(--dara-accent); border-color: var(--dara-accent); }
+.dara-settings-switch[aria-checked="true"] > span { background: var(--dara-on-accent, #fff); }
+.dara-settings-switch:disabled { opacity: .6; }
+
+@media (max-width: 650px) {
+  .dara-account-settings { max-width: none; }
+  .dara-account-settings .dara-settings-pane { gap: 19px; padding: 18px 16px 27px; }
+  .dara-settings-page-title h2 { font-size: 23px; }
+  .dara-settings-row { padding-block: 11px; }
+  .dara-settings-row-main { gap: 10px; }
+}

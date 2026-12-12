@@ -437,12 +437,12 @@ def highlight_sql(sql: str) -> str:
     return esc
 
 
-def render_sql_block(sql: str, *, label: str = "Source query") -> str:
+def render_sql_block(sql: str, *, label: str = "Source query", initially_open: bool = True) -> str:
     """A styled, highlighted, wrapped <pre> code block for a provenance SQL."""
     if not sql:
         return ""
     return (
-        f'<details class="sql-block" open><summary>{_esc(label)}</summary>'
+        f'<details class="sql-block"{" open" if initially_open else ""}><summary>{_esc(label)}</summary>'
         f'<pre class="sql-code"><code>{highlight_sql(sql)}</code></pre></details>'
     )
 
@@ -493,13 +493,14 @@ def render_chart_html(
     subtitle: str = "",
     inline_echarts: bool = True,
     provenance: Optional[str] = None,
+    source_open: bool = True,
 ) -> str:
     """Render one chart as a full self-contained HTML document."""
     option = build_chart_option(result, chart_type=chart_type, title="", subtitle="")
 
     prov_html = ""
     if provenance:
-        prov_html = render_sql_block(provenance)
+        prov_html = render_sql_block(provenance, initially_open=source_open)
 
     if option.get("_table"):
         inner = _table_html(option["columns"], option["rows"])

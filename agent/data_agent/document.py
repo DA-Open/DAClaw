@@ -132,6 +132,23 @@ _REPORT_CSS = f"""
 """
 
 
+_OVERVIEW_CSS = f"""
+  .doc {{ max-width: 960px; padding: 28px 32px 56px; }}
+  .doc-header {{ border-bottom: 1px solid {theme.GRID}; margin-bottom: 14px; }}
+  .doc-header h1 {{ font-size: clamp(24px, 4vw, 34px); line-height: 1.25; }}
+  .doc h2 {{ color: {theme.INK}; font-size: 19px; margin-top: 26px; }}
+  .doc h3 {{ color: {theme.INK}; }}
+  .doc .chart {{ height: clamp(285px, 55vh, 390px); }}
+  .report-table-scroll {{ overflow-x: auto; }}
+  .report-table-scroll .data-table {{ margin-top: 4px; font-variant-numeric: tabular-nums; }}
+  .report-table-scroll td {{ max-width: 240px; overflow-wrap: anywhere; }}
+  .report-table-scroll tbody tr:nth-child(2n) {{ background: {theme.PAGE_BG}; }}
+  .doc .figure-cap {{ text-align: start; }}
+  .doc .sql-block {{ border-top: 1px solid {theme.GRID}; margin-top: 14px; padding-top: 8px; }}
+  @media (max-width: 520px) {{ .doc {{ padding: 20px 16px 34px; }} }}
+"""
+
+
 def _table_html(columns: List[str], rows: List[List[Any]], limit: int = 100) -> str:
     head = "".join(f"<th>{_esc(c)}</th>" for c in columns)
     body = []
@@ -148,6 +165,8 @@ def build_report_html(
     subtitle: str = "",
     generated_at: str = "",
     inline_echarts: bool = True,
+    overview: bool = False,
+    language: str = "en",
 ) -> str:
     """Build a self-contained HTML report.
 
@@ -162,6 +181,16 @@ def build_report_html(
     body_parts: List[str] = []
     scripts: List[str] = []
     chart_i = 0
+
+    def table_markup(columns, rows):
+        markup = _table_html(columns, rows)
+        return f'<div class="report-table-scroll">{markup}</div>' if overview else markup
+
+    def sql_markup(provenance):
+        if overview:
+            return viz.render_sql_block(provenance, label="计算依据 · 源查询" if language == "zh" else "Calculation · source query",
+                                        initially_open=False)
+        return viz.render_sql_block(provenance)
 
     for sec in sections:
         stype = sec.get("type")
@@ -183,7 +212,7 @@ def build_report_html(
                 body_parts.append(f'<h3>{_esc(sec["title"])}</h3>')
             option = viz.build_chart_option(result, chart_type=sec.get("chart_type"))
             if option.get("_table"):
-                body_parts.append(_table_html(option["columns"], option["rows"]))
+                body_parts.append(table_markup(option["columns"], option["rows"]))
             else:
                 eid = f"c{chart_i}"
                 chart_i += 1
@@ -196,14 +225,15 @@ def build_report_html(
                     f"ch.setOption({opt_json});charts.push(ch);}})();"
                 )
             if sec.get("provenance"):
-                body_parts.append(viz.render_sql_block(sec["provenance"]))
+                body_parts.append(sql_markup(sec["provenance"]))
         elif stype == "table":
             result = sec["result"]
             if sec.get("title"):
                 body_parts.append(f'<h3>{_esc(sec["title"])}</h3>')
-            body_parts.append(_table_html(result.column_names, result.rows))
+            headings = sec.get("headings") or {}
+            body_parts.append(table_markup([headings.get(name, name) for name in result.column_names], result.rows))
             if sec.get("provenance"):
-                body_parts.append(viz.render_sql_block(sec["provenance"]))
+                body_parts.append(sql_markup(sec["provenance"]))
         elif stype == "caveats":
             items = "".join(f"<li>{_md_inline(it)}</li>" for it in sec.get("items", []))
             title_txt = sec.get("title", "Limitations & caveats")
@@ -221,12 +251,14 @@ def build_report_html(
         )
 
     meta_line = " · ".join(x for x in [subtitle, generated_at] if x)
+    locale = "zh-CN" if language == "zh" else "en"
+    style = _REPORT_CSS + (_OVERVIEW_CSS if overview else "")
     return f"""<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8">
+<html lang="{locale}"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{_esc(title)}</title>
 {viz._echarts_script_tag(inline_echarts)}
-<style>{_REPORT_CSS}</style></head>
+<style>{style}</style></head>
 <body><div class="doc">
   <div class="doc-header">
     <h1>{_esc(title)}</h1>

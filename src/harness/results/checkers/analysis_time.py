@@ -78,6 +78,8 @@ _VERSION_BRACKETS = {"(": ")", "（": "）", "[": "]", "【": "】"}
 _VERSION_END = "），,.;；。!?！？)]】|"
 
 _HISTORY_LINE = re.compile(r"当时|历史|此前|上次|旧版|过去|\b(?:historical|previous|archived|as of|then)\b", re.I)
+_ARCHIVED_QUERY_RANGE = re.compile(r"按归档查询范围|\bas queried in the archive\b", re.I)
+_CALENDAR_RANGE = re.compile(r"\b(?:19|20)\d{2}\b|(?:19|20)\d{2}年|季度|[年月周]度|\b(?:quarter|weekly|yearly)\b", re.I)
 _HISTORY = re.compile(
     rf"(?<![\d.])(?P<value>{_NUMBER_TEXT})[ \t]*<!--\s*da-history:\s*(?P<ref>\{{[^\r\n]*?\}})\s*-->"
 )
@@ -270,8 +272,9 @@ class HistoricalNumbers:
                     citation = HistoricalReference.model_validate_json(match["ref"])
                     record, table = await self._cell(citation, match["value"])
                     source_labels = self._source_labels(record, table, visible)
-                    period = periods.at(index, _mask(visible, source_labels), match.start())
-                    if not period or not _matches_period(period, citation.period):
+                    scoped_line = _mask(visible, source_labels)
+                    period = periods.at(index, scoped_line, match.start())
+                    if not _historical_period_matches(period, citation.period, scoped_line):
                         raise AnalysisEvidenceError("the stated historical period does not match the citation")
                     labels.extend(source_labels)
                     sources.append(record.source_ref)
@@ -325,6 +328,15 @@ def _mask(line: str, spans: list[tuple[int, int]]) -> str:
 def _mentions_number(text: str) -> bool:
     return bool("da-ref:" in text or _NUMBER.search(_PERIOD.sub(" ", _NON_AMOUNT.sub(" ", text)))
                 or _has_spelled_out_quantity(text))
+
+
+def _historical_period_matches(period, cited_period: str, visible: str) -> bool:
+    if period is not None:
+        return _matches_period(period, cited_period)
+    # Earlier whole-version overviews stored the non-calendar label "current".
+    # That label proves no specific month, year, or other calendar span.
+    return (cited_period == "current" and bool(_ARCHIVED_QUERY_RANGE.search(visible))
+            and not _CALENDAR_RANGE.search(visible))
 
 
 def _reject_current_text(text: str):

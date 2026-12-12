@@ -1,0 +1,16 @@
+.dara-feishu-name, .dara-feishu-add, .dara-feishu-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+.dara-feishu-name svg { flex-shrink: 0; color: var(--dara-muted); }
+.dara-feishu-actions { flex-wrap: wrap; }
+.dara-feishu-dialog .dara-dialog-inner { max-height: 85dvh; overflow-y: auto; }
+.dara-feishu-dialog .dara-dialog-form { display: grid; gap: 14px; }
+.dara-feishu-dialog .dara-dialog-form > :is(p, details),
+.dara-feishu-history span { font-size: 13px; line-height: 1.55; color: var(--dara-muted); }
+.dara-feishu-dialog .dara-dialog-form > p { margin: 0; }
+.dara-feishu-dialog .dara-dialog-form > button { justify-self: start; }
+.dara-feishu-dialog [role="alert"] { overflow-wrap: anywhere; }
+.dara-feishu-history { display: grid; list-style: none; gap: 12px; padding: 0; margin: 0; }
+.dara-feishu-history li { display: grid; gap: 3px; }

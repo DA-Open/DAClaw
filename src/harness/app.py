@@ -18,6 +18,7 @@ Permissions come from a YAML file (``DARAOS_HARNESS_POLICY_FILE``)::
       - sha256: 9f86d0...         # sha256 of the bearer token, never the token
         scope_id: s1
         actor_id: u1
+        personal_feishu: true    # optionally allow this private account to verify and save its own bots
 
 The role whitelist comes from the agent profiles and the capability tool
 lists from the packs; the file only says what each user allows. A scope with
@@ -27,7 +28,9 @@ no entry gets no tools (spec: access is opt-in per user).
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Mapping
+import os
+import re
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -81,7 +84,7 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-_POLICY_KEYS = {"disabled_tools", "users", "tokens", "features"}
+_POLICY_KEYS = {"disabled_tools", "users", "tokens", "features", "web_watch_accounts"}
 _GRANT_KEYS = {"paths", "tools", "ref", "recipients"}
 _TOKEN_KEYS = {"sha256", "scope_id", "actor_id"}
 
@@ -144,8 +147,10 @@ def load_policy_file(path: Path | str | None) -> dict[str, Any]:
     seen: set[str] = set()
     for i, entry in enumerate(tokens):
         if (not isinstance(entry, dict) or not _TOKEN_KEYS.issubset(entry)
-                or set(entry) - (_TOKEN_KEYS | {"feishu_recipient"})):
-            raise PolicyFileError(f"{p.name}: tokens[{i}] needs exactly {sorted(_TOKEN_KEYS)} plus optional feishu_recipient")
+                or set(entry) - (_TOKEN_KEYS | {"feishu_recipient", "personal_feishu"})):
+            raise PolicyFileError(f"{p.name}: tokens[{i}] requires {sorted(_TOKEN_KEYS)} with optional Feishu settings")
+        if "personal_feishu" in entry and not isinstance(entry["personal_feishu"], bool):
+            raise PolicyFileError(f"{p.name}: tokens[{i}].personal_feishu must be a boolean")
         if not all(isinstance(entry[k], str) and entry[k] for k in _TOKEN_KEYS):
             raise PolicyFileError(f"{p.name}: tokens[{i}] values must be non-empty strings")
         digest = entry["sha256"].lower()
@@ -159,6 +164,14 @@ def load_policy_file(path: Path | str | None) -> dict[str, Any]:
     except ValueError as exc:
         raise PolicyFileError(str(exc)) from exc
     spec = {"disabled_tools": disabled, "users": users, "tokens": tokens}
+    if "web_watch_accounts" in data:
+        accounts = data["web_watch_accounts"]
+        if not isinstance(accounts, list) or any(
+            not isinstance(account, str) or not re.fullmatch(r"[0-9a-f]{64}", account)
+            for account in accounts
+        ):
+            raise PolicyFileError(f"{p.name}: web_watch_accounts must list account IDs from personal settings")
+        spec["web_watch_accounts"] = accounts
     if "features" in data:
         _read_features(data["features"])
         spec["features"] = data["features"]
@@ -205,6 +218,11 @@ class HarnessSystem:
     _data: DataConnector
     transform: TransformService
     dialogue: object | None = None
+    personal_models: object | None = field(default=None, repr=False)
+    feishu_bots: object | None = field(default=None, repr=False)
+    web_watches: object | None = field(default=None, repr=False)
+    scheduled_tasks: object | None = field(default=None, repr=False)
+    research_archive: object | None = field(default=None, repr=False)
     _features: dict[str, FeatureFlags] = field(default_factory=dict, repr=False)
     _owned_pg: PgRepositories | None = field(default=None, repr=False)
     clock: Callable[[], datetime] = utcnow
@@ -232,13 +250,15 @@ class HarnessSystem:
             if self._owned_pg is not None:
                 await self._owned_pg.close()
 
-    def worker(self, *, lanes=(RunLane.FOREGROUND,), worker_id: str | None = None) -> Worker:
+    def worker(self, *, lanes=(RunLane.FOREGROUND,), worker_id: str | None = None,
+               capabilities: Iterable[str] | None = None) -> Worker:
         worker = Worker(
             self.tasks,
             self.builder,
             self.runner,
             self.agents,
             lanes=lanes,
+            capabilities=capabilities,
             heartbeat_interval_sec=self.config.heartbeat_interval_sec,
             release_attempt=self._data.release,
             worker_id=worker_id,
@@ -302,6 +322,7 @@ def build_system(
     transform = TransformService(repos, artifacts, versions, clock=clock, runtime_clock=runtime_clock)
     connect, *other_data = data_connectors(artifacts, tasks=repos.tasks, versions=versions)
     profile = DataProfileConnector(artifacts)
+    from .tools.connectors.dialogue_evidence import dialogue_connectors
     connectors = [
         *(connector for connector in p0_connectors(artifacts) if connector.spec.name != "artifacts.read"),
         AuthorizedArtifactReadConnector(artifacts, delivery),
@@ -316,6 +337,7 @@ def build_system(
         BackgroundResultsMentionConnector(delivery, suggestions, repos.tasks),
         MemorySearchConnector(memory, delivery, main_memories),
         MemoryReadConnector(memory, delivery, main_memories),
+        *dialogue_connectors(lambda: getattr(gateway, "dialogue", None)),
     ]
     bindings = actor_recipient_bindings(spec["tokens"]) if "tokens" in spec else None
     gateway = ToolGateway(
@@ -373,7 +395,12 @@ def build_system(
     )
     tasks.transform = transform
     from .dialogue import Dialogue, DialogueContext
-    dialogue = Dialogue(repos, tasks, delivery, transform, clock) if repos.dialogue else None
+    dialogue = Dialogue(repos, tasks, delivery, transform, clock,
+                        max_table_inputs=getattr(model, "max_table_inputs", 12),
+                        history_prefetch=config.dialogue_history_prefetch) if repos.dialogue else None
+    if dialogue is not None and config.actor_model_key:
+        from .runtime.models.personal import PersonalModels
+        runner.personal_models = PersonalModels(dialogue.store, config.actor_model_key, config.actor_model_test_endpoint)
     if dialogue is not None:
         from .dialogue_attachments import vision_model
         dialogue.vision_enabled = vision_model(model)
@@ -397,10 +424,60 @@ def build_system(
     dispatcher = NoticeDispatcher(delivery, feishu, actor_bindings=bindings,
                                   system_clock=runtime_clock, max_attempts=config.max_attempts,
                                   reconcile_grace_sec=config.reconcile_grace_sec)
+    from .personal.feishu_bots import FeishuBots
+    feishu_bots = FeishuBots(runner.personal_models, actor_bindings=bindings or {},
+                             store=dialogue.store if dialogue else None,
+                             app_id=os.getenv(config.feishu_app_id_env), app_secret=os.getenv(config.feishu_app_secret_env),
+                             managed_accounts={(entry["scope_id"], entry["actor_id"]) for entry in spec.get("tokens", ())
+                                               if entry.get("personal_feishu") is True})
+    dispatcher.feishu_bots = feishu_bots
+    gateway.feishu_bots = feishu_bots
+
+    web_watches = web_watch_runner = scheduled_tasks = scheduled_runner = research_archive = None
+    if dialogue is not None:
+        from .personal.web_page import read_public_page
+        from .storage.web_watches import WebWatches
+        from .tasks.web_watch import WebWatchRunner
+        web_watches = WebWatches(dialogue.store)
+        dialogue.web_watches = web_watches
+        actors = {(token["scope_id"], token["actor_id"]) for token in spec.get("tokens", ())}
+        web_watch_runner = WebWatchRunner(web_watches, read_public_page, repos.events, dispatcher,
+                                         runtime_clock, auto_dispatch=config.feishu_auto_dispatch,
+                                         actors=actors if "tokens" in spec or "web_watch_accounts" in spec else None,
+                                         web_watch_accounts=spec.get("web_watch_accounts", ()))
+        from .research_archive import ResearchArchive
+        research_archive = ResearchArchive(dialogue)
+        from .personal.public_search import search_public
+        from .personal.scheduled_preferences import scheduled_preferences
+        from .storage.scheduled_tasks import ScheduledTasks
+        from .tasks.scheduled_tasks import ScheduledTaskRunner
+        scheduled_tasks = ScheduledTasks(dialogue.store, clock=runtime_clock)
+        dialogue.scheduled_tasks = scheduled_tasks
+        scheduled_runner = ScheduledTaskRunner(
+            scheduled_tasks, read_public_page, search_public, runner.personal_models, repos.events,
+            dispatcher, runtime_clock, auto_dispatch=config.feishu_auto_dispatch,
+            account_gate=web_watch_runner.unavailable_reason, web_origin=config.public_web_origin,
+            preferences=lambda actor: scheduled_preferences(dialogue, actor),
+        )
+
+    async def authorized_feishu_action(scope_id, task_id, args):
+        task = await repos.tasks.get(scope_id, task_id)
+        recipient = f"{args['receive_id_type']}:{args['receive_id']}"
+        return await gateway.feishu_route_allowed(task, recipient)
+
+    feishu.authorized_action = authorized_feishu_action
     recovery = Recovery(repos.tasks, config, runtime_clock, gateway=gateway, actions=repos.actions,
                         events=repos.events, repair_baselines=lambda: baseline_writer.recover(policy.users),
                         recover_deletions=dialogue.store.recover_deletions if dialogue else None,
                         recover_notices=dispatcher.recover if config.feishu_auto_dispatch else None)
+    def feishu_dispatch_configuration():
+        app_id = os.getenv(config.feishu_app_id_env, "")
+        return {
+            "auto_dispatch": config.feishu_auto_dispatch,
+            "credentials_available": bool(app_id and os.getenv(config.feishu_app_secret_env)),
+            "bot_app_id": app_id if re.fullmatch(r"cli_[a-zA-Z0-9]+", app_id) else None,
+        }
+
     return HarnessSystem(
         config=config,
         repos=repos,
@@ -418,8 +495,10 @@ def build_system(
         dispatcher=dispatcher,
         scheduler=Scheduler(repos, proactive, recovery, MockCalendarSource(), habits=habits, clock=clock,
                             data_workflows=dialogue.workflows if dialogue is not None else None,
+                            web_watches=web_watch_runner, scheduled_tasks=scheduled_runner, research_archive=research_archive,
                             heartbeat_root=config.artifact_root, system_clock=runtime_clock,
-                            dispatch_pending=dispatcher.dispatch_pending if config.feishu_auto_dispatch else None),
+                            dispatch_pending=dispatcher.dispatch_pending if config.feishu_auto_dispatch else None,
+                            dispatch_configuration=feishu_dispatch_configuration),
         memory=memory,
         main_memories=main_memories,
         suggestions=suggestions,
@@ -427,6 +506,11 @@ def build_system(
         _data=connect,
         transform=transform,
         dialogue=dialogue,
+        personal_models=runner.personal_models,
+        feishu_bots=feishu_bots,
+        web_watches=web_watches,
+        scheduled_tasks=scheduled_tasks,
+        research_archive=research_archive,
         _features=features,
         _owned_pg=owned_pg,
         clock=clock,

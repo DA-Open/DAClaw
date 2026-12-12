@@ -7,6 +7,7 @@ from ..contracts import (
     SubscriptionStatus, TaskStatus, Usage,
 )
 from ..delivery.rules import change_feedback
+from ..personal.data_cards import card_binding
 from ..personal.analysis_types import VERSION_SOURCE
 from ..personal.transform_types import FAILURE_SOURCE, RERUN_CAPABILITY, dependency_paths, with_registered_chain
 from ..tasks.proactive_controller import active
@@ -116,23 +117,24 @@ class PgSubscriptionRepository:
         async with self._db.engine.connect() as conn:
             return [_subscription(b) for b in (await conn.execute(select(s.subscriptions.c.body))).scalars()]
 
-    async def decisions(self, scope_id, subscription_id):
+    async def decisions(self, scope_id, subscription_id, *, limit=None):
         async with self._db.engine.connect() as conn:
             await self._get(conn, scope_id, subscription_id)
             # Newest last: callers read the tail as "the most recent decision",
             # and without an order PostgreSQL may return rows in any sequence.
-            rows = (await conn.execute(
+            time = cast(s.subscription_events.c.body["decided_at"].astext, DateTime(timezone=True))
+            sequence = s.events.c.seq
+            query = (
                 select(s.subscription_events.c.body)
                 .where(s.subscription_events.c.subscription_id == subscription_id)
                 # Order by the timestamp itself: the text form sorts ".100000Z"
                 # before "Z" because "." < "Z", so sub-second rows would come first.
                 .select_from(s.subscription_events.join(s.events, s.events.c.id == s.subscription_events.c.event_id))
-                .order_by(
-                    cast(s.subscription_events.c.body["decided_at"].astext, DateTime(timezone=True)),
-                    s.events.c.seq,
-                )
-            )).scalars()
-            return [AdmissionDecision.model_validate(b) for b in rows]
+            )
+            query = (query.order_by(time, sequence) if limit is None
+                     else query.order_by(time.desc(), sequence.desc()).limit(limit))
+            rows = [AdmissionDecision.model_validate(b) for b in (await conn.execute(query)).scalars()]
+            return rows if limit is None else rows[::-1]
 
     async def _update_feedback(self, conn, scope_id, subscription_id, task_id, label, label_source, now, **edit):
         events = s.subscription_events
@@ -278,7 +280,7 @@ class PgSubscriptionRepository:
             if with_runtime_state:
                 versions = await self._covered_versions(conn, event.scope_id, sub.resources) if sub.capability_ref in {
                     "analysis_watch@1", RERUN_CAPABILITY,
-                } else {}
+                } or card_binding(sub) else {}
                 paused = bool((await self._db.pauses(conn)).intersection(pause_keys(sub.scope_id, sub.id, actor_id=sub.owner_id)))
                 args += (versions, paused)
             record, task = evaluate(*args)

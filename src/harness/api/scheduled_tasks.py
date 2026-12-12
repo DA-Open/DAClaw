@@ -1,0 +1,76 @@
+"""Account-scoped scheduled-task planning, management and run history."""
+from fastapi import APIRouter, Query, Request
+from pydantic import ValidationError
+
+from ..contracts import ErrorCode, InvalidRequest
+from ..storage.scheduled_tasks import EditIn, PreviewIn, TaskSpec
+from .errors import ApiError
+
+
+def routes(system):
+    router = APIRouter(prefix="/me/scheduled-tasks")
+    tasks = system.scheduled_tasks
+    runner = system.scheduler.scheduled_tasks
+
+    async def require_active(actor):
+        reason = await runner.unavailable_reason(actor)
+        if reason:
+            raise ApiError(403, ErrorCode.FORBIDDEN, reason)
+
+    @router.get("")
+    async def list_tasks(request: Request):
+        actor = request.state.actor
+        reason = await runner.unavailable_reason(actor)
+        return {"items": await tasks.list(actor), "can_schedule": reason is None, "unavailable_reason": reason}
+
+    @router.post("/preview")
+    async def preview(payload: PreviewIn, request: Request):
+        actor = request.state.actor
+        await require_active(actor)
+        return await runner.preview(actor, payload)
+
+    @router.post("")
+    async def create(payload: TaskSpec, request: Request):
+        actor = request.state.actor
+        await require_active(actor)
+        await runner.require_model(actor, payload.model_profile_id)
+        baseline = None
+        if payload.kind == "web_change" and payload.schedule.kind == "once":
+            baseline = await runner.baseline_for_once(payload)
+            await require_active(actor)
+        return await tasks.create(actor, payload, runner.clock(), baseline=baseline)
+
+    @router.patch("/{task_id}")
+    async def edit(task_id: str, payload: EditIn, request: Request):
+        actor = request.state.actor
+        expected = await tasks.get(actor, task_id)
+        old = {key: expected[key] for key in TaskSpec.model_fields}
+        previous = TaskSpec.model_validate(old)
+        changes = payload.model_dump(exclude_unset=True, exclude={"paused"})
+        try:
+            spec = TaskSpec.model_validate(old | changes)
+        except ValidationError:
+            raise InvalidRequest("请核对任务的来源、运行时间和投递方式。") from None
+        if payload.paused is False or (changes and payload.paused is not True):
+            await require_active(actor)
+            await runner.require_model(actor, spec.model_profile_id)
+        baseline = None
+        reset_baseline = (spec.source != previous.source or spec.schedule != previous.schedule
+                          or (payload.paused is False and expected["status"] == "paused"))
+        if (spec.kind == "web_change" and spec.schedule.kind == "once" and reset_baseline
+                and payload.paused is not True and (expected["status"] != "paused" or payload.paused is False)):
+            baseline = await runner.baseline_for_once(spec)
+            await require_active(actor)
+        return await tasks.edit(actor, task_id, spec, payload.paused, runner.clock(), expected=expected, baseline=baseline)
+
+    @router.delete("/{task_id}")
+    async def delete(task_id: str, request: Request):
+        await tasks.delete(request.state.actor, task_id, runner.clock())
+        return {"deleted": True}
+
+    @router.get("/{task_id}/runs")
+    async def runs(task_id: str, request: Request, before: str | None = Query(None, max_length=72),
+                   limit: int = Query(30, ge=1, le=100)):
+        return await tasks.runs(request.state.actor, task_id, before=before, limit=limit)
+
+    return router

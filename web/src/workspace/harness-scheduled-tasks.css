@@ -1,0 +1,175 @@
+.dara-scheduled-page {
+  display: grid;
+  grid-template-columns: clamp(180px, 29%, 255px) minmax(0, 1fr);
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  border-top: 1px solid var(--dara-line);
+}
+.dara-scheduled-list, .dara-scheduled-content { min-width: 0; min-height: 0; overflow: auto; }
+.dara-scheduled-list { padding: 18px 14px 30px; border-right: 1px solid var(--dara-line); background: var(--dara-side); }
+.dara-scheduled-list-head, .dara-scheduled-detail-head, .dara-scheduled-run-top, .dara-scheduled-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.dara-scheduled-list-head { justify-content: space-between; margin-bottom: 22px; }
+.dara-scheduled-list-head h1 { margin: 0; font-size: 16px; font-weight: 650; }
+.dara-scheduled-list-head .dara-primary, .dara-scheduled-back { display: inline-flex; align-items: center; gap: 5px; }
+.dara-scheduled-list-head .dara-primary { padding: 7px 8px; }
+.dara-scheduled-page .dara-secondary, .dara-scheduled-list-head .dara-primary, .dara-history-anchor-bar button {
+  min-height: 35px;
+  padding: 6px 10px;
+  border-radius: 8px;
+}
+.dara-scheduled-group { margin-bottom: 21px; }
+.dara-scheduled-group h2 { margin: 0 0 6px; font-weight: 600; font-size: 13px; color: var(--dara-muted); }
+.dara-scheduled-group :is(ul, p) { margin: 0; padding: 0; list-style: none; }
+.dara-scheduled-group p { padding: 4px 8px; font-size: 12px; color: var(--dara-muted); }
+.dara-scheduled-group button {
+  display: grid;
+  width: 100%;
+  gap: 4px;
+  min-height: 44px;
+  padding: 7px 8px;
+  border-radius: 8px;
+  text-align: start;
+}
+.dara-scheduled-group button:is(:hover, [aria-pressed="true"]) { color: var(--dara-ink); background: var(--dara-hover); }
+.dara-scheduled-group button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dara-scheduled-group button small, .dara-scheduled-muted, .dara-scheduled-watches { font-size: 13px; color: var(--dara-muted); }
+.dara-scheduled-watches { display: block; border-top: 1px solid var(--dara-line); padding: 13px 4px 0; }
+.dara-scheduled-watches:hover { color: var(--dara-ink); text-decoration: underline; }
+.dara-scheduled-content { padding: clamp(18px, 4vw, 40px); }
+.dara-scheduled-overview { max-width: 640px; margin: clamp(16px, 7vh, 86px) auto 0; text-align: center; }
+.dara-scheduled-overview > svg { margin: 0 auto 12px; color: var(--dara-muted); }
+.dara-scheduled-overview h2, .dara-scheduled-detail h2 { margin: 0; font-size: 24px; font-weight: 650; overflow-wrap: anywhere; }
+.dara-scheduled-overview > p { margin: 8px auto 23px; font-size: 14px; color: var(--dara-muted); }
+.dara-scheduled-templates { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; text-align: start; }
+.dara-scheduled-templates button { display: flex; align-items: flex-start; gap: 10px; border: 1px solid var(--dara-line); background: var(--dara-card); padding: 12px; text-align: start; }
+.dara-scheduled-templates button:hover:enabled { background: var(--dara-hover); }
+.dara-scheduled-templates :is(svg, small) { color: var(--dara-muted); }
+.dara-scheduled-templates svg { flex: 0 0 auto; margin-top: 2px; }
+.dara-scheduled-templates :is(strong, small) { display: block; }
+.dara-scheduled-templates small { margin-top: 4px; line-height: 1.5; white-space: normal; }
+.dara-scheduled-suggestions {
+  margin-top: 20px;
+  padding: 13px;
+  border: 1px solid var(--dara-line);
+  border-radius: 10px;
+  text-align: start;
+}
+.dara-scheduled-overview .dara-scheduled-suggestions h2 { margin-bottom: 5px; font-size: 16px; }
+.dara-scheduled-suggestions > p { margin: 0; font-size: 13px; color: var(--dara-muted); }
+.dara-scheduled-legacy { margin-top: 24px; padding: 10px 0; border-top: 1px solid var(--dara-line); text-align: start; }
+.dara-scheduled-legacy > summary, .dara-scheduled-advanced > summary { cursor: pointer; min-height: 34px; color: var(--dara-muted); font-size: 13px; }
+.dara-scheduled-detail { max-width: 880px; margin: 0 auto; }
+.dara-scheduled-detail-head { justify-content: space-between; align-items: flex-end; }
+.dara-scheduled-detail-head > div:first-of-type { flex: 1 1 180px; min-width: 0; }
+.dara-scheduled-detail-head :is(h2, p) { margin: 0; }
+.dara-scheduled-detail a, .dara-scheduled-run-top a { text-decoration: underline; overflow-wrap: anywhere; }
+.dara-scheduled-detail a svg, .dara-scheduled-plan-info p svg { display: inline-block; vertical-align: text-bottom; }
+.dara-scheduled-plan-info { padding-block: 12px; }
+.dara-scheduled-plan-info p { margin: 6px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.dara-scheduled-plan-info a { font-size: 13px; }
+.dara-scheduled-runs { border-top: 1px solid var(--dara-line); margin-top: 8px; padding-top: 14px; }
+.dara-scheduled-runs h3 { margin: 0 0 12px; font-size: 17px; font-weight: 650; }
+.dara-scheduled-runs > ol { margin: 0 0 14px; padding: 0; list-style: none; }
+.dara-scheduled-runs > ol > li { padding: 13px 0; border-bottom: 1px solid var(--dara-line); overflow-wrap: anywhere; }
+.dara-scheduled-runs > ol > li p { margin: 7px 0 8px; white-space: pre-wrap; }
+.dara-scheduled-runs > ol > li ul { margin: 8px 0 12px; padding-inline-start: 18px; }
+.dara-scheduled-run-top { justify-content: space-between; }
+.dara-scheduled-run-top :is(a, time) { font-size: 13px; color: var(--dara-muted); }
+.dara-scheduled-back { display: none; }
+.dara-scheduled-action-error, .dara-scheduled-editor [role="alert"] { color: var(--dara-error); overflow-wrap: anywhere; }
+
+.dara-scheduled-dialog { width: min(660px, calc(100vw - 24px)); overflow: hidden; }
+.dara-scheduled-dialog > .dara-dialog-inner {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  max-height: calc(100dvh - 80px);
+}
+.dara-scheduled-editor { display: flex; flex-direction: column; min-height: 0; margin-top: 12px; }
+.dara-scheduled-editor-fields { margin-inline: -3px; padding: 3px; border: 0; min-width: 0; min-height: 0; overflow: auto; }
+.dara-scheduled-editor-fields > label { display: block; margin-bottom: 6px; font-weight: 600; }
+.dara-scheduled-editor :is(textarea, input:not([type="checkbox"]), select) {
+  display: block;
+  min-width: 0;
+  color: var(--dara-ink);
+  background: var(--dara-paper);
+  border: 1px solid var(--dara-line);
+  border-radius: 8px;
+  padding: 6px 9px;
+  font-size: 14px;
+}
+.dara-scheduled-editor textarea { width: 100%; resize: vertical; min-height: 90px; }
+.dara-scheduled-editor-group, .dara-scheduled-preview { margin: 12px 0; padding: 0 12px; border: 1px solid var(--dara-line); border-radius: 10px; }
+.dara-scheduled-control {
+  display: grid;
+  grid-template-columns: minmax(120px, 1fr) minmax(0, min(50%, 280px));
+  align-items: center;
+  gap: 6px 14px;
+  min-height: 51px;
+  font-size: 14px;
+}
+.dara-scheduled-control + .dara-scheduled-control { border-top: 1px solid var(--dara-line); }
+.dara-scheduled-control input, .dara-scheduled-control select { width: 100%; }
+.dara-scheduled-control input[type="checkbox"] { width: auto; justify-self: end; }
+.dara-scheduled-checks { display: flex; flex-wrap: wrap; gap: 5px 12px; justify-content: flex-end; }
+.dara-scheduled-checks label { display: flex; align-items: center; gap: 5px; }
+.dara-scheduled-checks input { width: auto; }
+.dara-scheduled-advanced > summary { min-height: 30px; }
+.dara-scheduled-advanced .dara-scheduled-editor-group { margin-top: 0; }
+.dara-scheduled-preview { padding-block-start: 10px; }
+.dara-scheduled-preview :is(h3, p) { margin: 0 0 5px; }
+.dara-scheduled-preview h3 { font-weight: 650; }
+.dara-scheduled-editor > footer, .dara-scheduled-delete > footer {
+  justify-content: flex-end;
+  flex-shrink: 0;
+  margin-top: 10px;
+  padding-top: 9px;
+  border-top: 1px solid var(--dara-line);
+}
+.dara-scheduled-dialog footer button {
+  min-height: 39px;
+  padding: 7px 12px;
+  border-radius: 8px;
+}
+.dara-scheduled-delete p { overflow-wrap: anywhere; }
+.dara-workspace[data-route="scheduled"] :is(.dara-sidebar-scroll, .dara-rail) [aria-current="page"] { background: var(--dara-hover); color: var(--dara-ink); }
+.dara-history-anchor-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  margin: 0 clamp(12px, 3vw, 30px) 8px;
+  border: 1px solid var(--dara-line);
+  border-radius: 9px;
+  background: var(--dara-card);
+  font-size: 13px;
+  color: var(--dara-muted);
+}
+.dara-history-anchor-target {
+  border-radius: 10px;
+  outline: 2px solid var(--dara-accent);
+  outline-offset: 3px;
+  scroll-margin-block: 16px;
+}
+@media (max-width: 770px) {
+  .dara-scheduled-page { display: block; overflow: auto; }
+  .dara-scheduled-list, .dara-scheduled-content { overflow: visible; }
+  .dara-scheduled-list { border-right: 0; border-bottom: 1px solid var(--dara-line); }
+  .dara-scheduled-page[data-detail="false"] > [data-selected="true"], .dara-scheduled-page[data-detail="true"] > .dara-scheduled-list { display: none; }
+  .dara-scheduled-detail-head { align-items: start; }
+  .dara-scheduled-back { display: inline-flex; margin-right: 80%; }
+}
+@media (max-width: 430px) {
+  .dara-scheduled-content { padding: 16px; }
+  .dara-scheduled-control { grid-template-columns: minmax(0, 1fr); min-height: 0; padding: 8px 0; }
+  .dara-scheduled-checks { justify-content: flex-start; }
+  .dara-scheduled-editor :is(textarea, input:not([type="checkbox"]), select) { font-size: 16px; }
+}

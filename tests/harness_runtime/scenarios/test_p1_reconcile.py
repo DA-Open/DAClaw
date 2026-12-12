@@ -138,6 +138,28 @@ async def test_resolve_happened_or_not_happened(case, outcome, expected):
     assert case.connector.reconcile_calls == 0
 
 
+async def test_stale_browser_reconciliation_cannot_settle_a_new_verification_snapshot(case):
+    case.clock.advance(60)
+    await case.recovery.tick(case.clock())
+    before = await case.client.get(case.url, headers=AUTH)
+    stale = before.json()["unsettled_actions"][0]["reconciliation_ref"]
+    assert stale
+    case.clock.advance(60)
+    case.connector.reconcile_result = ReconcileResult(status="unsupported")
+    await case.recovery.tick(case.clock())
+    fresh = await case.client.get(case.url, headers=AUTH)
+    current = fresh.json()["unsettled_actions"][0]["reconciliation_ref"]
+    assert current != stale
+
+    action = {"outcome": "happened", "reconciliation_ref": stale}
+    denied = await case.client.post(case.resolve, headers=AUTH, json=action)
+    assert denied.status_code == 409
+    assert (await stored_action(case)).status is ActionStatus.UNKNOWN
+    accepted = await case.client.post(case.resolve, headers=AUTH, json=action | {"reconciliation_ref": current})
+    assert accepted.status_code == 200
+    assert (await stored_action(case)).status is ActionStatus.SUCCEEDED
+
+
 async def test_resolve_other_user_403(case):
     response = await case.client.post(case.resolve, headers={"Authorization": "Bearer other"}, json={"outcome": "happened"})
     assert response.status_code == 403

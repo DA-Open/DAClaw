@@ -1,0 +1,1156 @@
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { FormEvent } from "react";
+import { Link, useLocation, useNavigate } from "react-router-dom";
+import { ArrowUp, Bell, CalendarCheck, Ellipsis, FlaskConical, Folder, Home, Menu, MessageSquare, Moon, PanelLeftClose, PanelLeftOpen, Plus, Puzzle, Settings, Sparkles, Sun, X } from "lucide-react";
+import ResearchPage, { ResearchNav } from "../pages/ResearchPage";
+import { DaraOutline, DaraProfile, Dialog, Wordmark } from "./components";
+import { HarnessMessageInputs } from "./HarnessMessageInputs";
+import { HarnessArtifacts } from "./HarnessArtifacts";
+import { AttachmentMenu, ComposerPopover, SelectedAttachments, SkillList } from "./HarnessComposerMenus";
+import { ComposerForm } from "./ComposerForm";
+import type { ComposerMenu } from "./HarnessComposerMenus";
+import { acceptsAttachment, attachmentFormats, composerSkills, sourceKindFor } from "./harnessComposer";
+import type { ComposerSkill, ComposerSkillId, HarnessSkill, SourceKind } from "./harnessComposer";
+import { HarnessAccountAvatar } from "./HarnessAccountAvatar";
+import { HarnessReminder } from "./HarnessReminder";
+import { HarnessSettings } from "./HarnessSettings";
+import { HarnessAttentionPage } from "./HarnessAttentionPage";
+import { HarnessScheduledTasks } from "./HarnessScheduledTasks";
+import { HarnessTaskPanel } from "./HarnessTaskPanel";
+import { HarnessProjectFiles } from "./HarnessProjectFiles";
+import { HarnessRecentMenu } from "./HarnessRecentMenu";
+import { copyConversationTitle, copyPrivateConversationLink, copyRecentConversationText, exportRecentConversationMarkdown } from "./harnessConversationActions";
+import { MessageActions } from "./MessageActions";
+import { convPath, HarnessClient, HarnessError, key, pathId, rememberSession, sessionToken } from "./harnessClient";
+import type { Conversation, Flow, Me, Message, Page, Project, Source, Timeline } from "./harnessClient";
+import { messageAnchor, daraMessagePath, useHistoricalMessage } from "./historyAnchor";
+import "./workspace.css";
+import "./data-expert.css";
+import "./harness-workspace.css";
+
+const HarnessAnswerMarkdown = lazy(() => import("./HarnessAnswerMarkdown"));
+
+type Session = { client: HarnessClient; id: string; me: Me };
+type WorkspaceEntry = { panel: "skills" | "settings" | "projects" | "watches" | "scheduled"; projectId?: string };
+type SourceChoice = { file: File; label: string } | { sourceId: string; label: string };
+type SourceSelection = SourceChoice & { id: string; uploaded?: { cid: string; id: string }; error?: string };
+type Retry = { request: string; reuseReply?: string };
+type DataReuseCandidate = { message_id: string; inputs: { name: string; revision?: number }[] };
+type DataReuseChoice = { draft: string; question: string; items: DataReuseCandidate[]; message?: string };
+type RecentDecision = { action: "rename" | "delete"; conversation: Conversation };
+const statuses: Record<string, string> = {
+  queued: "已排队", running: "正在运行", waiting: "等待处理", cancelling: "正在取消", cancelled: "已取消", failed: "任务失败", succeeded: "已完成", unavailable: "内容不可用",
+};
+const messagePath = (id: string) => convPath(id) + "/messages";
+const appearanceKey = (id: string) => "daraos-harness-theme:" + id;
+const draftsKey = (id: string) => "daraos-harness-drafts:" + id;
+const selectedConversation = (id: string | undefined, dara: Conversation | undefined) => id === "dara" ? dara?.id : id;
+const conversationHref = (value: Conversation) => "/chat/" + (value.kind === "dara" ? "dara" : pathId(value.id));
+
+function readTheme(id: string) {
+  try { return localStorage.getItem(appearanceKey(id)) === "dark"; }
+  catch { return false; }
+}
+
+function readDrafts(id: string): Record<string, string> {
+  try {
+    const value = JSON.parse(sessionStorage.getItem(draftsKey(id)) ?? "{}") as Record<string, unknown>;
+    return Object.fromEntries(Object.entries(value).filter(([, draft]) =>
+      typeof draft === "string" && draft.length <= 8000).slice(-40)) as Record<string, string>;
+  } catch {
+    return {};
+  }
+}
+
+export function HarnessWorkspace({ id, research, workspaceEntry }: { id?: string; research: boolean; workspaceEntry?: WorkspaceEntry }) {
+  const [session, setSession] = useState<Session>();
+  const [token, setToken] = useState("");
+  const [feishuLogin, setFeishuLogin] = useState(false);
+  const [advancedLogin, setAdvancedLogin] = useState(false);
+  const [pairingAvailable, setPairingAvailable] = useState(false);
+  const [usePairing, setUsePairing] = useState(() => new URLSearchParams(window.location.search).get("connect") === "personal");
+  const [busy, setBusy] = useState(true);
+  const [error, setError] = useState("");
+  const navigate = useNavigate();
+
+  const connect = useCallback(async (value: string, signal?: AbortSignal) => {
+    setBusy(true);
+    setError("");
+    const client = new HarnessClient(value);
+    try {
+      const [identity, me] = await Promise.all([
+        client.get<{ account_id: string }>("/me/session", signal), client.get<Me>("/me", signal),
+      ]);
+      if (signal?.aborted) return;
+      rememberSession(value);
+      setSession({ client, id: identity.account_id, me });
+      setToken("");
+    } catch (problem) {
+      if (!signal?.aborted) {
+        if (problem instanceof HarnessError && problem.status === 401) rememberSession("");
+        setError(problem instanceof Error ? problem.message : "无法访问 Harness 服务。");
+      }
+    } finally {
+      if (!signal?.aborted) setBusy(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    const restored = sessionToken();
+    const abort = new AbortController();
+    async function restore() {
+      const client = new HarnessClient("");
+      const login = await client.feishuLogin(abort.signal).catch(() => undefined);
+      if (abort.signal.aborted) return;
+      setFeishuLogin(Boolean(login?.enabled));
+      if (restored) { await connect(restored, abort.signal); return; }
+      if (login?.remembered) { await connect("", abort.signal); return; }
+      const issue = new URLSearchParams(window.location.search).get("login");
+      if (issue) {
+        setError(issue === "expired" ? "登录请求已过期，请重新使用飞书登录。" : issue === "cancelled" ? "已取消飞书授权。" : "未能验证飞书身份，请重试或联系应用管理员。");
+        setBusy(false);
+        return;
+      }
+      void new HarnessClient("").browserSession(abort.signal).then(value => {
+        if (abort.signal.aborted) return;
+        setPairingAvailable(Boolean(value.pairing));
+        if (value.remembered) void connect("", abort.signal);
+        else setBusy(false);
+      }).catch(() => { if (!abort.signal.aborted) setBusy(false); });
+    }
+    void restore();
+    return () => abort.abort();
+  }, [connect]);
+
+  async function pair(code: string) {
+    setBusy(true);
+    setError("");
+    try {
+      await new HarnessClient("").write("/me/browser-pairing", "POST", { code });
+      await connect("");
+      if (new URLSearchParams(window.location.search).get("connect") === "personal") navigate("/", { replace: true });
+    } catch (problem) {
+      setError(problem instanceof Error ? problem.message : "暂时无法连接本人账号。");
+      setBusy(false);
+    }
+  }
+
+  if (session) return <SignedWorkspace key={session.id} feishuLogin={feishuLogin} id={id} research={research} workspaceEntry={workspaceEntry} session={session} onMe={me => setSession({ ...session, me })}
+    signOut={async () => {
+      if (feishuLogin) await session.client.write("/auth/feishu/logout", "POST");
+      await session.client.clearBrowserSession();
+      rememberSession("");
+      setSession(undefined);
+      setUsePairing(false);
+      navigate("/", { replace: true });
+      void new HarnessClient("").browserSession().then(value => {
+        setPairingAvailable(Boolean(value.pairing));
+      }).catch(() => {});
+    }} />;
+
+  const pairing = pairingAvailable && usePairing;
+  return <main className="dara-workspace dara-harness-login" data-theme="light">
+    <form onSubmit={event => {
+      event.preventDefault();
+      const value = token.trim();
+      if (value) void (pairing ? pair(value) : connect(value));
+    }} autoComplete="off">
+      <Wordmark dark={false} />
+      <h1>{feishuLogin ? "登录 DaraOS" : "连接 DaraOS"}</h1>
+      {feishuLogin && <>
+        <button type="button" className="dara-primary" disabled={busy} onClick={() => {
+          rememberSession("");
+          window.location.assign("/api/harness/auth/feishu/start");
+        }}>使用飞书登录</button>
+        <button type="button" className="dara-secondary" aria-expanded={advancedLogin} onClick={() => setAdvancedLogin(!advancedLogin)}>其他登录方式</button>
+      </>}
+      {(!feishuLogin || advancedLogin) && <>
+      <label>{pairing ? "本人配对码" : "Harness 访问令牌"}<input type="password" autoComplete="off" value={token} required
+        onChange={event => setToken(event.target.value)} disabled={busy} /></label>
+      {pairing && <p>在已连接的本人网页打开「设置 → 个人信息」生成 8 位配对码。连接后，这个浏览器会记住你的本人账号。</p>}
+      <button type="submit" className="dara-primary" disabled={busy || !token.trim()}>
+        {busy ? "正在连接…" : pairing ? "连接本人账号" : "连接"}
+      </button>
+      {pairingAvailable && <button type="button" className="dara-secondary" disabled={busy} onClick={() => {
+        setUsePairing(!pairing);
+        setToken("");
+        setError("");
+      }}>{pairing ? "使用访问令牌" : "使用本人账号"}</button>}
+      </>}
+      {error && <p role="alert">{error}</p>}
+      {error && sessionToken() && <button type="button" className="dara-secondary"
+        disabled={busy} onClick={() => void connect(sessionToken())}>重试连接</button>}
+    </form>
+  </main>;
+}
+
+function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut, feishuLogin }: {
+  feishuLogin: boolean;
+  id?: string; research: boolean; workspaceEntry?: WorkspaceEntry; session: Session; onMe: (me: Me) => void; signOut: () => Promise<void>;
+}) {
+  const { client, me } = session;
+  const navigate = useNavigate();
+  const location = useLocation();
+  const [dark, setDark] = useState(() => readTheme(session.id));
+  const [collapsed, setCollapsed] = useState(false);
+  const [drawer, setDrawer] = useState(false);
+  const [peek, setPeek] = useState<"home">();
+  const [settings, setSettings] = useState(false);
+  const [taskId, setTaskId] = useState<string>();
+  const [navItem, setNavItem] = useState<Project>();
+  const [recentMenu, setRecentMenu] = useState<string>();
+  const [recentDecision, setRecentDecision] = useState<RecentDecision>();
+  const [recentName, setRecentName] = useState("");
+  const [recentActionError, setRecentActionError] = useState("");
+  const [recentActionBusy, setRecentActionBusy] = useState(false);
+  const visitedRecent = useRef<string | undefined>(undefined);
+  const [fileProject, setFileProject] = useState<Project>();
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchText, setSearchText] = useState("");
+  const [hits, setHits] = useState<Page<{user: Message; reply: Message}>>();
+  const [searched, setSearched] = useState("");
+  const [dara, setDara] = useState<Conversation>();
+  const [recent, setRecent] = useState<Page<Conversation>>({ items: [] });
+  const [projects, setProjects] = useState<Page<Project>>({ items: [] });
+  const [project, setProject] = useState<string>();
+  const [projectName, setProjectName] = useState<string>();
+  const [conversation, setConversation] = useState<Conversation>();
+  const [timeline, setTimeline] = useState<Timeline>({ items: [] });
+  const [historyLimit, setHistoryLimit] = useState({ id: "", pages: 1 });
+  const [connectionIssue, setConnectionIssue] = useState("");
+  const [navigationIssue, setNavigationIssue] = useState("");
+  const [navigationAttempt, setNavigationAttempt] = useState(0);
+  const [flows, setFlows] = useState<Record<string, Flow>>({});
+  const [restartingWorkflow, setRestartingWorkflow] = useState<string>();
+  const [settingsError, setError] = useState("");
+  const [drafts, setDrafts] = useState(() => readDrafts(session.id));
+  const [skillId, setSkillId] = useState<ComposerSkillId | undefined>(() => new URLSearchParams(location.search).get("skill") === "data" ? "data_expert" : undefined);
+  const [legacyPartnerName, setLegacyPartnerName] = useState(() => {
+    try { return localStorage.getItem("dara-partner:" + session.id) || ""; } catch { return ""; }
+  });
+  const [directory, setDirectory] = useState(false);
+  const directoryOpen = directory || workspaceEntry?.panel === "skills";
+  const [composerMenu, setComposerMenu] = useState<ComposerMenu>();
+  const closeComposerMenu = useCallback(() => setComposerMenu(undefined), []);
+  const projectEntryId = workspaceEntry?.panel === "projects" ? workspaceEntry.projectId : undefined;
+  const [entryProject, setEntryProject] = useState<Project>();
+  const [entryProjectError, setEntryProjectError] = useState<{ id: string; message: string }>();
+  const [catalogRetry, setCatalogRetry] = useState(0);
+  const [catalog, setCatalog] = useState<HarnessSkill[]>();
+  const [tableLimit, setTableLimit] = useState(12);
+  const [catalogError, setCatalogError] = useState("");
+  useEffect(() => {
+    const abort = new AbortController();
+    setCatalog(undefined); setCatalogError("");
+    void client.get<Page<HarnessSkill> & { max_table_inputs?: number }>("/dialogue/skills", abort.signal).then(value => {
+      if (abort.signal.aborted) return;
+      setTableLimit(value.max_table_inputs ?? 12);
+      setCatalog(value.items);
+    })
+      .catch(error => { if (!abort.signal.aborted) setCatalogError(String(error)); });
+    return () => abort.abort();
+  }, [client, catalogRetry]);
+  useEffect(() => {
+    if (!projectEntryId) return;
+    const abort = new AbortController();
+    void client.get<Project>("/projects/" + pathId(projectEntryId), abort.signal)
+      .then(value => {
+        if (abort.signal.aborted) return;
+        setEntryProject(value);
+        setEntryProjectError(undefined);
+      })
+      .catch(error => {
+        if (!abort.signal.aborted) setEntryProjectError({ id: projectEntryId, message: String(error) });
+      });
+    return () => abort.abort();
+  }, [client, projectEntryId]);
+  const [pickerProject, setPickerProject] = useState<string>();
+  const [sources, setSources] = useState<Source[]>();
+  const [checkedSources, setCheckedSources] = useState<string[]>([]);
+  const draftConversation = useRef<{ draft: string; cid?: string } | undefined>(undefined);
+  const [sourceError, setSourceError] = useState("");
+  const [selections, setSelections] = useState<Partial<Record<SourceKind, SourceSelection[]>>>({});
+  const [reminder, setReminder] = useState<Message>();
+  const [parent, setParent] = useState<string>();
+  const [sending, setSending] = useState(false);
+  const tableInput = useRef<HTMLInputElement>(null);
+  const imageInput = useRef<HTMLInputElement>(null);
+  const editor = useRef<HTMLTextAreaElement>(null);
+  const log = useRef<HTMLDivElement>(null);
+  const anchorNode = useRef<HTMLElement>(null);
+  const follow = useRef(true);
+  const retry = useRef<Retry | undefined>(undefined);
+  const [reuseChoice, setReuseChoice] = useState<DataReuseChoice>();
+  const seenCursor = useRef<string | undefined>(undefined);
+  const currentConversation = selectedConversation(id, dara);
+  const anchor = messageAnchor(location.pathname, location.search);
+  const historical = useHistoricalMessage(client, currentConversation, anchor);
+  const waitingForDara = id === "dara" && !currentConversation;
+  const active = anchor ? historical.conversation : conversation?.id === currentConversation ? conversation : undefined;
+  const maxPages = currentConversation === historyLimit.id ? historyLimit.pages : 1;
+  const activeProject = id ? active?.project_id : project;
+  const draftKey = id ? "chat:" + id : "new:" + (project ?? "");
+  const text = drafts[draftKey] ?? "";
+  const currentDraft = useRef(draftKey);
+  const partnerName = legacyPartnerName && (!dara || dara.title === "你的 Dara")
+    ? legacyPartnerName : dara?.title || "Dara";
+  const skills = useMemo(() => composerSkills(catalog), [catalog]);
+  const preferredTable = skills.find(skill => skill.enabled && sourceKindFor(skill.id) === "table");
+  const canAddImage = skills.some(skill => skill.id === "image_read" && skill.enabled);
+  const selectedSkill = skills.find(skill => skill.id === skillId);
+  const sourceKind = sourceKindFor(skillId);
+  const selection = sourceKind ? selections[sourceKind] : undefined;
+  const canSend = !!text.trim() && !sending && !waitingForDara &&
+    (!skillId || !!selectedSkill?.enabled) && (!sourceKind || !!selection?.length) && (sourceKind !== "table" || (selection?.length ?? 0) <= tableLimit);
+  const shownTimeline = anchor ? historical.result : timeline;
+  const items = useMemo(() => active ? shownTimeline?.items ?? [] : [], [active, shownTimeline?.items]);
+  const latestUserPosition = items.reduce((latest, item) => item.kind === "user" ? Math.max(latest, item.position) : latest, 0);
+  const byId = useMemo(() => new Map(items.map(item => [item.id, item])), [items]);
+  const workflowInputs = useMemo(() => new Set(items.flatMap(item =>
+    item.kind === "user" && item.mode === "transform" && item.workflow_id ? [item.workflow_id] : [])), [items]);
+  const timelineTasks = useMemo(() => new Set(items.flatMap(item => item.task_id ? [item.task_id] : [])), [items]);
+  const replyTarget = parent && active ? byId.get(parent) : undefined;
+
+  useEffect(() => { currentDraft.current = draftKey; }, [draftKey]);
+  useEffect(() => {
+    if (!pickerProject) return;
+    const abort = new AbortController();
+    void client.get<Page<Source>>("/projects/" + pathId(pickerProject) + "/sources", abort.signal)
+      .then(result => { if (!abort.signal.aborted) setSources(result.items.filter(source => source.available)); })
+      .catch(error => { if (!abort.signal.aborted) setSourceError(String(error)); });
+    return () => abort.abort();
+  }, [client, pickerProject]);
+  useEffect(() => {
+    try { sessionStorage.setItem(draftsKey(session.id), JSON.stringify(drafts)); } catch { /* The current tab still has the draft. */ }
+  }, [session.id, drafts]);
+
+  function setText(value: string) {
+    setDrafts(current => {
+      const entries = Object.entries(current).filter(([name]) => name !== draftKey);
+      if (value) entries.push([draftKey, value]);
+      return Object.fromEntries(entries.slice(-40));
+    });
+  }
+
+  const refreshNavigation = useCallback(async (signal?: AbortSignal) => {
+    const parameters = new URLSearchParams({ limit: "40" });
+    if (project) parameters.set("project_id", project);
+    const results = await Promise.allSettled([
+      client.get<Conversation>("/conversations/dara", signal).then(setDara),
+      client.get<Page<Conversation>>("/conversations?" + parameters, signal).then(setRecent),
+      client.get<Page<Project>>("/projects?limit=40", signal).then(setProjects),
+    ]);
+    const failed = results.find(result => result.status === "rejected");
+    if (failed?.status === "rejected") throw failed.reason;
+  }, [client, project]);
+
+  const updateRecentConversation = useCallback((updated: Conversation) => {
+    setRecent(previous => ({
+      ...previous,
+      items: previous.items.flatMap(item => item.id !== updated.id ? [item] :
+        project && updated.project_id !== project ? [] : [{ ...item, ...updated }]),
+    }));
+    setConversation(previous => previous?.id === updated.id ? { ...previous, ...updated } : previous);
+  }, [project]);
+
+  const clearRecentUnread = useCallback((cid: string) => {
+    void client.write<Conversation>(convPath(cid) + "/unread", "PUT", { unread: false })
+      .then(updateRecentConversation).catch(() => { /* Failure preserves the server's unread indicator. */ });
+  }, [client, updateRecentConversation]);
+
+  useEffect(() => {
+    const abort = new AbortController();
+    let timer = 0;
+    let delay = 3000;
+    async function load() {
+      try {
+        await refreshNavigation(abort.signal);
+        if (!abort.signal.aborted) setNavigationIssue("");
+      } catch (error) {
+        if (abort.signal.aborted) return;
+        setNavigationIssue(error instanceof Error ? error.message : "暂时无法载入侧栏。");
+        if (error instanceof HarnessError && [401, 403, 404].includes(error.status)) return;
+        timer = window.setTimeout(() => { void load(); }, delay);
+        delay = Math.min(delay * 2, 15000);
+      }
+    }
+    void load();
+    return () => { abort.abort(); window.clearTimeout(timer); };
+  }, [refreshNavigation, navigationAttempt]);
+
+  useEffect(() => {
+    if (!currentConversation || anchor) {
+      visitedRecent.current = undefined;
+      return;
+    }
+    const abort = new AbortController();
+    const signal = abort.signal;
+    let timer = 0;
+    let initial = true;
+    let cursor: string | undefined;
+    let delay = 1500;
+    async function load() {
+      try {
+        if (document.hidden && !initial) return;
+        const id = currentConversation!;
+        const next = await client.get<Timeline>(messagePath(id) + "?limit=30" + (cursor ? "&after=" + pathId(cursor) : ""), signal);
+        if (next.reset) {
+          cursor = undefined; setTimeline({ items: [] }); setFlows({}); return;
+        }
+        for (let page = 1; !cursor && page < maxPages && next.before; page++) {
+          const prior = await client.get<Timeline>(messagePath(id) + "?limit=30&before=" + pathId(next.before), signal);
+          next.items = [...prior.items, ...next.items];
+          next.before = prior.before;
+        }
+        if (signal.aborted) return;
+        if (initial) {
+          const partner = await client.get<Conversation>(convPath(id), signal);
+          if (signal.aborted) return;
+          setConversation(partner);
+          initial = false;
+          if (visitedRecent.current !== id) {
+            visitedRecent.current = id;
+            if (partner.kind !== "dara" && partner.unread) clearRecentUnread(id);
+          }
+        }
+        if (!cursor) setTimeline(next);
+        else if (next.items.length) setTimeline(previous => {
+          const merged = new Map(previous.items.map(item => [item.id, item]));
+          for (const item of next.items) {
+            if ((merged.get(item.id)?.version ?? -1) <= item.version) merged.set(item.id, item);
+          }
+          return { ...previous, after: next.after, items: [...merged.values()].sort((a, b) => a.position - b.position) };
+        });
+        cursor = next.after;
+        setConnectionIssue("");
+        delay = next.items.length ? 1500 : 3500;
+        const ids = [...new Set(next.items.flatMap(item => item.workflow_id ? [item.workflow_id] : []))];
+        const values = await Promise.all(ids.map(async flowId => {
+          try { return await client.get<Flow>(convPath(id) + "/data-workflows/" + pathId(flowId), signal); }
+          catch { return undefined; }
+        }));
+        if (!signal.aborted && values.length) setFlows(previous => ({ ...previous, ...Object.fromEntries(values.flatMap(value => value ? [[value.id, value]] : [])) }));
+      } catch (error) {
+        if (!signal.aborted) {
+          setConnectionIssue(String(error)); delay = Math.min(delay * 2, 15000);
+          if (error instanceof HarnessError && [401, 403, 404].includes(error.status)) {
+            cursor = undefined; initial = true; setConversation(undefined); setTimeline({ items: [] }); setFlows({});
+          }
+        }
+      } finally {
+        if (!signal.aborted) timer = window.setTimeout(() => { void load(); }, delay);
+      }
+    }
+    void load();
+    return () => { abort.abort(); window.clearTimeout(timer); };
+  }, [client, currentConversation, maxPages, clearRecentUnread, anchor]);
+
+  useEffect(() => {
+    const abort = new AbortController();
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      void client.get<Conversation>("/conversations/dara", abort.signal).then(setDara).catch(() => {});
+    }, 6500);
+    return () => { abort.abort(); window.clearInterval(timer); };
+  }, [client]);
+
+  useEffect(() => {
+    if (anchor || research || id !== "dara" || drawer || !active || !dara?.new_reminders || !timeline.after ||
+        seenCursor.current === timeline.after) return;
+    const cursor = timeline.after;
+    seenCursor.current = cursor;
+    // The browse cursor clears the navigation badge. Opening the detail is a separate read receipt.
+    void client.write<{ new_reminders: number }>(convPath(active.id) + "/browse", "PUT", { cursor })
+      .then(value => setDara(current => current ? { ...current, ...value } : current))
+      .catch(() => { if (seenCursor.current === cursor) seenCursor.current = undefined; });
+  }, [active, client, dara, drawer, id, research, timeline.after, anchor]);
+
+  useEffect(() => {
+    if (!anchor && follow.current && log.current) log.current.scrollTop = log.current.scrollHeight;
+  }, [items, anchor]);
+
+  const locatedAnchor = historical.result ? anchor : undefined;
+  useLayoutEffect(() => {
+    if (!locatedAnchor || !anchorNode.current) return;
+    follow.current = false;
+    anchorNode.current.scrollIntoView({ block: "center" });
+    anchorNode.current.focus({ preventScroll: true });
+  }, [locatedAnchor]);
+
+  function go(to: string, keep = false) {
+    setDrawer(false); setPeek(undefined); setError("");
+    setConnectionIssue("");
+    if (to !== location.pathname + location.search) { setConversation(undefined); setTimeline({ items: [] }); setFlows({}); }
+    setParent(undefined); setPickerProject(undefined); closeComposerMenu(); setReminder(undefined);
+    follow.current = true;
+    if (!keep) {
+      draftConversation.current = undefined; setSelections({}); setSkillId(undefined); retry.current = undefined;
+    }
+    navigate(to);
+  }
+
+  function setTheme() {
+    const next = !dark;
+    setDark(next);
+    try { localStorage.setItem(appearanceKey(session.id), next ? "dark" : "light"); } catch { /* Keep the active theme. */ }
+  }
+
+  async function renameDara(value: string) {
+    if (!dara) return;
+    const renamed = await client.write<Conversation>(convPath(dara.id), "PATCH", { title: value });
+    setDara(current => current ? { ...current, title: renamed.title } : renamed);
+    setLegacyPartnerName("");
+    try { localStorage.removeItem("dara-partner:" + session.id); } catch { /* The Harness title is already saved. */ }
+  }
+
+  function closeDirectory() {
+    setDirectory(false);
+    if (workspaceEntry?.panel === "skills") navigate("/", { replace: true });
+  }
+
+  function openProjectPicker() {
+    if (!activeProject) return;
+    setSources(undefined);
+    setCheckedSources([]);
+    setSourceError("");
+    closeComposerMenu();
+    setPickerProject(activeProject);
+  }
+
+  function removeSource(kind: SourceKind, id?: string) {
+    setSelections(current => ({ ...current, [kind]: id ? current[kind]?.filter(item => item.id !== id) : [] }));
+    retry.current = undefined;
+  }
+
+  function chooseSources(kind: SourceKind, values: SourceChoice[], usePreferred = false) {
+    const previous = kind === "image" || usePreferred ? [] : selections[kind] ?? [];
+    const added = values.filter(value => !previous.some(item => "sourceId" in value && "sourceId" in item && value.sourceId === item.sourceId));
+    if (kind === "table" && previous.length + added.length > tableLimit) {
+      setError(tableLimit === 1 ? "本机单表预览每次处理一张表。请先移除已选表，再选择其他表。" : `每次最多选择 ${tableLimit} 张数据表。`);
+      return;
+    }
+    if (usePreferred || sourceKind !== kind) {
+      const next = kind === "image" ? "image_read" : preferredTable?.id ?? "data_expert";
+      setSkillId(next);
+      if (next === "data_expert") setParent(undefined);
+    }
+    setSelections(current => ({ ...current, [kind]: [...previous, ...added.map(item => ({ ...item, id: key() }))] }));
+    retry.current = undefined;
+    setPickerProject(undefined);
+    setError("");
+    editor.current?.focus();
+  }
+
+  function chooseFiles(kind: SourceKind, files: File[]) {
+    if (!files.length) return;
+    if (kind === "table" ? !preferredTable : !canAddImage) {
+      setError(kind === "table" ? "当前无法添加数据表。" : "当前无法添加图片。");
+      return;
+    }
+    if (kind === "image" && files.length > 1) {
+      setError("每次只能选择一张图片。");
+      return;
+    }
+    const limit = kind === "image" ? 4 : 16;
+    for (const file of files) {
+      if (!acceptsAttachment(kind, file) || !file.size || file.size > limit * 1024 * 1024) {
+        setError(`${file.name} 无法添加。支持 ${attachmentFormats[kind]}，文件须大于 0 且不超过 ${limit} MiB。`);
+        return;
+      }
+    }
+    chooseSources(kind, files.map(file => ({ file, label: file.name })));
+  }
+
+  function dropFiles(files: File[]) {
+    closeComposerMenu();
+    if (!files.length) return;
+    const images = files.filter(file => acceptsAttachment("image", file));
+    if (images.length && images.length !== files.length) {
+      setError("图片和其他文件请分开添加。");
+      return;
+    }
+    chooseFiles(images.length ? "image" : "table", files);
+  }
+
+  async function uploadSelection(kind: SourceKind, item: SourceSelection, cid: string) {
+    if (!("file" in item)) return;
+    if (item.uploaded?.cid === cid) return item.uploaded.id;
+    const update = (change: Partial<Pick<SourceSelection, "error" | "uploaded">>) =>
+      setSelections(current => ({ ...current, [kind]: current[kind]?.map(value => value.id === item.id ? { ...value, ...change } : value) }));
+    try {
+      const result = await client.upload(cid, item.file, item.id);
+      update({ uploaded: { cid, id: result.id }, error: undefined });
+      return result.id;
+    } catch (error) {
+      update({ error: String(error) });
+      throw error;
+    }
+  }
+
+  async function retryUpload(kind: SourceKind, itemId: string) {
+    const cid = currentConversation ?? (draftConversation.current?.draft === draftKey ? draftConversation.current.cid : undefined);
+    const item = selections[kind]?.find(value => value.id === itemId);
+    if (!cid || !item || sending) return;
+    setSending(true);
+    try { await uploadSelection(kind, item, cid); setError(""); }
+    catch (error) { setError(String(error)); }
+    finally { setSending(false); }
+  }
+
+  async function send(event?: FormEvent, reuseReply?: string) {
+    event?.preventDefault();
+    if (!canSend) return;
+    const question = text.trim();
+    setSending(true); setError("");
+    const pending = retry.current;
+    const operation = pending && pending.reuseReply === reuseReply ? pending : { request: key(), reuseReply };
+    retry.current = operation;
+    try {
+      let cid = currentConversation;
+      if (!cid) {
+        if (draftConversation.current?.draft !== draftKey) draftConversation.current = { draft: draftKey };
+        const draft = draftConversation.current;
+        if (!draft.cid) {
+          const conversation = await client.write<Conversation>("/conversations", "POST", {
+            title: question.replace(/\s+/g, " ").slice(0, 80), project_id: project,
+          });
+          draft.cid = conversation.id;
+        }
+        cid = draft.cid;
+      }
+      if (sourceKind && selection?.length) {
+        const files: string[] = [];
+        const sourceIds: string[] = [];
+        let uploadFailed = false;
+        for (const item of selection) {
+          if ("sourceId" in item) sourceIds.push(item.sourceId);
+          else {
+            try {
+              const aid = await uploadSelection(sourceKind, item, cid);
+              if (aid) files.push(aid);
+            } catch { uploadFailed = true; }
+          }
+        }
+        if (uploadFailed) throw new Error("有附件上传失败。请重试或移除对应文件后发送。");
+        if (skillId === "data_expert") {
+          await client.write<Flow>(convPath(cid) + "/data-workflows", "POST", {
+            transform: "整理所选表以供后续分析。保留原字段和可读数据，规范空值与类型，保留来源血缘。分析目标：" + question.slice(0, 7600),
+            analysis: question, source_ids: sourceIds, attachment_ids: files,
+          }, operation.request);
+        } else {
+          const skill = catalog?.find(value => value.id === skillId);
+          if (!skill?.enabled) throw new Error("所选技能当前不可用。");
+          await client.write(messagePath(cid), "POST", {
+            text: question, mode: skill.mode, skills: [skill.id], attachment_ids: files, source_ids: sourceIds, reply_to: parent,
+          }, operation.request);
+        }
+      } else {
+        const writingPrompt = "请帮我写一份文稿，要求如下：\n" + question;
+        const prompt = skillId === "writing" && !question.startsWith("请帮我写") && writingPrompt.length <= 8000 ? writingPrompt : question;
+        const result = await client.write<{ reuse_candidates?: DataReuseCandidate[]; message?: string }>(messagePath(cid), "POST", {
+          text: prompt, mode: "text", reply_to: reuseReply ?? parent,
+          ...(skillId === "web_search" && { skills: ["web_search"] }),
+        }, operation.request);
+        if (result.reuse_candidates?.length) {
+          setReuseChoice({draft: draftKey, question, items: result.reuse_candidates, message: result.message});
+          return;
+        }
+      }
+      setReuseChoice(undefined);
+      setText("");
+      if (currentDraft.current === draftKey) {
+        draftConversation.current = undefined;
+        if (sourceKind) removeSource(sourceKind);
+        if (skillId === "web_search") setSkillId(undefined);
+        setParent(undefined); retry.current = undefined;
+        follow.current = true;
+        if (!currentConversation) go("/chat/" + pathId(cid), true);
+        else if (anchor) go(location.pathname, true);
+      }
+      void refreshNavigation().catch(() => {});
+    } catch (error) { setError(String(error)); }
+    finally { setSending(false); }
+  }
+
+  async function retryMessage(item: Message) {
+    if (!active || !item.reply_to) return;
+    try {
+      await client.write(messagePath(active.id) + "/" + pathId(item.reply_to) + "/retry", "POST", undefined, key());
+    } catch (error) { setError(String(error)); }
+  }
+
+  function chooseSkill(skill: ComposerSkillId) {
+    if (research || workspaceEntry?.panel === "watches" || workspaceEntry?.panel === "scheduled") go("/");
+    if (skill === "data_expert") setParent(undefined);
+    setSkillId(current => current === skill ? undefined : skill);
+    closeDirectory(); closeComposerMenu();
+    retry.current = undefined;
+    window.requestAnimationFrame(() => editor.current?.focus());
+  }
+  function shortcut({ id: skill, icon: Icon, label }: ComposerSkill) {
+    return <button key={skill} type="button" className="dara-chip" disabled={sending}
+      title={label} aria-pressed={skillId === skill} onClick={() => chooseSkill(skill)}><Icon size={16} aria-hidden="true" /><span>{label}</span></button>;
+  }
+
+  function pickReply(item: Message) {
+    setSkillId(undefined);
+    setParent(item.id);
+    setReminder(undefined);
+    setError("");
+    retry.current = undefined;
+    window.requestAnimationFrame(() => editor.current?.focus());
+  }
+
+  async function restartWorkflow(flow: Flow, cid: string, analysisOnly = false) {
+    if (restartingWorkflow) return;
+    setError("");
+    setRestartingWorkflow(flow.id);
+    try {
+      await client.write(convPath(cid) + "/data-workflows/" + pathId(flow.id) + "/restart" +
+        (analysisOnly ? "?analysis_only=true" : ""), "POST", {}, analysisOnly ? flow.analysis_task_id : flow.id);
+      follow.current = true;
+    } catch (problem) {
+      setError(String(problem));
+    } finally {
+      setRestartingWorkflow(undefined);
+    }
+  }
+
+  async function searchMessages(more = false) {
+    if (!active || !searchText.trim()) return;
+    const query = new URLSearchParams({q: searchText.trim()});
+    if (more && hits?.before) query.set("before", hits.before);
+    try {
+      const page = await client.get<Page<{user: Message; reply: Message}>>(convPath(active.id) + "/search?" + query);
+      setHits(previous => more ? {...page, items: [...(previous?.items || []), ...page.items]} : page);
+      setSearched(searchText.trim());
+    } catch (e) {setError(String(e)); setSearchOpen(false);}
+  }
+
+  async function react(item: Message, emoji: string | undefined) {
+    if (!active) return;
+    setError("");
+    try {
+      const result = await client.write<{ reaction: string | null; version: number }>(
+        messagePath(active.id) + "/" + pathId(item.id) + "/reaction", "PUT", { emoji: emoji ?? null });
+      setTimeline(current => ({ ...current, items: current.items.map(row => row.id === item.id && row.version <= result.version
+        ? { ...row, ...result } : row) }));
+    } catch (error) { setError(String(error)); }
+  }
+
+  const openSkills = () => {
+    closeComposerMenu(); setDirectory(true); setDrawer(false); setPeek(undefined);
+  };
+  const skillEntry = <button type="button" className="dara-project-row" onClick={openSkills}><Puzzle size={16} />技能列表</button>;
+  const openSettings = () => { setSettings(true); setPeek(undefined); setDrawer(false); };
+  const openProjectForm = () => { setRecentMenu(undefined); setDrawer(false); setPeek(undefined); setProjectName(""); };
+  function openRecentDecision(action: RecentDecision["action"], value: Conversation) {
+    setRecentMenu(undefined);
+    setRecentDecision({ action, conversation: value });
+    setRecentName(value.title);
+    setRecentActionError("");
+    setDrawer(false);
+    setPeek(undefined);
+  }
+
+  async function refreshRecent() {
+    try { await refreshNavigation(); }
+    catch (problem) { setNavigationIssue(problem instanceof Error ? problem.message : "暂时无法刷新侧栏。"); }
+  }
+
+  async function archiveRecent(value: Conversation) {
+    await client.write(convPath(value.id), "PATCH", { archived: true });
+    setRecent(previous => ({ ...previous, items: previous.items.filter(item => item.id !== value.id) }));
+    if (id === value.id) go("/");
+    await refreshRecent();
+  }
+
+  async function submitRecentDecision(event: FormEvent) {
+    event.preventDefault();
+    if (!recentDecision || recentActionBusy) return;
+    const { action, conversation: value } = recentDecision;
+    if (action === "rename" && !recentName.trim()) return;
+    setRecentActionBusy(true);
+    setRecentActionError("");
+    try {
+      if (action === "delete") {
+        await client.write(convPath(value.id), "DELETE");
+        setRecent(previous => ({ ...previous, items: previous.items.filter(item => item.id !== value.id) }));
+        if (id === value.id) go("/");
+      } else {
+        updateRecentConversation(await client.write<Conversation>(convPath(value.id), "PATCH", { title: recentName.trim() }));
+      }
+      setRecentDecision(undefined);
+      await refreshRecent();
+    } catch (problem) {
+      setRecentActionError(problem instanceof Error ? problem.message : String(problem));
+    } finally {
+      setRecentActionBusy(false);
+    }
+  }
+
+  const nickname = me.nickname || "当前账号";
+  const attention = workspaceEntry?.panel === "watches";
+  const scheduled = workspaceEntry?.panel === "scheduled";
+  return <div className={`dara-workspace dara-harness${collapsed ? " dara-collapsed" : ""}${drawer ? " dara-drawer-open" : ""}`}
+    data-theme={dark ? "dark" : "light"} data-route={scheduled ? "scheduled" : attention ? "watches" : research ? "research" : id === "dara" ? "dara" : id ? "chat" : "home"}>
+    {drawer && <button className="dara-scrim" type="button" aria-label="关闭侧栏遮罩" onClick={() => setDrawer(false)} />}
+    <div className="dara-sidebar-slot" data-peek={peek} onPointerLeave={() => { if (!recentMenu) setPeek(undefined); }}
+      onBlur={event => { if (!recentMenu && !event.currentTarget.contains(event.relatedTarget)) setPeek(undefined); }}
+      onKeyDown={event => { if (event.key === "Escape") setPeek(undefined); }}>
+      {collapsed && <nav className="dara-rail" aria-label="收起的侧栏">
+        <button type="button" className="dara-icon" aria-label="首页与对话" aria-expanded={peek === "home"}
+          onPointerEnter={() => setPeek("home")} onClick={() => setPeek("home")}><Home size={19} /></button>
+        <button type="button" className="dara-icon" aria-label={partnerName} onClick={() => go("/chat/dara")}><DaraOutline /></button>
+        <button type="button" className="dara-icon" aria-label="定时任务" title="定时任务" aria-current={scheduled || attention ? "page" : undefined}
+          onClick={() => go("/scheduled")}><CalendarCheck size={19} /></button>
+        <button type="button" className="dara-icon" aria-label="科研" onClick={() => go("/research")}><FlaskConical size={19} /></button>
+        <button type="button" className="dara-icon" aria-label="技能列表" onClick={openSkills}><Puzzle size={19} /></button>
+        <button type="button" className="dara-icon dara-rail-account" aria-label={nickname + "的个人设置"} title={nickname} onClick={openSettings}>
+          <HarnessAccountAvatar avatar={me.avatar} />
+        </button>
+      </nav>}
+      <aside className="dara-sidebar" aria-label="聊天侧栏">
+        <div className="dara-brand-row"><Link to="/" onClick={event => { event.preventDefault(); go("/"); }} aria-label="DaraOS 首页"><Wordmark dark={dark} /></Link>
+          <button type="button" className="dara-icon dara-close-drawer" aria-label="关闭侧栏" onClick={() => setDrawer(false)}><X size={20} /></button></div>
+        <div className="dara-sidebar-actions">
+          <button type="button" className="dara-new" onClick={() => go("/")}><Plus size={20} />新对话</button>
+          <Link to="/chat/dara" className="dara-companion-link" onClick={event => { event.preventDefault(); go("/chat/dara"); }}>
+            <DaraOutline />{partnerName} {Boolean(dara?.new_reminders) && <span className="dara-harness-badge">{dara?.new_reminders}</span>}
+          </Link>
+        </div>
+        <div className="dara-sidebar-scroll">
+          <Link to="/scheduled" className="dara-project-row" aria-current={scheduled || attention ? "page" : undefined}
+            onClick={event => { event.preventDefault(); go("/scheduled"); }}><CalendarCheck size={16} />定时任务</Link>
+          <Link to="/research" className="dara-project-row dara-research-link" aria-current={research ? "page" : undefined}
+            onClick={event => { event.preventDefault(); go("/research"); }}><FlaskConical size={16} />科研</Link>
+          {research && <ResearchNav />}
+          {skillEntry}
+          <section className="dara-project-section" aria-labelledby="dara-project-heading">
+            <div className="dara-project-header"><h2 id="dara-project-heading">项目</h2>
+              <button type="button" className="dara-icon" aria-label="新建项目" onClick={openProjectForm}><Plus size={17} /></button></div>
+            {projects.items.map(value => <div className="dara-nav-item-actions" key={value.id}><button type="button" className="dara-project-row"
+              aria-pressed={project === value.id} onClick={() => { setProject(project === value.id ? undefined : value.id); go("/"); }}><Folder size={15} />{value.name}{value.pinned && " · 置顶"}</button>
+              <button type="button" className="dara-icon" aria-label={value.name + " 项目操作"} onClick={() => setNavItem(value)}><Ellipsis size={16}/></button></div>)}
+            {projects.before && <button type="button" className="dara-secondary" onClick={() => {
+              void client.get<Page<Project>>("/projects?before=" + pathId(projects.before!)).then(page =>
+                setProjects({ items: [...projects.items, ...page.items], before: page.before })).catch(error => setError(String(error)));
+            }}>更多项目</button>}
+          </section>
+          <nav aria-label="最近对话" className="dara-recent">
+            <div className="dara-recent-heading"><h2>{project ? "项目对话" : "最近对话"}</h2>
+              {project && <button type="button" onClick={() => setProject(undefined)}>全部对话</button>}</div>
+            {recent.items.filter(value => value.kind !== "dara").map(value => <div className="dara-nav-item-actions" key={value.id}><Link to={conversationHref(value)} title={value.title}
+              aria-current={id === value.id ? "page" : undefined} onClick={event => {
+                event.preventDefault();
+                setRecentMenu(undefined);
+                if (id === value.id && value.unread) clearRecentUnread(value.id);
+                go(conversationHref(value));
+              }}>
+              <MessageSquare size={16} /><span>{value.title}{value.pinned && " · 置顶"}</span>
+              {value.unread && <span className="dara-conversation-unread" role="img" aria-label="未读" />}
+              </Link><HarnessRecentMenu conversation={value} projects={projects.items} open={recentMenu === value.id}
+                onOpenChange={open => setRecentMenu(current => open ? value.id : current === value.id ? undefined : current)}
+                onRename={() => openRecentDecision("rename", value)}
+                onPin={async () => {
+                  updateRecentConversation(await client.write<Conversation>(convPath(value.id) + "/pin", "PUT", { pinned: !value.pinned }));
+                  await refreshRecent();
+                }}
+                onUnread={async () => {
+                  if (id === value.id) visitedRecent.current = value.id;
+                  updateRecentConversation(await client.write<Conversation>(convPath(value.id) + "/unread", "PUT", { unread: !value.unread }));
+                }}
+                onMove={async project_id => {
+                  updateRecentConversation(await client.write<Conversation>(convPath(value.id) + "/project", "PUT", { project_id }));
+                  await refreshRecent();
+                }}
+                onCreateProject={openProjectForm}
+                onOpenWindow={() => client.openConversationWindow(value.id)}
+                onExportMarkdown={() => exportRecentConversationMarkdown(client, value.id)}
+                onCopyLink={() => copyPrivateConversationLink(value.id)}
+                onCopyName={() => copyConversationTitle(value.title)}
+                onCopyText={() => copyRecentConversationText(client, value.id)}
+                onArchive={() => archiveRecent(value)} onDelete={() => openRecentDecision("delete", value)} />
+              </div>)}
+            {recent.before && <button type="button" className="dara-secondary" onClick={() => {
+              const parameters = new URLSearchParams({ before: recent.before! });
+              if (project) parameters.set("project_id", project);
+              void client.get<Page<Conversation>>("/conversations?" + parameters).then(page =>
+                setRecent({ items: [...recent.items, ...page.items], before: page.before })).catch(error => setError(String(error)));
+            }}>更多对话</button>}
+          </nav>
+        </div>
+        <div className="dara-sidebar-footer">
+          <button type="button" className="dara-harness-account" aria-label={nickname + "的个人设置"} onClick={openSettings}>
+            <HarnessAccountAvatar avatar={me.avatar} />
+            <span className="dara-harness-account-name">{nickname}</span><Settings size={16} aria-hidden="true" />
+          </button></div>
+      </aside>
+    </div>
+    <main className="dara-main" inert={drawer}>
+      <header className="dara-topbar">
+        <div className="dara-topbar-group">
+          {active && !research && !attention && !scheduled && <button className="dara-chip" onClick={() => {setHits(undefined); setSearchText(""); setSearched(""); setSearchOpen(true);}}>搜索对话</button>}
+          <button type="button" className="dara-icon dara-mobile-opener" aria-label="打开侧栏" onClick={() => setDrawer(true)}><Menu size={22} /></button>
+          <button type="button" className="dara-icon dara-desktop-sidebar-toggle" aria-label={collapsed ? "展开侧栏" : "收起侧栏"}
+            onClick={() => { setCollapsed(!collapsed); setPeek(undefined); }}>{collapsed ? <PanelLeftOpen /> : <PanelLeftClose />}</button>
+          <span className="dara-heading-title">{scheduled ? "定时任务" : attention ? "关注" : research ? "科研" : id === "dara" ? partnerName : active?.title ?? "对话"}</span>
+        </div>
+        <div className="dara-topbar-group">
+          {research && <Link to="/" className="dara-back-chat" onClick={event => { event.preventDefault(); go("/"); }}>返回聊天</Link>}
+          <button type="button" className="dara-icon" aria-label={dark ? "切换浅色" : "切换深色"} onClick={setTheme}>{dark ? <Sun /> : <Moon />}</button>
+        </div>
+      </header>
+      {settingsError && <div className="dara-save-warning" role="alert">{settingsError}<button type="button" onClick={() => setError("")}>关闭</button></div>}
+      {navigationIssue && <div className="dara-save-warning" role="status">{navigationIssue}<button type="button"
+        onClick={() => setNavigationAttempt(value => value + 1)}>重试加载侧栏</button></div>}
+      {connectionIssue && id && !anchor && <div className="dara-save-warning" role="alert">正在重新连接 · {connectionIssue}</div>}
+      {scheduled ? <HarnessScheduledTasks client={client} openMessage={message => go(daraMessagePath(message))} /> :
+        attention ? <HarnessAttentionPage client={client} dara={dara?.id} /> : research ? <ResearchPage account={session.id} client={client} /> : <>
+        {id === "dara" && <div className={items.length ? "dara-harness-portrait" : "dara-harness-portrait is-empty"}>
+          <DaraProfile name={partnerName} compact={items.length > 0} disabled={!dara} rename={renameDara} />
+        </div>}
+        {anchor && <div className="dara-history-anchor-bar">
+          {historical.error ? <span role="alert">{historical.error}</span> : <span role="status">
+            {historical.result ? "已定位到原消息" : "正在定位原消息…"}
+          </span>}
+          {historical.retryable && <button type="button" className="dara-secondary" onClick={historical.retry}>重新定位</button>}
+          <button type="button" className="dara-secondary" onClick={() => go(location.pathname, true)}>返回最新消息</button>
+        </div>}
+        {id && (id !== "dara" || items.length > 0) && <div className="dara-log" ref={log} onScroll={event => {
+          const node = event.currentTarget; follow.current = node.scrollHeight - node.scrollTop - node.clientHeight < 100;
+        }}><div className="dara-thread" aria-label="对话消息">
+          {active && shownTimeline?.before && <button type="button" className="dara-secondary" disabled={historical.loadingMore} onClick={() => {
+            follow.current = false;
+            if (anchor) void historical.more();
+            else setHistoryLimit({ id: active.id, pages: maxPages + 1 });
+          }}>加载更早消息</button>}
+          {historical.moreError && <p role="alert">{historical.moreError}</p>}
+          {items.map(item => {
+            const anchored = item.id === locatedAnchor;
+            const anchorProps = anchored ? { ref: anchorNode, tabIndex: -1, "aria-label": "已定位的原消息" } : {};
+            const turnClass = anchored ? "dara-turn dara-history-anchor-target" : "dara-turn";
+            if (item.kind === "reminder") return <section className={turnClass} key={item.id} {...anchorProps}>
+              {item.status === "unavailable" ? <p>这条提醒已不可用。</p> : <div className="dara-reminder-actions-row">
+                <button type="button" className="dara-harness-reminder" onClick={() => setReminder(item)}><Bell size={16} />{item.notice?.topic || item.notice?.summary || item.notice?.title || "Dara 提醒"} · 查看详情</button>
+                <MessageActions value={item.reaction ?? undefined} onReact={emoji => { void react(item, emoji); }} onReply={() => pickReply(item)} />
+              </div>}
+            </section>;
+            const user = item.kind === "assistant" && item.reply_to ? byId.get(item.reply_to) : item;
+            const flow = user?.workflow_id ? flows[user.workflow_id] : undefined;
+            if (item.kind === "user") {
+              if (item.mode === "analysis" && item.workflow_id && workflowInputs.has(item.workflow_id)) return null;
+              return <section className={turnClass} key={item.id} {...anchorProps}><div className="dara-user-message">
+                {item.quote && !item.workflow_id && <blockquote className="dara-reply-quote">{item.quote.text}</blockquote>}
+                <p>{flow?.analysis_goal || item.text}</p>
+                {item.reused_from_message_id && <small>复用历史分析的数据</small>}
+                {active && !!item.inputs?.length && <HarnessMessageInputs client={client} cid={active.id} mid={item.id}
+                  inputs={item.inputs} showVersions={!!item.reused_from_message_id} />}
+              </div></section>;
+            }
+            if (flow && flow.transform_task_id === item.task_id && flow.analysis_task_id && timelineTasks.has(flow.analysis_task_id)) return null;
+            const dataTurn = user?.mode === "analysis" || user?.mode === "transform";
+            const combinedPrep = user?.mode === "transform" && !!user.workflow_id;
+            const finished = dataTurn && item.status === "succeeded" && !combinedPrep;
+            const answer = combinedPrep ? undefined : item.text;
+            const workflowEnded = flow?.phase === "failed" || flow?.phase === "cancelled";
+            const workflowIssue = flow?.analysis_error ?? flow?.transform_error;
+            const needsAction = (status?: string) => !!status && ["failed", "waiting", "cancelling", "cancelled"].includes(status);
+            const detailTask = flow && needsAction(flow.analysis_status) ? flow.analysis_task_id
+              : flow && needsAction(flow.transform_status) ? flow.transform_task_id
+              : !dataTurn || needsAction(item.status) ? item.task_id : undefined;
+            return <section className={turnClass} key={item.id} {...anchorProps}><div className={answer ? "dara-assistant dara-assistant-markdown" : "dara-assistant"}>
+              <div className="dara-assistant-mark">{id === "dara" ? <DaraOutline /> : <Sparkles size={17} />}</div><div className="dara-answer"><strong>{id === "dara" ? partnerName : "DaraOS"}</strong>
+                {flow && !finished && <p role="status">
+                  整理（DE）· {statuses[flow.transform_status] ?? flow.transform_status} → 分析（DA）· {flow.analysis_status
+                    ? statuses[flow.analysis_status] ?? flow.analysis_status : workflowEnded ? "未开始" : "等待整理"}
+                </p>}
+                {answer ? <Suspense fallback={<p>{answer}</p>}><HarnessAnswerMarkdown text={answer} dark={dark} /></Suspense> : !flow && !finished && <p role="status">
+                  {statuses[item.status ?? "queued"] ?? item.status}{item.queue_position ? ` · 排队第 ${item.queue_position} 位` : ""}
+                </p>}
+                {!finished && item.progress && <p role="status">
+                  {item.progress.status === "running" ? "当前步骤" : "最近步骤"} · {item.progress.label} ·
+                  {" "}{statuses[item.progress.status] ?? (item.progress.status === "needs_approval" ? "等待审批" : "等待确认")}
+                </p>}
+                {item.status === "failed" && !flow && <button type="button" className="dara-secondary" onClick={() => { void retryMessage(item); }}>重试</button>}
+                {item.status === "queued" && active && user?.mode === "text" && <button type="button" className="dara-secondary" onClick={async () => {
+                  const extra = window.prompt("补充到这条正在排队的消息")?.trim();
+                  if (extra) try {await client.write(messagePath(active.id) + "/" + pathId(user.id) + "/supplement", "POST", {text: extra}, key());}
+                  catch (e) {setError(String(e));}
+                }}>补充信息</button>}
+                {flow && workflowEnded && <>{workflowIssue?.message && <p>{workflowIssue.message}</p>}
+                  {active && !anchor && !!flow.analysis_task_id && user?.position === latestUserPosition &&
+                    <button type="button" className="dara-secondary" disabled={!!restartingWorkflow}
+                      onClick={() => { void restartWorkflow(flow, active.id, true); }}>
+                      {restartingWorkflow === flow.id ? "正在提交…" : "重试分析"}
+                    </button>}
+                  {active && <button type="button" className="dara-secondary" disabled={!!restartingWorkflow}
+                    onClick={() => { void restartWorkflow(flow, active.id); }}>
+                    {restartingWorkflow === flow.id ? "正在提交…" : "用原表重跑"}
+                  </button>}
+                </>}
+                {active && !combinedPrep && <HarnessArtifacts client={client} conversation={active} message={item} mode={user?.mode} flow={flow?.analysis_task_id === item.task_id ? flow : undefined} />}
+                {detailTask && <button type="button" className="dara-task-details" onClick={() => setTaskId(detailTask)}>任务详情</button>}
+              </div>
+              {item.status === "succeeded" && <MessageActions value={item.reaction ?? undefined} onReact={emoji => { void react(item, emoji); }}
+                onReply={() => pickReply(item)} onCopy={!combinedPrep && (answer || item.full_text_url) ? async () => {
+                  const text = item.preview_truncated && item.full_text_url ? await client.artifact(item.full_text_url) : answer;
+                  if (!text || !navigator.clipboard) throw new Error("当前无法复制");
+                  await navigator.clipboard.writeText(text);
+                } : undefined} />}
+            </div></section>;
+          })}
+        </div></div>}
+        <div className={id ? "dara-thread-composer" : "dara-home"}><div className={id ? "" : "dara-home-inner"}>
+          {!id && <h1>{project ? projects.items.find(value => value.id === project)?.name ?? "项目对话" : "今天想聊些什么？"}</h1>}
+          <ComposerForm onFiles={sending ? undefined : dropFiles} onSubmit={event => { void send(event); }}>
+            {reuseChoice?.draft === draftKey && reuseChoice.question === text.trim() && !selection?.length && !parent &&
+              <div role="group" aria-label="选择要重新分析的数据">
+                <p className="dara-harness-source">{reuseChoice.message || "请选择要复用的数据。"}<button type="button"
+                  disabled={sending} onClick={() => setReuseChoice(undefined)}>取消</button></p>
+                <div className="dara-harness-selected-files">{reuseChoice.items.map(item => <button key={item.message_id}
+                  type="button" className="dara-chip" disabled={sending} onClick={() => void send(undefined, item.message_id)}>
+                  {item.inputs.map(({name, revision}) => name + (revision === undefined ? "" : " · 版本 " + revision)).join("、")}
+                </button>)}</div>
+              </div>}
+            {parent && <p className="dara-harness-source">
+              <span>{replyTarget?.status === "unavailable" ? "引用内容已不可用" :
+                replyTarget?.text || replyTarget?.notice?.topic || "引用选中的消息"}</span>
+              <button type="button" onClick={() => { setParent(undefined); retry.current = undefined; }}>取消引用</button></p>}
+            {selectedSkill && <div className="dara-harness-current-skill"><button type="button" className="dara-selected-skill"
+              aria-label="清除已选技能" disabled={sending} onClick={() => chooseSkill(selectedSkill.id)}>{selectedSkill.label}<X size={14} aria-hidden="true" /></button></div>}
+            <SelectedAttachments files={selections} active={sourceKind} busy={sending} remove={removeSource} retry={(kind, id) => void retryUpload(kind, id)} />
+            <input ref={tableInput} type="file" multiple={tableLimit > 1} aria-label="选择本机数据表" hidden accept={attachmentFormats.table}
+              onChange={event => { const files = Array.from(event.currentTarget.files ?? []); event.currentTarget.value = ""; chooseFiles("table", files); }} />
+            {canAddImage && <input ref={imageInput} type="file" aria-label="选择本机图片" hidden accept={attachmentFormats.image}
+              onChange={event => { const files = Array.from(event.currentTarget.files ?? []); event.currentTarget.value = ""; chooseFiles("image", files); }} />}
+            <textarea ref={editor} aria-label="消息" placeholder={id === "dara" ? `给 ${partnerName} 发消息` : "给 DaraOS 发消息"} rows={2} value={text} maxLength={8000} disabled={sending}
+              onChange={event => { setText(event.target.value); retry.current = undefined; setReuseChoice(undefined); }}
+              onKeyDown={event => {
+                if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
+                  event.preventDefault(); event.currentTarget.form?.requestSubmit();
+                }
+              }} />
+            <div className="dara-compose-actions">
+              <button type="button" className="dara-icon dara-attach" aria-label="添加附件" aria-haspopup="dialog"
+                aria-expanded={composerMenu === "attachments"} aria-controls={composerMenu === "attachments" ? "dara-composer-attachments" : undefined}
+                data-composer-trigger="attachments" disabled={sending}
+                onClick={() => setComposerMenu(menu => menu === "attachments" ? undefined : "attachments")}><Plus size={20} /></button>
+              <div className="dara-harness-shortcuts" aria-label="常用技能">
+                {skills.filter(skill => skill.enabled).map(shortcut)}
+              </div>
+              <button type="button" className="dara-chip dara-harness-more-skills" aria-label="更多技能" aria-haspopup="dialog"
+                aria-expanded={composerMenu === "skills"} aria-controls={composerMenu === "skills" ? "dara-composer-skills" : undefined}
+                data-composer-trigger="skills" disabled={sending}
+                onClick={() => setComposerMenu(menu => menu === "skills" ? undefined : "skills")}><Puzzle size={16} /><span>更多技能</span></button>
+              <button type="submit" aria-label="发送" className="dara-send"
+                disabled={!canSend}><ArrowUp size={20} /></button>
+            </div>
+            {composerMenu && <ComposerPopover kind={composerMenu} close={closeComposerMenu}>
+              {composerMenu === "skills" ? <SkillList entries={skills} selected={skillId} select={chooseSkill} busy={sending}
+                loading={!catalog && !catalogError} error={catalogError} retry={() => setCatalogRetry(count => count + 1)} focusSearch />
+                : <AttachmentMenu singleTable={tableLimit === 1} canAddTable={Boolean(preferredTable)} canAddImage={canAddImage} hasProject={Boolean(activeProject)}
+                  selectFile={kind => { closeComposerMenu(); (kind === "table" ? tableInput : imageInput).current?.click(); }}
+                  selectProject={openProjectPicker} skills={skills} selectSkill={chooseSkill} selected={skillId}
+                  loading={!catalog && !catalogError} error={catalogError} retry={() => setCatalogRetry(count => count + 1)} />}
+            </ComposerPopover>}
+          </ComposerForm>
+        </div></div>
+      </>}
+    </main>
+    {(settings || workspaceEntry?.panel === "settings") && <HarnessSettings feishuLogin={feishuLogin} client={client} dara={dara?.id} me={me} onMe={onMe} close={() => {
+      setSettings(false);
+      if (workspaceEntry?.panel === "settings") navigate("/", { replace: true });
+    }} signOut={signOut} onRestore={refreshNavigation} />}
+    {taskId && <HarnessTaskPanel key={taskId} id={taskId} client={client} close={() => setTaskId(undefined)} />}
+    {fileProject && <HarnessProjectFiles project={fileProject} client={client} close={() => setFileProject(undefined)} analyze={s => {
+      setProject(fileProject.id); go("/"); chooseSources("table", [{sourceId: s.id, label: s.name || s.path}], true); setFileProject(undefined);
+    }}/>}
+    {projectEntryId && entryProject?.id === projectEntryId && <HarnessProjectFiles key={projectEntryId} project={entryProject} client={client}
+      close={() => navigate("/", { replace: true })} analyze={source => {
+        setProject(entryProject.id); go("/"); chooseSources("table", [{sourceId: source.id, label: source.name || source.path}], true);
+      }} />}
+    {workspaceEntry?.panel === "projects" && (!projectEntryId || entryProject?.id !== projectEntryId) && projectName === undefined &&
+      <Dialog title={projectEntryId ? "项目数据" : "项目"} close={() => navigate("/", { replace: true })}>
+        <div className="dara-harness-settings-body">
+          {projectEntryId ? (entryProjectError?.id === projectEntryId ? <p role="alert">{entryProjectError.message}</p>
+            : <p role="status">正在读取项目…</p>) : <>
+            {!projects.items.length && <p>暂无项目。</p>}
+            <button type="button" className="dara-secondary" onClick={() => setProjectName("")}>新建项目</button>
+            {projects.items.map(value => <Link key={value.id} className="dara-secondary" to={"/projects/" + pathId(value.id)}>{value.name}</Link>)}
+          </>}
+        </div>
+      </Dialog>}
+    {recentDecision && <Dialog title={recentDecision.action === "rename" ? "重命名对话" : "永久删除对话"}
+      close={() => { if (!recentActionBusy) setRecentDecision(undefined); }}>
+      <form className="dara-harness-settings-body dara-recent-rename" onSubmit={event => { void submitRecentDecision(event); }}>
+        {recentDecision.action === "rename"
+          ? <label>对话名称<input value={recentName} onChange={event => setRecentName(event.target.value)}
+              maxLength={120} required autoFocus disabled={recentActionBusy}/></label>
+          : <p>确认永久删除「{recentDecision.conversation.title}」？删除后无法从已归档对话恢复。</p>}
+        {recentActionError && <p role="alert" className="dara-danger-text">{recentActionError}</p>}
+        <div className="dara-recent-rename-actions">
+          <button type="button" className="dara-secondary" disabled={recentActionBusy} onClick={() => setRecentDecision(undefined)}>取消</button>
+          <button type="submit" className={recentDecision.action === "delete" ? "dara-secondary dara-danger-text" : "dara-primary"}
+            disabled={recentActionBusy || (recentDecision.action === "rename" && !recentName.trim())}>
+            {recentDecision.action === "delete" ? "永久删除" : "保存"}
+          </button>
+        </div>
+      </form>
+    </Dialog>}
+    {navItem && <Dialog title={navItem.name} close={() => setNavItem(undefined)}>
+      <div className="dara-harness-settings-body"><button className="dara-secondary" onClick={() => {setFileProject(navItem); setNavItem(undefined);}}>项目数据</button>
+      {["pin","delete"].map(op => <button className="dara-secondary" key={op} onClick={async () => {
+        if (op === "delete" && !window.confirm("确认删除此项目？")) return;
+        const base = "/projects/" + pathId(navItem.id);
+        try {
+          if (op === "pin") await client.write(base + "/pin", "PUT", {pinned: !navItem.pinned});
+          else { await client.write(base, "DELETE"); if (project === navItem.id) setProject(undefined); if (active?.project_id === navItem.id) go("/"); }
+          setNavItem(undefined); if (!(op === "delete" && project === navItem.id)) await refreshNavigation();
+        } catch (e) {setNavItem(undefined); setError(String(e));}
+      }}>{op === "pin" ? navItem.pinned ? "取消置顶" : "置顶" : "删除"}</button>)}</div>
+    </Dialog>}
+    {searchOpen && active && <Dialog title="搜索当前对话" close={() => setSearchOpen(false)}><div className="dara-harness-settings-body">
+      <form onSubmit={e => {e.preventDefault(); void searchMessages();}}><label>关键词<input required maxLength={160} value={searchText} onChange={e => setSearchText(e.target.value)}/></label><button className="dara-secondary">查找</button></form>
+      {hits && !hits.items.length && <p>没有匹配的消息。</p>}{hits?.items.map(hit => <article key={hit.user.id}><p>{hit.user.text}</p><p>{hit.reply.text}</p>{hit.reply.status === "succeeded" && <button className="dara-secondary" onClick={() => {
+        setSearchOpen(false); pickReply(hit.reply);
+      }}>引用回复</button>}</article>)}{hits?.before && searched === searchText.trim() && <button className="dara-secondary" onClick={() => void searchMessages(true)}>更多结果</button>}
+    </div></Dialog>}
+    {reminder && active && <HarnessReminder client={client} conversation={active.id} message={reminder} close={() => setReminder(undefined)}
+      reply={() => pickReply(reminder)} />}
+    {directoryOpen && <Dialog title="技能列表" close={closeDirectory} className="dara-harness-settings dara-harness-skill-dialog">
+      <div className="dara-harness-settings-body">
+        <SkillList entries={skills} selected={skillId} select={chooseSkill} busy={sending}
+          loading={!catalog && !catalogError} error={catalogError} retry={() => setCatalogRetry(count => count + 1)} />
+      </div>
+    </Dialog>}
+    {pickerProject && <Dialog title="选择项目数据表" close={() => setPickerProject(undefined)} className="dara-harness-settings">
+      <div className="dara-harness-settings-body">
+        {!sources && !sourceError && <p role="status">正在读取项目数据表…</p>}
+        {sourceError && <p role="alert">{sourceError}</p>}
+        {tableLimit === 1 && <p>本机单表预览每次处理一张表。</p>}
+        {sources?.length === 0 && <p>项目中暂无可分析的数据表。</p>}
+        {sources?.map(source => {
+          const added = selections.table?.some(item => "sourceId" in item && item.sourceId === source.id);
+          const full = (selections.table?.length ?? 0) + checkedSources.length >= tableLimit;
+          return <label className="dara-table-choice" key={source.id}><input type="checkbox"
+            disabled={added || (!checkedSources.includes(source.id) && full)}
+            checked={!!added || checkedSources.includes(source.id)} onChange={event => setCheckedSources(current =>
+              event.target.checked ? [...current, source.id] : current.filter(id => id !== source.id))} /> {source.name || source.path}</label>;
+        })}
+        {!!sources?.length && <button type="button" className="dara-primary" disabled={!checkedSources.length}
+          onClick={() => chooseSources("table", sources.filter(source => checkedSources.includes(source.id)).map(source =>
+            ({ sourceId: source.id, label: source.name || source.path })))}>添加所选数据表</button>}
+      </div>
+    </Dialog>}
+    {projectName !== undefined && <Dialog title="新建项目" close={() => setProjectName(undefined)}>
+      <form className="dara-dialog-form" onSubmit={event => {
+        event.preventDefault();
+        void client.write<Project>("/projects", "POST", { name: projectName.trim() }).then(value => {
+          setProjectName(undefined); setProject(value.id); go("/");
+        }).catch(error => setError(String(error)));
+      }}><label>项目名称<input required maxLength={80} value={projectName} onChange={event => setProjectName(event.target.value)} /></label>
+        <footer><button type="submit" className="dara-primary" disabled={!projectName.trim()}>创建</button></footer></form>
+    </Dialog>}
+  </div>;
+}

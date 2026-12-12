@@ -3,8 +3,10 @@
 Use the exact files listed under Inputs. If no file is listed, use data.list to
 find it. Connect the file and inspect the reported columns before writing SQL.
 Use read-only DuckDB queries. Verify the grain and join cardinality before
-aggregating data from multiple tables. If a query fails, use the tool error to
-correct it within the same task and budget.
+aggregating data from multiple tables. One grouped query with the result and
+needed audit counts is enough when it answers the question. Reuse that receipt
+for prose, charts and reports instead of querying the same metric again. If a
+query fails, use the tool error to correct it within the same task and budget.
 
 Use the user's request and available presentation preferences to choose the
 output format. The Markdown answer is always required. When the task requires a
@@ -58,3 +60,6 @@ and the corresponding SQL in Evidence. Submit the analysis ref and the refs
 for the requested chart and report, using the keys `analysis`, `chart`, and
 `report`. Include the successful data.query refs in evidence_refs. Keep the
 submission summary short and let the checked Markdown carry the numbers.
+Write the checked Markdown as soon as query evidence is ready. If the same
+query supports a chart, generate it in parallel with the Markdown; then use
+the chart and query refs in the report before the final submit-only turn.

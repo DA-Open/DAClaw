@@ -39,6 +39,7 @@ from ..config import BudgetReminderConfig
 from ..contracts import (
     ActionConflict,
     ActionStatus,
+    Actor,
     AgentProfile,
     ArtifactInput,
     AssistantStep,
@@ -53,6 +54,8 @@ from ..contracts import (
     ExecutionContext,
     FeatureFlags,
     HarnessError,
+    InvalidRequest,
+    InvalidTransition,
     NotFound,
     ModelCallRecord,
     RemainingBudget,
@@ -77,6 +80,7 @@ from ..contracts import (
 from ..interfaces import ArtifactStore, ToolGateway, Verifier
 from ..storage.repositories import Repositories
 from . import context_sizes
+from ..personal.dialogue_memory import DIALOGUE_CAPABILITIES, eligible_turn, submission_for_preference
 from ..personal.memory_lookup import ANALYSIS_V5, analysis_pack
 from . import messages as msg
 from ..personal.transform_types import TRANSFORM_CAPABILITY, TRANSFORM_TOOL
@@ -98,6 +102,7 @@ class _Run:
     context: ContextBundle
     profile: AgentProfile
     execution: ExecutionContext
+    model: ModelAdapter
     messages: list[dict[str, Any]]
     tools: list[ToolSpec]
     reminders: ReminderState = field(default_factory=ReminderState)
@@ -144,8 +149,7 @@ class AgentRunner:
         self._model_retries = model_retries
         self._clock = clock
         self._features = features or {}
-        self._max_output = int(getattr(model, "max_output_tokens", 4096))
-        self._pass_max_output = "max_output_tokens" in inspect.signature(model.next_step).parameters
+        self.personal_models = None
 
     async def run(
         self,
@@ -161,16 +165,31 @@ class AgentRunner:
         the lease gone, the Runner raises ``StaleLease`` and returns nothing
         to commit (spec 4.4: the old executor may not commit).
         """
+        lease = execution.lease
+        task = await self._repos.tasks.get(lease.scope_id, lease.task_id)
+        model = self._model
+        configuration_error = None
+        dialogue = getattr(self, "dialogue", None)
+        if dialogue is not None and task.capability_ref in DIALOGUE_CAPABILITIES and task.request_key.startswith("dialogue:"):
+            actor = Actor(scope_id=task.scope_id, actor_id=task.actor_id)
+            try:
+                if self.personal_models:
+                    model = await self.personal_models.adapter(actor) or model
+                elif (await dialogue.store.profile(actor)).get("model_envelope"):
+                    raise InvalidTransition("个人模型暂不可用，部署需要加载保存时使用的加密密钥。")
+            except (InvalidTransition, InvalidRequest) as exc:
+                configuration_error = exc.message
         run = _Run(
             context=context,
             profile=profile,
             execution=execution,
+            model=model,
             messages=list(context.messages),
             tools=[t for t in context.tool_specs if t.name != msg.SUBMIT_RESULT],
             artifact_refs=list(context.artifact_refs),
         )
-        lease = execution.lease
-        task = await self._repos.tasks.get(lease.scope_id, lease.task_id)
+        if configuration_error:
+            return self._failed(run, ErrorCode.INVALID_REQUEST, configuration_error)
         if task.capability_ref == "table_preview@1":
             from ..project_preview import execute_preview
             return await execute_preview(self.dialogue, self._gateway, self._verifier, task, execution)
@@ -179,7 +198,7 @@ class AgentRunner:
         run.steps = await self._steps_so_far(task)
         context_ref = await self._store_json(task, "context", {"attempt_id": lease.attempt_id, "context": context})
         await self._repos.tasks.record_run(
-            lease, self._clock(), model_version=self._model.model, context_ref=context_ref
+            lease, self._clock(), model_version=run.model.model, context_ref=context_ref
         )
         if context.checkpoint is not None:
             checkpoint = context.checkpoint
@@ -192,7 +211,7 @@ class AgentRunner:
                 step_number = int(checkpoint.step_id.rsplit(".step-", 1)[1])
                 step = AssistantStep(
                     kind=StepKind.TOOL_CALLS,
-                    model=self._model.model,
+                    model=run.model.model,
                     tool_calls=checkpoint.pending_calls,
                     message=next(m for m in reversed(run.messages) if m["role"] == "assistant"),
                 )
@@ -294,13 +313,16 @@ class AgentRunner:
                 return self._failed(run, ErrorCode.FORBIDDEN, "dialogue source is no longer available")
         effective = analysis_pack(task.capability_ref, task.agent_role, self._features.get(task.scope_id, FeatureFlags()))
         submission = msg.ANALYSIS_SUBMIT_RESULT_SPEC if effective == ANALYSIS_V5 else msg.SUBMIT_RESULT_SPEC
+        if dialogue is not None and task.capability_ref in DIALOGUE_CAPABILITIES and await eligible_turn(dialogue, task):
+            submission = submission_for_preference(submission)
         tools = [submission] if wrap_up else [*run.tools, submission]
+        max_output = int(getattr(run.model, "max_output_tokens", 4096))
         sizes = context_sizes.measure(run.messages, tools)
         if run.context.checkpoint is not None:
             reserved_tokens = sum(
                 r.reserved.total_tokens for r in await self._repos.usage.open_reservations(task.id)
             )
-            input_limit = remaining.total_tokens - reserved_tokens - min(self._max_output, MIN_OUTPUT_TOKENS)
+            input_limit = remaining.total_tokens - reserved_tokens - min(max_output, MIN_OUTPUT_TOKENS)
             if sizes.est_tokens > input_limit:
                 run.messages = _trim_resumed_history(run.messages, tools, input_limit)
                 sizes = context_sizes.measure(run.messages, tools)
@@ -315,7 +337,7 @@ class AgentRunner:
             run.lease.attempt_id,
             step_id,
             input_tokens=input_tokens,
-            max_output_tokens=self._max_output,
+            max_output_tokens=max_output,
             now=self._clock(),
         )
         if isinstance(reservation, ReservationResult):
@@ -331,7 +353,7 @@ class AgentRunner:
         input_ref = await self._store_json(
             task,
             "model_input",
-            {"step_id": step_id, "model": self._model.model, "wrap_up": wrap_up, "context": context},
+            {"step_id": step_id, "model": run.model.model, "wrap_up": wrap_up, "context": context},
         )
         if (await self._repos.events.pauses()).intersection(execution_pause_keys(task)):
             await self._budget.release(reservation.call_id, self._clock())
@@ -342,10 +364,10 @@ class AgentRunner:
             context = context.model_copy(update={"messages": wire_messages})
         started = time.monotonic()
         try:
-            if self._pass_max_output:
-                step = await self._model.next_step(context, max_output_tokens=reservation.max_output_tokens)
+            if "max_output_tokens" in inspect.signature(run.model.next_step).parameters:
+                step = await run.model.next_step(context, max_output_tokens=reservation.max_output_tokens)
             else:
-                step = await self._model.next_step(context)
+                step = await run.model.next_step(context)
         except ModelError as exc:
             return await self._model_failed(task, run, reservation, input_ref, exc, started)
         except StaleLease:
@@ -409,7 +431,7 @@ class AgentRunner:
         )
         record = ModelCallRecord(
             call_id=reservation.call_id,
-            model=self._model.model,
+            model=run.model.model,
             input_ref=input_ref,
             output_ref=output_ref,
             usage=exc.usage or Usage(),
@@ -513,7 +535,10 @@ class AgentRunner:
 
     async def _finish(self, task: Task, run: _Run, candidate: CandidateResult | None) -> TaskOutcome:
         assert candidate is not None
-        if task.capability_ref == "dialogue_text@1":
+        preference = candidate.personal_preference if task.capability_ref in DIALOGUE_CAPABILITIES else None
+        if candidate.personal_preference is not None:
+            candidate = candidate.model_copy(update={"personal_preference": None})
+        if task.capability_ref in DIALOGUE_CAPABILITIES:
             if not candidate.summary.strip() or len(candidate.summary.encode()) > 16384:
                 return self._failed(run, ErrorCode.VERIFICATION_FAILED, "dialogue reply is empty or too large")
             ref = await self._artifacts.put(ArtifactInput(scope_id=task.scope_id, task_id=task.id, name="reply",
@@ -527,6 +552,7 @@ class AgentRunner:
                 TaskStatus.SUCCEEDED,
                 result_ref=verification.result_ref,
                 verification_ref=verification.id,
+                personal_preference=preference,
             )
         problems = [c.id + (f": {c.detail}" if c.detail else "") for c in verification.checks if c.status is not VerificationStatus.PASSED]
         if verification.status is VerificationStatus.FAILED:

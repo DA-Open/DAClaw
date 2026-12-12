@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from harness.contracts import Actor, ArtifactInput, Checkpoint, RunLane, TaskOutcome, VerificationResult, canonical_json
+from harness.contracts import Actor, ArtifactInput, Checkpoint, MemoryObservation, RunLane, TaskOutcome, VerificationResult, canonical_json
 from harness.personal.memory import MemoryService
 from harness.proactive_types import InboxItem
 from ..unit.test_repositories import created, repos
@@ -14,10 +14,11 @@ from .test_personal_window import FIXTURE, subscribe
 pytestmark = pytest.mark.asyncio
 
 
-async def remember(case, kind, summary, at, *, text="", tags=(), status="confirmed", expiry=None, scope="s1"):
+async def remember(case, kind, summary, at, *, text="", tags=(), status="confirmed", expiry=None, scope="s1", observations=()):
     memory = MemoryService(case.repos.memories, case.system.artifacts, lambda: at)
     record = await memory.remember(scope, "u1", kind, text or summary, status=status, summary=summary,
-                                   tags=list(tags), source_ref="user:u1", subject_ref=None, expires_at=expiry)
+                                   tags=list(tags), source_ref="user:u1", subject_ref=None, expires_at=expiry,
+                                   observations=observations)
     return f"memory:{record.id}@{record.version}"
 
 
@@ -42,6 +43,10 @@ async def test_observation_common_parts(tmp_path, repos):
                                  status="candidate") for i in range(6)]
     await remember(case, "preference", "已过期", now - timedelta(days=2), expiry=now - timedelta(hours=1))
     await remember(case, "preference", "其他用户", now, scope="s2")
+    for status in ("candidate", "confirmed"):
+        await remember(case, "preference", f"chat-only-{status}", now, status=status, tags=["pinned", "Lab"],
+                       observations=[MemoryObservation(origin="current", text="synthetic user evidence",
+                                                       source_ref="task:synthetic:proposal:0")])
 
     facts = []
     for i in range(52):
@@ -93,6 +98,7 @@ async def test_observation_common_parts(tmp_path, repos):
     assert forged not in bundle.memory_refs
     assert forged not in bundle.messages[0]["content"]
     assert "事实正文不可进入目录" not in bundle.messages[1]["content"]
+    assert "chat-only-" not in bundle.messages[1]["content"]
 
 
 async def test_observation_analysis_parts(tmp_path, repos):

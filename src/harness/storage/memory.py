@@ -307,7 +307,7 @@ class InMemoryTaskRepository:
         lanes: list[RunLane],
         lease_ttl_sec: int,
         now: datetime,
-        *, background_scope_limit: int = 2,
+        *, background_scope_limit: int = 2, capabilities: tuple[str, ...] | None = None,
     ) -> AttemptLease | None:
         async with self._s.lock:
             pauses = self._s.pauses()
@@ -317,6 +317,7 @@ class InMemoryTaskRepository:
                 t
                 for t in self._s.tasks.values()
                 if t.status is TaskStatus.QUEUED and t.run_lane in lanes
+                and (capabilities is None or t.capability_ref in capabilities)
                 and not pauses.intersection(execution_pause_keys(t))
                 and self._s.dialogue.ordered(t, t.conversation_id)
                 and (t.agent_role != "proactive" or sum(

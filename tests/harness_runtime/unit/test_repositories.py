@@ -68,11 +68,12 @@ async def repos(request):
         await store.close()
 
 
-def make_task(key="k1", goal="draft", actor=ACTOR, lane=RunLane.FOREGROUND, priority=0, limits=None, at=T0):
+def make_task(key="k1", goal="draft", actor=ACTOR, lane=RunLane.FOREGROUND, priority=0, limits=None, at=T0,
+              capability_ref="document_draft@1"):
     req = TaskRequest(
         request_key=key,
         goal=goal,
-        capability_ref="document_draft@1",
+        capability_ref=capability_ref,
         limits=limits or Limits(),
     )
     origin = TaskOrigin(

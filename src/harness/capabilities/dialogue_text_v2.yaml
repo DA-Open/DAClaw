@@ -1,0 +1,19 @@
+id: dialogue_text
+version: "2"
+description: Continue an authorized conversation with bounded historical evidence and user-requested public sources.
+instructions_ref: ../prompts/dialogue_evidence.md
+tools:
+  - dialogue.search_history
+  - dialogue.read_history
+  - dialogue.search_facts
+  - dialogue.read_fact
+  - dialogue.read_preference
+  - public.search_papers
+  - public.search_web
+  - public.read_page
+result_artifact: reply
+verifiers:
+  - artifact_readable
+required_checks:
+  - artifact_readable
+default_mode: draft_only

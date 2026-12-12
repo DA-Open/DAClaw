@@ -1,0 +1,33 @@
+.dara-harness-avatar {
+  display: inline-grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  flex: none;
+  overflow: hidden;
+  border: 1px solid var(--dara-line);
+  border-radius: 50%;
+  background: var(--dara-tint);
+  color: var(--dara-accent);
+}
+.dara-harness-avatar img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.dara-harness-avatar svg { width: 52%; height: 52%; }
+.dara-rail-account .dara-harness-avatar { width: 26px; height: 26px; }
+
+.dara-harness-account {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 44px;
+  padding-inline: 8px;
+  border-radius: 10px;
+  text-align: start;
+}
+.dara-harness-account:hover { background: var(--dara-hover); }
+.dara-harness-account > svg { margin-inline-start: auto; color: var(--dara-muted); }
+.dara-harness-account-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dara-harness-profile-photo { display: inline-flex; }
+.dara-harness-profile-photo .dara-harness-avatar { width: 58px; height: 58px; }
+.dara-harness-avatar-upload { display: inline-grid; padding: 0; border-radius: 50%; }
+.dara-harness-avatar-upload:hover:not(:disabled) .dara-harness-avatar { border-color: var(--dara-accent); }

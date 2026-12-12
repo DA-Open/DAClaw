@@ -203,7 +203,7 @@ async def visible(dialogue, actor, conv, aid):
 
 
 def pin(row):
-    return {k: row[k] for k in ("id", "logical", "physical", "event", "revision")}
+    return {k: row[k] for k in ("id", "name", "logical", "physical", "event", "revision")}
 
 
 async def image_payloads(dialogue, actor, conv, ids):

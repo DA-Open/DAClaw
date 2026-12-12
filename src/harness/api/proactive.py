@@ -14,6 +14,7 @@ from ..contracts import (
 )
 from ..dialogue_attachments import check_private_refs, private_ref_parts
 from ..personal.analysis_types import SourceChangedEvent, VERSION_SOURCE, watch_candidates
+from ..personal.data_cards import card_binding
 from ..personal.silent_digest import check_feedback_target, silent_digest
 from ..personal.transform_types import RERUN_CAPABILITY
 from ..proactive_types import DataEvent, default_daily_budget
@@ -22,6 +23,13 @@ from ..tasks.proactive_controller import active
 from ..tasks.scheduler import HEARTBEAT_FILE, next_scheduled_check
 from .errors import ApiError
 from .inbox_cursor import InboxCursor
+
+_WATCH_HISTORY_REASONS = {
+    "source_changed", "subscription_inactive", "baseline_ended", "resource_permission_revoked",
+    "source_not_in_baseline", "source_revision_superseded", "initial_source_version",
+    "source_version_missing", "unchanged_source", "subscription_busy", "daily_budget", "scope_capacity",
+    "upstream_transform_pending", "upstream_transform_failed", "paused",
+}
 
 
 class CreateSubscription(BaseModel):
@@ -148,6 +156,8 @@ def routes(system):
     async def create_subscription(payload: CreateSubscription, request: Request):
         actor = request.state.actor
         try:
+            if payload.capability_ref == "data_card@1" and "project_source" in (payload.watch or {}):
+                raise ValueError("请从项目数据源登记自动数据概览。")
             if dialogue:
                 paths = [payload.subject_ref, *payload.resources]
                 if any(private_ref_parts(system.proactive.versions, p) for p in paths):
@@ -198,6 +208,11 @@ def routes(system):
     async def update_preferences(subscription_id: str, payload: Preferences, request: Request):
         await own_subscription(request.state.actor, subscription_id)
         changes = preference_changes(payload)
+        if "watch" in changes:
+            sub = await system.repos.subscriptions.get(request.state.actor.scope_id, subscription_id)
+            if card_binding(sub) or (sub.capability_ref == "data_card@1"
+                                     and "project_source" in (changes["watch"] or {})):
+                raise ApiError(400, ErrorCode.INVALID_REQUEST, "自动数据概览的数据源绑定不可修改。")
         try:
             return await system.proactive.update_preferences(request.state.actor.scope_id, subscription_id, changes,
                                                              expected_version=payload.expected_version)
@@ -235,7 +250,8 @@ def routes(system):
         paused = await system.repos.events.pauses()
         root = system.config.artifact_root.resolve()
         try:
-            scheduler = json.loads((root / HEARTBEAT_FILE).read_text(encoding="utf-8"))
+            snapshot = json.loads((root / HEARTBEAT_FILE).read_text(encoding="utf-8"))
+            scheduler = {key: snapshot.get(key) for key in ("at", "error")} if isinstance(snapshot, dict) else None
         except (OSError, ValueError):
             scheduler = None
         disk_free = shutil.disk_usage(root).free if root.exists() else None
@@ -321,10 +337,26 @@ def routes(system):
         return await system.proactive.revoke(request.state.actor.scope_id, subscription_id)
 
     @router.get("/subscriptions/{subscription_id}/decisions")
-    async def decisions(subscription_id: str, request: Request):
-        scope_id = request.state.actor.scope_id
-        await own_subscription(request.state.actor, subscription_id)
+    async def decisions(subscription_id: str, request: Request,
+                        view: Literal["summary"] | None = None, limit: int = Query(12, ge=1, le=25)):
+        actor = request.state.actor
+        scope_id = actor.scope_id
+        await own_subscription(actor, subscription_id)
         sub = await system.repos.subscriptions.get(scope_id, subscription_id)
+        if view == "summary":
+            if sub.owner_id != actor.actor_id or sub.capability_ref != "analysis_watch@1":
+                raise NotFound("关注记录不可用。")
+            if dialogue:
+                await dialogue.subscription_access(sub, actor)
+            rows = await system.repos.subscriptions.decisions(scope_id, subscription_id, limit=limit)
+            current = await system.repos.subscriptions.get(scope_id, subscription_id)
+            if dialogue:
+                await dialogue.subscription_access(current, actor)
+            return {"items": [
+                {"at": row.decided_at, "decision": row.decision,
+                 "reason": row.reason if row.reason in _WATCH_HISTORY_REASONS else None}
+                for row in reversed(rows)
+            ]}
         rows = await system.repos.subscriptions.decisions(scope_id, subscription_id)
         audit = [
             row if system.delivery.admission_permitted(sub, row) else row.model_copy(update={

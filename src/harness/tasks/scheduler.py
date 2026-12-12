@@ -30,18 +30,34 @@ def next_scheduled_check(sub, now):
 
 class Scheduler:
     def __init__(self, repos, controller, recovery: Recovery, calendar: MockCalendarSource, *,
-                 habits=None, data_workflows=None, clock=utcnow, heartbeat_root: Path | None = None,
+                 habits=None, data_workflows=None, web_watches=None, scheduled_tasks=None, research_archive=None,
+                 clock=utcnow, heartbeat_root: Path | None = None,
                  system_clock: Callable[[], datetime] | None = None,
-                 dispatch_pending: Callable[[], Awaitable[None]] | None = None):
+                 dispatch_pending: Callable[[], Awaitable[None]] | None = None,
+                 dispatch_configuration: Callable[[], dict] | None = None):
         self.repos, self.controller, self.recovery, self.clock = repos, controller, recovery, clock
         self.system_clock = system_clock or clock
         self.calendar = calendar
         self.habits = habits
         self.data_workflows = data_workflows
+        self.web_watches = web_watches
+        self.scheduled_tasks = scheduled_tasks
+        self.research_archive = research_archive
         self.heartbeat_root = heartbeat_root
         self.dispatch_pending = dispatch_pending
+        self.dispatch_configuration = dispatch_configuration
 
     async def tick(self):
+        recovered = await self._core_tick()
+        if self.web_watches is not None:
+            await self.web_watches.tick()
+        if self.scheduled_tasks is not None:
+            await self.scheduled_tasks.tick()
+        if self.research_archive is not None:
+            await self.research_archive.tick()
+        return recovered
+
+    async def _core_tick(self):
         now = self.clock()
         recovered = await self.recovery.tick(self.system_clock())
         for sub in await self.repos.subscriptions.list_all():
@@ -233,14 +249,26 @@ class Scheduler:
                      "since": since.isoformat(), "until": due.isoformat()}, occurred_at=due, received_at=now))
 
     async def run_forever(self, *, stop, interval=5):
+        async with asyncio.TaskGroup() as group:
+            if self.web_watches is not None:
+                group.create_task(self._loop(self.web_watches.tick, stop, interval, heartbeat=False))
+            if self.scheduled_tasks is not None:
+                group.create_task(self._loop(self.scheduled_tasks.tick, stop, interval, heartbeat=False))
+            if self.research_archive is not None:
+                group.create_task(self._loop(self.research_archive.tick, stop, interval, heartbeat=False))
+            await self._loop(self._core_tick, stop, interval, heartbeat=True)
+
+    async def _loop(self, tick, stop, interval, *, heartbeat):
         while not stop.is_set():
             try:
-                await self.tick()
+                await tick()
             except Exception as exc:
-                self._heartbeat(error=type(exc).__name__)
+                if heartbeat:
+                    self._heartbeat(error=type(exc).__name__)
                 log.exception("Scheduler tick failed")
             else:
-                self._heartbeat()
+                if heartbeat:
+                    self._heartbeat()
             try:
                 await asyncio.wait_for(stop.wait(), interval)
             except asyncio.TimeoutError:
@@ -253,7 +281,10 @@ class Scheduler:
         with NamedTemporaryFile(dir=self.heartbeat_root, mode="w", encoding="utf-8", delete=False) as file:
             path = Path(file.name)
             try:
-                json.dump({"at": self.system_clock().isoformat(), "error": error}, file)
+                status = {"at": self.system_clock().isoformat(), "error": error}
+                if self.dispatch_configuration is not None:
+                    status["feishu"] = self.dispatch_configuration()
+                json.dump(status, file)
                 file.close()
                 path.replace(self.heartbeat_root / HEARTBEAT_FILE)
             finally:

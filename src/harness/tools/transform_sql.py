@@ -15,7 +15,7 @@ from ..personal.transform_types import ENGINE, NAME, TransformArguments, Transfo
 _LAYER = {"stg": 0, "int": 1, "fct": 2}
 # Deliberate SQL subset. Time and random values must enter through pinned parameters.
 _FUNCTIONS = frozenset("""
-    abs approx_count_distinct avg btrim ceil ceiling char_length concat concat_ws count date_diff
+    abs approx_count_distinct avg btrim ceil ceiling char_length concat concat_ws count count_star date_diff
     date_part date_trunc datediff day dayofmonth dense_rank ends_with epoch extract first floor
     greatest lag last lead least left length listagg lower lpad ltrim max md5 median min month
     nullif rank regexp_extract regexp_full_match regexp_matches regexp_replace replace right
@@ -23,6 +23,8 @@ _FUNCTIONS = frozenset("""
     string_agg strpos substr substring sum trim try_strptime upper variance var_pop var_samp year
     + - * / // % ^ || ~ & |
 """.split())
+# The DuckDB parser adds the main schema to these built-in SQL forms.
+_PARSER_QUALIFIED_FUNCTIONS = frozenset({"trim", "substring"})
 _DYNAMIC_NAMES = frozenset("""
     current_catalog current_date current_role current_schema current_time current_timestamp
     current_user localtime localtimestamp session_user transaction_timestamp user
@@ -153,10 +155,16 @@ def _compile(con, model, sources, models):
         if node.get("class") == "COLUMN_REF" and len(node["column_names"]) == 1:
             if node["column_names"][0].lower() in _DYNAMIC_NAMES:
                 raise ValueError("runtime-dependent SQL values must be fixed parameters")
-        if kind in ("FUNCTION", "WINDOW_AGGREGATE") and (
-            node.get("function_name") not in _FUNCTIONS or node.get("schema") or node.get("catalog")
-        ):
-            raise ValueError("use a supported deterministic SQL function or a fixed parameter")
+        if kind in ("FUNCTION", "WINDOW_AGGREGATE"):
+            function = node.get("function_name")
+            schema = node.get("schema")
+            allowed_schema = not schema or (schema == "main" and function in _PARSER_QUALIFIED_FUNCTIONS)
+            if function not in _FUNCTIONS or not allowed_schema or node.get("catalog"):
+                name = f" {function!r}" if _name(function) else ""
+                raise ValueError(
+                    f"unsupported SQL function{name} in model {model.name}; "
+                    "use a supported deterministic function without a schema or a fixed parameter"
+                )
         if kind in {"SAMPLE_MODIFIER", "RECURSIVE_CTE_NODE", "PIVOT"} or node.get("sample"):
             raise ValueError("runtime sampling, pivot and recursive CTEs are not part of a transformation")
         # The table parser can introduce new relation kinds independently of expression kinds.

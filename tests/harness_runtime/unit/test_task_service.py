@@ -208,7 +208,7 @@ def test_token_file_validation(tmp_path):
     for body, match in (
         ("tokens: abc\n", "must be a list"),
         ("tokens:\n  - sha256: short\n    scope_id: s\n    actor_id: u\n", "64 hex"),
-        ("tokens:\n  - token: plain\n    scope_id: s\n    actor_id: u\n", "needs exactly"),
+        ("tokens:\n  - token: plain\n    scope_id: s\n    actor_id: u\n", "requires .*sha256"),
         (f"tokens:\n  - {{sha256: {token_digest('t')}, scope_id: s, actor_id: u}}\n  - {{sha256: {token_digest('t')}, scope_id: s2, actor_id: v}}\n", "repeats"),
     ):
         bad = tmp_path / "bad.yaml"

@@ -2,16 +2,18 @@
 import base64
 import binascii
 from datetime import datetime, timedelta
+from hashlib import sha256
 import hmac
 import json
 from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, Header, Query, Request
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from fastapi import APIRouter, Header, Query, Request, Response
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from ..contracts import FeedbackState, InvalidRequest, InvalidTransition, NotFound, canonical_json
 from ..dialogue import MODES, message_ids
+from ..dialogue_presentation import share_text
 from ..dialogue_skills import Skill, catalog
 from .inbox_cursor import InboxCursor
 from .proactive import Ack, Preferences, preference_changes
@@ -36,7 +38,32 @@ class ConversationIn(_Input):
 
 
 class ConversationPatch(_Input):
-    archived: bool
+    archived: bool | None = None
+    title: str | None = Field(None, max_length=120)
+
+    @field_validator("title")
+    @classmethod
+    def clean_title(cls, value):
+        if value is None:
+            return None
+        title = value.strip()
+        if not title or not title.isprintable():
+            raise ValueError("请输入有效的对话名称。")
+        return title
+
+    @model_validator(mode="after")
+    def one_change(self):
+        if self.model_fields_set not in ({"archived"}, {"title"}) or (self.archived is None and self.title is None):
+            raise ValueError("set either archived or title")
+        return self
+
+
+class ConversationUnread(_Input):
+    unread: bool = Field(strict=True)
+
+
+class ConversationProject(_Input):
+    project_id: str | None = Field(min_length=1, max_length=64)
 
 
 class MessageIn(_Input):
@@ -44,7 +71,7 @@ class MessageIn(_Input):
     reply_to: str | None = Field(default=None, max_length=80)
     mode: Literal["text", "analysis", "transform"] = "text"
     skills: list[Skill] | None = Field(default=None, max_length=4)
-    attachment_ids: list[str] = Field(default_factory=list, max_length=4)
+    attachment_ids: list[str] = Field(default_factory=list, max_length=12)
     source_ids: list[str] = Field(default_factory=list, max_length=12)
 
     @field_validator("text")
@@ -64,6 +91,14 @@ class MessageIn(_Input):
 
 class BrowseIn(_Input):
     cursor: str = Field(max_length=128)
+
+
+class ReactionIn(_Input):
+    emoji: Literal[
+        "💗", "👍", "👎", "‼️", "😂", "✅", "😊", "😁", "🤣", "🥰", "🤔", "🧐", "😮",
+        "😅", "😢", "🥹", "😎", "🙃", "👏", "🙌", "🙏", "👌", "🤝", "💪", "👀", "🔥",
+        "🎉", "⭐", "💡", "❓", "❤️",
+    ] | None
 
 
 class ConfirmationIn(_Input):
@@ -88,6 +123,8 @@ def _actor(request):
 
 def _conversation(row):
     hidden = {"scope_id", "actor_id", "sequence", "seen", "cleared", "summary_through", "summary", "deleted_at"}
+    if row.get("kind") == "dara":
+        hidden.add("unread")
     return {key: value for key, value in row.items() if key not in hidden}
 
 
@@ -185,7 +222,8 @@ def routes(system):
 
     @router.get("/dialogue/skills")
     async def skills_catalog(request: Request):
-        return {"items": catalog(system.policy, _actor(request), MODES, vision_available=dialogue.vision_enabled)}
+        return {"items": catalog(system.policy, _actor(request), MODES, vision_available=dialogue.vision_enabled),
+                "max_table_inputs": dialogue.max_table_inputs}
 
     @router.post("/projects", status_code=201)
     async def project(payload: ProjectIn, request: Request):
@@ -301,24 +339,52 @@ def routes(system):
         return _conversation(await store.get("conversations", cid, _actor(request)))
 
     @router.patch("/conversations/{cid}")
-    async def archive(cid: str, payload: ConversationPatch, request: Request):
-        return _conversation(await store.mark(_actor(request), cid, archived=payload.archived))
+    async def update_conversation(cid: str, payload: ConversationPatch, request: Request):
+        return _conversation(await store.mark(_actor(request), cid, archived=payload.archived, title=payload.title))
+
+    @router.put("/conversations/{cid}/unread")
+    async def set_conversation_unread(cid: str, payload: ConversationUnread, request: Request):
+        return _conversation(await store.mark(_actor(request), cid, unread=payload.unread))
+
+    @router.put("/conversations/{cid}/project")
+    async def move_conversation(cid: str, payload: ConversationProject, request: Request):
+        return _conversation(await store.move_conversation(_actor(request), cid, payload.project_id))
 
     @router.post("/conversations/{cid}/clear")
     async def clear(cid: str, request: Request):
-        await store.mark(_actor(request), cid, clear=True)
+        actor = _actor(request)
+        await store.mark(actor, cid, clear=True, clear_at=dialogue.clock())
+        dialogue.preference_compactor.prune(actor)
         return {"cleared": True}
 
     @router.get("/conversations/{cid}/messages")
     async def messages(cid: str, request: Request, before: str | None = Query(None, max_length=128),
-                       after: str | None = Query(None, max_length=128), limit: int = Query(25, ge=1, le=100)):
-        if before is not None and after is not None:
-            raise InvalidRequest("choose before or after")
+                       after: str | None = Query(None, max_length=128), around: str | None = Query(None, max_length=128),
+                       limit: int = Query(25, ge=1, le=100)):
+        if sum(value is not None for value in (before, after, around)) > 1:
+            raise InvalidRequest("choose before, after or around")
         actor = _actor(request)
         conv = await store.get("conversations", cid, actor)
         position, revision = namespace(actor, cid, "before"), namespace(actor, cid, "after")
         previous = cursor.decode(position, before) if before is not None else None
         changed = cursor.decode(revision, after) if after is not None else None
+        if around is not None:
+            from ..storage.dialogue import SCHEDULED_NOTICE_PREFIX
+            try:
+                await dialogue.refresh(actor, conv, scheduled_anchor=around if around.startswith(SCHEDULED_NOTICE_PREFIX) else None)
+                conv, rows, more = await store.around(actor, cid, around.partition(":")[0], limit=limit)
+                await dialogue.parent(actor, conv, around)
+                items = [item for row in rows for item in await dialogue.render(actor, conv, row)]
+                fresh = await store.get("conversations", cid, actor)
+                if fresh["cleared"] > conv["cleared"] or any(
+                    item["id"] == around and item.get("status") == "unavailable" for item in items
+                ):
+                    raise NotFound("message unavailable")
+                return {"items": items, "after": cursor.encode(revision, conv["sequence"]),
+                        "before": cursor.encode(position, rows[0]["position"]) if more else None,
+                        "anchor_id": around, "has_more": more, "reset": False}
+            except NotFound:
+                raise NotFound("这条消息已清除、删除或不再可访问。") from None
         await dialogue.refresh(actor, conv)
         conv, rows = await store.page(actor, cid, before=previous, after=changed, limit=limit)
         more = len(rows) > limit
@@ -333,6 +399,37 @@ def routes(system):
         return {"items": items, "after": None if reset else cursor.encode(revision, newest),
                 "before": cursor.encode(position, rows[-1]["position"]) if after is None and more else None,
                 "has_more": more, "reset": reset}
+
+    @router.get("/conversations/{cid}/export")
+    async def export_conversation(cid: str, request: Request):
+        actor = _actor(request)
+        conv = await store.get("conversations", cid, actor)
+        if conv["kind"] == "dara":
+            raise InvalidRequest("请从普通对话导出最近消息。")
+        await dialogue.refresh(actor, conv)
+        conv, rows = await store.page(actor, cid, limit=25)
+        sections = []
+        for row in reversed(rows[:25]):
+            if row["kind"] != "turn":
+                continue
+            question, answer = await dialogue.render(actor, conv, row)
+            if answer["status"] == "unavailable":
+                continue
+            if question.get("text"):
+                sections.append("## 我\n\n" + share_text(question["text"]))
+            if answer.get("text"):
+                suffix = "\n\n_该条回复为正文节选。_" if answer.get("preview_truncated") else ""
+                sections.append("## DaraOS\n\n" + share_text(answer["text"]) + suffix)
+        await store.get("conversations", cid, actor)
+        if not sections:
+            raise InvalidRequest("这条对话暂时没有可导出的可见正文。")
+        title = share_text(" ".join(conv["title"].splitlines())).strip() or "DaraOS 对话"
+        description = "最近 25 条可见消息的正文。完整产物、附件、提醒和运行记录未导出。"
+        value = f"# {title}\n\n{description}\n\n" + "\n\n".join(sections[-25:]) + "\n"
+        return Response(value, media_type="text/markdown", headers={
+            "Cache-Control": "no-store", "Content-Disposition": 'attachment; filename="dara-recent.md"',
+            "X-Content-Type-Options": "nosniff",
+        })
 
     @router.get("/conversations/{cid}/search")
     async def search(cid: str, request: Request, q: str = Query(min_length=1, max_length=160),
@@ -353,9 +450,26 @@ def routes(system):
     async def send(cid: str, payload: MessageIn, request: Request,
                    key: str | None = Header(None, alias="Idempotency-Key")):
         actor = _actor(request)
-        entry = await dialogue.submit(actor, cid, _idempotency(key), payload.text, payload.mode,
-                                      payload.source_ids, payload.reply_to, skills=payload.skills,
-                                      attachment_ids=payload.attachment_ids)
+        key = _idempotency(key)
+        target, auto_report = payload.reply_to, False
+        if payload.mode == "text" and not (payload.source_ids or payload.attachment_ids or payload.skills):
+            from ..data_workflows import analysis_intent
+
+            intent = analysis_intent(payload.text)
+            if intent == "choose" and target is None:
+                choices = await dialogue.workflows.reuse_candidates(actor, cid)
+                return {"reuse_candidates": choices, "message": (
+                    "请选择要重新分析的历史任务。" if choices else "暂无可复用的分析，请选择当前可读的表格。")}
+            if intent == "reuse" or (intent == "choose" and target is not None):
+                reused = await dialogue.workflows.reuse(actor, cid, key, payload.text, target, explicit=intent == "choose")
+                if reused:
+                    return _submission(reused) | {"workflow_id": reused["task_id"]}
+            if intent == "report" and target is None:
+                target = await dialogue.workflows.report_reference(actor, cid, key)
+                auto_report = target is not None
+        entry = await dialogue.submit(actor, cid, key, payload.text, payload.mode,
+                                      payload.source_ids, target, skills=payload.skills,
+                                      attachment_ids=payload.attachment_ids, auto_report=auto_report)
         response = _submission(entry)
         phrase = payload.text.strip().rstrip("。！!").casefold()
         unfollow = next((prefix for prefix in ("不再关注", "取消关注") if phrase.startswith(prefix)), None)
@@ -375,7 +489,7 @@ def routes(system):
             conv = await store.get("conversations", cid, actor)
             try:
                 parent = await dialogue.parent(actor, conv, payload.reply_to)
-                if parent["kind"] == "notice":
+                if parent["kind"] == "notice" and not parent["key"].startswith(("webchange_", "scheduledrun_")):
                     sub = await dialogue.inbox_owner(actor, parent["key"])
                     response["proposal"] = await proposal(actor, cid, ProposalIn(subscription_id=sub.id, operation="pause"))
             except NotFound:
@@ -400,10 +514,28 @@ def routes(system):
         return _submission(await store.retry(actor, cid, row["id"], key, task))
 
     @router.get("/conversations/{cid}/messages/{message_id}/artifacts")
-    async def artifacts(cid: str, message_id: str, request: Request):
+    async def artifacts(cid: str, message_id: str, request: Request,
+                        evidence: Literal["summary", "details"] | None = None):
         actor = _actor(request)
         conv = await store.get("conversations", cid, actor)
-        return {"items": await dialogue.published_artifacts(actor, conv, message_id)}
+        return await dialogue.published_artifacts(actor, conv, message_id, evidence_view=evidence)
+
+    @router.get("/conversations/{cid}/messages/{message_id}/artifacts/{artifact_id}/view")
+    async def artifact_view(cid: str, message_id: str, artifact_id: str, request: Request):
+        actor = _actor(request)
+        conv = await store.get("conversations", cid, actor)
+        value, media_type = await dialogue.artifact_view(actor, conv, message_id, artifact_id)
+        return Response(value, media_type=media_type, headers={
+            "Cache-Control": "no-store",
+            "Content-Disposition": "attachment",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+            "X-Content-Type-Options": "nosniff",
+            "X-Content-Hash": "sha256:" + sha256(value.encode()).hexdigest(),
+        })
+
+    @router.put("/conversations/{cid}/messages/{message_id}/reaction")
+    async def reaction(cid: str, message_id: str, payload: ReactionIn, request: Request):
+        return await dialogue.reaction(_actor(request), cid, message_id, payload.emoji)
 
     @router.put("/conversations/{cid}/browse")
     async def browse(cid: str, payload: BrowseIn, request: Request):
@@ -422,25 +554,44 @@ def routes(system):
     async def detail(cid: str, mid: str, request: Request):
         actor = _actor(request)
         item = await reminder(actor, cid, mid)
+        from ..storage.dialogue import SCHEDULED_NOTICE_PREFIX
+        if item.startswith(SCHEDULED_NOTICE_PREFIX):
+            from ..tasks.scheduled_tasks import notice_projection
+            notice = notice_projection(await dialogue.scheduled_tasks.get_notice(actor, item))
+            return notice | {"decision": {"summary": notice["summary"]}}
+        if item.startswith("webchange_"):
+            change = await system.web_watches.get_change(actor, item)
+            return {"kind": "web_change", "url": change["url"], "decision": {"summary": change["summary"]}}
         result = await system.delivery.read(actor.scope_id, item, explicit=True)
-        current = result.get("status") if item.startswith("transform_failure_") else (
-            await system.repos.delivery.get(actor.scope_id, item)).status
+        failure = item.startswith("transform_failure_")
+        inbox = None if failure else await system.repos.delivery.get(actor.scope_id, item)
+        task_id = inbox.task_id if inbox else result["task_id"]
+        current = inbox.status if inbox else result.get("status")
         if current == "pending":
             try:
                 await system.delivery.acknowledge(actor.scope_id, item, "read", None, label_source=None)
+                current = "read"
             except InvalidTransition:
-                pass  # Another device acknowledged the same item.
+                # Another device may have already handled or ignored the reminder.
+                if failure:
+                    result = await system.delivery.read(actor.scope_id, item, explicit=True)
+                    current = result.get("status")
+                else:
+                    current = (await system.repos.delivery.get(actor.scope_id, item)).status
         sub = await dialogue.inbox_subscription(actor, item)
-        task_id = (result["task_id"] if item.startswith("transform_failure_") else
-                   (await system.repos.delivery.get(actor.scope_id, item)).task_id)
         decision = next((row for row in await system.repos.subscriptions.decisions(actor.scope_id, sub.id)
                          if row.task_id == task_id), FeedbackState())
-        return result | {"feedback": decision.feedback()}
+        return result | {"status": current, "feedback": decision.feedback()}
 
     @router.post("/conversations/{cid}/reminders/{mid}/feedback")
     async def feedback(cid: str, mid: str, payload: Ack, request: Request):
         actor = _actor(request)
         item = await reminder(actor, cid, mid)
+        from ..storage.dialogue import SCHEDULED_NOTICE_PREFIX
+        if item.startswith(SCHEDULED_NOTICE_PREFIX):
+            raise InvalidTransition("在定时任务中管理这条提醒。")
+        if item.startswith("webchange_"):
+            raise InvalidTransition("网页提醒可在关注页管理。")
         label, source = payload.label, "explicit"
         if label is None and not payload.clear_feedback:
             label, source = {"read": (None, None), "handled": ("useful", "behavior"),

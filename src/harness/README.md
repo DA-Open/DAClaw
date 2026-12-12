@@ -212,6 +212,74 @@ named by `DARAOS_HARNESS_FEISHU_APP_ID_ENV` and `DARAOS_HARNESS_FEISHU_APP_SECRE
 `DARAOS_HARNESS_FEISHU_TIMEOUT_SEC` defaults to 10 seconds and accepts finite
 values greater than zero and at most 60 seconds.
 
+#### Website sign-in with Feishu
+
+Serve the frontend and the Harness API on the same origin, proxying
+`/api/harness/*` to the API with the prefix stripped and the original Host
+preserved. In the Feishu application's Security Settings, register the exact
+callback `<origin>/api/harness/auth/feishu/callback`. The local frontend uses
+`http://127.0.0.1:5187`. Use the public HTTPS origin on a hosted website.
+
+For `python -m harness.api`, configure the following on the server:
+
+- `DARAOS_LOGIN_FEISHU_APP_ID` and `DARAOS_LOGIN_FEISHU_APP_SECRET` for the website application.
+- `DARAOS_LOGIN_FEISHU_ORIGIN` for the frontend origin.
+- `DARAOS_LOGIN_FEISHU_DATABASE` for the private persistent SQLite file.
+- Optional `DARAOS_LOGIN_FEISHU_BINDINGS` for administrator-verified existing accounts. Its JSON shape is
+  `{"app_id":"cli_example","accounts":{"ou_example":{"scope_id":"existing-scope","actor_id":"existing-actor"}}}`.
+  Verify the user's open ID for this particular Feishu application before mapping it.
+  Configure mappings before enabling first sign-in. Other Feishu identities get their own stable scope with the deployment's default permissions.
+
+The SQLite file stores both the pending OAuth flows and the authenticated sessions.
+For one API process, use a private directory on a persistent local filesystem.
+Multiple API processes on the same host may use the same local file with the same
+service account, Feishu application, origin and account mapping. For multiple
+hosts, send OAuth start, callback, session and logout requests and all API traffic
+authenticated with that cookie to one configured Feishu login API on its host.
+Independent files split the login flow and session state. This implementation has
+no distributed OAuth session store. Keep the SQLite database on a local filesystem
+for the login API.
+
+Provision the directory before starting the service. On POSIX, set owner to the
+service account, directory mode to `0700`, file mode to `0600`, and run the service
+with `umask 077` so SQLite can create private journal files in that directory.
+Apply the same owner and permissions to existing sidecars (`-journal`, `-wal` or
+`-shm`, if present) and backups. On Windows use equivalent ACLs that restrict the
+directory, database and sidecars to the service account. SQLite needs write
+access to both the directory and database. The current application uses SQLite's
+normal file creation behavior and does not set ownership or permissions itself.
+
+The website sets an HttpOnly session cookie for 30 days. Logout revokes the
+session on the server. Keep OAuth callback query strings out of proxy logs.
+Robot delivery, its credentials and recipient verification are configured separately.
+
+For a new Feishu user, copy the full account ID from **设置 → 个人信息 → 复制账号标识**.
+To allow checks on public webpages, add this ID to the top-level `web_watch_accounts` list
+in the Harness permissions YAML, then reload the API and scheduler with the same file.
+Existing identities listed under `tokens` retain their webpage access. This grant only enables
+webpage scheduling. Robot delivery and file access have their own permissions.
+
+#### Account-managed Feishu robots
+
+The account settings page keeps each user's verified application robots in PostgreSQL.
+Run migrations through `0012` and give the API and scheduler the same stable
+`DARAOS_HARNESS_ACTOR_MODEL_KEY` to encrypt saved credentials. See the
+[credential backup and rotation procedure](../../docs/plans/2026-12-09-dara-web-integration.md#个人凭据密钥的备份与轮换).
+Enable `DARAOS_HARNESS_FEISHU_AUTO_DISPATCH` on the deployment that delivers reminders.
+An identity with a verified `tokens[].feishu_recipient` already has access. To provision
+a new personal account for self-service, set `personal_feishu: true` on its dedicated
+token entry in `DARAOS_HARNESS_POLICY_FILE` and allow the Proactive role to send
+personal reminders. Leave this flag off for shared demo identities. The Proactive
+grant for a self-service account without an existing recipient binding must omit
+the optional `recipients` constraint. Existing deployment bindings retain their
+recipient allow-list check.
+
+In **设置 → 飞书**, the user enters their application's App ID, App Secret and their
+own Feishu email or application-specific Open ID, then confirms the code in the
+bot's private chat. Verification selects that robot for future reminders. Disconnect
+keeps its record and credentials. Removing a robot clears its record and stops its
+delivery. Availability checks read application status without sending a message.
+
 Feishu has no read-only lookup by UUID. Replaying an accepted send with its
 original UUID returns its receipt. If the original never arrived, replay can
 deliver the message for the first time. Before replay the Gateway checks

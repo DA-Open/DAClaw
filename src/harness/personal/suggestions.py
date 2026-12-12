@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -180,13 +180,18 @@ class SuggestionService:
                 return stored
             raise
 
+    @staticmethod
+    def this_week_expiry(now):
+        # The coming Sunday in UTC, including the current day on Sundays.
+        now = now.astimezone(UTC)
+        return (now + timedelta(days=6 - now.weekday())).replace(hour=23, minute=59, second=59, microsecond=0)
+
     async def only_this_week(self, scope_id: str, actor: Actor, suggestion_id: str,
                              overrides: dict[str, Any] | None = None) -> Subscription:
         now = self.clock()
-        # The coming Sunday in UTC, and that same evening when accepted on a Sunday:
-        # the choice is "until the end of this week", not "seven days from now".
-        sunday = (now + timedelta(days=6 - now.weekday())).replace(
-            hour=23, minute=59, second=59, microsecond=0)
+        sunday = self.this_week_expiry(now)
+        if sunday <= now:
+            raise ValueError("已到本周截止时刻，请稍后重试或改为长期接受。")
         return await self.accept(scope_id, actor, suggestion_id, {**(overrides or {}), "expires_at": sunday})
 
     async def dismiss(self, scope_id: str, actor: Actor, suggestion_id: str) -> Suggestion:

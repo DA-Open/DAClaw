@@ -1,0 +1,80 @@
+.dara-answer .dara-answer-markdown {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  line-height: 1.7;
+}
+
+.dara-answer .dara-answer-markdown > * + * { margin-block-start: .8em; }
+.dara-answer .dara-answer-markdown p { white-space: normal; }
+.dara-answer .dara-answer-markdown strong { display: inline; padding: 0; font-size: inherit; }
+.dara-answer-markdown :is(h1, h2, h3, h4, h5, h6) {
+  font-size: 1em;
+  font-weight: 650;
+  line-height: 1.45;
+}
+.dara-answer-markdown :is(h1, h2) { font-size: 1.16em; }
+.dara-answer-markdown ul { list-style: disc; }
+.dara-answer-markdown ol { list-style: decimal; }
+.dara-answer-markdown :is(ol, ul) { padding-inline-start: 1.45em; }
+.dara-answer-markdown li + li { margin-block-start: .28em; }
+.dara-answer-markdown blockquote {
+  border-inline-start: 2px solid var(--dara-line);
+  padding-inline-start: .85em;
+  color: var(--dara-muted);
+}
+.dara-answer-markdown a {
+  color: var(--dara-accent);
+  text-decoration: underline;
+  text-underline-offset: .17em;
+}
+.dara-answer-markdown code,
+.dara-answer-markdown kbd {
+  font-family: "Cascadia Mono", Consolas, monospace;
+  font-size: .9em;
+}
+.dara-answer-markdown :not(pre) > code {
+  border-radius: 4px;
+  padding: .1em .35em;
+  background: var(--dara-side);
+}
+.dara-answer-markdown pre,
+.dara-answer-markdown .dara-markdown-table {
+  max-width: 100%;
+  overflow: auto;
+  border: 1px solid var(--dara-line);
+  border-radius: 8px;
+  background: var(--dara-card);
+}
+.dara-answer-markdown pre {
+  padding: .7em .85em;
+  white-space: pre;
+  overflow-wrap: normal;
+}
+.dara-answer-markdown pre code { padding: 0; background: none; color: inherit; }
+.dara-answer-markdown table { width: max-content; min-width: 100%; border-collapse: collapse; }
+.dara-answer-markdown :is(td, th) {
+  padding: .45em .7em;
+  border-block-end: 1px solid var(--dara-line);
+  text-align: start;
+}
+.dara-answer-markdown th { background: var(--dara-side); }
+.dara-answer-markdown tbody tr:last-child td { border-block-end: 0; }
+.dara-markdown-table:focus-visible { outline: 2px solid var(--dara-accent); outline-offset: 2px; }
+.dara-mermaid-preview img {
+  display: block;
+  width: auto;
+  max-width: 100%;
+  height: auto;
+  border-radius: 8px;
+}
+.dara-answer .dara-mermaid-preview p { margin-block-end: .35em; color: var(--dara-muted); }
+
+@media (max-width: 760px) {
+  .dara-assistant.dara-assistant-markdown {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
+    align-items: start;
+    row-gap: 3px;
+  }
+  .dara-assistant-markdown > .dara-message-actions { grid-column: 2; justify-self: end; }
+}

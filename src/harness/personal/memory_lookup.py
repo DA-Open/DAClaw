@@ -9,7 +9,7 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from ..contracts import (
-    Acceptance, Actor, AgentRole, CheckResult, FeatureFlags, MemoryKind, MemoryRecord, MemoryStatus, NotFound, Task,
+    Acceptance, Actor, AgentRole, CheckResult, FeatureFlags, MemoryKind, MemoryRecord, MemoryStatus, NotFound, Task, TaskStatus,
     canonical_hash,
 )
 from ..storage.memory_store import is_current
@@ -114,16 +114,59 @@ class MainMemoryLookup:
                         for source in archive.sources))
 
     def tool_allowed(self, task: Task, name: str) -> bool:
+        if name == "memory.search" and task.request_key.startswith("dialogue:"):
+            return False
         return self.enabled(task) and self.delivery.policy.check_tool(
             name, scope_id=task.scope_id, role=task.agent_role, tool_policy_ref="main_tools@1",
             capability_ref=task.capability_ref,
         ).allowed
+
+    async def dialogue_archive_task(self, task: Task) -> Task:
+        """Resolve the exact assistant analysis explicitly quoted by this user."""
+        from ..dialogue import message_ids
+
+        dialogue = self.delivery.dialogue
+        actor = Actor(scope_id=task.scope_id, actor_id=task.actor_id)
+        await dialogue.check_task(actor, task)
+        entry = await dialogue.store.run_entry(task.id)
+        conversation = await dialogue.store.get("conversations", task.conversation_id, actor)
+        reply = entry["body"].get("reply_to")
+        if not reply or entry["body"].get("workflow_parent"):
+            raise NotFound("no analysis archive was explicitly selected")
+        parent = await dialogue.parent(actor, conversation, reply)
+        if parent is None or parent["kind"] != "turn" or reply != message_ids(parent)[1]:
+            raise NotFound("no analysis archive was explicitly selected")
+        prior = await dialogue.tasks.get(actor.scope_id, parent["task_id"])
+        if ((prior.scope_id, prior.actor_id, prior.conversation_id) != (task.scope_id, task.actor_id, task.conversation_id)
+                or prior.capability_ref not in VERSIONED_ANALYSIS
+                or prior.status != TaskStatus.SUCCEEDED):
+            raise NotFound("no analysis archive was explicitly selected")
+        return prior
+
+    async def dialogue_archive_ref(self, task: Task) -> str | None:
+        if not self.tool_allowed(task, "memory.read"):
+            return None
+        try:
+            prior = await self.dialogue_archive_task(task)
+            records = await self.memory.memories.list(
+                task.scope_id, now=self.memory.clock(), kinds=[MemoryKind.ANALYSIS],
+                source_ref=f"task:{prior.id}", limit=1,
+            )
+            if records and await self.visible(task, records[0], None):
+                return f"memory:{records[0].id}@{records[0].version}"
+        except NotFound:
+            return None
+        return None
 
     async def resolve(self, task: Task, ref: str, *, need_read=True) -> MemoryRecord:
         if not self.enabled(task) or (need_read and not self.tool_allowed(task, "memory.read")):
             raise NotFound("memory not found")
         identity, version = memory_coordinates(ref)
         record = await self.memory.memories.get(task.scope_id, identity)
+        if task.request_key.startswith("dialogue:"):
+            prior = await self.dialogue_archive_task(task)
+            if record.kind != MemoryKind.ANALYSIS or record.source_ref != f"task:{prior.id}":
+                raise NotFound("memory not found")
         project = await self.source_scope(task.scope_id, task.input_refs) if record.kind == MemoryKind.FACT else None
         if record.version != version or not await self.visible(task, record, project):
             raise NotFound("memory not found")

@@ -285,7 +285,7 @@ __all__ = [
 ]
 
 
-from .dialogue_schema import add_personal_columns, personal_profile, tables as build_dialogue_tables
+from .dialogue_schema import add_conversation_unread, add_personal_columns, personal_profile, tables as build_dialogue_tables
 
 from .attachment_schema import attachment_table
 
@@ -301,4 +301,12 @@ dialogue_data_workflows = Table(
 Index("ix_dialogue_data_workflows_pending", dialogue_data_workflows.c.transform_task_id,
       postgresql_where=dialogue_data_workflows.c.phase == "transforming")
 add_personal_columns(dialogue_tables[0], dialogue_tables[2])
+add_conversation_unread(dialogue_tables[2])
 dialogue_profiles = personal_profile(metadata)
+from .web_watch_schema import web_watch_tables
+from .scheduled_task_schema import scheduled_task_tables
+from .research_schema import research_tables
+
+web_watch_rules, web_watch_changes = web_watch_tables(metadata)
+scheduled_task_rules, scheduled_task_runs = scheduled_task_tables(metadata)
+research_runs, research_run_exports = research_tables(metadata)

@@ -1,0 +1,515 @@
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { mkdir } from "node:fs/promises";
+import process from "node:process";
+import { after, before, test } from "node:test";
+
+const require = createRequire(process.env.DARA_PLAYWRIGHT_RESOLVE_FROM ?? import.meta.url);
+const { chromium } = require("playwright-core");
+const origin = process.env.DARA_WEB_ORIGIN ?? "http://127.0.0.1:5187";
+const evidence = process.env.DARA_SETTINGS_EVIDENCE;
+const token = "settings-browser-fixture";
+const dara = { id: "dara", title: "Dara", kind: "dara", pinned: false };
+const archivedFirst = { id: "one", title: "验收归档对话一", kind: "ordinary", pinned: false };
+const archivedSecond = { id: "two", title: "验收归档对话二", kind: "ordinary", pinned: false };
+let browser;
+
+before(async () => {
+  browser = await chromium.launch({ executablePath: process.env.DARA_CHROMIUM });
+  if (evidence) await mkdir(evidence, { recursive: true });
+});
+after(async () => { await browser?.close(); });
+
+async function context(t, viewport, handle) {
+  const context = await browser.newContext({ viewport });
+  t.after(() => context.close());
+  const page = await context.newPage();
+  page.setDefaultTimeout(9000);
+  await page.addInitScript(value => sessionStorage.setItem("daraos-harness-session", value), token);
+  await page.route("**/api/harness/**", async route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const path = url.pathname.replace("/api/harness", "");
+    if (path === "/auth/feishu/session") {
+      assert.equal(request.headers().authorization, undefined);
+      await route.fulfill({ json: { enabled: true, remembered: false } });
+      return;
+    }
+    assert.equal(request.headers().authorization, "Bearer " + token);
+    const custom = handle(path, url, request);
+    const base = {
+      "/me/session": { account_id: "settings-browser", login_method: "bearer" },
+      "/me": { nickname: "验收身份", use_memory: true },
+      "/conversations": { items: [] },
+      "/conversations/dara": dara,
+      "/projects": { items: [{ id: "test-project", name: "验收项目", pinned: false }] },
+      "/dialogue/skills": { items: [] },
+    };
+    const json = custom ?? base[path];
+    await route.fulfill(json ? { json } : { status: 404 });
+  });
+  return page;
+}
+
+async function screenshot(page, name) {
+  if (evidence) await page.screenshot({ path: evidence + "/" + name + ".png", animations: "disabled" });
+}
+
+test("personal account identifies the authentication method and explains disabled webpage and bot access", async t => {
+  const reason = "此账号尚未开通网页关注。可将个人信息中的账号标识发给管理员申请开通。";
+  const robotReason = "此账号尚未开通机器人管理。可将个人信息中的账号标识发给管理员申请开通。";
+  const page = await context(t, {width:904,height:881}, path => {
+    if (path === "/me/web-watches") return {items: [], can_schedule: false, unavailable_reason: reason, allowed_intervals: [15,60]};
+    if (path === "/me/feishu/bots") return {items: [], enabled: false, selected_id: null, unavailable_reason: robotReason};
+    if (path === "/suggestions") return [];
+    if (path === "/me/watches") return {items: []};
+  });
+  await page.goto(origin);
+  const sidebar = page.getByRole("complementary", {name:"聊天侧栏"});
+  await sidebar.getByRole("link", {name:"定时任务",exact:true}).click();
+  await page.getByRole("link", {name:"管理数据与网页关注",exact:true}).click();
+  await page.getByText(reason).waitFor();
+  assert.equal(await page.getByRole("button", {name:"添加网页",exact:true}).isDisabled(), true);
+  await sidebar.getByRole("button", {name:"验收身份的个人设置"}).click();
+  await page.getByText("访问令牌",{exact:true}).waitFor();
+  await page.getByRole("button", {name:"复制账号标识"}).waitFor();
+  await page.getByRole("button", {name:"飞书",exact:true}).click();
+  await page.getByText(robotReason).waitFor();
+  assert.equal(await page.getByRole("button", {name:"添加机器人"}).count(), 0);
+});
+
+test("focus sidebar opens scheduled webpages and preserves their changes and account settings", async t => {
+  let watch;
+  const cadence = [15, 60, 360, 1440];
+  const change = { id: "update", title: "公告已更新", summary: "新增招聘通知", created_at: "2026-12-10T12:00:00Z", delivery_status: "sent" };
+  const page = await context(t, { width: 904, height: 881 }, (path, url, request) => {
+    if (path === "/me/web-watches" && request.method() === "GET") return { items: watch ? [watch] : [], allowed_intervals: cadence, can_schedule: true };
+    if (path === "/me/web-watches" && request.method() === "POST") {
+      const payload = request.postDataJSON();
+      assert.deepEqual(payload, { name: "实验室公告", interval_minutes: 360, url: "https://example.org/news" });
+      watch = { id: "web-rule", ...payload, paused: false, last_status: "pending", last_error: null,
+        next_check_at: "2026-12-10T12:00:00Z", last_checked_at: null, last_changed_at: null, latest_change: null };
+      return watch;
+    }
+    if (path === "/me/web-watches/web-rule" && request.method() === "PATCH") return watch = {...watch, ...request.postDataJSON()};
+    if (path === "/me/web-watches/web-rule" && request.method() === "DELETE") { watch = undefined; return {deleted: true}; }
+    if (path === "/me/web-watches/history") { assert.equal(url.searchParams.get("watch_id"),"web-rule"); return {items:[change]}; }
+    if (path === "/suggestions") return [];
+    if (path === "/me/watches" || path === "/memories") return {items:[]};
+  });
+  await page.goto(origin);
+  const sidebar = page.getByRole("complementary", {name:"聊天侧栏"});
+  await sidebar.getByRole("link", {name:"定时任务",exact:true}).click();
+  await page.getByRole("link", {name:"管理数据与网页关注",exact:true}).click();
+  await page.getByRole("heading", {name:"Dara 的关注建议"}).waitFor();
+  await page.getByText("还没有关注的网页。").waitFor();
+  await page.getByRole("button", {name:"添加网页",exact:true}).click();
+  const add = page.getByRole("dialog", {name:"添加网页关注"});
+  await add.getByLabel("名称").fill("实验室公告");
+  await add.getByLabel("网页地址").fill("https://example.org/news");
+  await add.getByLabel("检查频率").selectOption("360");
+  await add.getByRole("button", {name:"开始关注"}).click();
+  const rule = page.getByRole("article", {name:"实验室公告"});
+  await rule.getByText("等待首次检查").waitFor();
+  await rule.getByRole("button", {name:"暂停"}).click();
+  await rule.getByText("已暂停").waitFor();
+  await rule.getByRole("button", {name:"恢复"}).click();
+  await rule.getByText("每 6 小时").waitFor();
+  await rule.getByRole("button", {name:"编辑"}).click();
+  const edit = page.getByRole("dialog", {name:"编辑网页关注"});
+  await edit.getByLabel("检查频率").selectOption("60");
+  await edit.getByRole("button", {name:"保存修改"}).click();
+  await rule.getByText("每小时").waitFor();
+  await rule.getByRole("button", {name:"变化记录"}).click();
+  await page.getByText(change.summary).waitFor();
+  await page.getByRole("button", {name:"关闭弹窗"}).click();
+  await page.getByRole("button", {name:"收起侧栏"}).click();
+  await page.getByRole("navigation", {name:"收起的侧栏"}).getByRole("button", {name:"定时任务",exact:true}).click();
+  await page.setViewportSize({width:390,height:844});
+  await page.getByRole("button", {name:"打开侧栏"}).click();
+  await sidebar.getByRole("link", {name:"定时任务",exact:true}).click();
+  await page.getByRole("link", {name:"管理数据与网页关注",exact:true}).click();
+  assert.equal(await page.getByRole("main").evaluate(el => el.scrollWidth <= el.clientWidth), true);
+  await screenshot(page, "focus-mobile");
+  await rule.getByRole("button", {name:"删除"}).click();
+  await page.getByRole("button", {name:"确认删除"}).click();
+  await page.getByText("还没有关注的网页。").waitFor();
+});
+
+test("desktop sidebar aligns its section headings and settings restores archived conversations across pages", async t => {
+  const restored = new Set();
+  const cursors = new Set();
+  const page = await context(t, { width: 904, height: 881 }, (path, url, request) => {
+    if (path === "/conversations" && url.searchParams.get("archived") === "true") {
+      const cursor = url.searchParams.get("before");
+      cursors.add(cursor);
+      assert.equal(url.searchParams.get("limit"), "20");
+      if (restored.size === 2) return { items: [] };
+      const row = cursor ? archivedSecond : archivedFirst;
+      return { items: restored.has(row.id) ? [] : [row], before: cursor ? null : "page-2" };
+    }
+    if (path === "/conversations") return {
+      items: [archivedFirst, archivedSecond].filter(row => restored.has(row.id)),
+    };
+    if (path === "/me/memory") return {
+      confirmed: [{ id: "saved", summary: "验收：先给结论", text: "结论先说，需要时给具体依据。", source: "manual",
+                    status: "confirmed", updated_at: "2026-12-09T08:00:00Z" }],
+      candidates: [{ id: "pending", summary: "验收：同类条目放在一起", text: "用列表把同类条目分组。", source: "inferred", status: "candidate" }],
+    };
+    if (request.method() === "PATCH" && path.startsWith("/conversations/")) {
+      assert.deepEqual(request.postDataJSON(), { archived: false });
+      const id = path.split("/").at(-1);
+      restored.add(id);
+      return { id };
+    }
+  });
+  await page.goto(origin);
+  const sidebar = page.getByRole("complementary", { name: "聊天侧栏" });
+  const project = sidebar.getByRole("heading", { name: "项目", level: 2, exact: true });
+  const recent = sidebar.getByRole("heading", { name: "最近对话", level: 2, exact: true });
+  const add = sidebar.getByRole("button", { name: "新建项目", exact: true });
+  const geometry = await Promise.all([project, recent, add].map(locator => locator.evaluate(el => {
+    const rect = el.getBoundingClientRect();
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const text = range.getBoundingClientRect();
+    return { textLeft: text.left, centerY: rect.y + rect.height / 2, weight: getComputedStyle(el).fontWeight };
+  })));
+  assert.ok(Math.abs(geometry[0].textLeft - geometry[1].textLeft) < 1);
+  assert.ok(Math.abs(geometry[0].centerY - geometry[2].centerY) < 1);
+  assert.equal(geometry[0].weight, geometry[1].weight);
+  assert.equal(await sidebar.getByRole("button", { name: "更多", exact: true }).count(), 0);
+  await screenshot(page, "sidebar-904");
+
+  await sidebar.getByRole("button", { name: "验收身份的个人设置" }).click();
+  const settings = page.getByRole("dialog", { name: "设置" });
+  await settings.getByRole("button", { name: "已归档对话", exact: true }).click();
+  await settings.getByText(archivedFirst.title).waitFor();
+  await settings.getByRole("button", { name: "加载更多" }).click();
+  await settings.getByText(archivedSecond.title).waitFor();
+  assert.deepEqual([...cursors], [null, "page-2"]);
+  await settings.locator("button:not(:disabled)").filter({ hasText: "刷新归档列表" }).waitFor();
+  await screenshot(page, "archive-904-light");
+  await settings.getByRole("button", { name: "恢复对话：" + archivedSecond.title }).click();
+  await settings.getByText(archivedSecond.title).waitFor({ state: "hidden" });
+  await settings.getByRole("button", { name: "恢复对话：" + archivedFirst.title }).click();
+  await settings.getByText("暂无已归档对话。").waitFor();
+  await settings.getByRole("button", { name: "记忆", exact: true }).click();
+  await settings.getByRole("button", { name: "打开记忆摘要" }).click();
+  const summary = page.getByRole("dialog", { name: "记忆摘要" });
+  await summary.getByText("结论先说，需要时给具体依据。").waitFor();
+  const edges = await summary.evaluate(dialog => {
+    const header = dialog.querySelector("header").getBoundingClientRect();
+    const content = dialog.querySelector(".dara-memory-content").getBoundingClientRect();
+    const actions = dialog.querySelector(".dara-settings-row-controls").getBoundingClientRect();
+    const date = dialog.querySelector(".dara-memory-updated time");
+    const range = document.createRange();
+    range.selectNodeContents(date);
+    return { contentWidth: content.width, headerRight: header.right, contentRight: content.right,
+      actionsRight: actions.right, dateLines: range.getClientRects().length };
+  });
+  assert.ok(edges.contentWidth > 570);
+  assert.ok(Math.abs(edges.headerRight - edges.contentRight) < 1);
+  assert.ok(Math.abs(edges.headerRight - edges.actionsRight) < 1);
+  assert.equal(edges.dateLines, 1);
+  await screenshot(page, "memory-904-light");
+  await summary.getByRole("button", { name: "关闭弹窗" }).click();
+  await settings.getByRole("button", { name: "关闭弹窗" }).click();
+  await sidebar.getByRole("link", { name: archivedFirst.title }).waitFor();
+  await sidebar.getByRole("link", { name: archivedSecond.title }).waitFor();
+  await page.getByRole("button", { name: "收起侧栏" }).click();
+  const rail = page.getByRole("navigation", { name: "收起的侧栏" });
+  await rail.getByRole("button", { name: "技能列表" }).click();
+  await page.getByRole("dialog", { name: "技能列表" }).waitFor();
+});
+
+test("mobile dark memory summary edits confirmed and pending records independently", async t => {
+  let enabled = true;
+  const stamp = "2026-12-09T08:00:00Z";
+  const confirmed = {
+    id: "saved", summary: "验收：回答先给结论", source: "manual", status: "confirmed", updated_at: stamp,
+    text: "合成测试旧记录正文无需二次点击阅读。".repeat(30) + "末尾仍然可读。",
+  };
+  let candidate = {
+    id: "candidate", summary: "验收：使用短句", source: "inferred", status: "candidate", updated_at: stamp,
+    observations: [{ origin: "current", text: "这条更新也改成简洁说明" },
+                   { origin: "earlier", text: "那段解释请改成简洁说明" }],
+  };
+  const promoted = [];
+  let pendingText = "用短句表达";
+  const page = await context(t, { width: 390, height: 844 }, (path, url, request) => {
+    if (path === "/me") {
+      if (request.method() === "PATCH") enabled = request.postDataJSON().use_memory;
+      return { nickname: "验收身份", use_memory: enabled };
+    }
+    if (path === "/me/memory") {
+      assert.equal(url.searchParams.get("include_text"), "true");
+      return { confirmed: [confirmed, ...promoted], candidates: candidate ? [{ ...candidate, text: pendingText }] : [] };
+    }
+    if (path === "/memories/saved") return { text: confirmed.text, record: { tags: ["fixture"] } };
+    if (path === "/memories/saved/revise") {
+      const data = request.postDataJSON();
+      assert.deepEqual(data.tags, ["fixture"]);
+      assert.equal(data.text, "验收：回答附上依据的正文");
+      confirmed.summary = data.summary;
+      confirmed.text = data.text;
+      return { ok: true };
+    }
+    if (path === "/memories/candidate") return { text: pendingText, record: { tags: ["candidate"] } };
+    if (path === "/memories/candidate/revise") {
+      const data = request.postDataJSON();
+      assert.deepEqual(data.tags, ["candidate"]);
+      candidate = { ...candidate, id: "revised", summary: data.summary };
+      pendingText = data.text;
+      return candidate;
+    }
+    if (path === "/memories/revised/confirm") {
+      assert.equal(pendingText, "每行只说明一个行动");
+      promoted.push({ ...candidate, status: "confirmed", text: pendingText });
+      candidate = undefined;
+      return promoted[0];
+    }
+  });
+  await page.goto(origin);
+  await page.getByRole("button", { name: "切换深色" }).click();
+  await page.getByRole("button", { name: "切换浅色" }).waitFor();
+  await page.goto(origin + "/settings");
+  const settings = page.getByRole("dialog", { name: "设置" });
+  await settings.getByRole("button", { name: "记忆", exact: true }).click();
+  const memory = settings.getByRole("switch", { name: "启用记忆" });
+  assert.equal(await memory.getAttribute("aria-checked"), "true");
+  await memory.click();
+  await settings.getByRole("switch", { name: "启用记忆", checked: false }).waitFor();
+  assert.equal(enabled, false);
+  await settings.getByRole("button", { name: "打开记忆摘要" }).click();
+  const summary = page.getByRole("dialog", { name: "记忆摘要" });
+  const pending = summary.getByRole("region", { name: "待确认的记忆" });
+  const active = summary.getByRole("region", { name: "已确认的记忆" });
+  await pending.getByText(candidate.summary).waitFor();
+  await pending.getByText("用短句表达").waitFor();
+  await pending.getByText("来源观察（2）").click();
+  await pending.getByText("那段解释请改成简洁说明").waitFor();
+  await active.getByText(/末尾仍然可读/).waitFor();
+  await summary.getByText(/已确认摘要更新于/).waitFor();
+  assert.equal(await summary.getByRole("textbox", { name: "偏好内容" }).count(), 0);
+  await screenshot(page, "memory-390-dark");
+  await summary.getByRole("button", { name: "添加个人偏好" }).click();
+  await summary.getByRole("textbox", { name: "偏好内容" }).waitFor();
+  await summary.getByRole("button", { name: "取消", exact: true }).click();
+  assert.equal(await summary.getByRole("textbox", { name: "记忆正文" }).count(), 0);
+  await summary.getByRole("button", { name: "编辑记忆" }).click();
+  await summary.getByRole("textbox", { name: "记忆标题" }).fill("验收：回答附上依据");
+  await summary.getByRole("textbox", { name: "记忆正文" }).fill("验收：回答附上依据的正文");
+  await screenshot(page, "memory-edit-390-dark");
+  await summary.getByRole("button", { name: "保存记忆" }).click();
+  await active.getByText("验收：回答附上依据", { exact: true }).waitFor();
+  await pending.getByRole("button", { name: "编辑候选" }).click();
+  await pending.getByRole("textbox", { name: "记忆标题" }).fill("验收：每行一个行动");
+  await pending.getByRole("textbox", { name: "记忆正文" }).fill("每行只说明一个行动");
+  await pending.getByRole("button", { name: "保存候选" }).click();
+  await pending.getByText("验收：每行一个行动").waitFor();
+  assert.equal(await active.getByText("验收：每行一个行动").count(), 0);
+  await pending.getByRole("button", { name: "确认记忆" }).click();
+  await active.getByText("验收：每行一个行动").waitFor();
+  await pending.getByText("暂无待确认的记忆。").waitFor();
+  assert.equal(await summary.evaluate(el => el.scrollWidth <= el.clientWidth), true);
+  assert.equal(await summary.locator(".dara-memory-updated time").evaluate(el => {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    return range.getClientRects().length;
+  }), 1);
+});
+
+test("watch delivery reads legacy modes and writes converted quiet hours only after confirmation", async t => {
+  const first = { id: "watch-a", metric: "库存测试", goal: "库存测试", paused: false, version: 1, quiet_hours: [14, 23], delivery_mode: "ask" };
+  const second = { id: "watch-b", metric: "采购测试", goal: "采购测试", paused: false, version: 1, quiet_hours: [0, 0], delivery_mode: "reply" };
+  const proposals = [];
+  let applied = 0;
+  const page = await context(t, { width: 904, height: 881 }, (path, _, request) => {
+    if (path === "/me/watches") return { items: [first, second] };
+    if (path === "/memories") return { items: [] };
+    if (path === "/suggestions") return [];
+    if (path === "/conversations/dara/actions") {
+      const operation = request.postDataJSON();
+      assert.equal(operation.subscription_id, first.id);
+      assert.equal(operation.operation, "preferences");
+      proposals.push(operation.preferences);
+      return { confirmation_token: "fake-watch-confirm" };
+    }
+    if (path === "/conversations/dara/actions/confirm") {
+      assert.deepEqual(request.postDataJSON(), { token: "fake-watch-confirm" });
+      Object.assign(first, proposals.at(-1));
+      applied += 1;
+      return { ok: true };
+    }
+  });
+  await page.goto(origin + "/settings");
+  const settings = page.getByRole("dialog", { name: "设置" });
+  await settings.getByRole("button", { name: "关注", exact: true }).click();
+  const watch = settings.locator(".dara-settings-row").filter({ hasText: "库存测试" }).first();
+  assert.equal(await watch.getByRole("button", { name: "管理", exact: true }).getAttribute("aria-expanded"), "false");
+  assert.equal(await watch.getByRole("combobox", { name: "通知方式" }).count(), 0);
+  await screenshot(page, "watch-overview-904");
+  const legacy = settings.locator(".dara-settings-row").filter({ hasText: "采购测试" }).first();
+  await legacy.getByRole("button", { name: "管理", exact: true }).click();
+  await legacy.getByRole("option", { name: "直接回复（旧配置）" }).waitFor({ state: "attached" });
+  assert.equal(await legacy.getByRole("combobox", { name: "通知方式" }).inputValue(), "reply");
+  await watch.getByRole("button", { name: "管理", exact: true }).click();
+  assert.equal(await legacy.getByRole("combobox", { name: "通知方式" }).count(), 0);
+  await watch.getByText("22:00–次日07:00 · 北京时间（UTC+8）").waitFor();
+  const mode = watch.getByRole("combobox", { name: "通知方式" });
+  assert.equal(await mode.inputValue(), "ask");
+  assert.deepEqual(await mode.locator("option:not(:disabled)").evaluateAll(options => options.map(option => option.value)),
+    ["notify", "digest", "silent"]);
+  await watch.getByRole("button", { name: "设置免打扰" }).click();
+  await watch.getByRole("combobox", { name: "开始时间" }).selectOption("23");
+  await watch.getByRole("combobox", { name: "结束时间" }).selectOption("8");
+  await screenshot(page, "watch-delivery-904");
+  const confirm = settings.getByRole("button", { name: "确认修改关注" });
+  await watch.getByRole("button", { name: "保存免打扰时段" }).click();
+  await confirm.waitFor();
+  assert.deepEqual(proposals.at(-1), { quiet_hours: [15, 0] });
+  assert.equal(applied, 0);
+  await confirm.click();
+  await watch.getByText("23:00–次日08:00 · 北京时间（UTC+8）").waitFor();
+
+  await mode.selectOption("digest");
+  await confirm.waitFor();
+  assert.deepEqual(proposals.at(-1), { delivery_mode: "digest" });
+  await settings.getByRole("button", { name: "取消本次确认" }).click();
+  assert.equal(await mode.inputValue(), "ask");
+  assert.equal(applied, 1);
+  await mode.selectOption("silent");
+  await confirm.click();
+  await mode.locator("option:checked[value=silent]").waitFor({ state: "attached" });
+
+  await watch.getByRole("button", { name: "设置免打扰" }).click();
+  await watch.getByRole("checkbox", { name: "启用免打扰" }).uncheck();
+  await watch.getByRole("button", { name: "保存免打扰时段" }).click();
+  await confirm.waitFor();
+  assert.deepEqual(proposals.at(-1), { quiet_hours: [0, 0] });
+  await confirm.click();
+  await watch.getByText("已关闭 · 北京时间（UTC+8）").waitFor();
+  assert.equal(applied, 3);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const pane = settings.getByRole("region", { name: "关注", exact: true });
+  assert.equal(await pane.evaluate(el => el.scrollWidth <= el.clientWidth), true);
+  await screenshot(page, "watch-delivery-390");
+});
+
+test("Feishu bots stay on the account across refresh, switching and disconnecting", async t => {
+  const path = "/me/feishu/bots";
+  const records = [{ id: "deployment", name: "原有机器人", app_id: "cli_old", verified: true,
+    selected: true, status: "online", checked_at: "2026-12-09T00:00:00Z" }];
+  const list = () => ({
+    enabled: true, delivery_available: true, local_personal_entry: false,
+    items: records, selected_id: records.find(bot => bot.selected)?.id ?? null,
+  });
+  const page = await context(t, { width: 904, height: 881 }, (url, _query, req) => {
+    if (url === path && req.method() === "POST") {
+      const data = req.postDataJSON();
+      assert.deepEqual(data, { name: "个人提醒", app_id: "cli_work", recipient: "owner@example.invalid", app_secret: "test-only" });
+      records.push({ id: "work", name: data.name, app_id: data.app_id, selected: false, verified: false,
+        status: "unknown", checked_at: null });
+    } else if (url === path + "/work/verify") {
+      assert.deepEqual(req.postDataJSON(), { code: "123456" });
+      records[1].verified = true;
+      records[1].status = "online";
+      records.forEach(bot => { bot.selected = bot.id === "work"; });
+    } else if (url === path + "/deployment/select") {
+      records.forEach(bot => { bot.selected = bot.id === "deployment"; });
+    } else if (url === path + "/deployment/disconnect") {
+      records[0].selected = false;
+    } else if (url === path + "/work" && req.method() === "DELETE") {
+      records.splice(1, 1);
+    }
+    if (url === path || url.startsWith(path + "/")) return list();
+  });
+
+  async function feishu() {
+    await page.getByRole("button", { name: "验收身份的个人设置" }).click();
+    await page.getByRole("button", { name: "飞书", exact: true }).click();
+    return page.getByRole("region", { name: "飞书", exact: true });
+  }
+  await page.goto(origin);
+  const pane = await feishu();
+  const row = name => pane.locator(".dara-settings-row").filter({ has: page.getByText(name, { exact: true }) });
+  await row("原有机器人").getByRole("button", { name: "断开", exact: true }).waitFor();
+  await pane.getByRole("button", { name: "添加机器人" }).click();
+  const add = page.getByRole("dialog", { name: "添加飞书机器人" });
+  await add.getByLabel("机器人名称").fill("个人提醒");
+  await add.getByLabel("应用 ID").fill("cli_work");
+  await add.getByLabel("应用密钥").fill("test-only");
+  await add.getByLabel("你的飞书邮箱").fill("owner@example.invalid");
+  await add.getByRole("button", { name: "发送验证码", exact: true }).click();
+  const verify = page.getByRole("dialog", { name: "验证机器人" });
+  await verify.getByLabel("验证码", { exact: true }).fill("123456");
+  await verify.getByRole("button", { name: "验证并连接" }).click();
+  await row("个人提醒").getByText(/当前接收提醒/).waitFor();
+  await row("原有机器人").getByRole("button", { name: "连接", exact: true }).click();
+  await row("原有机器人").getByText(/当前接收提醒/).waitFor();
+  await row("原有机器人").getByRole("button", { name: "断开", exact: true }).click();
+  await row("原有机器人").getByRole("button", { name: "连接", exact: true }).waitFor();
+  await page.reload();
+  await feishu();
+  await row("个人提醒").getByRole("button", { name: "连接", exact: true }).waitFor();
+  assert.equal(await pane.getByText(/当前接收提醒/).count(), 0);
+  await pane.getByRole("button", { name: "管理个人提醒" }).click();
+  await page.getByRole("button", { name: "删除机器人", exact: true }).click();
+  await page.getByRole("button", { name: "确认删除" }).click();
+  await row("个人提醒").waitFor({ state: "detached" });
+  await page.setViewportSize({ width: 390, height: 844 });
+  assert.equal(await pane.evaluate(el => el.scrollWidth <= el.clientWidth), true);
+  assert.equal(records.length, 1);
+});
+
+
+test("personal memory adds facts with local expiry and persists typed display preferences", async t => {
+  const confirmed = [];
+  const page = await context(t, { width: 904, height: 881 }, (path, _url, request) => {
+    if (path === "/me/memory") return { confirmed, candidates: [] };
+    if (path === "/memories") {
+      const data = request.postDataJSON();
+      const id = "memory-" + confirmed.length;
+      const record = { ...data, id, status: "confirmed", source: "manual", pinned: data.tags.includes("pinned"),
+        display_slot: data.tags.find(tag => tag.startsWith("display.")) };
+      confirmed.push(record);
+      return record;
+    }
+    if (path === "/memories/memory-0") return { text: confirmed[0].text, record: confirmed[0] };
+    if (path === "/memories/memory-0/revise") {
+      const patch = request.postDataJSON();
+      confirmed[0] = { ...confirmed[0], ...patch, pinned: patch.tags.includes("pinned") };
+      return confirmed[0];
+    }
+  });
+  await page.goto(origin + "/settings");
+  const settings = page.getByRole("dialog", { name: "设置", exact: true });
+  await settings.getByRole("button", { name: "记忆", exact: true }).click();
+  await settings.getByRole("button", { name: "打开记忆摘要" }).click();
+  const summary = page.getByRole("dialog", { name: "记忆摘要" });
+  await summary.getByRole("button", { name: "添加个人事实" }).click();
+  await summary.getByLabel("记忆标题").fill("合成会议");
+  await summary.getByLabel("事实正文").fill("会议识别码 79384");
+  await summary.getByLabel(/到期时间/).fill("2030-09-22T18:45");
+  const storedDate = await page.evaluate(() => new Date("2030-09-22T18:45").toISOString());
+  await summary.getByRole("checkbox", { name: "置顶这条记忆" }).check();
+  await summary.getByRole("button", { name: "保存事实" }).click();
+  await summary.getByText("会议识别码 79384").waitFor();
+  assert.equal(confirmed[0].kind, "fact");
+  assert.equal(confirmed[0].expires_at, storedDate);
+  assert.equal(confirmed[0].pinned, true);
+  await summary.getByRole("button", { name: "编辑记忆" }).click();
+  await summary.getByRole("checkbox", { name: "置顶这条记忆" }).uncheck();
+  await summary.getByLabel(/到期时间/).fill("");
+  await summary.getByRole("button", { name: "保存记忆" }).click();
+  await summary.getByRole("button", { name: "添加个人偏好" }).click();
+  await summary.getByLabel("偏好用途").selectOption("display.language");
+  await summary.getByLabel("报告语言", { exact: true }).selectOption("en");
+  await summary.getByRole("button", { name: "保存偏好" }).click();
+  await summary.getByText("英文", { exact: true }).waitFor();
+  assert.equal(confirmed[0].expires_at, null);
+  assert.equal(confirmed[0].pinned, false);
+  assert.deepEqual(confirmed[1].tags, ["display.language"]);
+  assert.equal(confirmed[1].text, "en");
+});
