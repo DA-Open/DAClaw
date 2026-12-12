@@ -21,7 +21,7 @@ async def attachment_pin(dialogue, actor, cid, aid):
     row = await uploads.visible(dialogue, actor, conv, aid)
     if row["media"] != "table":
         raise NotFound("the attachment is not a table")
-    event = await dialogue.source_version(actor, row["logical"])
+    event = await dialogue.source_version(actor, row["logical"], foreground=True)
     if event.id != row["event"]:
         raise NotFound("attachment source version is unavailable")
     return uploads.pin(row)
@@ -82,9 +82,9 @@ async def check_preview(dialogue, actor, task):
             raise NotFound("preview source is unavailable")
         await dialogue.store.get("projects", binding["project_id"], actor)
         path = binding["path"]
-    event = await dialogue.source_version(actor, path)
+    event = await dialogue.source_version(actor, path, foreground=True)
     if (task.input_refs != ["file:" + event.payload["version_path"], "dataset-version:" + event.id]
-            or await dialogue.delivery.transform_status(actor.scope_id, [path])):
+            or await dialogue.foreground_transform_status(actor, path)):
         raise NotFound("preview version is unavailable")
     return event
 

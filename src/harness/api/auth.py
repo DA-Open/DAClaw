@@ -31,6 +31,15 @@ def token_digest(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def bearer_token(authorization: str | None) -> str:
+    if not authorization:
+        raise Unauthenticated("missing Authorization header")
+    scheme, _, token = authorization.partition(" ")
+    if scheme.lower() != "bearer" or not token.strip():
+        raise Unauthenticated("expected 'Authorization: Bearer <token>'")
+    return token.strip()
+
+
 class TokenAuth:
     def __init__(self, entries: Iterable[Mapping[str, Any]]) -> None:
         self._actors = {
@@ -41,12 +50,7 @@ class TokenAuth:
         return len(self._actors)
 
     def actor(self, authorization: str | None) -> Actor:
-        if not authorization:
-            raise Unauthenticated("missing Authorization header")
-        scheme, _, token = authorization.partition(" ")
-        if scheme.lower() != "bearer" or not token.strip():
-            raise Unauthenticated("expected 'Authorization: Bearer <token>'")
-        digest = token_digest(token.strip())
+        digest = token_digest(bearer_token(authorization))
         found = None
         for known, actor in self._actors.items():
             if hmac.compare_digest(known, digest):

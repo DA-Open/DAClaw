@@ -104,6 +104,20 @@ def _byte_request(args: dict[str, Any]) -> tuple[dict[str, Any] | None, int]:
     return value, size
 
 
+def utf8_page(data: bytes, start: int, size: int) -> tuple[str, int]:
+    """Slice an already validated UTF-8 artifact or workspace snapshot."""
+    if start < len(data) and data[start] & 0xC0 == 0x80:
+        raise ValueError("byte_cursor must point to a UTF-8 character boundary")
+    try:
+        # MiniMax takeUtf8Start keeps the longest prefix of whole code points.
+        # On stored bytes, a non-final strict decode leaves only a partial
+        # trailing code point unconsumed (at most three bytes).
+        text, used = codecs.utf_8_decode(data[start:start + size], "strict", False)
+    except UnicodeDecodeError:
+        raise ValueError("artifact content is not valid UTF-8") from None
+    return text, start + used
+
+
 def _byte_page(content: ArtifactContent, cursor: dict[str, Any] | None, size: int,
                valid_utf8: dict[tuple[str, str], None]) -> ToolResult:
     ref, data = content.ref, content.content
@@ -111,24 +125,18 @@ def _byte_page(content: ArtifactContent, cursor: dict[str, Any] | None, size: in
     start = cursor["offset"] if cursor is not None else 0
     if cursor is not None and (cursor["ref"] != ref.id or cursor["sha256"] != digest or start > len(data)):
         raise ValueError("byte_cursor does not match this artifact or byte range")
-    if start < len(data) and data[start] & 0xC0 == 0x80:
-        raise ValueError("byte_cursor must point to a UTF-8 character boundary")
-    try:
-        # The store verifies the hash on every read. Keep only validation
-        # markers so even a bad byte beyond the first page fails immediately.
-        key = (ref.id, digest)
-        if key not in valid_utf8:
+    # The store verifies the hash on every read. Keep only validation
+    # markers so even a bad byte beyond the first page fails immediately.
+    key = (ref.id, digest)
+    if key not in valid_utf8:
+        try:
             data.decode("utf-8")
-            if len(valid_utf8) >= 128:
-                del valid_utf8[next(iter(valid_utf8))]
-            valid_utf8[key] = None
-        # MiniMax takeUtf8Start keeps the longest prefix of whole code points.
-        # On stored bytes, a non-final strict decode leaves only a partial
-        # trailing code point unconsumed (at most three bytes).
-        text, used = codecs.utf_8_decode(data[start:start + size], "strict", False)
-    except UnicodeDecodeError:
-        raise ValueError("artifact content is not valid UTF-8") from None
-    end = start + used
+        except UnicodeDecodeError:
+            raise ValueError("artifact content is not valid UTF-8") from None
+        if len(valid_utf8) >= 128:
+            del valid_utf8[next(iter(valid_utf8))]
+        valid_utf8[key] = None
+    text, end = utf8_page(data, start, size)
     eof = end == len(data)
     header = {
         "start_byte": start,

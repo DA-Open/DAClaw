@@ -6,10 +6,12 @@ from hashlib import sha256
 import hmac
 import json
 from pathlib import Path
+import re
 from typing import Literal
 
 from fastapi import APIRouter, Header, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from ..workspace_waits import message_receipt
 
 from ..contracts import FeedbackState, InvalidRequest, InvalidTransition, NotFound, canonical_json
 from ..dialogue import MODES, message_ids
@@ -73,6 +75,9 @@ class MessageIn(_Input):
     skills: list[Skill] | None = Field(default=None, max_length=4)
     attachment_ids: list[str] = Field(default_factory=list, max_length=12)
     source_ids: list[str] = Field(default_factory=list, max_length=12)
+    workspace_evidence_id: str | None = Field(default=None, pattern=r"^evidence_[a-f0-9]{32}$")
+    workspace_binding_id: str | None = Field(default=None, pattern=r"^workspace_[a-f0-9]{32}$")
+    workspace_snapshot_id: str | None = Field(default=None, pattern=r"^snapshot_[a-f0-9]{32}$")
 
     @field_validator("text")
     @classmethod
@@ -87,6 +92,16 @@ class MessageIn(_Input):
         if len(set(ids)) != len(ids):
             raise ValueError("source IDs must be unique")
         return ids
+
+    @model_validator(mode="after")
+    def evidence_turn(self):
+        workspace_inputs = (self.workspace_evidence_id, self.workspace_binding_id, self.workspace_snapshot_id)
+        if any(workspace_inputs) and (
+            self.mode != "text" or self.reply_to or self.source_ids or self.attachment_ids or self.skills is not None
+            or sum(value is not None for value in workspace_inputs) != 1
+        ):
+            raise ValueError("workspace evidence requires a standalone project text message")
+        return self
 
 
 class BrowseIn(_Input):
@@ -156,6 +171,8 @@ def _list_view(rows, limit):
 
 
 def _submission(entry):
+    if entry["body"].get("workspace_wait"):
+        return message_receipt(entry)
     user, assistant = message_ids(entry)
     return {"message_id": user, "reply_id": assistant, "task_id": entry["task_id"],
             "events_url": "/tasks/" + entry["task_id"] + "/events"}
@@ -164,6 +181,10 @@ def _submission(entry):
 def routes(system):
     router = APIRouter()
     dialogue, store = system.dialogue, system.dialogue.store
+    local_devices = getattr(system, "local_devices", None)
+    workspace_evidence = getattr(dialogue, "workspace_evidence", None)
+    workspace_waits = getattr(dialogue, "workspace_waits", None)
+    workspace_pages = getattr(dialogue, "workspace_pages", None)
     from . import dialogue_attachments
     router.include_router(dialogue_attachments.routes(system))
     cursor = InboxCursor(system.config.artifact_root)
@@ -222,8 +243,22 @@ def routes(system):
 
     @router.get("/dialogue/skills")
     async def skills_catalog(request: Request):
-        return {"items": catalog(system.policy, _actor(request), MODES, vision_available=dialogue.vision_enabled),
-                "max_table_inputs": dialogue.max_table_inputs}
+        result = {"items": catalog(system.policy, _actor(request), MODES, vision_available=dialogue.vision_enabled),
+                  "max_table_inputs": dialogue.max_table_inputs}
+        if dialogue.transform.versions is not None:
+            result["foreground_tables"] = {"uploads": 1, "versions": 1}
+        if local_devices is not None and local_devices.enabled(_actor(request)):
+            result["workspace_management"] = 1
+        if workspace_evidence is not None and workspace_evidence.enabled(_actor(request)):
+            result["workspace_evidence"] = 1
+        if workspace_waits is not None and workspace_waits.enabled(_actor(request)):
+            result["workspace_wait"] = 1
+        if workspace_pages is not None and workspace_pages.enabled(_actor(request)):
+            result["workspace_pages"] = 1
+        table_syncs = getattr(dialogue, "table_syncs", None)
+        if table_syncs is not None and table_syncs.enabled(_actor(request)):
+            result["table_sync"] = 1
+        return result
 
     @router.post("/projects", status_code=201)
     async def project(payload: ProjectIn, request: Request):
@@ -281,6 +316,22 @@ def routes(system):
         tasks = await system.proactive.on_event(event)
         return {"revision": event.seq, "event_id": event.id, "tasks": tasks, "sha256": event.payload["sha256"]}
 
+    @router.put("/foreground/projects/{project_id}/sources/{source_id}/versions", status_code=202)
+    async def foreground_version(project_id: str, source_id: str, request: Request,
+                                 key: str | None = Header(None, alias="Idempotency-Key"),
+                                 expected_revision: str | None = Header(None, alias="Expected-Revision")):
+        from ..project_versions import publish_foreground_version
+
+        if not expected_revision or not re.fullmatch(r"[1-9][0-9]{0,18}", expected_revision):
+            raise InvalidRequest("Expected-Revision must be the positive revision from the project source")
+        actor = _actor(request)
+        receipt, event = await publish_foreground_version(
+            dialogue, actor, project_id, source_id, _idempotency(key), int(expected_revision), request.stream(),
+        )
+        if event is not None:
+            await system.proactive.on_event(event)
+        return receipt
+
     @router.post("/projects/{project_id}/sources", status_code=201)
     async def bind(project_id: str, payload: SourceIn, request: Request):
         actor = _actor(request)
@@ -299,7 +350,7 @@ def routes(system):
                 raise NotFound("private source is outside this project")
         existing = await system.repos.subscriptions.current_versions(actor.scope_id, [normalized])
         if existing:
-            await dialogue.source_version(actor, normalized)
+            await dialogue.source_version(actor, normalized, foreground=bool(parts), rebinding_project=project_id if parts else None)
         elif not dialogue.may_import(actor, Path(normalized)):
             raise NotFound("source is outside the import catalog")
         return await dialogue.source_view(actor, await store.add_source(actor, project_id, normalized))
@@ -340,7 +391,8 @@ def routes(system):
 
     @router.patch("/conversations/{cid}")
     async def update_conversation(cid: str, payload: ConversationPatch, request: Request):
-        return _conversation(await store.mark(_actor(request), cid, archived=payload.archived, title=payload.title))
+        return _conversation(await store.mark(_actor(request), cid, archived=payload.archived, title=payload.title,
+                                               workspace_waits=workspace_waits))
 
     @router.put("/conversations/{cid}/unread")
     async def set_conversation_unread(cid: str, payload: ConversationUnread, request: Request):
@@ -348,7 +400,8 @@ def routes(system):
 
     @router.put("/conversations/{cid}/project")
     async def move_conversation(cid: str, payload: ConversationProject, request: Request):
-        return _conversation(await store.move_conversation(_actor(request), cid, payload.project_id))
+        return _conversation(await store.move_conversation(_actor(request), cid, payload.project_id,
+                                                            workspace_waits=workspace_waits))
 
     @router.post("/conversations/{cid}/clear")
     async def clear(cid: str, request: Request):
@@ -410,7 +463,7 @@ def routes(system):
         conv, rows = await store.page(actor, cid, limit=25)
         sections = []
         for row in reversed(rows[:25]):
-            if row["kind"] != "turn":
+            if row["kind"] != "turn" or row["body"].get("workspace_snapshot_id"):
                 continue
             question, answer = await dialogue.render(actor, conv, row)
             if answer["status"] == "unavailable":
@@ -451,6 +504,21 @@ def routes(system):
                    key: str | None = Header(None, alias="Idempotency-Key")):
         actor = _actor(request)
         key = _idempotency(key)
+        if payload.workspace_binding_id:
+            if workspace_waits is None:
+                raise NotFound("local workspace questions are unavailable")
+            return _submission(await workspace_waits.begin(actor, cid, key, payload.text, payload.workspace_binding_id))
+        if payload.workspace_snapshot_id:
+            if workspace_pages is None or not workspace_pages.enabled(actor):
+                raise NotFound("workspace snapshots are unavailable")
+            return _submission(await dialogue.submit(actor, cid, key, payload.text, "text", [], None,
+                                                      workspace_snapshot_id=payload.workspace_snapshot_id))
+        if payload.workspace_evidence_id:
+            if workspace_evidence is None or not workspace_evidence.enabled(actor):
+                raise NotFound("workspace evidence is unavailable")
+            entry = await dialogue.submit(actor, cid, key, payload.text, "text", [], None,
+                                          workspace_evidence_id=payload.workspace_evidence_id)
+            return _submission(entry)
         target, auto_report = payload.reply_to, False
         if payload.mode == "text" and not (payload.source_ids or payload.attachment_ids or payload.skills):
             from ..data_workflows import analysis_intent
@@ -496,6 +564,15 @@ def routes(system):
                 pass  # The accepted turn keeps its ID when a reminder is removed concurrently.
         return response
 
+    if workspace_waits is not None and workspace_waits.configured():
+        @router.get("/conversations/{cid}/workspace-waits/{wait_id}")
+        async def get_workspace_wait(cid: str, wait_id: str, request: Request):
+            return _submission(await workspace_waits.get(_actor(request), cid, wait_id))
+
+        @router.delete("/conversations/{cid}/workspace-waits/{wait_id}")
+        async def cancel_workspace_wait(cid: str, wait_id: str, request: Request):
+            return _submission(await workspace_waits.get(_actor(request), cid, wait_id, cancel=True))
+
     @router.post("/conversations/{cid}/messages/{message_id}/retry", status_code=202)
     async def retry(cid: str, message_id: str, request: Request,
                     key: str | None = Header(None, alias="Idempotency-Key")):
@@ -503,6 +580,8 @@ def routes(system):
         key = _idempotency(key)
         conv = await store.get("conversations", cid, actor)
         row = await dialogue.parent(actor, conv, message_id)
+        if row["body"].get("workspace_wait") or row["body"].get("workspace_snapshot_id"):
+            raise InvalidTransition("send a new local workspace question")
         if row["kind"] != "turn":
             raise NotFound("message not found")
         prior_run = row["body"].get("retry_keys", {}).get(key)

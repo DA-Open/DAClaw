@@ -61,7 +61,7 @@ class DialogueRepository:
                 raise InvalidTransition("Dara already has a permanent entry")
             return await tx.update(name, key, {"pinned": pinned})
 
-    async def move_conversation(self, actor, cid, project_id):
+    async def move_conversation(self, actor, cid, project_id, *, workspace_waits=None):
         async with self.transaction() as tx:
             await tx.owned("conversations", cid, actor)
             # Match project deletion's scope-before-row ordering. Turn and upload
@@ -76,6 +76,8 @@ class DialogueRepository:
                 return conversation
             if conversation["archived"]:
                 raise InvalidTransition("请先恢复已归档的对话，再移动项目。")
+            if workspace_waits is not None and conversation["kind"] == "project":
+                await workspace_waits.ensure_no_wait(tx, actor, conversation)
             if await tx.has_active_conversation_task(actor, cid):
                 raise InvalidTransition("请等待此对话的任务结束，再移动项目。")
             if (await tx.rows("attachments", {"target": "conversations", "target_id": cid}, limit=1)
@@ -119,6 +121,7 @@ class DialogueRepository:
                 cid = conversation["id"]
                 if conversation["deleted_at"] is None:
                     await tx.update("conversations", cid, {"pinned": False, "deleted_at": now, "summary": {}})
+                    await tx.revoke_workspace_snapshots(conversation_id=cid)
                 for flow in await tx.rows("workflows", {"conversation_id": cid}, order="id"):
                     current = await tx.get("workflows", flow["id"], lock=True)
                     if current["phase"] in {"transforming", "analyzing"}:
@@ -212,20 +215,30 @@ class DialogueRepository:
             await tx.insert("attachments", row)
         return row["id"]
 
-    async def accept(self, actor, conversation_id, key, body, task, *, output_binding=None):
+    async def clear_expired_workspace_evidence(self, now):
+        async with self.transaction() as tx:
+            await tx.clear_expired_workspace_evidence(now)
+
+    async def accept(self, actor, conversation_id, key, body, task, *, output_binding=None, workspace_evidence=None,
+                     workspace_waits=None, workspace_pages=None):
         async with self.transaction() as tx:
             if output_binding and "project_id" in output_binding:
                 # Match the project-deletion lock order before locking its conversation.
                 await tx.owned("projects", output_binding["project_id"], actor, lock=True)
             conversation = await tx.owned("conversations", conversation_id, actor, lock=True)
             where = {"conversation_id": conversation_id, "kind": "turn", "key": key}
-            existing = await tx.rows("entries", where)
+            existing = await tx.message_by_key(conversation_id, key)
             if existing:
-                if existing[0]["body"]["request_hash"] != body["request_hash"]:
+                if existing["body"]["request_hash"] != body["request_hash"]:
                     raise IdempotencyConflict("message key already used with different input")
-                return existing[0]
+                return existing
             if conversation["archived"]:
                 raise InvalidTransition("conversation is archived")
+            if (workspace_waits is not None and conversation["kind"] == "project"
+                    and not body.get("workflow_parent") and workspace_waits.enabled(actor)):
+                # Disabled scopes can append without a wait lookup. A later
+                # turn invalidates an older wait if the feature is re-enabled.
+                await workspace_waits.ensure_no_wait(tx, actor, conversation)
             if body.get("workflow_parent"):
                 flow = await tx.get("workflows", body["workflow_parent"], lock=True)
                 if flow is None or flow["phase"] != "transforming":
@@ -238,6 +251,14 @@ class DialogueRepository:
                 await tx.update("workflows", flow["id"], {"phase": "analyzing", "source_id": pin["id"],
                                 "version_event": pin["event"], "analysis_task_id": task.id})
             await self._check_inputs(tx, conversation, body)
+            if evidence_id := body.get("workspace_evidence_id"):
+                if workspace_evidence is None:
+                    raise NotFound("workspace evidence is unavailable")
+                await workspace_evidence.claim(tx, actor, conversation, evidence_id, key, task)
+            if snapshot_id := body.get("workspace_snapshot_id"):
+                if workspace_pages is None:
+                    raise NotFound("workspace snapshot is unavailable")
+                await workspace_pages.claim(tx, actor, conversation, snapshot_id, key, task)
             revision = await self.advance(tx, conversation, task.created_at)
             number = revision
             if "workflow" in body:
@@ -267,6 +288,8 @@ class DialogueRepository:
             if (not entry or entry["conversation_id"] != conversation_id
                     or entry["kind"] != "turn" or entry["position"] <= conversation["cleared"]):
                 raise NotFound("message not found")
+            if any(entry["body"].get(key) for key in ("workspace_evidence_id", "workspace_wait", "workspace_snapshot_id")):
+                raise InvalidTransition("submit a new message with current workspace evidence")
             if entry["body"].get("workflow") or entry["body"].get("workflow_parent") != workflow_id:
                 raise InvalidTransition("restart the two-stage workflow with a new request key")
             recorded = entry["body"].get("retry_keys", {})
@@ -299,13 +322,19 @@ class DialogueRepository:
         async with self.transaction() as tx:
             await tx.owned("conversations", cid, actor)
             entry = await tx.get("entries", entry_id)
-            if not entry or entry["conversation_id"] != cid or entry["kind"] != "turn":
+            if not entry or entry["conversation_id"] != cid:
+                raise NotFound("message not found")
+            if entry["body"].get("workspace_wait"):
+                raise InvalidTransition("submit a new message with current workspace evidence")
+            if entry["kind"] != "turn":
                 raise NotFound("message not found")
             task = await tx.task(actor.scope_id, entry["task_id"], lock=True)
             conv = await tx.owned("conversations", cid, actor, lock=True)
             entry = await tx.get("entries", entry_id)
             if entry["position"] <= conv["cleared"]:
                 raise NotFound("message not found")
+            if entry["body"].get("workspace_evidence_id") or entry["body"].get("workspace_snapshot_id"):
+                raise InvalidTransition("submit a new message with current workspace evidence")
             additions = entry["body"].get("supplements", {})
             if key in additions:
                 receipt = additions[key]
@@ -452,13 +481,18 @@ class DialogueRepository:
             old_count = min(len(older), max((limit - 1) // 2, limit - 1 - len(newer)))
             return conversation, [*reversed(older[:old_count]), row, *newer[:limit - 1 - old_count]], len(older) > old_count
 
-    async def mark(self, actor, cid, *, seen=None, clear=False, clear_at=None, archived=None, title=None, unread=None):
+    async def mark(self, actor, cid, *, seen=None, clear=False, clear_at=None, archived=None, title=None, unread=None,
+                   workspace_waits=None):
         async with self.transaction() as tx:
             conversation = await tx.owned("conversations", cid, actor, lock=True)
             changes = {}
             if archived is not None:
                 if conversation["kind"] == "dara":
                     raise InvalidTransition("Dara cannot be archived")
+                if archived and workspace_waits is not None and conversation["kind"] == "project":
+                    await workspace_waits.revoke_pending(tx, conversation)
+                if archived and conversation["kind"] == "project":
+                    await tx.revoke_workspace_snapshots(conversation_id=cid)
                 changes["archived"] = archived
             if title is not None:
                 if conversation["kind"] == "dara" and len(title) > 48:

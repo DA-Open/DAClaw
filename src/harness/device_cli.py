@@ -1,0 +1,934 @@
+"""Pair a local device, register a directory, and ask a project question."""
+
+from __future__ import annotations
+
+import argparse
+from base64 import b64encode
+from contextlib import contextmanager
+import getpass
+from hashlib import sha256
+from ipaddress import ip_address
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+from tempfile import NamedTemporaryFile
+from time import sleep
+from urllib.parse import urlsplit
+from uuid import uuid4
+import warnings
+
+import httpx
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
+
+from daclaw_constants import get_daclaw_home
+
+from .device_labels import DEVICE_CREDENTIAL, device_label
+
+_PAIRING_CODE = re.compile(r"dara-pair-[A-Za-z0-9_-]{43}")
+_DEVICE_TOKEN = re.compile(r"dara-device-[A-Za-z0-9_-]{43}")
+_DIRECTORY_ID = re.compile(r"dir_[a-f0-9]{32}")
+_ROOT_IDENTITY = re.compile(r"[A-Za-z0-9:_-]{1,128}")
+_ROUTE_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_REQUEST_KEY = re.compile(r"[A-Za-z0-9_.-]{1,200}")
+_MAX_STATE_BYTES = 1024 * 1024
+_MAX_QUESTION_CHARS = 8000
+_DEVICE_FIELDS = ("id", "name", "project_id", "generation", "status", "expires_at")
+_WORKSPACE_FIELDS = ("id", "directory_id", "alias", "device_id", "project_id", "generation", "status", "expires_at")
+_ACTIVE_WORKSPACE_FIELDS = ("binding_id", "directory_id", "project_id", "conversation_id", "generation", "expires_at")
+_MESSAGE_FIELDS = ("message_id", "reply_id", "task_id", "events_url")
+
+
+class DeviceError(Exception):
+    """An error whose message is suitable for the device's terminal."""
+
+
+class _DeviceRequestError(DeviceError):
+    def __init__(self, message: str, *, retryable: bool):
+        super().__init__(message)
+        self.retryable = retryable
+
+
+class _TableReadPending(DeviceError):
+    """The file may still be changing at its authorized name."""
+
+
+class _Selection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    root: str
+    alias: str
+    directory_id: str
+    # Read snapshots from the initial H3b-1 candidate, but keep the state
+    # file writable by the H3b-0 CLI after migration.
+    root_identity: str | None = Field(default=None, exclude=True)
+
+
+class _State(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    server: str
+    device_token: SecretStr
+    selections: list[_Selection]
+
+
+def _server_url(raw: str) -> str:
+    error = "Use a verified HTTPS server URL, or a literal loopback address for local HTTP."
+    if "\\" in raw or not all(character.isprintable() and not character.isspace() for character in raw):
+        raise DeviceError(error)
+    try:
+        url = urlsplit(raw)
+        # Accessing port also validates its syntax and range.
+        port = url.port
+        loopback = url.scheme == "http" and url.hostname is not None and ip_address(url.hostname).is_loopback
+    except ValueError:
+        raise DeviceError(error) from None
+    if (
+        not url.hostname or url.username is not None or url.password is not None
+        or url.query or url.fragment or port == 0 or (url.scheme != "https" and not loopback)
+    ):
+        raise DeviceError(error)
+    return url.geturl().rstrip("/")
+
+
+def _secret_input(label: str) -> str:
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            return getpass.getpass(label.capitalize() + ": ").strip()
+        except getpass.GetPassWarning:
+            raise DeviceError(f"Cannot read the {label} without echo on this terminal.") from None
+
+
+def _interactive_stdin() -> bool:
+    if not sys.stdin.isatty():
+        return False
+    if os.name != "nt":
+        return True
+    # Windows CRT isatty also accepts NUL, which cannot answer a getpass prompt.
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    try:
+        handle = msvcrt.get_osfhandle(sys.stdin.fileno())
+    except (OSError, ValueError):
+        return False
+    mode = wintypes.DWORD()
+    return bool(ctypes.windll.kernel32.GetConsoleMode(wintypes.HANDLE(handle), ctypes.byref(mode)))
+
+
+def _pairing_code() -> str:
+    code = _secret_input("pairing code") if _interactive_stdin() else sys.stdin.readline(128).strip()
+    if not _PAIRING_CODE.fullmatch(code):
+        raise DeviceError("A valid one-time pairing code is required.")
+    return code
+
+
+def _read_private_state(path: Path) -> bytes:
+    if path.is_symlink():
+        raise DeviceError("The device state must be a regular private file.")
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    with os.fdopen(descriptor, "rb") as stream:
+        mode = os.fstat(stream.fileno()).st_mode
+        if not stat.S_ISREG(mode) or (os.name == "posix" and stat.S_IMODE(mode) & 0o077):
+            raise DeviceError("The device state must be a regular private file.")
+        raw = stream.read(_MAX_STATE_BYTES + 1)
+    if len(raw) > _MAX_STATE_BYTES:
+        raise DeviceError("The device state exceeds its size limit.")
+    return raw
+
+
+def _load_state(path: Path) -> _State:
+    try:
+        state = _State.model_validate_json(_read_private_state(path))
+    except FileNotFoundError:
+        raise DeviceError("Pair this device first.") from None
+    except (OSError, ValidationError):
+        raise DeviceError("Cannot read the local device state.") from None
+    state.server = _server_url(state.server)
+    if not _DEVICE_TOKEN.fullmatch(state.device_token.get_secret_value()):
+        raise DeviceError("The saved device credential is invalid. Pair using a new --state file.")
+    inline_pins = [selection for selection in state.selections if selection.root_identity is not None]
+    if inline_pins:
+        for selection in inline_pins:
+            _remember_root(path, selection.directory_id, selection.root_identity)
+            if _load_root(path, selection.directory_id) != selection.root_identity:
+                raise DeviceError("The saved directory identity conflicts with the local directory record.")
+        _save_state(path, state)
+    return state
+
+
+def _save_state(path: Path, state: _State) -> None:
+    values = state.model_dump(mode="json", exclude={"device_token"}, exclude_none=True)
+    # Persist the credential on the device so separate CLI invocations can
+    # authenticate. NamedTemporaryFile is private on POSIX before it is renamed.
+    values["device_token"] = state.device_token.get_secret_value()
+    _write_private_state(path, values)
+
+
+def _write_private_state(path: Path, values: dict) -> None:
+    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    payload = json.dumps(values, ensure_ascii=False).encode("utf-8")
+    if len(payload) > _MAX_STATE_BYTES:
+        raise DeviceError("The device state exceeds its size limit.")
+    temporary = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, mode="wb", delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def _root_path(state: Path, directory_id: str) -> Path:
+    if not _DIRECTORY_ID.fullmatch(directory_id):
+        raise DeviceError("The saved directory ID is invalid.")
+    folder = state.with_name(state.name + ".roots")
+    try:
+        info = folder.lstat()
+    except FileNotFoundError:
+        return folder / directory_id
+    if (not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400
+            or (os.name == "posix" and info.st_mode & 0o022)):
+        raise DeviceError("The directory identity store must be local and private.")
+    return folder / directory_id
+
+
+def _load_root(state: Path, directory_id: str) -> str | None:
+    path = _root_path(state, directory_id)
+    try:
+        if path.is_symlink():
+            raise DeviceError("The saved directory identity is invalid.")
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(descriptor, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400
+                    or (os.name == "posix" and info.st_mode & 0o077)):
+                raise DeviceError("The saved directory identity is invalid.")
+            identity = stream.read(129).decode("ascii")
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError):
+        raise DeviceError("Cannot read the saved directory identity.") from None
+    if not _ROOT_IDENTITY.fullmatch(identity):
+        raise DeviceError("The saved directory identity is invalid.")
+    return identity
+
+
+def _remember_root(state: Path, directory_id: str, identity: str) -> None:
+    if not _ROOT_IDENTITY.fullmatch(identity):
+        raise DeviceError("The saved directory identity is invalid.")
+    path = _root_path(state, directory_id)
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    try:
+        descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        return
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(identity.encode("ascii"))
+            stream.flush()
+            os.fsync(stream.fileno())
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+
+
+def _try_remember_root(state: Path, selection: _Selection, root: Path) -> None:
+    from .device_workspace import WorkspaceReadError, root_identity
+
+    try:
+        if _load_root(state, selection.directory_id) is None:
+            _remember_root(state, selection.directory_id, root_identity(root))
+    except (DeviceError, OSError, WorkspaceReadError):
+        # Registration also supports directories the reader cannot safely open.
+        # Only an ask requires a valid pin, and an existing pin is immutable.
+        return
+
+
+def _request(
+    server: str,
+    method: str,
+    suffix: str,
+    token: str,
+    *,
+    body: dict | None = None,
+    idempotency_key: str | None = None,
+    project_user_token: str | None = None,
+    content: bytes | None = None,
+    sync_id: str | None = None,
+    expected_revision: int | None = None,
+) -> dict:
+    headers = {"Authorization": "Bearer " + token}
+    if idempotency_key is not None:
+        headers["Idempotency-Key"] = idempotency_key
+    if project_user_token is not None:
+        headers["X-Dara-User-Authorization"] = "Bearer " + project_user_token
+    if sync_id is not None:
+        headers["X-Dara-Sync-ID"] = sync_id
+    if expected_revision is not None:
+        headers["Expected-Revision"] = str(expected_revision)
+    try:
+        with httpx.Client(timeout=10, verify=True, follow_redirects=False, trust_env=False) as client:
+            extra = {"content": content} if content is not None else {"json": body}
+            response = client.request(method, server + suffix, headers=headers, **extra)
+    except httpx.HTTPError:
+        raise _DeviceRequestError("Could not contact the device management server.", retryable=True) from None
+    except (httpx.InvalidURL, ValueError):
+        raise DeviceError("Could not contact the device management server.") from None
+    if not response.is_success:
+        # The server may have echoed request details. Report only the status.
+        raise _DeviceRequestError(
+            f"The device management server rejected the request (HTTP {response.status_code}).",
+            retryable=response.status_code >= 500,
+        )
+    try:
+        value = response.json()
+    except ValueError:
+        raise DeviceError("The device management server returned an invalid reply.") from None
+    if not isinstance(value, dict):
+        raise DeviceError("The device management server returned an invalid reply.")
+    return value
+
+
+def _public_view(value: object, fields: tuple[str, ...]) -> dict:
+    if not isinstance(value, dict) or any(
+        key not in value or type(value[key]) is not (int if key == "generation" else str) for key in fields
+    ):
+        raise DeviceError("The device management server returned an invalid reply.")
+    result = {key: value[key] for key in fields}
+    if any(
+        isinstance(item, str) and DEVICE_CREDENTIAL.search(item)
+        for item in result.values()
+    ):
+        raise DeviceError("The device management server included a credential in its public reply.")
+    return result
+
+
+def _pair(path: Path, raw_server: str) -> dict:
+    server = _server_url(raw_server)
+    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    try:
+        # Reserve a new state before reading the code. Concurrent invocations
+        # cannot exchange codes against the same local state path.
+        descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        raise DeviceError("This device state already exists. Pair using a new --state file.") from None
+    os.close(descriptor)
+    try:
+        code = _pairing_code()
+        reply = _request(server, "POST", "/device/v1/pair", code)
+        device = _public_view(reply.get("device"), _DEVICE_FIELDS)
+        token = reply.get("device_token")
+        if not isinstance(token, str) or not _DEVICE_TOKEN.fullmatch(token):
+            raise DeviceError("The device management server returned an invalid credential.")
+        _save_state(path, _State(server=server, device_token=SecretStr(token), selections=[]))
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+    return device
+
+
+def _register(path: Path, state: _State, selected: Path, alias: str, *, new_selection: bool) -> dict:
+    try:
+        alias = device_label(alias)
+    except ValueError as error:
+        raise DeviceError(str(error)) from None
+    root = selected.expanduser().resolve(strict=True)
+    if not root.is_dir():
+        raise DeviceError("Select a local directory.")
+    selection = None if new_selection else next(
+        (item for item in reversed(state.selections) if Path(item.root) == root and item.alias == alias),
+        None,
+    )
+    if selection is None:
+        selection = _Selection(root=str(root), alias=alias, directory_id="dir_" + uuid4().hex)
+        state.selections.append(selection)
+        # Save before making the request, so a timeout or lost reply leaves the
+        # same opaque ID available for an explicit retry.
+        _save_state(path, state)
+    _try_remember_root(path, selection, root)
+    reply = _request(
+        state.server, "POST", "/device/v1/directories", state.device_token.get_secret_value(),
+        body={"directory_id": selection.directory_id, "alias": selection.alias},
+    )
+    return _public_view(reply, _WORKSPACE_FIELDS)
+
+
+def _question() -> str:
+    if _interactive_stdin():
+        print("Question: ", end="", file=sys.stderr, flush=True)
+        line = sys.stdin.readline(_MAX_QUESTION_CHARS + 3)
+    elif (pipe := getattr(sys.stdin, "buffer", None)) is not None:
+        line = pipe.readline(4 * _MAX_QUESTION_CHARS + 3).decode("utf-8")
+    else:
+        line = sys.stdin.readline(_MAX_QUESTION_CHARS + 3)
+    if len(line.rstrip("\r\n")) > _MAX_QUESTION_CHARS or not line.strip():
+        raise DeviceError("Enter one question of 1–8000 characters.")
+    return line.strip()
+
+
+def _user_token() -> str:
+    token = (_secret_input("project user bearer token") if _interactive_stdin()
+             else os.environ.get("DARA_DEVICE_USER_TOKEN", "").strip())
+    if not re.fullmatch(r"[!-~]{1,4096}", token) or DEVICE_CREDENTIAL.search(token):
+        raise DeviceError("Provide a project user bearer token using the terminal prompt or DARA_DEVICE_USER_TOKEN.")
+    return token
+
+
+def _receipt(reply: dict, user_token: str) -> dict:
+    value = _public_view(reply, _MESSAGE_FIELDS)
+    entry_id, _, role = value["message_id"].partition(":")
+    task_id = value["task_id"]
+    if (not _ROUTE_ID.fullmatch(entry_id) or role != "user"
+            or value["reply_id"] != entry_id + ":assistant" or not _ROUTE_ID.fullmatch(task_id)
+            or value["events_url"] != f"/tasks/{task_id}/events"
+            or any(user_token in item for item in value.values())):
+        raise DeviceError("The server returned an invalid project message receipt.")
+    return value
+
+
+def _selected_root(path: Path, state: _State, directory_id: str) -> tuple[Path, str]:
+    selection = next((item for item in state.selections if item.directory_id == directory_id), None)
+    if selection is None:
+        raise DeviceError("This device has no local selection for the confirmed directory binding.")
+    identity = _load_root(path, selection.directory_id)
+    if identity is None:
+        raise DeviceError("Run register once with the original directory and alias to confirm its local identity. Only supported local roots can be read.")
+    return Path(selection.root), identity
+
+
+def _local_fragments(root, identity, question, user_token):
+    from .device_workspace import WorkspaceReadError, find_evidence
+
+    try:
+        fragments = find_evidence(root, question, expected_root_identity=identity)
+    except WorkspaceReadError as error:
+        raise DeviceError(str(error)) from None
+    if not fragments:
+        raise DeviceError("No matching local text was found. Ask with a file name or a phrase from the material.")
+    if any(user_token in item or DEVICE_CREDENTIAL.search(item)
+           for fragment in fragments for item in (fragment["path"], fragment["text"])):
+        raise DeviceError("A matching fragment contains a credential, so the question was not sent.")
+    return fragments
+
+
+def _ask(path: Path, state: _State, conversation: str, binding: str, key: str | None) -> dict:
+    from .device_workspace import WorkspaceReadError, root_identity
+
+    if not _ROUTE_ID.fullmatch(conversation) or not _ROUTE_ID.fullmatch(binding):
+        raise DeviceError("Use a valid conversation and directory binding ID.")
+    key = key if key is not None else "device-ask-" + uuid4().hex
+    if not _REQUEST_KEY.fullmatch(key) or DEVICE_CREDENTIAL.search(key):
+        raise DeviceError("Use a request key with up to 200 letters, numbers, dots, dashes or underscores.")
+    question, user_token = _question(), _user_token()
+    device_token = state.device_token.get_secret_value()
+    if user_token in question or DEVICE_CREDENTIAL.search(question) or user_token in key:
+        raise DeviceError("Keep credentials separate from the question and request key.")
+
+    target = {"binding_id": binding, "conversation_id": conversation}
+    question_sha256 = sha256(question.encode("utf-8")).hexdigest()
+    checked = _request(state.server, "POST", "/device/v1/workspace-evidence/check", device_token,
+                       body=target | {"question_sha256": question_sha256}, idempotency_key=key)
+    active = _public_view(checked, _ACTIVE_WORKSPACE_FIELDS)
+    if (active["binding_id"] != binding or active["conversation_id"] != conversation
+            or not _ROUTE_ID.fullmatch(active["project_id"]) or active["generation"] < 1):
+        raise DeviceError("The server returned a different directory binding or conversation.")
+    root, identity = _selected_root(path, state, active["directory_id"])
+    reuse = "evidence_id" in checked
+    try:
+        if reuse:
+            draft = _public_view(checked, ("evidence_id",))
+            if root_identity(root) != identity:
+                raise WorkspaceReadError("The selected local directory has changed. Confirm a new binding.")
+        else:
+            fragments = _local_fragments(root, identity, question, user_token)
+    except WorkspaceReadError as error:
+        raise DeviceError(str(error)) from None
+    try:
+        if not reuse:
+            upload = target | {"expected_generation": active["generation"], "question_sha256": question_sha256,
+                               "fragments": fragments}
+            draft = _public_view(_request(
+                state.server, "POST", "/device/v1/workspace-evidence", device_token, body=upload, idempotency_key=key,
+            ), ("evidence_id", "expires_at"))
+        evidence_id = draft["evidence_id"]
+        if not _ROUTE_ID.fullmatch(evidence_id):
+            raise DeviceError("The server returned an invalid evidence reference.")
+        reply = _request(
+            state.server, "POST", f"/conversations/{conversation}/messages", user_token,
+            body={"text": question, "mode": "text", "workspace_evidence_id": evidence_id}, idempotency_key=key,
+        )
+        return _receipt(reply, user_token)
+    except DeviceError as error:
+        raise DeviceError(f"{error} For the same question, reuse --idempotency-key {key} when retrying.") from None
+
+
+def _confirmed(label, confirmed, *, declined="Local continuation was cancelled. The original question is still waiting."):
+    if not confirmed:
+        print(label + " [y/N] ", end="", file=sys.stderr, flush=True)
+        if sys.stdin.readline(16).strip().casefold() not in {"y", "yes"}:
+            raise DeviceError(declined)
+
+
+def _wait_receipt(reply, wait_id, user_token, *, pending=False):
+    if not isinstance(reply, dict):
+        raise DeviceError("The server returned an invalid local question receipt.")
+    wait = _public_view(reply.get("workspace_wait"), ("id", "status", "expires_at", "binding_id", "alias"))
+    if (wait["id"] != wait_id or reply.get("message_id") != f"{wait_id}:user"
+            or reply.get("reply_id") != f"{wait_id}:assistant"
+            or any(user_token in value for value in wait.values())):
+        raise DeviceError("The server returned a different local question.")
+    if wait["status"] == "submitted":
+        return _receipt(reply, user_token) | {"workspace_wait": wait}
+    if (pending and wait["status"] == "waiting_local"
+            and reply.get("task_id") is None and reply.get("events_url") is None):
+        return wait
+    raise DeviceError("The local question is no longer waiting.")
+
+
+def _display_line(value):
+    return "".join(character if character.isprintable() else " " for character in value)
+
+
+def _resume_wait(path: Path, state: _State, wait_id: str, *, confirmed: bool) -> dict:
+    if not _ROUTE_ID.fullmatch(wait_id):
+        raise DeviceError("Use a valid local question ID.")
+    if not confirmed and not _interactive_stdin():
+        raise DeviceError("Use the local terminal to confirm the question, or pass --confirm to preapprove.")
+    user_token = _user_token()
+    device_token = state.device_token.get_secret_value()
+    base = "/device/v1/workspace-waits"
+    detail = _request(state.server, "POST", base + "/detail", device_token, body={"wait_id": wait_id},
+                      project_user_token=user_token)
+    receipt = _wait_receipt(detail.get("receipt"), wait_id, user_token, pending=True)
+    if "task_id" in receipt:
+        return receipt
+    target = _public_view(detail, ("project_id", "project_name", "conversation_id", "conversation_title",
+                                   "binding_id", "directory_id", "alias", "question"))
+    if (receipt["binding_id"] != target["binding_id"] or receipt["alias"] != target["alias"]
+            or any(user_token in value for value in target.values())):
+        raise DeviceError("The server returned a different local question.")
+    for label, value in (("Project", target["project_name"]), ("Conversation", target["conversation_title"]),
+                         ("Directory", target["alias"]), ("Question", target["question"])):
+        print(label + " " + _display_line(value), file=sys.stderr)
+    _confirmed("Read within this directory?", confirmed)
+    root, identity = _selected_root(path, state, target["directory_id"])
+    fragments = _local_fragments(root, identity, target["question"], user_token)
+    for fragment in fragments:
+        print(f"{fragment['path']} ({fragment['start_line']}–{fragment['end_line']})", file=sys.stderr)
+    _confirmed("Send only these excerpts to the original conversation?", confirmed)
+    reply = _request(state.server, "POST", base + "/submit", device_token,
+                     body={"wait_id": wait_id, "fragments": fragments}, project_user_token=user_token)
+    return _wait_receipt(reply, wait_id, user_token)
+
+
+_SYNC_ROUTE = "/device/v1/table-syncs"
+_SOURCE_ID = re.compile(r"source_[a-f0-9]{32}")
+_SYNC_ID = re.compile(r"sync_[a-f0-9]{32}")
+_SHA256 = re.compile(r"[a-f0-9]{64}")
+
+
+class _PendingTable(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    sequence: int
+    revision: int
+    sha256: str
+
+
+class _TableBinding(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    project: str
+    source: str
+    workspace: str
+    selection_id: str
+    directory_id: str
+    filename: str
+    parent_identity: str
+    initial_revision: int
+    sync_id: str | None = None
+    sequence: int = 0
+    revision: int | None = None
+    sha256: str | None = None
+    pending: _PendingTable | None = None
+
+
+@contextmanager
+def _sync_state(path: Path, source: str):
+    if not _SOURCE_ID.fullmatch(source):
+        raise DeviceError("Select a valid project source ID.")
+    directory = path.with_name(path.name + ".table-sync")
+    directory.mkdir(mode=0o700, exist_ok=True)
+    if directory.is_symlink() or (os.name == "posix" and stat.S_IMODE(directory.stat().st_mode) & 0o077):
+        raise DeviceError("Table sync requires a private local state directory.")
+    file = directory / (source + ".json")
+    lock = file.with_suffix(".lock")
+    if lock.is_symlink():
+        raise DeviceError("The table sync lock must be a private file.")
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    descriptor = os.open(lock, flags, 0o600)
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or (os.name == "posix" and stat.S_IMODE(info.st_mode) & 0o077):
+            raise DeviceError("The table sync lock must be a private file.")
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise DeviceError("Another foreground process is using this table sync.") from None
+        yield file
+    finally:
+        os.close(descriptor)
+
+
+def _saved_table(file):
+    try:
+        return _TableBinding.model_validate_json(_read_private_state(file))
+    except FileNotFoundError:
+        return None
+    except ValidationError:
+        raise DeviceError("Cannot read the local table sync state.") from None
+
+
+def _sync_request(state, user_token, method, operation, **kwargs):
+    return _request(state.server, method, _SYNC_ROUTE + "/" + operation, state.device_token.get_secret_value(),
+                    project_user_token=user_token, **kwargs)
+
+
+def _read_sync_bytes(path, state, binding, *, require_parent=True):
+    from .device_workspace import TableReadPending, WorkspaceReadError, read_selected_table
+    from .dialogue_attachments import TABLE_LIMIT
+
+    root, identity = _selected_root(path, state, binding.directory_id)
+    try:
+        return read_selected_table(root, Path(binding.filename), expected_root=identity,
+                                   expected_parent=binding.parent_identity if require_parent else None, limit=TABLE_LIMIT)
+    except TableReadPending as exc:
+        raise _TableReadPending(str(exc)) from None
+    except WorkspaceReadError as exc:
+        raise DeviceError(str(exc)) from None
+
+
+def _verify_table_view(view, binding):
+    if (view.get("source_id") != binding.source or view.get("workspace_binding_id") != binding.workspace
+            or view.get("selection_id") != binding.selection_id or view.get("project_id") != binding.project
+            or not _SYNC_ID.fullmatch(str(view.get("id"))) or binding.sync_id not in (None, view["id"])
+            or type(view.get("revision")) is not int or view["revision"] < 1
+            or type(view.get("sequence")) is not int or view["sequence"] < 0
+            or not _SHA256.fullmatch(str(view.get("sha256")))):
+        raise DeviceError("The server returned an invalid table sync binding.")
+    return view
+
+
+def _bind_table(path, file, state, args):
+    if (not re.fullmatch(r"project_[a-f0-9]{32}", args.project)
+            or not re.fullmatch(r"workspace_[a-f0-9]{32}", args.workspace) or not 0 < args.expected_revision < 10**19):
+        raise DeviceError("Select a valid project, workspace, and current project revision.")
+    target = args.filename.expanduser().absolute()
+    suffix = target.suffix.lower()[1:]
+    if suffix not in {"csv", "xlsx"}:
+        raise DeviceError("Select a CSV or XLSX file.")
+    options = [item for item in reversed(state.selections)
+               if target.is_relative_to(Path(item.root)) and item.directory_id == (args.directory_id or item.directory_id)]
+    selected = max(options, key=lambda item: len(Path(item.root).parts), default=None)
+    if selected is None:
+        raise DeviceError("Choose the file inside the registered local directory.")
+    if not args.confirm and not _interactive_stdin():
+        raise DeviceError("Confirm the local file in a terminal, or preapprove it with --confirm.")
+    print(f"Upload future versions of {_display_line(str(target))} to {_display_line(args.source)}?", file=sys.stderr)
+    _confirmed("Authorize this file and project source?", args.confirm, declined="Table sync was not authorized.")
+    actor = _user_token()
+    existing = _saved_table(file)
+    proposal_file = file.with_suffix(".pending.json")
+    proposal = _saved_table(proposal_file)
+    selected_target = (args.project, args.source, args.workspace, selected.directory_id, str(target), args.expected_revision)
+    binding = proposal or (existing if not args.new_selection else None)
+    if binding:
+        prior_target = (binding.project, binding.source, binding.workspace, binding.directory_id,
+                        binding.filename, binding.initial_revision)
+        if selected_target != prior_target:
+            raise DeviceError("Revoke the previous sync and use --new-selection to bind this file.")
+        _read_sync_bytes(path, state, binding)
+    else:
+        binding = _TableBinding(
+            project=args.project, source=args.source, workspace=args.workspace, directory_id=selected.directory_id,
+            initial_revision=args.expected_revision, selection_id="selection_" + uuid4().hex, filename=str(target),
+            parent_identity="",
+        )
+        _, binding.parent_identity = _read_sync_bytes(path, state, binding, require_parent=False)
+        _write_private_state(proposal_file, binding.model_dump(mode="json"))
+    try:
+        reply = _verify_table_view(_sync_request(state, actor, "POST", "register", body={
+            "project_id": binding.project, "source_id": binding.source, "workspace_binding_id": binding.workspace,
+            "directory_id": binding.directory_id, "selection_id": binding.selection_id,
+            "format": suffix, "expected_revision": binding.initial_revision,
+        }), binding)
+    except _DeviceRequestError as exc:
+        if not exc.retryable:
+            proposal_file.unlink(missing_ok=True)
+        raise
+    if binding.sync_id is None:
+        if reply["sequence"] != 0 or reply["revision"] != binding.initial_revision:
+            raise DeviceError("The server returned a different table sync baseline.")
+        binding.sync_id, binding.revision, binding.sha256 = reply["id"], reply["revision"], reply["sha256"]
+        _write_private_state(file, binding.model_dump(mode="json"))
+        proposal_file.unlink(missing_ok=True)
+    return reply
+
+
+def _accept_table_receipt(file, binding, receipt):
+    pending = binding.pending
+    if (not isinstance(receipt, dict) or receipt.get("source_id") != binding.source
+            or receipt.get("sha256") != pending.sha256 or type(receipt.get("revision")) is not int
+            or receipt["revision"] < pending.revision or receipt.get("outcome") not in {"created", "no_change"}):
+        raise DeviceError("The server returned an invalid table version receipt.")
+    binding.sequence, binding.revision, binding.sha256 = pending.sequence, receipt["revision"], pending.sha256
+    binding.pending = None
+    _write_private_state(file, binding.model_dump(mode="json"))
+    return receipt
+
+
+def _check_table(state, actor, binding, *, retire=False):
+    body = {"sync_id": binding.sync_id}
+    if binding.pending:
+        body.update(pending_sequence=binding.pending.sequence, retire_uncommitted=retire)
+    return _verify_table_view(_sync_request(state, actor, "POST", "check", body=body), binding)
+
+
+def _watch_table(path, file, state, args):
+    if not 0.2 <= args.interval <= 60:
+        raise DeviceError("Use a watch interval between 0.2 and 60 seconds.")
+    binding = _saved_table(file)
+    if binding is None or binding.sync_id is None:
+        raise DeviceError("Bind a single local table to this source first.")
+    actor = _user_token()
+    changed = None
+    failures = 0
+    unstable = 0
+    while True:
+        try:
+            view = _check_table(state, actor, binding)
+            recovered = None
+            if binding.pending and view.get("pending_receipt") is not None:
+                recovered = _accept_table_receipt(file, binding, view["pending_receipt"])
+            elif binding.pending and view["sequence"] == binding.pending.sequence:
+                # The response to a previous retirement may itself be lost.
+                binding.sequence, binding.pending = binding.pending.sequence, None
+                _write_private_state(file, binding.model_dump(mode="json"))
+            if view["current_revision"] != binding.revision:
+                raise DeviceError("Table sync paused: the project source revision changed. Revoke and explicitly rebind to resume.")
+            content, _ = _read_sync_bytes(path, state, binding)
+            unstable = 0
+            digest = sha256(content).hexdigest()
+            if binding.pending and digest != binding.pending.sha256:
+                sequence = binding.pending.sequence
+                view = _check_table(state, actor, binding, retire=True)
+                if view.get("pending_receipt") is not None:
+                    recovered = _accept_table_receipt(file, binding, view["pending_receipt"])
+                elif view["sequence"] == sequence:
+                    binding.sequence, binding.pending = sequence, None
+                    _write_private_state(file, binding.model_dump(mode="json"))
+                if view["current_revision"] != binding.revision:
+                    raise DeviceError("Table sync paused: the project source revision changed. Revoke and explicitly rebind to resume.")
+            if recovered is not None and not args.once:
+                print(json.dumps(recovered), flush=True)
+            if view["sequence"] != binding.sequence:
+                raise DeviceError("Table sync paused: another client changed this binding.")
+            if digest == binding.sha256 and binding.pending is None:
+                changed = None
+                if args.once:
+                    return recovered or {"status": "unchanged", "source_id": binding.source,
+                                         "revision": binding.revision, "sha256": binding.sha256}
+            elif changed == digest or binding.pending is not None:
+                if binding.pending is None:
+                    binding.pending = _PendingTable(sequence=binding.sequence + 1, revision=binding.revision, sha256=digest)
+                    _write_private_state(file, binding.model_dump(mode="json"))
+                receipt = _sync_request(state, actor, "PUT", "versions", sync_id=binding.sync_id,
+                                        idempotency_key=str(binding.pending.sequence),
+                                        expected_revision=binding.pending.revision, content=content)
+                accepted = _accept_table_receipt(file, binding, receipt)
+                if args.once:
+                    return accepted
+                print(json.dumps(accepted), flush=True)
+                changed = None
+            else:
+                changed = digest
+            failures = 0
+        except _DeviceRequestError as exc:
+            failures += 1
+            if not exc.retryable or failures >= 3:
+                raise
+            sleep(min(2**failures, 8))
+            continue
+        except _TableReadPending:
+            unstable += 1
+            changed = None
+            if unstable >= 3:
+                raise
+        sleep(args.interval)
+
+
+def _workspace_pages_command(path, state, args):
+    from .device_workspace import WorkspaceReadError, list_text_files, read_selected_text
+    from .workspace_pages import MAX_SNAPSHOT, visible_text_path
+
+    actor = _user_token()
+    c = args.conversation
+    binding = args.binding
+    if not re.fullmatch(r"conv_[a-f0-9]{32}", c) or not re.fullmatch(r"workspace_[a-f0-9]{32}", binding):
+        raise DeviceError("Select a valid project conversation and workspace binding.")
+    checks = {"conversation_id": c, "binding_id": binding}
+    question, key, chosen = None, None, None
+    if args.workspace_command == "ask-long":
+        chosen = args.file.replace("\\", "/")
+        if not visible_text_path(chosen):
+            raise DeviceError("Choose one relative workspace text file.")
+        if not args.confirm and not _interactive_stdin():
+            raise DeviceError("Confirm the file in a terminal, or preapprove it with --confirm.")
+        question = _question()
+        key = args.idempotency_key or "device-snapshot-" + uuid4().hex
+        if not _REQUEST_KEY.fullmatch(key) or actor in key or actor in question or DEVICE_CREDENTIAL.search(question + key):
+            raise DeviceError("Enter a valid request key and keep credentials separate from the question.")
+        checks["question_sha256"] = sha256(question.encode()).hexdigest()
+    device_token = state.device_token.get_secret_value()
+    endpoint = "/device/v1/workspace-snapshots"
+    found = _request(state.server, "POST", endpoint + "/check", device_token, project_user_token=actor,
+                     idempotency_key=key, body=checks)
+    view = _public_view(found, _ACTIVE_WORKSPACE_FIELDS)
+    if (view["binding_id"] != binding or view["conversation_id"] != c
+            or any(actor in item for item in view.values() if isinstance(item, str))):
+        raise DeviceError("The server returned a different workspace scope.")
+    root, identity = _selected_root(path, state, view["directory_id"])
+    try:
+        if args.workspace_command == "list":
+            if len(args.match) > 128:
+                raise DeviceError("Use a name filter of up to 128 characters.")
+            return {"items": list_text_files(root, expected_root=identity, match=args.match)}
+        if found.get("snapshot_id"):
+            if found.get("relative_path") != chosen:
+                raise DeviceError("This request key belongs to a different file selection.")
+            snapshot = found
+        else:
+            data = read_selected_text(root, chosen, expected_root=identity, limit=MAX_SNAPSHOT)
+            text = data.decode("utf-8", "strict")
+            if actor in text or DEVICE_CREDENTIAL.search(text):
+                raise DeviceError("The selected file contains a credential and was not uploaded.")
+            print(f"Upload one snapshot of {_display_line(chosen)} ({len(data)} UTF-8 bytes) for this question?",
+                  file=sys.stderr, flush=True)
+            _confirmed("Authorize this snapshot?", args.confirm, declined="The workspace snapshot was not uploaded.")
+            snapshot = _request(state.server, "POST", endpoint, device_token, project_user_token=actor,
+                                idempotency_key=key,
+                                body=checks | {"expected_generation": view["generation"], "relative_path": chosen,
+                                               "file_sha256": sha256(data).hexdigest(),
+                                               "content_base64": b64encode(data).decode("ascii")})
+    except WorkspaceReadError as exc:
+        raise DeviceError(str(exc)) from None
+    except UnicodeDecodeError:
+        raise DeviceError("Select a valid UTF-8 text file.") from None
+    snapshot_id = snapshot.get("snapshot_id")
+    if (not isinstance(snapshot_id, str) or not re.fullmatch(r"snapshot_[a-f0-9]{32}", snapshot_id)
+            or actor in snapshot_id or snapshot.get("relative_path") != chosen):
+        raise DeviceError("The server returned an invalid workspace snapshot receipt.")
+    return _receipt(_request(state.server, "POST", f"/conversations/{c}/messages", actor, idempotency_key=key,
+                             body={"mode": "text", "text": question, "workspace_snapshot_id": snapshot_id}), actor)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--state", type=Path, default=get_daclaw_home() / "state" / "harness-device.json")
+    commands = parser.add_subparsers(dest="command", required=True)
+    pair = commands.add_parser("pair", help="pair this device using a one-time code on stdin")
+    pair.add_argument("--server", required=True)
+    register = commands.add_parser("register", help="select a directory and request project confirmation")
+    register.add_argument("directory", type=Path)
+    register.add_argument("--alias", required=True)
+    register.add_argument("--new-selection", action="store_true", help="request a new grant after revocation or expiry")
+    commands.add_parser("status", help="check the current device credential")
+    ask = commands.add_parser("ask", help="read relevant excerpts locally and submit one project message")
+    ask.add_argument("--conversation", required=True)
+    ask.add_argument("--binding", required=True)
+    ask.add_argument("--idempotency-key", help="reuse this key for an explicit retry of the same question")
+    resume = commands.add_parser("resume-wait", help="review and continue one waiting project question")
+    resume.add_argument("--wait", required=True)
+    resume.add_argument("--confirm", action="store_true", help="preapprove this question and its bounded local excerpts")
+    workspace = commands.add_parser("workspace", help="choose one text file for paged reading")
+    workspace_commands = workspace.add_subparsers(dest="workspace_command", required=True)
+    listing = workspace_commands.add_parser("list", help="locally list visible authorized text names")
+    listing.add_argument("--match", default="", help="filter by a literal part of the relative name")
+    long = workspace_commands.add_parser("ask-long", help="submit a project question with one explicitly selected text snapshot")
+    long.add_argument("--file", required=True, help="relative name from workspace list")
+    long.add_argument("--idempotency-key")
+    long.add_argument("--confirm", action="store_true", help="preapprove uploading this single text snapshot")
+    for workspace_command in (listing, long):
+        workspace_command.add_argument("--conversation", required=True)
+        workspace_command.add_argument("--binding", required=True)
+    sync = commands.add_parser("sync", help="publish updates to one locally selected project table")
+    sync_commands = sync.add_subparsers(dest="sync_command", required=True)
+    bind = sync_commands.add_parser("bind", help="authorize one file to publish versions of a project source")
+    bind.add_argument("filename", type=Path)
+    bind.add_argument("--project", required=True)
+    bind.add_argument("--workspace", required=True)
+    bind.add_argument("--directory-id", help="choose a prior registration when the same directory was registered again")
+    bind.add_argument("--source", required=True)
+    bind.add_argument("--expected-revision", required=True, type=int)
+    bind.add_argument("--confirm", action="store_true")
+    bind.add_argument("--new-selection", action="store_true")
+    watch = sync_commands.add_parser("watch", help="sync this source while the foreground process is running")
+    watch.add_argument("--source", required=True)
+    watch.add_argument("--interval", type=float, default=2)
+    watch.add_argument("--once", action="store_true")
+    args = parser.parse_args(argv)
+
+    try:
+        path = args.state.expanduser()
+        if args.command == "pair":
+            result = _pair(path, args.server)
+        else:
+            state = _load_state(path)
+            if args.command == "register":
+                result = _register(path, state, args.directory, args.alias, new_selection=args.new_selection)
+            elif args.command == "ask":
+                result = _ask(path, state, args.conversation, args.binding, args.idempotency_key)
+            elif args.command == "resume-wait":
+                result = _resume_wait(path, state, args.wait, confirmed=args.confirm)
+            elif args.command == "workspace":
+                result = _workspace_pages_command(path, state, args)
+            elif args.command == "sync":
+                with _sync_state(path, args.source) as file:
+                    if args.sync_command == "bind":
+                        result = _bind_table(path, file, state, args)
+                    else:
+                        try:
+                            result = _watch_table(path, file, state, args)
+                        except KeyboardInterrupt:
+                            return 0
+            else:
+                reply = _request(state.server, "GET", "/device/v1/status", state.device_token.get_secret_value())
+                result = _public_view(reply.get("device"), _DEVICE_FIELDS)
+    except DeviceError as error:
+        print(error, file=sys.stderr)
+        return 1
+    except (EOFError, OSError, RuntimeError, ValueError):
+        print("Cannot complete the requested device operation with the selected local state.", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

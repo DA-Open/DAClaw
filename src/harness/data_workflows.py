@@ -216,7 +216,7 @@ class DataWorkflows:
         frozen = {ref.removeprefix("dataset-version:") for ref in task.input_refs if ref.startswith("dataset-version:")}
         if frozen != {pin["event"] for pin in pins}:
             raise InvalidTransition("原分析数据的版本在提交时变化，请重新选择当前可读的表格。")
-        return await self.store.accept(actor, cid, key, body, task)
+        return await self.store.accept(actor, cid, key, body, task, workspace_waits=self.dialogue.workspace_waits)
 
     async def report_reference(self, actor, cid, key):
         async with self.store.transaction() as tx:
@@ -287,11 +287,11 @@ class DataWorkflows:
             except ValueError as exc:
                 raise InvalidTransition("the verified transformation receipt is unavailable") from exc
             logical = receipt.subject_ref
-            event = await self.dialogue.source_version(actor, logical)
+            event = await self.dialogue.source_version(actor, logical, foreground=True)
             if (event.payload.get("lineage", {}).get("run_key") != receipt.payload["lineage"]["run_key"]
                     or event.payload["sha256"] != receipt.payload["output"]["sha256"]):
                 raise InvalidTransition("the published transformation has been superseded")
-            if await self.dialogue.delivery.transform_status(actor.scope_id, [logical]):
+            if await self.dialogue.foreground_transform_status(actor, logical):
                 raise InvalidTransition("the selected source has an unresolved upstream transformation")
             private = any(pin["id"].startswith("att_") for pin in parent["body"]["selected"])
             output = self.output_binding(actor, conversation, event, task, private)

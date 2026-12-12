@@ -12,7 +12,7 @@ from datetime import timedelta
 
 from ..contracts import (
     ActionStatus, Actor, AgentRole, ArtifactInput, CandidateResult, ErrorCode, Event, EventType,
-    HarnessError, InvalidRequest, NotFound, ReconcileResult, TaskError, TaskOutcome, TaskStatus,
+    HarnessError, InvalidRequest, NotFound, ReconcileResult, RunLane, TaskError, TaskOutcome, TaskStatus,
     ToolCall, ToolResult, ToolSpec, ToolStatus, VerificationStatus, utcnow,
 )
 from ..results.checkers import _result, successful_tool_results
@@ -138,6 +138,26 @@ class TransformService:
                 conversation_dirs.append(directory)
         return min(conversation_dirs or private)
 
+    async def _foreground_output(self, task, logical):
+        if (task.capability_ref != TRANSFORM_CAPABILITY or task.agent_role is not AgentRole.MAIN
+                or task.run_lane is not RunLane.FOREGROUND or not task.request_key.startswith("dialogue:")):
+            return False
+        from ..dialogue_attachments import foreground_table
+
+        actor = Actor(scope_id=task.scope_id, actor_id=task.actor_id)
+        if not await foreground_table(self.versions, self.repos, actor, logical):
+            return False
+        entry = await self.repos.dialogue.run_entry(task.id)
+        if not entry or entry["task_id"] != task.id or entry["conversation_id"] != task.conversation_id:
+            raise NotFound("transformation dialogue is unavailable")
+        conversation = await self.repos.dialogue.get("conversations", task.conversation_id, actor)
+        if entry["position"] <= conversation["cleared"]:
+            raise NotFound("transformation dialogue is unavailable")
+        dialogue = getattr(self.gateway, "dialogue", None)
+        if dialogue is not None:
+            await dialogue.task_guard(task)
+        return True
+
     async def plan(self, task, arguments):
         if self.versions is None or task.capability_ref not in TRANSFORM_CAPABILITIES:
             raise PermissionError("transformation is not available for this task")
@@ -170,7 +190,8 @@ class TransformService:
         logical = str(source_dir / f"derived_{spec.output_model}.parquet")
         if Path(logical).exists() or logical in pins:
             raise ValueError("the derived name conflicts with a preconfigured input file")
-        self.versions._authorize(task.scope_id, Path(logical))
+        foreground = await self._foreground_output(task, logical)
+        self.versions._authorize(task.scope_id, Path(logical), foreground=foreground)
         if sub and logical != sub.subject_ref:
             raise PermissionError("registered output differs from the locked pipeline")
         if not sub:
@@ -185,7 +206,8 @@ class TransformService:
             raise ValueError("transformation source revision was superseded")
         for event in known.values():
             if event.payload.get("lineage") and self.versions.transform_status:
-                if await self.versions.transform_status(task.scope_id, [event.subject_ref]):
+                context = {"foreground_actor": Actor(scope_id=task.scope_id, actor_id=task.actor_id)} if foreground else {}
+                if await self.versions.transform_status(task.scope_id, [event.subject_ref], **context):
                     raise ValueError("an upstream derived input is not current")
         lineage = lineage_for(task.scope_id, logical, key([ENGINE, pipeline]), pins, sub.id if sub else None)
         if sub and lineage != snapshot["lineage"]:
@@ -232,7 +254,10 @@ class TransformService:
                 or {model["name"] for model in models} != model_names
                 or any(model["status"] != "ok" for model in models)):
             raise ValueError("prepared output does not match the admitted pipeline")
-        path = await self.versions.prepare_output(scope, logical, result["sha256"], result["size_bytes"], chunks)
+        path = await self.versions.prepare_output(
+            scope, logical, result["sha256"], result["size_bytes"], chunks,
+            foreground=await self._foreground_output(task, logical),
+        )
         latest, latest_arguments = await self.authorized_action(scope, task_id, attempt_id, action_id)
         await self.plan(latest, latest_arguments)
         now = self.runtime_clock()
@@ -331,7 +356,10 @@ class TransformService:
 
     async def _recheck(self, task, receipt):
         out = receipt.payload["output"]
-        expected = self.versions.output_path(task.scope_id, receipt.subject_ref, out["sha256"])
+        expected = self.versions.output_path(
+            task.scope_id, receipt.subject_ref, out["sha256"],
+            foreground=await self._foreground_output(task, receipt.subject_ref),
+        )
         if (str(expected) != out["path"] or expected.stat().st_size != out["size_bytes"]
                 or await asyncio.to_thread(file_digest, expected) != out["sha256"]):
             raise ValueError("prepared output bytes differ from their verified receipt")

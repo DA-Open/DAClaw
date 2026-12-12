@@ -532,7 +532,9 @@ class DataConnector(_Base):
                 if task and task.capability_ref == TRANSFORM_CAPABILITY:
                     logical = physical
                 try:
-                    if await self._versions.resolve_read(call.scope_id, logical, role) != physical:
+                    resolved = (await self._versions.resolve_task_read(task, logical) if task
+                                else await self._versions.resolve_read(call.scope_id, logical, role))
+                    if resolved != physical:
                         raise PermissionError("a connected dataset advanced to a different revision")
                 except PermissionError as exc:
                     return _failed(ErrorCode.FORBIDDEN, str(exc))

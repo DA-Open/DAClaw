@@ -20,6 +20,8 @@ class SourceChangedEvent(_Model):
     size_bytes: int = Field(ge=0)
     version_path: str | None = None
     initial: bool = False
+    foreground_upload: Literal[True] | None = Field(default=None, exclude_if=lambda value: value is None)
+    parser_fingerprint: str | None = Field(default=None, max_length=80, exclude_if=lambda value: value is None)
 
 
 class AnalysisWatch(_Model):

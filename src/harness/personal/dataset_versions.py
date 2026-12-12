@@ -7,7 +7,7 @@ import stat
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from ..contracts import AgentRole, Event, EventType, IdempotencyConflict, NotFound, utcnow
+from ..contracts import Actor, AgentRole, Event, EventType, IdempotencyConflict, NotFound, RunLane, utcnow
 from ..tools.connectors.data import MAX_SOURCE_BYTES, _SUFFIXES
 from .analysis_types import SourceChangedEvent, VERSION_SOURCE
 
@@ -36,9 +36,10 @@ class DatasetVersions:
             return parts[1:] or ("",)
         return ()
 
-    def _authorize(self, scope_id, path):
+    def _authorize(self, scope_id, path, *, foreground=False):
+        roles = (AgentRole.MAIN,) if foreground and self.private_parts(path) else (AgentRole.MAIN, AgentRole.PROACTIVE)
         if not all(self.policy.check_path(path, scope_id=scope_id, role=role).allowed
-                   for role in (AgentRole.MAIN, AgentRole.PROACTIVE)):
+                   for role in roles):
             raise PermissionError("dataset is outside the Main or Proactive grant")
 
     def allowed(self, scope_id, path, role):
@@ -79,7 +80,7 @@ class DatasetVersions:
                 return False
         return True
 
-    async def resolve_read(self, scope_id, value, role):
+    async def resolve_read(self, scope_id, value, role, *, foreground_actor=None):
         path = Path(value).expanduser().resolve()
         if not self.allowed(scope_id, path, role):
             raise PermissionError("dataset is outside the caller's grant")
@@ -89,7 +90,9 @@ class DatasetVersions:
                 physical = Path(event.payload["version_path"])
                 if not self.allowed(scope_id, physical, role) or not await self.derived_allowed(scope_id, event, role):
                     raise PermissionError("private dataset is unavailable")
-                if event.payload.get("lineage") and self.transform_status and await self.transform_status(scope_id, [str(path)]):
+                context = {"foreground_actor": foreground_actor} if role == AgentRole.MAIN and foreground_actor else {}
+                if (event.payload.get("lineage") and self.transform_status
+                        and await self.transform_status(scope_id, [str(path)], **context)):
                     raise PermissionError("derived dataset is unavailable")
                 return physical
         if path.is_relative_to(self.root):
@@ -109,6 +112,13 @@ class DatasetVersions:
             raise PermissionError("dataset version is unavailable")
         return physical
 
+    async def resolve_task_read(self, task, value):
+        actor = None
+        if (task.agent_role is AgentRole.MAIN and task.run_lane is RunLane.FOREGROUND
+                and task.subscription_id is None and task.request_key.startswith(("dialogue:", "project-preview:"))):
+            actor = Actor(scope_id=task.scope_id, actor_id=task.actor_id)
+        return await self.resolve_read(task.scope_id, value, task.agent_role, foreground_actor=actor)
+
     async def derived_list(self, scope_id, role):
         rows = []
         for logical, event in (await self.subscriptions.current_versions(scope_id, None)).items():
@@ -121,7 +131,7 @@ class DatasetVersions:
             rows.append((Path(logical), event.payload["size_bytes"], event.received_at.strftime("%Y-%m-%d %H:%M")))
         return rows
 
-    def output_path(self, scope_id, logical, sha):
+    def output_path(self, scope_id, logical, sha, *, foreground=False):
         if not re.fullmatch(r"[a-f0-9]{64}", sha) or Path(logical).suffix.lower() != ".parquet":
             raise ValueError("invalid derived Parquet identity")
         source = Path(logical)
@@ -129,12 +139,12 @@ class DatasetVersions:
             target = source.parent / "derived" / hashlib.sha256(str(source).encode()).hexdigest() / f"de-{sha}.parquet"
             if target.resolve() != target:
                 raise PermissionError("derived storage must not resolve through a symlink")
-            self._authorize(scope_id, target)
+            self._authorize(scope_id, target, foreground=foreground)
             return target
         return self._destination(scope_id, source, f"de-{sha}")
 
-    async def prepare_output(self, scope_id, logical, sha, expected_size, chunks):
-        final = self.output_path(scope_id, logical, sha)
+    async def prepare_output(self, scope_id, logical, sha, expected_size, chunks, *, foreground=False):
+        final = self.output_path(scope_id, logical, sha, foreground=foreground)
         final.parent.mkdir(parents=True, exist_ok=True)
         if not 0 < expected_size <= MAX_SOURCE_BYTES:
             raise ValueError("invalid derived Parquet size")
@@ -272,21 +282,28 @@ class DatasetVersions:
                 path.unlink(missing_ok=True)
         return await self._register(scope_id, source, final, sha, size, request_key)
 
-    async def _register(self, scope_id, source, final, sha, size, key, *, initial=False):
+    async def _register(self, scope_id, source, final, sha, size, key, *, initial=False, foreground=False):
         # The event row is the version registry. Its existing sequence is the
         # revision and its unique external key makes a retry idempotent.
-        now = self.clock()
         identity = f"{source}\0{initial}\0{key}"
-        payload = SourceChangedEvent(path=str(source), version_path=str(final), sha256=sha,
-                                     size_bytes=size, initial=initial)
-        stored = await self.subscriptions.register_version(Event(
-            scope_id=scope_id, type=EventType.EXTERNAL, source=VERSION_SOURCE, subject_ref=str(source),
-            source_event_id=hashlib.sha256(identity.encode()).hexdigest(), payload=payload.model_dump(),
-            occurred_at=now, received_at=now,
-        ))
-        if not initial and stored.payload != payload.model_dump():
+        event = self.version_event(scope_id, source, final, sha, size, hashlib.sha256(identity.encode()).hexdigest(),
+                                   initial=initial, foreground=foreground)
+        stored = await self.subscriptions.register_version(event)
+        if not initial and stored.payload != event.payload:
             raise IdempotencyConflict("Idempotency-Key already registered different dataset bytes")
         return stored
+
+    def version_event(self, scope_id, source, final, sha, size, source_event_id, *,
+                      initial=False, foreground=False, parser_fingerprint=None):
+        now = self.clock()
+        payload = SourceChangedEvent(path=str(source), version_path=str(final), sha256=sha,
+                                     size_bytes=size, initial=initial, foreground_upload=True if foreground else None,
+                                     parser_fingerprint=parser_fingerprint)
+        return Event(
+            scope_id=scope_id, type=EventType.EXTERNAL, source=VERSION_SOURCE, subject_ref=str(source),
+            source_event_id=source_event_id, payload=payload.model_dump(),
+            occurred_at=now, received_at=now,
+        )
 
 
 def _own_directory(path):

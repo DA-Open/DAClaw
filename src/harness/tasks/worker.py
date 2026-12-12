@@ -190,6 +190,14 @@ class Worker:
         return report
 
     async def _attempt(self, task: Task, lease: AttemptLease, watch: _LeaseWatch) -> TaskOutcome:
+        dialogue = getattr(self.tasks, "dialogue", None)
+        pages = getattr(dialogue, "workspace_pages", None)
+        if pages is not None and pages.enabled(Actor(scope_id=task.scope_id, actor_id=task.actor_id)):
+            async with pages.attempt(task):
+                return await self._run_attempt(task, lease, watch)
+        return await self._run_attempt(task, lease, watch)
+
+    async def _run_attempt(self, task: Task, lease: AttemptLease, watch: _LeaseWatch) -> TaskOutcome:
         """Build and run; turn setup errors into a failed outcome so the task
         does not sit in ``running`` until its lease runs out."""
         try:

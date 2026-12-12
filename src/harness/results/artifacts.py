@@ -99,16 +99,19 @@ class FileArtifactStore:
         # Scope check first: another scope's artifact is NotFound, the same as
         # one that does not exist (spec 3.2).
         artifact = await self._repo.get(actor.scope_id, artifact_id)
-        path = self._file_of(artifact)
-        if not path.is_file():
-            raise NotFound(f"content of artifact {artifact_id} is missing")
-        data = path.read_bytes()
+        data = await self._read_bytes(artifact, actor)
         if f"sha256:{hashlib.sha256(data).hexdigest()}" != artifact.content_hash:
             raise ArtifactIntegrityError(f"content of artifact {artifact_id} does not match its hash")
         if offset < 0 or (length is not None and length < 0):
             raise ValueError("offset and length must be >= 0")
         end = None if length is None else offset + length
         return ArtifactContent(ref=ArtifactRef.of(artifact), content=data[offset:end], offset=offset)
+
+    async def _read_bytes(self, artifact, actor):
+        path = self._file_of(artifact)
+        if not path.is_file():
+            raise NotFound(f"content of artifact {artifact.id} is missing")
+        return path.read_bytes()
 
     def _file_of(self, artifact: Artifact) -> Path:
         """Map the stored URI back to a path, refusing anything outside root."""

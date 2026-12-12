@@ -479,7 +479,7 @@ class InMemoryTaskRepository:
                     error=TaskError(code=ErrorCode.CANCELLED, message=task.cancel_reason or "cancel requested"),
                 )
             if (outcome.status is TaskStatus.SUCCEEDED and task.request_key.startswith("dialogue:")
-                    and not self._s.dialogue.publishable(task)):
+                    and not self._s.dialogue.publishable(task, now)):
                 from ..dialogue import revoked_outcome
                 outcome, transform = revoked_outcome(), None
             assert_transition(task.status, outcome.status)

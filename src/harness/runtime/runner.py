@@ -89,6 +89,8 @@ from ..personal.transform_types import TRANSFORM_CAPABILITY, TRANSFORM_TOOL
 from .budget import MIN_OUTPUT_TOKENS, BudgetReminders, ModelBudget, ModelReservation, ReminderState
 from .model_measurement import CallObservation, ModelCallStart, observe_call
 from ..storage.runtime_controls import execution_pause_keys
+from ..workspace_evidence import WORKSPACE_DATA_KIND
+from ..workspace_pages import PAGE_KIND, active_snapshot
 from .models.base import ModelAdapter, ModelError
 
 log = logging.getLogger(__name__)
@@ -365,6 +367,12 @@ class AgentRunner:
         if (await self._repos.events.pauses()).intersection(execution_pause_keys(task)):
             await self._budget.release(reservation.call_id, self._clock())
             return self._failed(run, ErrorCode.BUDGET_EXHAUSTED, "model calls are paused")
+        if dialogue is not None and any(message.get("kind") in {WORKSPACE_DATA_KIND, PAGE_KIND} for message in context.messages):
+            try:
+                await dialogue.task_guard(task)
+            except NotFound:
+                await self._budget.release(reservation.call_id, self._clock())
+                return self._failed(run, ErrorCode.FORBIDDEN, "dialogue source is no longer available")
         if images:
             wire_messages = list(context.messages)
             wire_messages[1] = wire_messages[1] | {"images": images}
@@ -386,7 +394,10 @@ class AgentRunner:
             await self._budget.settle(reservation.call_id, reservation.reserved, self._clock())
             raise
         except Exception as exc:  # noqa: BLE001 - adapter bug or unexpected SDK error
-            log.exception("model adapter raised %s on call %s", type(exc).__name__, reservation.call_id)
+            if active_snapshot() is None:
+                log.exception("model adapter raised %s on call %s", type(exc).__name__, reservation.call_id)
+            else:
+                log.warning("model adapter failed on protected workspace call %s", reservation.call_id)
             wrapped = ModelError(
                 f"model adapter error: {type(exc).__name__}: {exc}",
                 retryable=False,
@@ -432,6 +443,7 @@ class AgentRunner:
         error_class: ModelCallErrorClass = "model_error",
     ) -> TaskOutcome | None:
         duration = int((time.monotonic() - started) * 1000) if measurement else None
+        message = exc.message if active_snapshot() is None else "model request failed for a protected workspace turn"
         now = self._clock()
         source: ModelBudgetSource
         if exc.usage is not None:
@@ -450,7 +462,7 @@ class AgentRunner:
         output_ref = await self._store_json(
             task,
             "model_output",
-            {"error": exc.message, "status_code": exc.status_code, "retryable": exc.retryable},
+            {"error": message, "status_code": exc.status_code, "retryable": exc.retryable},
         )
         record = ModelCallRecord(
             call_id=reservation.call_id,
@@ -465,12 +477,12 @@ class AgentRunner:
                 if measurement is not None and duration is not None else None
             ),
         )
-        await self._event(task, run, EventType.MODEL_CALL, record.model_dump(mode="json") | {"error": exc.message})
+        await self._event(task, run, EventType.MODEL_CALL, record.model_dump(mode="json") | {"error": message})
         run.model_failures += 1
         if exc.retryable and run.model_failures <= self._model_retries:
-            log.warning("model call %s failed, retrying: %s", reservation.call_id, exc.message)
+            log.warning("model call %s failed, retrying: %s", reservation.call_id, message)
             return None
-        return self._failed(run, ErrorCode.MODEL_ERROR, exc.message, retryable=exc.retryable)
+        return self._failed(run, ErrorCode.MODEL_ERROR, message, retryable=exc.retryable)
 
     # -- tools --------------------------------------------------------------------
 
@@ -562,7 +574,8 @@ class AgentRunner:
 
     async def _finish(self, task: Task, run: _Run, candidate: CandidateResult | None) -> TaskOutcome:
         assert candidate is not None
-        preference = candidate.personal_preference if task.capability_ref in DIALOGUE_CAPABILITIES else None
+        preference = (candidate.personal_preference
+                      if task.capability_ref in DIALOGUE_CAPABILITIES and active_snapshot() is None else None)
         if candidate.personal_preference is not None:
             candidate = candidate.model_copy(update={"personal_preference": None})
         if task.capability_ref in DIALOGUE_CAPABILITIES:

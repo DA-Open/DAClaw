@@ -46,6 +46,9 @@ from .context.builder import SimpleContextBuilder, WatchResumingContextBuilder
 from .context.resume import CheckpointReadGuard, ResumingContextBuilder
 from .contracts import AgentRole, FeatureFlags, RunLane, utcnow
 from .interfaces import ModelAdapter
+from .local_devices import LocalDevices
+from .workspace_evidence import WorkspaceEvidence
+from .workspace_waits import WorkspaceWaits
 from .results import CapabilityVerifier, FileArtifactStore
 from .runtime.runner import AgentRunner
 from .storage.memory import InMemoryRepositories
@@ -224,6 +227,7 @@ class HarnessSystem:
     web_watches: object | None = field(default=None, repr=False)
     scheduled_tasks: object | None = field(default=None, repr=False)
     research_archive: object | None = field(default=None, repr=False)
+    local_devices: LocalDevices | None = field(default=None, repr=False)
     _features: dict[str, FeatureFlags] = field(default_factory=dict, repr=False)
     _owned_pg: PgRepositories | None = field(default=None, repr=False)
     clock: Callable[[], datetime] = utcnow
@@ -310,7 +314,8 @@ def build_system(
             repos = owned_pg
         else:
             repos = InMemoryRepositories()
-    artifacts = FileArtifactStore(config.artifact_root, repos.artifacts)
+    from .results.workspace_artifacts import WorkspaceArtifactStore
+    artifacts = WorkspaceArtifactStore(config.artifact_root, repos.artifacts)
     memory = MemoryService(repos.memories, artifacts, clock)
     controller: list = []
     suggestions = SuggestionService(repos, memory, controller=lambda: controller[0], clock=clock,
@@ -340,6 +345,9 @@ def build_system(
         MemoryReadConnector(memory, delivery, main_memories),
         *dialogue_connectors(lambda: getattr(gateway, "dialogue", None)),
     ]
+    if any(flags.local_devices and flags.workspace_pages for flags in features.values()):
+        from .tools.connectors.workspace_pages import WorkspacePageConnector
+        connectors.append(WorkspacePageConnector(lambda: gateway.dialogue.workspace_pages))
     bindings = actor_recipient_bindings(spec["tokens"]) if "tokens" in spec else None
     gateway = ToolGateway(
         repos,
@@ -405,6 +413,17 @@ def build_system(
     dialogue = Dialogue(repos, tasks, delivery, transform, clock,
                         max_table_inputs=getattr(model, "max_table_inputs", 12),
                         history_prefetch=config.dialogue_history_prefetch) if repos.dialogue else None
+    local_devices = (LocalDevices(dialogue.store, policy, runtime_clock)
+                     if dialogue is not None and any(flags.local_devices for flags in features.values()) else None)
+    if local_devices is not None and any(flags.local_devices and flags.workspace_evidence for flags in features.values()):
+        dialogue.workspace_evidence = WorkspaceEvidence(local_devices)
+    if local_devices is not None and any(flags.local_devices and flags.table_sync for flags in features.values()):
+        from .device_table_sync import DeviceTableSync
+        dialogue.table_syncs = DeviceTableSync(dialogue, local_devices)
+    if dialogue is not None:
+        dialogue.workspace_waits = WorkspaceWaits(dialogue, dialogue.workspace_evidence, runtime_clock)
+        from .workspace_pages import WorkspacePages
+        dialogue.workspace_pages = artifacts.pages = WorkspacePages(dialogue, local_devices, runtime_clock)
     if dialogue is not None and config.actor_model_key:
         from .runtime.models.personal import PersonalModels
         runner.personal_models = PersonalModels(dialogue.store, config.actor_model_key, config.actor_model_test_endpoint)
@@ -476,6 +495,7 @@ def build_system(
     recovery = Recovery(repos.tasks, config, runtime_clock, gateway=gateway, actions=repos.actions,
                         events=repos.events, repair_baselines=lambda: baseline_writer.recover(policy.users),
                         recover_deletions=dialogue.store.recover_deletions if dialogue else None,
+                         clear_workspace_evidence=dialogue.store.clear_expired_workspace_evidence if dialogue else None,
                         recover_notices=dispatcher.recover if config.feishu_auto_dispatch else None)
     def feishu_dispatch_configuration():
         app_id = os.getenv(config.feishu_app_id_env, "")
@@ -518,6 +538,7 @@ def build_system(
         web_watches=web_watches,
         scheduled_tasks=scheduled_tasks,
         research_archive=research_archive,
+        local_devices=local_devices,
         _features=features,
         _owned_pg=owned_pg,
         clock=clock,
