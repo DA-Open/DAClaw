@@ -20,13 +20,14 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..agents import AgentRegistry
-from ..app import main_role_whitelist, load_policy_file, user_grants
+from ..app import _read_features, main_role_whitelist, load_policy_file, user_grants
+from ..fixed_job_recipe import FixedJobPlan
 from ..config import HarnessConfig
 from ..contracts import Actor, ActionStatus, AgentRole, HarnessError, RunLane, TaskStatus, utcnow
 from ..personal.analysis_types import BaselineBody
 from ..personal.dataset_versions import DatasetVersions
 from ..personal.transform import TransformService
-from ..personal.transform_types import TransformArguments
+from ..personal.transform_types import FIXED_JOB_CAPABILITY, TransformArguments
 from ..results.artifacts import FileArtifactStore
 from ..tasks.proactive_controller import ProactiveController, active, resources_allowed
 from ..storage.postgres import PgRepositories
@@ -91,6 +92,7 @@ class TransformSource(_Input):
 class Transform(_Input):
     pipeline: TransformArguments
     inputs: dict[str, TransformSource] = Field(min_length=1, max_length=12)
+    fixed_job: FixedJobPlan | None = None
 
 
 _PAYLOADS = {"connect": Connect, "query": Query, "profile": Profile, "transform": Transform}
@@ -390,8 +392,9 @@ class Parser:
     async def authorize(self, request):
         task = await self._live_task(request)
         spec = load_policy_file(self.config.policy_file)
+        features = _read_features(spec.get("features", {})) if task.capability_ref == FIXED_JOB_CAPABILITY else {}
         policy = WhitelistPolicy(roles=main_role_whitelist(), users=user_grants(spec),
-                                 disabled_tools=spec.get("disabled_tools") or ())
+                                 disabled_tools=spec.get("disabled_tools") or (), features=features)
         versions = DatasetVersions(Path("/state/versions"), self.repos.subscriptions, policy)
         controller = ProactiveController(self.repos, None, policy, versions=versions)
         versions.transform_status = controller.transform_status
@@ -492,6 +495,8 @@ class Parser:
 
     async def run(self, request):
         payload = _PAYLOADS[request.operation].model_validate(request.payload).model_dump()
+        if request.operation == "transform" and payload["fixed_job"] is None:
+            del payload["fixed_job"]
         request = request.model_copy(update={"payload": payload})
         loop = asyncio.get_running_loop()
         queued = loop.time()

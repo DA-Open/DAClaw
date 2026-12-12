@@ -26,6 +26,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from datetime import datetime, timedelta
+from time import monotonic
 from typing import Any
 
 from sqlalchemy import and_, func, or_, select, tuple_, update
@@ -696,11 +697,22 @@ class PgTaskRepository:
 
     async def commit(self, lease: AttemptLease, outcome: TaskOutcome, now: datetime, *, inbox=None,
                      transform=None, watch=None) -> Task:
+        fixed_publication = transform is not None and transform.project_source is not None
+        started = monotonic() if fixed_publication else 0
+        before_locks = now
         async with self._db.engine.begin() as conn:
+            if fixed_publication:
+                task, attempt = await self._db.check_lease(conn, lease, now)
             if inbox is not None or transform is not None or watch is not None:
                 from .postgres_proactive import lock_scope
                 await lock_scope(conn, lease.scope_id)
-            task, attempt = await self._db.check_lease(conn, lease, now)
+            if not fixed_publication:
+                task, attempt = await self._db.check_lease(conn, lease, now)
+            else:
+                # Time spent waiting for the scope lock counts against this lease.
+                now += timedelta(seconds=monotonic() - started)
+                if attempt.lease_expires_at <= now:
+                    raise StaleLease("the fixed job lease expired before publication", task_id=task.id)
             # The task lock orders cancellation against completion. If cancel
             # won, finish this attempt as cancelled instead of stranding it.
             if task.status is TaskStatus.CANCELLING and outcome.status is not TaskStatus.CANCELLED:
@@ -716,7 +728,7 @@ class PgTaskRepository:
             if outcome.status is TaskStatus.SUCCEEDED and task.request_key.startswith("dialogue:"):
                 from .dialogue_sessions import pg_publishable
                 from ..dialogue import revoked_outcome
-                if not await pg_publishable(conn, task, now):
+                if not await pg_publishable(conn, task, now, task_repository=self):
                     outcome, transform = revoked_outcome(), None
             assert_transition(task.status, outcome.status)
             if outcome.status is TaskStatus.SUCCEEDED:
@@ -752,6 +764,16 @@ class PgTaskRepository:
                         "status": TaskStatus.FAILED, "result_ref": None,
                         "error": TaskError(code=ErrorCode.VERIFICATION_FAILED,
                                            message="input revisions or permissions changed before publication"),
+                    })
+            if fixed_publication and outcome.status is TaskStatus.SUCCEEDED:
+                now = before_locks + timedelta(seconds=monotonic() - started)
+                if attempt.lease_expires_at <= now:
+                    raise StaleLease("the fixed job lease expired before publication", task_id=task.id)
+                if (transform.authorization_deadline is None or now >= transform.authorization_deadline
+                        or (task.deadline and task.deadline <= now)):
+                    outcome = outcome.model_copy(update={
+                        "status": TaskStatus.FAILED, "result_ref": None,
+                        "error": TaskError(code=ErrorCode.VERIFICATION_FAILED, message="fixed job expired before publication"),
                     })
             old = task.status
             row = (
@@ -802,6 +824,9 @@ class PgTaskRepository:
                     if latest is None:
                         event = event.model_copy(update={"payload": event.payload | {"initial": True}})
                 await self._db.append_event(conn, event)
+                if transform.project_source is not None:
+                    _, sources, _, _, _ = s.dialogue_tables
+                    await conn.execute(sources.insert().values(**transform.project_source))
             if inbox is not None and updated.status == TaskStatus.SUCCEEDED:
                 from .postgres_delivery import publish
                 await publish(self._db, conn, inbox, now)

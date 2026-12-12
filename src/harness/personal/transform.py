@@ -8,11 +8,11 @@ import os
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from ..contracts import (
     ActionStatus, Actor, AgentRole, ArtifactInput, CandidateResult, ErrorCode, Event, EventType,
-    HarnessError, InvalidRequest, NotFound, ReconcileResult, RunLane, TaskError, TaskOutcome, TaskStatus,
+    HarnessError, InvalidRequest, NotFound, ReconcileResult, RunLane, TaskError, TaskOutcome, TaskStatus, ToolOutcome,
     ToolCall, ToolResult, ToolSpec, ToolStatus, VerificationStatus, utcnow,
 )
 from ..results.checkers import _result, successful_tool_results
@@ -22,7 +22,7 @@ from ..tools.local_process import LocalProcessTerminated, LocalTaskCancelled, ru
 from ..tools.parse_client import ParserContainerOOM, parser_image, run_parser
 from .analysis_types import VERSION_SOURCE
 from .transform_types import (
-    ENGINE, PREPARE_SOURCE, RERUN_CAPABILITY, TRANSFORM_CAPABILITIES, TRANSFORM_CAPABILITY, TRANSFORM_TOOL,
+    ENGINE, FIXED_JOB_CAPABILITY, FOREGROUND_TRANSFORMS, PREPARE_SOURCE, RERUN_CAPABILITY, TRANSFORM_CAPABILITIES, TRANSFORM_TOOL,
     TransformArguments, TransformCommit, chain_identity, event_for, failed_event, key, lineage_for,
     normalized_path, version_matches, version_vector,
 )
@@ -139,7 +139,7 @@ class TransformService:
         return min(conversation_dirs or private)
 
     async def _foreground_output(self, task, logical):
-        if (task.capability_ref != TRANSFORM_CAPABILITY or task.agent_role is not AgentRole.MAIN
+        if (task.capability_ref not in FOREGROUND_TRANSFORMS or task.agent_role is not AgentRole.MAIN
                 or task.run_lane is not RunLane.FOREGROUND or not task.request_key.startswith("dialogue:")):
             return False
         from ..dialogue_attachments import foreground_table
@@ -158,10 +158,46 @@ class TransformService:
             await dialogue.task_guard(task)
         return True
 
+    async def _fixed_job(self, task):
+        from ..fixed_jobs import enabled, job_live
+
+        if (not enabled(self.versions.policy, task.scope_id) or task.agent_role is not AgentRole.MAIN
+                or task.run_lane is not RunLane.FOREGROUND or not task.request_key.startswith("dialogue:")):
+            raise NotFound("device fixed jobs are unavailable")
+        entry = await self.repos.dialogue.run_entry(task.id)
+        if (not entry or entry["task_id"] != task.id or entry["conversation_id"] != task.conversation_id
+                or not entry["body"].get("fixed_job")):
+            raise NotFound("device job has no authorized original turn")
+        job = entry["body"]["fixed_job"]
+        pin, = entry["body"]["selected"]
+        actor = Actor(scope_id=task.scope_id, actor_id=task.actor_id)
+        async with self.repos.dialogue.transaction() as tx:
+            conv = await tx.owned("conversations", task.conversation_id, actor)
+            if (entry["position"] <= conv["cleared"]
+                    or not await job_live(tx, conv, job, pin["logical"], self.clock())):
+                raise NotFound("the device job authorization or input revision changed")
+        return job, pin["logical"]
+
+    @staticmethod
+    def _fixed_arguments(logical):
+        from ..fixed_job_recipe import OUTPUT_MODEL
+
+        # Only the executor's versioned fixed recipe runs for this synthetic plan.
+        # The regular W7 tool schema does not accept device-specific controls.
+        return TransformArguments.model_validate({
+            "sources": {"csv": logical}, "output_model": OUTPUT_MODEL,
+            "models": [{"name": OUTPUT_MODEL, "layer": "fct", "sql": "SELECT count(*) FROM source('csv')"}],
+        })
+
     async def plan(self, task, arguments):
         if self.versions is None or task.capability_ref not in TRANSFORM_CAPABILITIES:
             raise PermissionError("transformation is not available for this task")
         spec = TransformArguments.model_validate(arguments)
+        job = None
+        if task.capability_ref == FIXED_JOB_CAPABILITY:
+            job, fixed_source = await self._fixed_job(task)
+            if spec != self._fixed_arguments(fixed_source):
+                raise PermissionError("only the admitted fixed recipe can use this task")
         sub = None
         if task.capability_ref == RERUN_CAPABILITY:
             sub, snapshot = await self.rerun_snapshot(task)
@@ -187,7 +223,8 @@ class TransformService:
         spec = spec.model_copy(update={"sources": aliases})
         pipeline = spec.model_dump(mode="json")
         source_dir = await self._output_directory(aliases)
-        logical = str(source_dir / f"derived_{spec.output_model}.parquet")
+        stem = f"{spec.output_model}_{task.id.removeprefix('task_')}" if job is not None else spec.output_model
+        logical = str(source_dir / f"derived_{stem}.parquet")
         if Path(logical).exists() or logical in pins:
             raise ValueError("the derived name conflicts with a preconfigured input file")
         foreground = await self._foreground_output(task, logical)
@@ -209,10 +246,18 @@ class TransformService:
                 context = {"foreground_actor": Actor(scope_id=task.scope_id, actor_id=task.actor_id)} if foreground else {}
                 if await self.versions.transform_status(task.scope_id, [event.subject_ref], **context):
                     raise ValueError("an upstream derived input is not current")
-        lineage = lineage_for(task.scope_id, logical, key([ENGINE, pipeline]), pins, sub.id if sub else None)
+        decision = [ENGINE, pipeline]
+        if job is not None:
+            decision.extend((job["recipe"], job["column"]))
+        lineage = lineage_for(task.scope_id, logical, key(decision), pins, sub.id if sub else None)
         if sub and lineage != snapshot["lineage"]:
             raise ValueError("registered transformation pipeline, parameters or input binding changed")
-        return {"pipeline": pipeline, "inputs": binding}, logical, lineage
+        request = {"pipeline": pipeline, "inputs": binding}
+        if job is not None:
+            request["fixed_job"] = {field: job[field] for field in ("recipe", "column", "result")}
+            request["fixed_job"]["pipeline_version"] = lineage["pipeline_version"]
+            lineage.update(recipe=job["recipe"], column=job["column"], device_result_sha256=key(job["result"]))
+        return request, logical, lineage
 
     async def authorized_action(self, scope, task_id, attempt_id, action_id):
         task = await self.repos.tasks.get(scope, task_id)
@@ -279,20 +324,31 @@ class TransformService:
             if "memory_limit" in reply:
                 return _failure(ErrorCode.LIMITS_EXCEEDED, reply["memory_limit"])
             if "invalid" in reply:
-                return _failure(ErrorCode.INVALID_REQUEST, reply["invalid"])
+                code = ErrorCode.VERIFICATION_FAILED if task.capability_ref == FIXED_JOB_CAPABILITY else ErrorCode.INVALID_REQUEST
+                return _failure(code, reply["invalid"])
             receipt = await self.repos.subscriptions.event(task.scope_id, reply["receipt"])
             result = receipt.payload
             if result["logical_path"] != logical or result["lineage"] != lineage:
                 raise ValueError("the output receipt differs from this run")
+            manifest_fields = {"receipt": receipt.id}
+            if fixed := request.get("fixed_job"):
+                manifest_fields.update(
+                    recipe={"id": fixed["recipe"], "column": fixed["column"], "encoding": "UTF-8 (optional BOM)",
+                            "delimiter": ",", "header": "unique explicit text names", "empty_kind": "empty",
+                            "value_kind": "value", "grouping": "exact text, complete frequencies", "engine": ENGINE},
+                    result={"total_rows": fixed["result"]["total_rows"], "group_count": len(fixed["result"]["groups"]),
+                            "sha256": lineage["device_result_sha256"]},
+                )
+            else:
+                pipeline = request["pipeline"]
+                manifest_fields.update(pipeline=pipeline, files={
+                    "dbt_project.yml": "name: harness_transform\nversion: '1.0'\nmodel-paths: ['models']\n",
+                    "models": {f"models/{model['layer']}/{model['name']}.sql": model["sql"] for model in pipeline["models"]},
+                })
             manifest = await self.artifacts.put(ArtifactInput(
                 scope_id=task.scope_id, task_id=task.id, name="transform_manifest.json", media_type="application/json",
                 source_refs=[f"file:{logical}", *(f"file:{p}" for p in lineage["input_versions"])],
-                content=json.dumps({
-                    **result, "receipt": receipt.id, "pipeline": request["pipeline"],
-                    "files": {"dbt_project.yml": "name: harness_transform\nversion: '1.0'\nmodel-paths: ['models']\n",
-                              "models": {f"models/{model['layer']}/{model['name']}.sql": model["sql"]
-                                         for model in request["pipeline"]["models"]}},
-                }, ensure_ascii=False).encode(),
+                content=json.dumps(result | manifest_fields, ensure_ascii=False).encode(),
             ))
         except TimeoutError:
             return _failure(ErrorCode.DEADLINE_EXCEEDED, "transformation exceeded its execution deadline")
@@ -387,8 +443,20 @@ class TransformService:
             except (HarnessError, OSError, ValueError):
                 allowed = False
             data = receipt.payload
+            source = None
+            expires_at = None
+            if task.capability_ref == FIXED_JOB_CAPABILITY and allowed:
+                from ..fixed_jobs import output_id
+
+                conv = await self.repos.dialogue.get(
+                    "conversations", task.conversation_id, Actor(scope_id=task.scope_id, actor_id=task.actor_id),
+                )
+                source = {"id": output_id(task.id), "project_id": conv["project_id"],
+                          "path": data["logical_path"], "active": True}
+                entry = await self.repos.dialogue.run_entry(task.id)
+                expires_at = datetime.fromisoformat(entry["body"]["fixed_job"]["expires_at"])
             return TransformCommit(event_for(task.scope_id, data["logical_path"], data["output"],
-                                             data["lineage"], task.id, self.runtime_clock()), allowed)
+                                             data["lineage"], task.id, self.runtime_clock()), allowed, source, expires_at)
         if outcome.status is TaskStatus.FAILED and task.capability_ref == RERUN_CAPABILITY:
             try:
                 chain, snapshot = await self.rerun_snapshot(task)
@@ -399,7 +467,6 @@ class TransformService:
         return None
 
     async def execute_rerun(self, task, execution):
-        from ..contracts import ToolOutcome
         try:
             sub, _ = await self.rerun_snapshot(task)
             manifest = await self._json(task.scope_id, task.actor_id, sub.baseline_ref)
@@ -409,12 +476,25 @@ class TransformService:
             ))
         except (HarnessError, OSError, ValueError, KeyError) as exc:
             result = ToolOutcome(status=ToolStatus.FAILED, error=TaskError(code=ErrorCode.INVALID_REQUEST, message=str(exc)))
+        return await self._verify_execution(task, result, "Recomputed the registered transformation.")
+
+    async def execute_fixed_job(self, task, execution):
+        try:
+            _, logical = await self._fixed_job(task)
+            result = await self.gateway.invoke(execution, ToolCall(
+                tool=TRANSFORM_TOOL, args=self._fixed_arguments(logical).model_dump(mode="json"), logical_key="fixed-job",
+            ))
+        except (HarnessError, OSError, ValueError, KeyError) as exc:
+            result = ToolOutcome(status=ToolStatus.FAILED, error=TaskError(code=ErrorCode.INVALID_REQUEST, message=str(exc)))
+        return await self._verify_execution(task, result, "Verified full CSV column frequencies.")
+
+    async def _verify_execution(self, task, result, summary):
         if result.status is not ToolStatus.SUCCEEDED:
             return TaskOutcome(status=TaskStatus.FAILED, error=result.error or TaskError(
                 code=ErrorCode.TOOL_ERROR, message="registered transformation did not complete",
             ))
         verdict = await self.verifier.verify(CandidateResult(
-            summary="Recomputed the registered transformation.",
+            summary=summary,
             artifact_refs={"transform_manifest": result.artifact_refs[0]},
         ), task)
         if verdict.status is not VerificationStatus.PASSED:

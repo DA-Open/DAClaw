@@ -263,6 +263,9 @@ def routes(system):
         table_syncs = getattr(dialogue, "table_syncs", None)
         if table_syncs is not None and table_syncs.enabled(_actor(request)):
             result["table_sync"] = 1
+        fixed_jobs = getattr(dialogue, "fixed_jobs", None)
+        if fixed_jobs is not None and fixed_jobs.enabled(_actor(request)):
+            result["device_fixed_jobs"] = 1
         return result
 
     @router.post("/projects", status_code=201)
@@ -585,7 +588,7 @@ def routes(system):
         key = _idempotency(key)
         conv = await store.get("conversations", cid, actor)
         row = await dialogue.parent(actor, conv, message_id)
-        if row["body"].get("workspace_wait") or row["body"].get("workspace_snapshot_id"):
+        if any(row["body"].get(field) for field in ("workspace_wait", "workspace_snapshot_id", "fixed_job")):
             raise InvalidTransition("send a new local workspace question")
         if row["kind"] != "turn":
             raise NotFound("message not found")

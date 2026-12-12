@@ -69,6 +69,14 @@ async def analysis_evidence(dialogue, actor, task, body, verification, *, detail
         if not manifest:
             continue
         stats = {node["name"]: node for node in manifest["output"]["models"]}
+        if recipe := manifest.get("recipe"):
+            result, = stats.values()
+            if len(body["selected"]) == 1 and result.get("sample"):
+                output = projected_sample(result["sample"] | {"revision": event.seq, "row_count": result["row_count"]})
+            if details:
+                nodes.append({"id": f"{event.seq}:model:column_counts", "name": "列频数", "kind": "fct",
+                              "row_count": result["row_count"], "upstream": [], "recipe": recipe})
+            continue
         pipeline = manifest["pipeline"]
         if len(body["selected"]) == 1:
             result = stats[pipeline["output_model"]]

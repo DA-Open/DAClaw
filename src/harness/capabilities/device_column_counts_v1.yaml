@@ -1,0 +1,13 @@
+id: device_column_counts
+version: "1"
+description: Verify a paired device's complete CSV column counts and publish the verified table.
+tools:
+  - de.run_pipeline
+result_schema: schemas/data_transform_result.json
+result_artifact: transform_manifest
+verifiers:
+  - artifact_readable
+  - transform_lineage
+required_checks:
+  - transform_lineage
+default_mode: analysis
