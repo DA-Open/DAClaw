@@ -24,7 +24,7 @@ docker compose -p daraos-pilot -f docker-compose.harness.yml ps
 
 ### Database head
 
-本版本唯一的 Alembic head 为 `0020`。部署前用 `PYTHONPATH=src python -m harness.storage.migrate heads` 核对。Compose 的 `migrate` 服务执行 `upgrade`，默认升级到当前 head，完成后 API 和 Worker 才启动。共享试用通过内网 HTTPS 代理或 SSH 端口转发连接回环入口。浏览器开发使用 `cd web && npm run dev:harness`，开发代理指向本机独立 API 的 8090 端口。
+本版本唯一的 Alembic head 为 `0021`。部署前用 `PYTHONPATH=src python -m harness.storage.migrate heads` 核对。Compose 的 `migrate` 服务执行 `upgrade`，默认升级到当前 head，完成后 API 和 Worker 才启动。共享试用通过内网 HTTPS 代理或 SSH 端口转发连接回环入口。浏览器开发使用 `cd web && npm run dev:harness`，开发代理指向本机独立 API 的 8090 端口。
 
 ### 项目设备配对与凭据
 

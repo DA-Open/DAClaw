@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from base64 import b64encode
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import getpass
 from hashlib import sha256
 from ipaddress import ip_address
@@ -566,20 +567,26 @@ class _TableBinding(BaseModel):
 def _sync_state(path: Path, source: str):
     if not _SOURCE_ID.fullmatch(source):
         raise DeviceError("Select a valid project source ID.")
-    directory = path.with_name(path.name + ".table-sync")
+    with _private_operation(path, ".table-sync", source) as file:
+        yield file
+
+
+@contextmanager
+def _private_operation(path: Path, suffix: str, identifier: str):
+    directory = path.with_name(path.name + suffix)
     directory.mkdir(mode=0o700, exist_ok=True)
     if directory.is_symlink() or (os.name == "posix" and stat.S_IMODE(directory.stat().st_mode) & 0o077):
-        raise DeviceError("Table sync requires a private local state directory.")
-    file = directory / (source + ".json")
+        raise DeviceError("This operation requires a private local state directory.")
+    file = directory / (identifier + ".json")
     lock = file.with_suffix(".lock")
     if lock.is_symlink():
-        raise DeviceError("The table sync lock must be a private file.")
+        raise DeviceError("The local operation lock must be a private file.")
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     descriptor = os.open(lock, flags, 0o600)
     try:
         info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode) or (os.name == "posix" and stat.S_IMODE(info.st_mode) & 0o077):
-            raise DeviceError("The table sync lock must be a private file.")
+            raise DeviceError("The local operation lock must be a private file.")
         try:
             if os.name == "nt":
                 import msvcrt
@@ -588,7 +595,7 @@ def _sync_state(path: Path, source: str):
                 import fcntl
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            raise DeviceError("Another foreground process is using this table sync.") from None
+            raise DeviceError("Another foreground process is using this operation.") from None
         yield file
     finally:
         os.close(descriptor)
@@ -846,6 +853,245 @@ def _workspace_pages_command(path, state, args):
                              body={"mode": "text", "text": question, "workspace_snapshot_id": snapshot_id}), actor)
 
 
+_EXPORT_ID = re.compile(r"export_[a-f0-9]{32}")
+_EXPORT_ROUTE = "/device/v1/exports/"
+_EXPORT_TERMINAL = {"written", "cancelled", "conflict", "not_written", "expired", "revoked"}
+
+
+class _ExportJournal(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    export_id: str
+    request_hash: str
+    directory_id: str
+    directory_identity: str
+    root_identity: str
+    filename: str
+    destination_digest: str
+    format: str
+    sha256: str
+    size_bytes: int
+    stage: str | None = None
+    staged_identity: str | None = None
+    permit: str | None = None
+    outcome: str | None = None
+
+    def intent(self):
+        return {"export_id": self.export_id, "request_hash": self.request_hash}
+
+
+def _save_export(path, journal):
+    _write_private_state(path, journal.model_dump(mode="json"))
+    if os.name == "posix":
+        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def _export_call(state, actor, operation, body, *, key=None):
+    return _request(state.server, "POST", _EXPORT_ROUTE + operation, state.device_token.get_secret_value(),
+                    project_user_token=actor, idempotency_key=key, body=body)
+
+
+def _directory_for_export(state, actor, cid, workspace_id):
+    conversation = _request(state.server, "GET", f"/conversations/{cid}", actor)
+    project = conversation.get("project_id")
+    if not isinstance(project, str) or not re.fullmatch(r"project_[a-f0-9]{32}", project):
+        raise DeviceError("Select an original project conversation.")
+    bindings = _request(state.server, "GET", f"/projects/{project}/workspaces", actor)
+    for item in bindings.get("items", []):
+        if item["id"] == workspace_id and item["status"] == "active" and _DIRECTORY_ID.fullmatch(item["directory_id"]):
+            return item["directory_id"]
+    raise DeviceError("Select one of the confirmed workspace directories for this project.")
+
+
+def _export_destination(binding, directory_id, root_id, folder_id, filename):
+    return sha256(json.dumps([binding, directory_id, root_id, folder_id, filename],
+                            ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+
+
+def _init_export(path, state, actor, args):
+    from .device_export_workspace import OUTPUT_DIRECTORY, initialize_export_directory
+
+    if not re.fullmatch(r"conv_[a-f0-9]{32}", args.conversation) or not re.fullmatch(r"workspace_[a-f0-9]{32}", args.binding):
+        raise DeviceError("Select a valid project conversation and workspace.")
+    if _request(state.server, "GET", "/dialogue/skills", actor).get("device_export") != 1:
+        raise DeviceError("Device export is not enabled for this project user.")
+    directory_id = _directory_for_export(state, actor, args.conversation, args.binding)
+    root, identity = _selected_root(path, state, directory_id)
+    if not args.confirm and not _interactive_stdin():
+        raise DeviceError("Confirm initializing the export directory in a terminal, or use --confirm.")
+    print("Export directory: " + _display_line(str(root / OUTPUT_DIRECTORY)), file=sys.stderr)
+    _confirmed("Initialize this dedicated export directory?", args.confirm, declined="Export initialization cancelled.")
+    return {"directory": OUTPUT_DIRECTORY, "created": initialize_export_directory(root, identity)}
+
+
+def _prepare_export(path, state, actor, args):
+    from .device_export_workspace import OUTPUT_DIRECTORY, export_directory, valid_export_name
+
+    if (not re.fullmatch(r"conv_[a-f0-9]{32}", args.conversation)
+            or not re.fullmatch(r"workspace_[a-f0-9]{32}", args.binding)
+            or not re.fullmatch(r"msg_[a-f0-9]{32}:assistant", args.message)
+            or not re.fullmatch(r"art_[a-f0-9]{32}", args.artifact)
+            or not valid_export_name(args.name)):
+        raise DeviceError("Select a project reply, one verified result and a safe TXT or CSV filename.")
+    key = args.idempotency_key
+    if not _REQUEST_KEY.fullmatch(key) or DEVICE_CREDENTIAL.search(key) or actor in key:
+        raise DeviceError("Use a valid request key without credentials.")
+    directory_id = _directory_for_export(state, actor, args.conversation, args.binding)
+    root, root_id = _selected_root(path, state, directory_id)
+    with export_directory(root, root_id) as folder:
+        destination = _export_destination(args.binding, directory_id, root_id, folder.identity, args.name)
+        reply = _export_call(state, actor, "prepare", {
+            "conversation_id": args.conversation, "message_id": args.message, "artifact_id": args.artifact,
+            "binding_id": args.binding, "destination_digest": destination,
+        }, key=key)
+        if (reply["directory_id"] != directory_id or reply["destination_digest"] != destination
+                or reply["conversation_id"] != args.conversation or reply["message_id"] != args.message
+                or reply["artifact_id"] != args.artifact or reply["binding_id"] != args.binding
+                or reply["format"] != Path(args.name).suffix.lower()[1:]
+                or not _EXPORT_ID.fullmatch(reply["export_id"]) or not _SHA256.fullmatch(reply["request_hash"])
+                or not _SHA256.fullmatch(reply["sha256"]) or type(reply["size_bytes"]) is not int):
+            raise DeviceError("The server returned a different export selection or file type.")
+        with _private_operation(path, ".exports", reply["export_id"]) as file:
+            if not file.exists():
+                _save_export(file, _ExportJournal(
+                    export_id=reply["export_id"], request_hash=reply["request_hash"], directory_id=directory_id,
+                    root_identity=root_id, directory_identity=folder.identity, filename=args.name,
+                    destination_digest=destination, format=reply["format"], sha256=reply["sha256"], size_bytes=reply["size_bytes"],
+                ))
+        print(f"Selected {_display_line(str(root / OUTPUT_DIRECTORY / args.name))} "
+              f"({reply['format']}, {reply['size_bytes']} bytes, SHA-256 {reply['sha256']}).", file=sys.stderr)
+        preview = reply.pop("preview", "")
+        if preview and actor not in preview and not DEVICE_CREDENTIAL.search(preview):
+            print("Result preview: " + _display_line(preview), file=sys.stderr)
+        return reply
+
+
+def _download_export(state, actor, journal):
+    from .device_export_workspace import MAX_EXPORT_BYTES
+
+    if not 0 < journal.size_bytes <= MAX_EXPORT_BYTES:
+        raise DeviceError("The export exceeds the file size limit.")
+    headers = {"Authorization": "Bearer " + state.device_token.get_secret_value(),
+               "X-Dara-User-Authorization": "Bearer " + actor, "Accept-Encoding": "identity"}
+    try:
+        with httpx.Client(timeout=10, verify=True, follow_redirects=False, trust_env=False) as client:
+            with client.stream("POST", state.server + _EXPORT_ROUTE + "content", headers=headers, json=journal.intent()) as reply:
+                if not reply.is_success:
+                    raise DeviceError(f"Export download was refused (HTTP {reply.status_code}).")
+                if reply.headers.get("X-Content-Hash") != "sha256:" + journal.sha256:
+                    raise DeviceError("The download does not match the approved export hash.")
+                data = bytearray()
+                for part in reply.iter_bytes():
+                    if len(data) + len(part) > journal.size_bytes:
+                        raise DeviceError("The download exceeds the approved export size.")
+                    data.extend(part)
+    except httpx.HTTPError:
+        raise DeviceError("The export download was interrupted.") from None
+    if len(data) != journal.size_bytes or sha256(data).hexdigest() != journal.sha256:
+        raise DeviceError("The download does not match the approved bytes.")
+    return bytes(data)
+
+
+def _export_receipt(state, actor, journal, outcome):
+    # Only the permit holder reports a fact about its actual local attempt.
+    return _export_call(state, actor, "receipt", journal.intent() | {
+        "permit": journal.permit, "outcome": outcome, "sha256": journal.sha256 if outcome == "written" else None,
+    })
+
+
+def _export_cleanup(folder, journal):
+    if journal.stage and journal.outcome != "unknown":
+        try:
+            folder.discard(journal.stage, journal.staged_identity)
+        except (OSError, RuntimeError):
+            print("The original export staging file could not be safely cleaned up.", file=sys.stderr)
+
+
+def _reconcile_export(file, folder, state, actor, journal, view):
+    if view["status"] in _EXPORT_TERMINAL or not journal.permit or not journal.staged_identity:
+        return view
+    if folder.proof(journal.filename, journal.staged_identity, journal.sha256, journal.size_bytes):
+        journal.outcome = "written"
+    elif journal.outcome not in {"conflict", "not_written"}:
+        journal.outcome = "unknown"
+    _save_export(file, journal)
+    _export_cleanup(folder, journal)
+    return _export_receipt(state, actor, journal, journal.outcome)
+
+
+def _perform_export(path, file, state, actor, args):
+    from .device_export_workspace import OUTPUT_DIRECTORY, export_directory
+
+    journal = _ExportJournal.model_validate_json(_read_private_state(file))
+    if journal.export_id != args.export:
+        raise DeviceError("The saved export does not match this operation.")
+    view = _export_call(state, actor, "status", journal.intent())
+    if (view["request_hash"] != journal.request_hash or view["destination_digest"] != journal.destination_digest
+            or view["sha256"] != journal.sha256 or view["size_bytes"] != journal.size_bytes):
+        raise DeviceError("The server returned a different export operation.")
+    if args.export_command == "cancel":
+        return _export_call(state, actor, "decision", journal.intent() | {"decision": "cancel"})
+    if view["status"] in _EXPORT_TERMINAL or (args.export_command == "status" and not journal.permit):
+        return view
+    root, identity = _selected_root(path, state, journal.directory_id)
+    if identity != journal.root_identity:
+        raise DeviceError("The approved export workspace has changed.")
+    with export_directory(root, identity) as folder:
+        destination = _export_destination(view.get("binding_id"), journal.directory_id, identity,
+                                          folder.identity, journal.filename)
+        if folder.identity != journal.directory_identity or destination != journal.destination_digest:
+            raise DeviceError("The approved output directory has changed.")
+        if view["status"] in {"writing", "unknown"}:
+            return _reconcile_export(file, folder, state, actor, journal, view)
+        if args.export_command == "status":
+            return view
+        if not args.confirm and not _interactive_stdin():
+            raise DeviceError("Confirm this single-file export in a terminal, or use --confirm to preapprove it.")
+        print(f"Export {_display_line(str(root / OUTPUT_DIRECTORY / journal.filename))} "
+              f"({journal.format}, {journal.size_bytes} bytes, SHA-256 {journal.sha256}).", file=sys.stderr)
+        try:
+            _confirmed("Create this file without replacing an existing file?", args.confirm, declined="Export cancelled.")
+        except DeviceError:
+            _export_call(state, actor, "decision", journal.intent() | {"decision": "cancel"})
+            raise
+        _export_call(state, actor, "decision", journal.intent() | {"decision": "approve"})
+        if journal.stage is not None:
+            folder.discard(journal.stage, journal.staged_identity)
+        data = _download_export(state, actor, journal)
+        journal.stage, journal.staged_identity = folder.stage(data)
+        _save_export(file, journal)
+        try:
+            permit = _export_call(state, actor, "begin-write", journal.intent())
+        except _DeviceRequestError as exc:
+            if not exc.retryable:
+                folder.discard(journal.stage, journal.staged_identity)
+                journal.stage, journal.staged_identity = None, None
+                _save_export(file, journal)
+            raise
+        if (permit.get("status") != "writing" or permit.get("request_hash") != journal.request_hash
+                or not re.fullmatch(r"[A-Za-z0-9_-]{43}", str(permit.get("permit")))):
+            raise DeviceError("The server returned an invalid write permit.")
+        journal.permit = permit["permit"]
+        _save_export(file, journal)
+        if datetime.fromisoformat(permit["write_expires_at"]) <= datetime.now(timezone.utc):
+            journal.outcome = "not_written"
+        else:
+            try:
+                folder.publish(journal.stage, journal.filename, journal.staged_identity)
+                journal.outcome = "written"
+            except FileExistsError:
+                journal.outcome = "conflict"
+            except (OSError, RuntimeError):
+                journal.outcome = "unknown"
+        _save_export(file, journal)
+        _export_cleanup(folder, journal)
+        return _export_receipt(state, actor, journal, journal.outcome)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state", type=Path, default=get_daclaw_home() / "state" / "harness-device.json")
@@ -890,6 +1136,21 @@ def main(argv: list[str] | None = None) -> int:
     watch.add_argument("--source", required=True)
     watch.add_argument("--interval", type=float, default=2)
     watch.add_argument("--once", action="store_true")
+    export = commands.add_parser("export", help="save one explicitly approved project result to this device")
+    export_commands = export.add_subparsers(dest="export_command", required=True)
+    init_export = export_commands.add_parser("init", help="explicitly initialize DaraExports in the approved local workspace")
+    init_export.add_argument("--conversation", required=True)
+    init_export.add_argument("--binding", required=True)
+    init_export.add_argument("--confirm", action="store_true")
+    prepare_export = export_commands.add_parser("prepare", help="preview one export without writing a file")
+    for field in ("conversation", "message", "artifact", "binding", "name", "idempotency-key"):
+        prepare_export.add_argument("--" + field, required=True)
+    run_export = export_commands.add_parser("run", help="confirm and create the approved file without replacement")
+    run_export.add_argument("--confirm", action="store_true")
+    status_export = export_commands.add_parser("status", help="read status and reconcile a known local receipt")
+    cancel_export = export_commands.add_parser("cancel", help="cancel an export that has no writing permit")
+    for export_command in (run_export, status_export, cancel_export):
+        export_command.add_argument("--export", required=True)
     args = parser.parse_args(argv)
 
     try:
@@ -906,6 +1167,21 @@ def main(argv: list[str] | None = None) -> int:
                 result = _resume_wait(path, state, args.wait, confirmed=args.confirm)
             elif args.command == "workspace":
                 result = _workspace_pages_command(path, state, args)
+            elif args.command == "export":
+                from .device_workspace import WorkspaceReadError
+                try:
+                    actor = _user_token()
+                    if args.export_command == "init":
+                        result = _init_export(path, state, actor, args)
+                    elif args.export_command == "prepare":
+                        result = _prepare_export(path, state, actor, args)
+                    else:
+                        if not _EXPORT_ID.fullmatch(args.export):
+                            raise DeviceError("Select a valid export ID.")
+                        with _private_operation(path, ".exports", args.export) as file:
+                            result = _perform_export(path, file, state, actor, args)
+                except WorkspaceReadError as exc:
+                    raise DeviceError(str(exc)) from None
             elif args.command == "sync":
                 with _sync_state(path, args.source) as file:
                     if args.sync_command == "bind":
@@ -927,6 +1203,8 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         return 130
     print(json.dumps(result, ensure_ascii=False))
+    if args.command == "export" and args.export_command == "run" and result["status"] != "written":
+        return 1
     return 0
 
 
