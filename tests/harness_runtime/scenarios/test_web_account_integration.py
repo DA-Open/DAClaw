@@ -106,6 +106,57 @@ async def test_personal_model_config_check_and_worker_route_are_owner_bound(repo
         assert (await response_json(api.delete("/me/model")))["configured"] is False
 
 
+async def test_model_probes_share_an_actor_quota_before_outbound_calls(repos, tmp_path, model_service, monkeypatch):
+    from harness.api import account
+
+    now = 100.0
+    monkeypatch.setattr(account, "monotonic", lambda: now)
+    endpoint, observed = model_service
+    system = build(tmp_path, repos, ScriptedModelAdapter([]), endpoint)
+    async with system.lifespan(), clients(system) as (api, peer, _):
+        profile = await response_json(api.post("/me/model/profiles", json={
+            "name": "Model A", "base_url": endpoint, "model": "actor-a", "api_key": "fixture-key-only-A",
+        }))
+        profile_id = profile["active_id"]
+        listing = {"base_url": endpoint, "profile_id": profile_id}
+        assert await response_json(api.post("/me/model/list", json=listing)) == {"items": ["actor-a"]}
+        now += 15
+
+        async def probe(index):
+            if index % 3 == 0:
+                return await api.post("/me/model/list", json=listing)
+            if index % 3 == 1:
+                return await api.post("/me/model/check")
+            return await api.post(f"/me/model/profiles/{profile_id}/check")
+
+        responses = await asyncio.gather(*(probe(index) for index in range(12)))
+        assert [item.status_code for item in responses].count(200) == 5
+        rejected = [item for item in responses if item.status_code != 200]
+        assert len(rejected) == 7
+        for result in rejected:
+            assert result.status_code == 429 and result.headers["Retry-After"] == "45"
+            error = result.json()
+            assert error["error_code"] == "limits_exceeded" and error["retryable"]
+            assert "45 秒" in error["message"]
+        assert len(observed) == 6
+
+        for result in await asyncio.gather(*(probe(index) for index in range(3))):
+            assert result.status_code == 429
+        assert len(observed) == 6
+        assert await response_json(peer.post("/me/model/list", json={
+            "base_url": endpoint, "api_key": "fixture-key-only-B",
+        })) == {"items": ["actor-b"]}
+
+        now += 44.25
+        response = await probe(1)
+        assert response.status_code == 429 and response.headers["Retry-After"] == "1"
+        now += 0.75
+        assert (await probe(2)).json() == {"ok": True}
+        response = await probe(0)
+        assert response.status_code == 429 and response.headers["Retry-After"] == "15"
+        assert len(observed) == 8
+
+
 async def test_model_list_and_saved_keys_remain_private_after_system_restart(repos, tmp_path, model_service):
     endpoint, observed = model_service
     first_key, second_key = "fixture-key-only-A", "fixture-key-only-B"
