@@ -3,17 +3,53 @@
 import json
 import os
 import re
+from collections import deque
 from datetime import datetime, timedelta
+from math import ceil
+from threading import Lock
+from time import monotonic
+from typing import Literal
 
 from fastapi import APIRouter, Query, Request
-from typing import Literal
+from fastapi.responses import JSONResponse
 
 from pydantic import AliasChoices, Field, SecretStr
 
-from ..contracts import InvalidRequest, InvalidTransition, NotFound, utcnow
+from ..contracts import Actor, ErrorCode, InvalidRequest, InvalidTransition, NotFound, utcnow
 from ..runtime.models.base import ModelError
 from ..tasks.scheduler import HEARTBEAT_FILE
 from .dialogue import _Input
+from .errors import body
+
+
+class _ModelProbeLimit:
+    """One sliding window for model list and checks in this API app."""
+
+    limit = 6
+    window_seconds = 60
+
+    def __init__(self):
+        self._lock = Lock()
+        self._expirations: deque[tuple[float, tuple[str, str]]] = deque()
+        self._actors: dict[tuple[str, str], deque[float]] = {}
+
+    def retry_after(self, actor: Actor) -> int | None:
+        key = (actor.scope_id, actor.actor_id)
+        with self._lock:
+            now = monotonic()
+            while self._expirations and self._expirations[0][0] <= now:
+                _, expired = self._expirations.popleft()
+                uses = self._actors[expired]
+                uses.popleft()
+                if not uses:
+                    del self._actors[expired]
+            uses = self._actors.setdefault(key, deque())
+            if len(uses) >= self.limit:
+                return ceil(uses[0] - now)
+            expires = now + self.window_seconds
+            uses.append(expires)
+            self._expirations.append((expires, key))
+            return None
 
 
 class ModelIn(_Input):
@@ -67,6 +103,7 @@ def _scheduler_feishu(root):
 def routes(system):
     router = APIRouter()
     models = system.personal_models
+    model_probes = _ModelProbeLimit()
 
     def require_models():
         if models is None:
@@ -94,21 +131,36 @@ def routes(system):
     async def clear(request: Request):
         return {"enabled": True} | await require_models().clear(request.state.actor)
 
-    async def check_model(actor, profile_id=None):
+    def limit_model_probe(request: Request) -> JSONResponse | None:
+        wait = model_probes.retry_after(request.state.actor)
+        if wait is None:
+            return None
+        return JSONResponse(
+            body(request, ErrorCode.LIMITS_EXCEEDED, f"模型探测过于频繁，请在 {wait} 秒后重试。", retryable=True),
+            status_code=429, headers={"Retry-After": str(wait)},
+        )
+
+    async def check_model(request: Request, profile_id: str | None = None):
+        service = require_models()
+        if limited := limit_model_probe(request):
+            return limited
         try:
-            await require_models().check(actor, profile_id)
+            await service.check(request.state.actor, profile_id)
         except ModelError as exc:
             raise InvalidTransition(exc.message) from None
         return {"ok": True}
 
     @router.post("/me/model/check")
     async def check(request: Request):
-        return await check_model(request.state.actor)
+        return await check_model(request)
 
     @router.post("/me/model/list")
     async def list_models(payload: ModelListIn, request: Request):
+        service = require_models()
+        if limited := limit_model_probe(request):
+            return limited
         secret = payload.api_key.get_secret_value() if payload.api_key is not None else None
-        return {"items": await require_models().list_models(
+        return {"items": await service.list_models(
             request.state.actor, payload.base_url, secret, payload.profile_id)}
 
     @router.get("/me/model/profiles")
@@ -138,7 +190,7 @@ def routes(system):
 
     @router.post("/me/model/profiles/{profile_id}/check")
     async def check_model_profile(profile_id: str, request: Request):
-        return await check_model(request.state.actor, profile_id)
+        return await check_model(request, profile_id)
 
     @router.get("/me/feishu")
     async def feishu(request: Request):
