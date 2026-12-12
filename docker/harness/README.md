@@ -22,7 +22,15 @@ docker compose -p daraos-pilot -f docker-compose.harness.yml up -d --build
 docker compose -p daraos-pilot -f docker-compose.harness.yml ps
 ```
 
-迁移服务会先验证数据库可用并升级 schema。共享试用通过内网 HTTPS 代理或 SSH 端口转发连接回环入口。浏览器开发使用 `cd web && npm run dev:harness`，开发代理指向本机独立 API 的 8090 端口。
+### Database head
+
+本版本唯一的 Alembic head 为 `0021`。部署前用 `PYTHONPATH=src python -m harness.storage.migrate heads` 核对。Compose 的 `migrate` 服务执行 `upgrade`，默认升级到当前 head，完成后 API 和 Worker 才启动。共享试用通过内网 HTTPS 代理或 SSH 端口转发连接回环入口。浏览器开发使用 `cd web && npm run dev:harness`，开发代理指向本机独立 API 的 8090 端口。
+
+### 项目设备配对与凭据
+
+设备功能默认关闭。未启用 `local_devices` 时不挂载设备管理路由。启用后还要核对所在范围的 Main 授权与项目归属。没有已配对设备时，设备列表为空，未登记、已撤销或过期的凭据无法使用设备接口。
+
+配对码有效期 5 分钟，仅能兑换一次。服务端只保存配对码和设备令牌的 SHA-256 摘要。设备令牌在兑换成功时返回，CLI 会把令牌原文保存到本机 `--state` 文件，请将该文件和所在目录限制为仅本人可读写。令牌有效期 30 天，无自动续期。轮换时撤销旧设备，使用新的状态文件重新配对，再确认目录授权。
 
 ## 运行和止损
 
