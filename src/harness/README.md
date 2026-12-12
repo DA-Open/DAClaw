@@ -436,8 +436,21 @@ Inbox results. See the [pilot API contract](../../docs/plans/harness-pilot-contr
 Upgrade the foreground workers and any parser containers before enabling
 `features.<scope>.device_fixed_jobs`. It defaults to false. The scope also needs
 `local_devices`, `table_sync`, version storage, and its usual foreground
-`de.run_pipeline` grant. Pair and confirm the workspace and bind one CSV with
-the existing table sync commands.
+`de.run_pipeline` grant.
+
+For a local trial, run the direct Harness API bound to loopback on the same
+machine as the device CLI. Pair against a literal loopback URL such as
+`http://127.0.0.1:8090`, confirm the workspace, and bind one CSV with the
+existing table sync commands.
+
+The existing Compose web ingress returns 404 for device listing and pairing
+management (`/me/devices`, `/me/devices/pairings`) and project workspace and
+sync management (`/projects/{id}/workspaces`, `/projects/{id}/table-syncs`).
+Its skills endpoint can still advertise the feature when enabled. Pairing
+through that web ingress and the remote workflow require a deployment
+integration that exposes and tests the management and device API routes
+together. The device CLI requires HTTPS with a valid, trusted certificate
+for any non-loopback server. See the [Compose deployment notes](../../docker/harness/README.md#设备固定作业试用入口).
 
 ```bash
 python -m harness.device_cli fixed-job run --conversation CONV --source SOURCE --column Warehouse --idempotency-key inventory-1

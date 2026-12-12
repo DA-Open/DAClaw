@@ -24,6 +24,12 @@ docker compose -p daraos-pilot -f docker-compose.harness.yml ps
 
 迁移服务会先验证数据库可用并升级 schema。共享试用通过内网 HTTPS 代理或 SSH 端口转发连接回环入口。浏览器开发使用 `cd web && npm run dev:harness`，开发代理指向本机独立 API 的 8090 端口。
 
+## 设备固定作业试用入口
+
+`features.<scope>.device_fixed_jobs` 默认关闭。现有 Compose 网页入口的设备列表和配对管理（`/me/devices`、`/me/devices/pairings`），以及项目工作区和同步管理（`/projects/{id}/workspaces`、`/projects/{id}/table-syncs`）均返回 404。直接 API 提供这些路由。即使在网页入口的 `/dialogue/skills` 返回该能力，完整的远程配对、授权、同步和作业流程仍待部署联调。
+
+本机试用建议将独立 Harness API 绑定到与设备 CLI 同机的回环地址，并直接连接该 API，例如 `http://127.0.0.1:8090`。设备 CLI 仅接受字面回环地址使用 HTTP，非回环地址须提供证书可通过设备验证的 HTTPS。远程开放前，应集中联调设备与项目管理路由、设备侧接口和 HTTPS 入口，在真实部署中走通配对、目录确认、同步与作业。启用开关前还需升级前台 Worker 和解析器，并配置该 scope 的设备与表同步授权。具体命令见 [Harness 设备作业说明](../../src/harness/README.md#paired-device-csv-column-counts)。
+
 ## 运行和止损
 
 - 默认每个运行进程最多 3 个 PG 连接。四个常规进程共可占用 12 个连接，解析执行器再单独使用至多 2 个。通过 `HARNESS_DB_POOL_SIZE` 和 `HARNESS_DB_MAX_OVERFLOW` 调整。
