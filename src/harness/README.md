@@ -15,7 +15,7 @@ rule here and the code disagree, fix one of them in the same PR.
 | `contracts.py` shared types, task state machine | — | done | PR-A |
 | `config.py` (env `DARAOS_HARNESS_*`) | — | done | PR-A |
 | `interfaces.py` module Protocols (spec 5.2) | done | — | PR-A |
-| `storage/` repositories | done | in-memory and PostgreSQL (`PgRepositories`, Alembic migrations `0001`–`0005`), selected by `build_system` from `database_dsn` | PR-A / PR-B / Proactive Q1–Q3 / #36 |
+| `storage/` repositories | done | in-memory and PostgreSQL (`PgRepositories`, Alembic migrations through [the deployment head](../../docker/harness/README.md#database-head)), selected by `build_system` from `database_dsn` | PR-A / PR-B / Proactive Q1–Q3 / #36 |
 | `tasks/` TaskService + worker | done | `python -m harness.worker`; PostgreSQL workers can claim tasks submitted by a separate API process | PR-C / PR-B (2b) |
 | `app.py` wiring, permissions file | — | `build_system`, `HarnessSystem.lifespan`, `DARAOS_HARNESS_POLICY_FILE` | PR-C / PR-B (2b) |
 | `trace.py` task timeline | — | done (`--trace`) | PR-C |
@@ -262,7 +262,7 @@ webpage scheduling. Robot delivery and file access have their own permissions.
 #### Account-managed Feishu robots
 
 The account settings page keeps each user's verified application robots in PostgreSQL.
-Run migrations through `0012` and give the API and scheduler the same stable
+Upgrade to the current head (robot settings require at least `0012`) and give the API and scheduler the same stable
 `DARAOS_HARNESS_ACTOR_MODEL_KEY` to encrypt saved credentials. See the
 [credential backup and rotation procedure](../../docs/plans/2026-12-09-dara-web-integration.md#个人凭据密钥的备份与轮换).
 Enable `DARAOS_HARNESS_FEISHU_AUTO_DISPATCH` on the deployment that delivers reminders.
