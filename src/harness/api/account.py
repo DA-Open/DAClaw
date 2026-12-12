@@ -34,6 +34,7 @@ class _ModelProbeLimit:
         self._actors: dict[tuple[str, str], deque[float]] = {}
 
     def retry_after(self, actor: Actor) -> int | None:
+        """Consume one slot on success, or return the wait in seconds without charging."""
         key = (actor.scope_id, actor.actor_id)
         with self._lock:
             now = monotonic()
