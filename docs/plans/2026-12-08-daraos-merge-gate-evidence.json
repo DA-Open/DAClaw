@@ -1,0 +1,197 @@
+{
+  "frozen_mainline_ci": {
+    "sha": "2915601062fae05d88180c3c8f3eef915418f785",
+    "workflow_run": 48074227857,
+    "memory": 1266,
+    "pg16": 592,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 0
+  },
+  "final_pr58_candidate_ci": {
+    "sha": "a9601578dac035b833721c566f4144abe54804fb",
+    "workflow_run": 48069845780,
+    "memory": 1266,
+    "pg16": 592,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 0
+  },
+  "shared_source_tree": "b8454bd1dacaa0b4575df49c01a08959d09e03e5",
+  "legacy_workspace": {
+    "web": 200,
+    "rows": 1480,
+    "columns": 38,
+    "sql_matches_sqlite": true,
+    "department_groups": 3,
+    "chart_ok": true,
+    "report_sha256": "c3b7b688d8b6ebadebff8072674676f617877ded14dec7b5f353c1d6c688dbf2",
+    "report_headings": 23,
+    "view_and_download_byte_match": true,
+    "report_rendered": true
+  },
+  "compose_with_fixed_model_responses": {
+    "ingress_and_auth": {
+      "old_routes": {
+        "/api/da": 404,
+        "/api/da/tables": 404,
+        "/api/da/view/report_000_item.html": 404,
+        "/api/da/download/report_000_item.html": 404
+      },
+      "invalid_token": 401,
+      "other_upload": 403
+    },
+    "flow": {
+      "source_revisions": [
+        1,
+        31
+      ],
+      "transform_revisions": [
+        13,
+        39
+      ],
+      "baseline_value": 150000,
+      "updated_value": 200000,
+      "mode": "notify",
+      "rerun_calls": 0
+    },
+    "browser": {
+      "reopen_same_card_id_and_body": true,
+      "other_identity_empty": true,
+      "body_sha256": "ddd06b782cc3c59c503aa63ca566a228cf004ba52446f72b74b0492f7382bfe7"
+    },
+    "revoke": {
+      "inbox_detail": 404,
+      "snapshot_empty": true,
+      "delta_remove": true
+    }
+  },
+  "migrations": {
+    "empty": {
+      "server": "16.16 (Debian 16.16-1.pgdg13+1)",
+      "head": "0006"
+    },
+    "original_historical_revision": "0006",
+    "historical_0006_content_unchanged": true,
+    "prepare_second_copy_with_empty_suggestions": "0006 to 0005",
+    "upgrade_start": "0005",
+    "upgrade_end": "0006",
+    "upgrade_common_table_contents_unchanged": true,
+    "unchanged_row_counts_by_table": {
+      "actions": 25,
+      "approvals": 0,
+      "artifacts": 231,
+      "attempts": 12,
+      "delivery_counters": 0,
+      "events": 173,
+      "inbox_items": 5,
+      "memories": 10,
+      "subscription_events": 7,
+      "subscriptions": 3,
+      "tasks": 12,
+      "usage_reservations": 62,
+      "verifications": 11
+    }
+  },
+  "live_compose": {
+    "model": "gpt-6.2-sol",
+    "source_revisions": [
+      1,
+      52
+    ],
+    "transform_revisions": [
+      19,
+      60
+    ],
+    "baseline_and_current_values": [
+      875,
+      1843
+    ],
+    "deterministic_transform_rerun_calls": 0,
+    "model_request_audit": {
+      "requests": 14,
+      "phase_counts": {
+        "transform": 4,
+        "analysis": 8,
+        "watch": 2
+      },
+      "static_prompt_value_hits": {
+        "transform": 0,
+        "analysis": 0,
+        "watch": 0
+      },
+      "evidence_value_hits": {
+        "transform": 0,
+        "analysis": 6,
+        "watch": 2
+      },
+      "validator_error_value_hits": {
+        "transform": 0,
+        "analysis": 0,
+        "watch": 0
+      },
+      "private_material_hits": 0,
+      "upstream_usage": {
+        "non_200": 0,
+        "input_tokens": 44804,
+        "output_tokens": 2250,
+        "total_tokens": 47054
+      }
+    },
+    "feishu": {
+      "formal_background_records": 1,
+      "same_inbox": true,
+      "body_sha256": "1c5d98a26208940d92be86eb407eec584ca36581d07ae3081dca60103c2d7d5c",
+      "feishu_code": 0,
+      "message_id_present": true,
+      "first_attempt": true,
+      "recipient_matches_verified_self": true,
+      "recipient_id_type": "open_id",
+      "message_id_sha256": "bf6fc955a8f30d4a2ec0990dac59a0a5e944863eb1ff15449527bb7bc2bce944",
+      "message_lookup_http": 200,
+      "message_lookup_code": 0,
+      "online_message_matches_inbox": true,
+      "read_lookup_http": 200,
+      "read_lookup_code": 0,
+      "verified_recipient_read": false
+    },
+    "recipient_confirmation": {
+      "source": "user_provided_feishu_client_screenshot_in_coordination_chat",
+      "visually_matched_to_sent_notice": true,
+      "label": "DaraOS MERGE-GATE 合成验收",
+      "period": "2030-04",
+      "baseline_seats": 875,
+      "current_seats": 1843,
+      "increase_seats": 968,
+      "threshold_percent": 15
+    },
+    "same_inbox_reopened_after_public_send": {
+      "reopen_same_card_id_and_body": true,
+      "other_identity_empty": true,
+      "body_sha256": "c72b7ddca0eb27087894744a595a669ad2449298ee03c9d52e3798f910001d6f",
+      "same_draft_as_dispatched": true,
+      "full_draft_sha256": "1c5d98a26208940d92be86eb407eec584ca36581d07ae3081dca60103c2d7d5c",
+      "inbox_id_sha256": "1b2c7f80e268bc55798dfe9b08a732b6bc32acf28da0cdc0704cb88c659d76ab"
+    },
+    "browser_rendered_analysis_artifacts": [
+      {
+        "kind": "html_report",
+        "body_sha256": "74f5d87d77d03748d815e9cabcb8cac1de7824a39db8f8fc57a7be1ff928e66b",
+        "other_identity_http": 404,
+        "rendered": true
+      },
+      {
+        "kind": "offline_echarts",
+        "body_sha256": "c4e1ac8c38af834dccc5bd395ead7b9fd0557d62b9cc860468876e0411fa5378",
+        "other_identity_http": 404,
+        "rendered": true
+      },
+      {
+        "kind": "offline_echarts",
+        "body_sha256": "a3523174f08b04138509b90c726a5709bffad5db274a36f3e797bbb8f5520181",
+        "other_identity_http": 404,
+        "rendered": true
+      }
+    ]
+  }
+}

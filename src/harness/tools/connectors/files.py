@@ -68,6 +68,7 @@ def _int_arg(args: dict[str, Any], name: str, default: int, low: int, high: int)
     return max(low, min(value, high))
 
 
+# A cursor records position only. The gateway authorizes each read independently.
 def _encode_cursor(ref: str, sha256: str, offset: int) -> str:
     payload = canonical_json({"ref": ref, "sha256": sha256, "offset": offset}).encode("utf-8")
     return "b1:" + base64.urlsafe_b64encode(payload).rstrip(b"=").decode("ascii")
@@ -104,12 +105,10 @@ def _byte_request(args: dict[str, Any]) -> tuple[dict[str, Any] | None, int]:
 
 
 def utf8_page(data: bytes, start: int, size: int) -> tuple[str, int]:
-    """Return whole code points and the next byte offset of valid UTF-8."""
+    """Slice an already validated UTF-8 artifact or workspace snapshot."""
     if start < len(data) and data[start] & 0xC0 == 0x80:
         raise ValueError("byte_cursor must point to a UTF-8 character boundary")
     try:
-        # Reject invalid data even when the bad byte lies beyond this page.
-        data.decode("utf-8")
         # MiniMax takeUtf8Start keeps the longest prefix of whole code points.
         # On stored bytes, a non-final strict decode leaves only a partial
         # trailing code point unconsumed (at most three bytes).
@@ -119,12 +118,24 @@ def utf8_page(data: bytes, start: int, size: int) -> tuple[str, int]:
     return text, start + used
 
 
-def _byte_page(content: ArtifactContent, cursor: dict[str, Any] | None, size: int) -> ToolResult:
+def _byte_page(content: ArtifactContent, cursor: dict[str, Any] | None, size: int,
+               valid_utf8: dict[tuple[str, str], None]) -> ToolResult:
     ref, data = content.ref, content.content
     digest = ref.content_hash.removeprefix("sha256:")
     start = cursor["offset"] if cursor is not None else 0
     if cursor is not None and (cursor["ref"] != ref.id or cursor["sha256"] != digest or start > len(data)):
         raise ValueError("byte_cursor does not match this artifact or byte range")
+    # The store verifies the hash on every read. Keep only validation
+    # markers so even a bad byte beyond the first page fails immediately.
+    key = (ref.id, digest)
+    if key not in valid_utf8:
+        try:
+            data.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError("artifact content is not valid UTF-8") from None
+        if len(valid_utf8) >= 128:
+            del valid_utf8[next(iter(valid_utf8))]
+        valid_utf8[key] = None
     text, end = utf8_page(data, start, size)
     eof = end == len(data)
     header = {
@@ -273,6 +284,7 @@ class ArtifactsReadConnector(_Base):
 
     def __init__(self, artifacts: ArtifactStore) -> None:
         self._artifacts = artifacts
+        self._valid_utf8: dict[tuple[str, str], None] = {}
 
     async def execute(self, call: AuthorizedCall) -> ToolResult:
         byte_mode = "byte_cursor" in call.args or "byte_limit" in call.args
@@ -295,7 +307,7 @@ class ArtifactsReadConnector(_Base):
             return _failed(ErrorCode.INVALID_REQUEST, f"artifact is {content.ref.media_type}, not text")
         if byte_mode:
             try:
-                return _byte_page(content, cursor, byte_limit)
+                return _byte_page(content, cursor, byte_limit, self._valid_utf8)
             except ValueError as exc:
                 return _failed(ErrorCode.INVALID_REQUEST, str(exc))
         text = content.content.decode("utf-8", errors="replace")
