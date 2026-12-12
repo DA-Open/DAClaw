@@ -297,6 +297,30 @@ async def test_dialogue_result_is_private_even_within_the_same_scope(read_system
 
 
 @pytest.mark.parametrize("byte_mode", [False, True], ids=["lines", "bytes"])
+async def test_same_actor_cannot_read_another_conversations_result(read_system, byte_mode):
+    system, _ = read_system
+    async with clients(system) as (api, _, _):
+        first = (await response_json(api.post("/conversations", json={"title": "First"})))["id"]
+        second = (await response_json(api.post("/conversations", json={"title": "Second"})))["id"]
+        request = await response_json(send(api, first, "First private turn", "first"))
+        report = await system.worker().run_once()
+        assert report.task_id == request["task_id"] and report.status == TaskStatus.SUCCEEDED
+        source = await system.tasks.get(ACTOR.scope_id, report.task_id)
+        assert source.result_ref is not None
+        other = await response_json(send(api, second, "Second private turn", "second"))
+        lease = await system.tasks.claim("second-reader", [RunLane.FOREGROUND])
+        assert lease is not None and lease.task_id == other["task_id"]
+        task = await system.tasks.get(ACTOR.scope_id, lease.task_id)
+        assert task.actor_id == source.actor_id and task.conversation_id != source.conversation_id
+        execution = ExecutionContext(lease=lease, actor=ACTOR, agent_role=task.agent_role, run_lane=task.run_lane)
+        page = {"byte_cursor": "start"} if byte_mode else {}
+        call = _call("artifacts.read", "cross-turn", artifact_id=source.result_ref, **page)
+        outcome = await system.gateway.invoke(execution, call)
+        _check_refusal(outcome, ToolStatus.DENIED, ErrorCode.FORBIDDEN)
+        assert "Dialogue-only synthetic result" not in outcome.summary
+
+
+@pytest.mark.parametrize("byte_mode", [False, True], ids=["lines", "bytes"])
 async def test_subscription_result_is_private_even_within_the_same_scope(tmp_path, repos, byte_mode):
     case, item = await d2_flow(tmp_path, repos)
     system = case.system

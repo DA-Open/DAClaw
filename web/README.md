@@ -34,6 +34,12 @@ In the default Web build, old `/data-agent` and `/etl` bookmarks open the Data E
 
 With the dev server running, verify browser persistence, account switching, and narrow toolbar controls with `node --test tests/dara-persistence.mjs`. The test resolves an existing `playwright-core` installation from the Web project or the absolute `package.json` path in `DARA_PLAYWRIGHT_RESOLVE_FROM`. Set `DARA_CHROMIUM` to use an installed Chromium executable, and `DARA_WEB_ORIGIN` to test a different local port.
 
+### Authentication
+
+A manually entered Harness token is kept in the current tab's same-origin `sessionStorage` so it can be revalidated on reload. A conversation opened by the app in a new window receives its own copy. Any script executing on the same origin, including code introduced by XSS or a compromised third-party script, can read the token. Signing out clears the current tab's copy. Deployment-side rotation or removal revokes the token itself.
+
+Feishu OAuth and the optional loopback pairing use separate `HttpOnly` session cookies. Scripts cannot read those cookie values but can still make authenticated same-origin requests. See [session lifetimes, revocation, and deployment boundaries](../docs/plans/2026-12-09-dara-web-integration.md#网页认证与信任边界).
+
 ## Build
 
 ```bash
