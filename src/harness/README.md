@@ -224,11 +224,30 @@ For `python -m harness.api`, configure the following on the server:
 
 - `DARAOS_LOGIN_FEISHU_APP_ID` and `DARAOS_LOGIN_FEISHU_APP_SECRET` for the website application.
 - `DARAOS_LOGIN_FEISHU_ORIGIN` for the frontend origin.
-- `DARAOS_LOGIN_FEISHU_DATABASE` for a private persistent SQLite file. Its parent directory must exist. API processes on the same host must use the same file.
+- `DARAOS_LOGIN_FEISHU_DATABASE` for the private persistent SQLite file.
 - Optional `DARAOS_LOGIN_FEISHU_BINDINGS` for administrator-verified existing accounts. Its JSON shape is
   `{"app_id":"cli_example","accounts":{"ou_example":{"scope_id":"existing-scope","actor_id":"existing-actor"}}}`.
   Verify the user's open ID for this particular Feishu application before mapping it.
   Configure mappings before enabling first sign-in. Other Feishu identities get their own stable scope with the deployment's default permissions.
+
+The SQLite file stores both the pending OAuth flows and the authenticated sessions.
+For one API process, use a private directory on a persistent local filesystem.
+Multiple API processes on the same host may use the same local file with the same
+service account, Feishu application, origin and account mapping. For multiple
+hosts, send OAuth start, callback, session and logout requests and all API traffic
+authenticated with that cookie to one configured Feishu login API on its host.
+Independent files split the login flow and session state. This implementation has
+no distributed OAuth session store. Keep the SQLite database on a local filesystem
+for the login API.
+
+Provision the directory before starting the service. On POSIX, set owner to the
+service account, directory mode to `0700`, file mode to `0600`, and run the service
+with `umask 077` so SQLite can create private journal files in that directory.
+Apply the same owner and permissions to existing sidecars (`-journal`, `-wal` or
+`-shm`, if present) and backups. On Windows use equivalent ACLs that restrict the
+directory, database and sidecars to the service account. SQLite needs write
+access to both the directory and database. The current application uses SQLite's
+normal file creation behavior and does not set ownership or permissions itself.
 
 The website sets an HttpOnly session cookie for 30 days. Logout revokes the
 session on the server. Keep OAuth callback query strings out of proxy logs.
@@ -244,8 +263,9 @@ webpage scheduling. Robot delivery and file access have their own permissions.
 
 The account settings page keeps each user's verified application robots in PostgreSQL.
 Run migrations through `0012` and give the API and scheduler the same stable
-`DARAOS_HARNESS_ACTOR_MODEL_KEY` to encrypt saved credentials. Enable
-`DARAOS_HARNESS_FEISHU_AUTO_DISPATCH` on the deployment that delivers reminders.
+`DARAOS_HARNESS_ACTOR_MODEL_KEY` to encrypt saved credentials. See the
+[credential backup and rotation procedure](../../docs/plans/2026-12-09-dara-web-integration.md#个人凭据密钥的备份与轮换).
+Enable `DARAOS_HARNESS_FEISHU_AUTO_DISPATCH` on the deployment that delivers reminders.
 An identity with a verified `tokens[].feishu_recipient` already has access. To provision
 a new personal account for self-service, set `personal_feishu: true` on its dedicated
 token entry in `DARAOS_HARNESS_POLICY_FILE` and allow the Proactive role to send
