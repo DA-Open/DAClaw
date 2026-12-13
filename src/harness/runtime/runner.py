@@ -99,6 +99,8 @@ log = logging.getLogger(__name__)
 # summaries short and put full output in ArtifactStore; this is a backstop.
 MAX_TOOL_TEXT = 8000
 _REFERENCED_READ_TOOLS = frozenset({"files.read", "data.query", "data.profile"})
+_TRIM_NOTICE_TEXT = "Earlier checkpoint history was shortened to fit the task budget."
+_TRIM_NOTICE_KIND = "checkpoint_trim_notice"
 
 
 @dataclass
@@ -325,12 +327,14 @@ class AgentRunner:
             submission = submission_for_preference(submission)
         tools = [submission] if wrap_up else [*run.tools, submission]
         max_output = int(getattr(run.model, "max_output_tokens", 4096))
+        # Reserve an image allowance without serializing binary pixels into the audit trail.
+        image_allowance = 4096 * len(images)
         sizes = context_sizes.measure(run.messages, tools)
         if run.context.checkpoint is not None:
             reserved_tokens = sum(
                 r.reserved.total_tokens for r in await self._repos.usage.open_reservations(task.id)
             )
-            input_limit = remaining.total_tokens - reserved_tokens - min(max_output, MIN_OUTPUT_TOKENS)
+            input_limit = remaining.total_tokens - reserved_tokens - image_allowance - min(max_output, MIN_OUTPUT_TOKENS)
             if sizes.est_tokens > input_limit:
                 run.messages = _trim_resumed_history(run.messages, tools, input_limit)
                 sizes = context_sizes.measure(run.messages, tools)
@@ -338,8 +342,6 @@ class AgentRunner:
             update={"messages": list(run.messages), "tool_specs": tools, "remaining_budget": remaining}
         )
         step_id = _step_id(task.id, run.steps + 1)
-        # Reserve an image allowance without serializing binary pixels into the audit trail.
-        image_allowance = 4096 * len(images)
         input_tokens = sizes.est_tokens + image_allowance
         reservation = await self._budget.reserve(
             task,
@@ -671,22 +673,50 @@ def _step_id(task_id: str, step: int) -> str:
 def _trim_resumed_history(
     messages: list[dict[str, Any]], tools: list[ToolSpec], input_limit: int,
 ) -> list[dict[str, Any]]:
-    # The system prompt and task brief must remain. Keep an assistant turn and
-    # all its tool results together; pending calls were replayed before this.
-    task_context = messages[:2]
-    notice = msg.user("Earlier checkpoint history was shortened to fit the task budget.")
-    prefix = [*task_context, notice]
-    for index, message in enumerate(messages[2:], start=2):
-        if message["role"] == "assistant":
-            candidate = prefix + messages[index:]
-            if context_sizes.measure(candidate, tools).est_tokens <= input_limit:
-                return candidate
-    reminder = messages[-1:] if messages and messages[-1].get("kind") == "budget_reminder" else []
-    for candidate in (prefix + reminder, task_context + reminder, task_context):
-        if context_sizes.measure(candidate, tools).est_tokens <= input_limit:
-            return candidate
-    # Let the regular budget reservation report a failure if even the brief cannot fit.
-    return task_context
+    # The restored builder has already applied source guards. Keep all of its
+    # frames, including inputs supplied on a previous resume after a tool turn.
+    legacy_notice = msg.user(_TRIM_NOTICE_TEXT)
+    history = [message for i, message in enumerate(messages)
+               if i < 2 or (message != legacy_notice and message.get("kind") != _TRIM_NOTICE_KIND)]
+    required = {
+        i for i, message in enumerate(history)
+        if message["role"] in ("system", "user") and message.get("kind") != "budget_reminder"
+    }
+    base = [message for i, message in enumerate(history) if i in required]
+
+    def fits(candidate):
+        return context_sizes.measure(candidate, tools).est_tokens <= input_limit
+
+    if not fits(base):
+        return base  # Let normal budget reservation refuse the call.
+
+    end = len(history)
+    best = base
+    if history and history[-1].get("kind") == "budget_reminder" and fits([*base, history[-1]]):
+        best = [*base, history[-1]]
+    # Grow a suffix of complete assistant rounds, never separating a
+    # proposal from any of its tool replies. Pending calls were replayed first.
+    for start in range(len(history) - 1, -1, -1):
+        if history[start]["role"] != "assistant":
+            continue
+        calls = [call["id"] for call in history[start].get("tool_calls", ())]
+        replies = [message.get("tool_call_id") for message in history[start + 1:end] if message["role"] == "tool"]
+        if calls != replies:
+            break
+        candidate = [message for i, message in enumerate(history) if i in required or i >= start]
+        if not fits(candidate):
+            candidate = [message for message in candidate if message.get("kind") != "budget_reminder"]
+            if not fits(candidate):
+                break
+        best, end = candidate, start
+
+    # Keep the notice outside initial context and let a whole round take
+    # precedence when the remaining budget cannot fit both.
+    prefix_end = next((i for i, message in enumerate(best)
+                       if message["role"] in ("assistant", "tool") or message.get("kind") == "budget_reminder"), len(best))
+    notice = msg.user(_TRIM_NOTICE_TEXT, kind=_TRIM_NOTICE_KIND)
+    with_notice = [*best[:prefix_end], notice, *best[prefix_end:]]
+    return with_notice if fits(with_notice) else best
 
 
 def _logical_key(step: int, index: int) -> str:
