@@ -64,8 +64,10 @@ def routes(system):
         return await start_preview(system, request.state.actor, None, aid, _idempotency(key) if key is not None else None, cid=cid)
 
     @router.post("/conversations/{cid}/messages/{mid}/inputs/{sid}/preview", status_code=202)
-    async def message_preview(cid: str, mid: str, sid: str, request: Request):
-        return await start_preview(system, request.state.actor, None, sid, cid=cid, mid=mid)
+    async def message_preview(cid: str, mid: str, sid: str, request: Request,
+                              key: str | None = Header(None, alias="Idempotency-Key")):
+        return await start_preview(system, request.state.actor, None, sid, _idempotency(key) if key is not None else None,
+                                   cid=cid, mid=mid)
 
     @router.get("/conversations/{cid}/messages/{mid}/inputs/{sid}/lineage")
     async def message_lineage(cid: str, mid: str, sid: str, request: Request):

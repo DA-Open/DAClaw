@@ -3,9 +3,11 @@ import { HarnessError, key, pathId, type HarnessClient, type Page, type Project,
 import type { HarnessCapabilities } from "./harnessCapabilities";
 import { Dialog } from "./components";
 import { PreviewTable } from "./HarnessArtifacts";
-import { loadTablePreview } from "./harnessTable";
+import { loadTablePreview, TablePreviewError, tablePreviewMessage } from "./harnessTable";
 import { HarnessProjectOverview } from "./HarnessProjectOverview";
 import { HarnessProjectDeviceManagement } from "./HarnessDeviceManagement";
+
+type ProjectPreview = { source: Source; requestKey: string; value?: unknown; error?: string; taskEnded?: boolean };
 
 export function HarnessProjectFiles({client, project, close, analyze, capabilities, onAccessChange, capabilityLoading, capabilityError, retryCapabilities}: {
   client: HarnessClient; project: Project; close: () => void; analyze: (s: Source) => void; capabilities: HarnessCapabilities;
@@ -16,7 +18,7 @@ export function HarnessProjectFiles({client, project, close, analyze, capabiliti
   const [candidates, setCandidates] = useState<Source[]>();
   const [details, setDetails] = useState("");
   const [overview, setOverview] = useState<string>();
-  const [table, setTable] = useState<{ name: string; value: unknown }>();
+  const [table, setTable] = useState<ProjectPreview>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [query, setQuery] = useState("");
@@ -35,6 +37,20 @@ export function HarnessProjectFiles({client, project, close, analyze, capabiliti
   async function refreshSources() {
     setSources((await client.get<Page<Source>>(path + "/sources")).items);
   }
+  async function preview(source: Source, requestKey: string = key()) {
+    setBusy(true); setDetails(""); setError("");
+    setTable({ source, requestKey });
+    try {
+      const value = await loadTablePreview(client, path + "/sources/" + pathId(source.id), {
+        revision: source.revision, requestKey,
+      });
+      setTable({ source, requestKey, value });
+    } catch (problem) {
+      setTable({ source, requestKey, error: tablePreviewMessage(problem),
+        taskEnded: problem instanceof TablePreviewError && problem.taskEnded });
+    } finally { setBusy(false); }
+  }
+
   async function submitUpload(uploading: ProjectUpload) {
     setPending(uploading);
     setBusy(true); setError(""); setUploadNotice("");
@@ -92,10 +108,7 @@ export function HarnessProjectFiles({client, project, close, analyze, capabiliti
     {sources.map(s => <article key={s.id}><h3>{s.name || s.path}</h3>
       {s.revision !== undefined && <p>当前版本 {s.revision}</p>}
       <div className="dara-harness-row"><button className="dara-secondary" disabled={!s.available || busy} onClick={() => analyze(s)}>分析此表</button>
-        <button type="button" className="dara-secondary" disabled={!s.available || busy} onClick={() => void run(async () => {
-          setDetails(""); setTable(undefined);
-          setTable({ name: s.name || s.path, value: await loadTablePreview(client, path + "/sources/" + pathId(s.id)) });
-        })}>预览数据表</button>
+        <button type="button" className="dara-secondary" disabled={!s.available || busy} onClick={() => void preview(s)}>预览数据表</button>
         <button className="dara-secondary" disabled={!s.available || busy} onClick={() => void run(async () => {
           setTable(undefined); setDetails("");
           const data = await client.get<{nodes: {name: string; upstream: string[]}[]}>(path + "/sources/" + pathId(s.id) + "/lineage");
@@ -116,6 +129,10 @@ export function HarnessProjectFiles({client, project, close, analyze, capabiliti
       client={client} projectId={project.id} projectName={project.name} sources={sources}
       management={capabilities.workspace_management === 1} sync={capabilities.table_sync === 1} onChange={onAccessChange} />}
     {!sources.length && <p>项目中暂无数据表。</p>}{details && <pre>{details}</pre>}
-    {table && <section aria-label={table.name + " · 数据预览"}><h3>{table.name}</h3><PreviewTable value={table.value} /></section>}
+    {table && <section aria-label={(table.source.name || "数据表") + " · 数据预览"}><h3>{table.source.name || "数据表"}</h3>
+      {table.error ? <p role="alert">{table.error} <button type="button" className="dara-chip" disabled={busy}
+        onClick={() => void preview(table.source, table.taskEnded ? undefined : table.requestKey)}>重试</button></p>
+        : table.value === undefined ? <p role="status">正在读取…</p> : <PreviewTable value={table.value} />}
+    </section>}
   </div></Dialog>;
 }

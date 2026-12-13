@@ -381,12 +381,22 @@ test("reopened chat previews the original message input and checks access again"
     text: "合计订单", inputs: [input] };
   const tablePath = "/conversations/ordinary-1/messages/entry1%3Auser/inputs/source-1";
   let allowed = true;
-  const page = await fixture(t, ({ path, url }) => {
+  const attempts = [];
+  let unavailable = true;
+  const raw = String.raw`cannot connect C:\Users\qa\hash.csv: local data process exited (1) Traceback task_internal`;
+  const page = await fixture(t, ({ path, url, request }) => {
     if (path === "/conversations/ordinary-1/messages") return { json: { items: url.searchParams.has("after") ? [] : [original] } };
-    if (path === tablePath + "/preview") return allowed ? { json: { task_id: "preview-1" } }
-      : { status: 404, json: { message: "原表的访问权限已撤销" } };
+    if (path === tablePath + "/preview") {
+      const operation = request.headers()["idempotency-key"];
+      attempts.push(operation);
+      return allowed ? { json: { task_id: operation ? "preview-retry" : "preview-1", revision: 1 } }
+        : { status: 404, json: { message: raw } };
+    }
     if (path === tablePath + "/lineage") return { json: { nodes: [{ id: "source", name: "orders.csv", kind: "source" }] } };
-    if (path === "/tasks/preview-1") return { json: { status: "succeeded", result_ref: "snapshot-1" } };
+    if (path === "/tasks/preview-1") return { json: { status: "failed", error: { code: "tool_error", message: raw } } };
+    if (path === "/tasks/preview-retry") return unavailable
+      ? { status: 503, json: { message: raw } }
+      : { json: { status: "succeeded", result_ref: "snapshot-1" } };
     if (path === "/artifacts/snapshot-1") return { json: { columns: ["amount"], rows: [["20"]] } };
   });
   await page.goto(origin + "/chat/ordinary-1");
@@ -398,16 +408,69 @@ test("reopened chat previews the original message input and checks access again"
   await chip.click();
   const dialog = page.getByRole("dialog", { name: input.name });
   await dialog.getByText("本次使用的版本 1").waitFor();
+  const alert = dialog.getByRole("alert");
+  await alert.getByText("数据预览服务暂时不可用，请稍后重试。").waitFor();
+  assert.doesNotMatch(await alert.innerText(), /cannot connect|Traceback|Users|task_internal|hash\.csv/);
+  unavailable = false;
+  await alert.getByRole("button", { name: "重试", exact: true }).click();
   await dialog.getByRole("cell", { name: "20" }).waitFor();
+  assert.equal(attempts.length, 3);
+  assert.deepEqual(attempts, [undefined, "history-preview-recovery-v1", "history-preview-recovery-v1"]);
+  await dialog.getByText("本次使用的版本 1").waitFor();
   await dialog.getByRole("button", { name: "查看来源" }).click();
   await dialog.getByRole("listitem").getByText(input.name).waitFor();
   await dialog.press("Escape");
+  await chip.click();
+  await dialog.getByRole("cell", { name: "20" }).waitFor();
+  assert.deepEqual(attempts.slice(-2), [undefined, "history-preview-recovery-v1"]);
+  await dialog.press("Escape");
   allowed = false;
   await chip.click();
-  await dialog.getByRole("alert").getByText(/原表的访问权限已撤销/).waitFor();
+  await alert.getByText("当前无权读取此表，或该版本已不可用。").waitFor();
+  assert.doesNotMatch(await alert.innerText(), /Traceback|Users|task_internal/);
   assert.equal(await dialog.getByRole("cell").count(), 0);
 });
 
+
+test("project preview hides worker internals and retries only the selected version", async t => {
+  const source = { id: "source-1", name: "orders.csv", path: "/data/orders.csv", available: true, revision: 4 };
+  const raw = String.raw`cannot connect C:\Users\qa\hash.csv: local data process exited (1) Traceback task_internal`;
+  const requests = [];
+  let revision = 4;
+  let status = "failed";
+  let timeout = false;
+  const page = await fixture(t, ({ path, request }) => {
+    if (path === "/projects/project-1") return { json: project };
+    if (path === "/projects/project-1/sources") return { json: { items: [source] } };
+    if (path === "/projects/project-1/sources/source-1/preview") {
+      requests.push(request.headers()["idempotency-key"]);
+      return { status: 202, json: { task_id: "preview-project", revision } };
+    }
+    if (path === "/tasks/preview-project") return timeout ? { status: 504, json: { message: raw } }
+      : { json: { status, result_ref: "snapshot-project", error: { code: "tool_error", message: raw } } };
+    if (path === "/artifacts/snapshot-project") return { json: { columns: ["amount"], rows: [["35"]] } };
+  });
+  await page.goto(origin + "/projects/project-1");
+  const open = page.getByRole("button", { name: "预览数据表", exact: true });
+  await open.click();
+  const preview = page.getByRole("region", { name: "orders.csv · 数据预览" });
+  const alert = preview.getByRole("alert");
+  await alert.getByText("数据预览服务暂时不可用，请稍后重试。").waitFor();
+  assert.doesNotMatch(await alert.innerText(), /cannot connect|Traceback|Users|task_internal|hash\.csv/);
+  status = "succeeded";
+  await alert.getByRole("button", { name: "重试", exact: true }).click();
+  await preview.getByRole("cell", { name: "35" }).waitFor();
+  assert.ok(requests[0] && requests[1] && requests[0] !== requests[1]);
+
+  timeout = true;
+  await open.click();
+  await alert.getByText("读取超时，请稍后重试。").waitFor();
+  revision = 5;
+  await alert.getByRole("button", { name: "重试", exact: true }).click();
+  await alert.getByText("此表已换版，请刷新项目数据后重新选择。").waitFor();
+  assert.equal(requests[2], requests[3]);
+  assert.equal(await preview.getByRole("cell").count(), 0);
+});
 
 test("project picker adds several sources, removes a chip and enforces the combined table limit", async t => {
   const list = Array.from({ length: 13 }, (_, index) =>
