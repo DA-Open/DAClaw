@@ -40,6 +40,9 @@ export function executeLocalWrite(
   return client.write<LocalWriteReceipt>(base(project) + "/operations", "POST", { ...intent, confirm: true }, key, signal);
 }
 
-export function localWriteReceipt(client: HarnessClient, project: string, key: string, signal: AbortSignal) {
-  return client.get<LocalWriteReceipt>(base(project) + "/operations/" + pathId(key), signal);
+export function localWriteReceipt(
+  client: HarnessClient, project: string, key: string, signal: AbortSignal, generation?: number,
+) {
+  const suffix = generation === undefined ? "" : "?generation=" + generation;
+  return client.get<LocalWriteReceipt>(base(project) + "/operations/" + pathId(key) + suffix, signal);
 }

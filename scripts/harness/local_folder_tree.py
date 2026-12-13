@@ -88,6 +88,7 @@ class FolderTree:
         self.opener = opener
         self.remote_grant = grant
         self.writes_enabled = False
+        self.write_history = None
         self.moves_enabled = False
         self.recycle_enabled = False
         self.revisions_enabled = False
@@ -149,13 +150,14 @@ class FolderTree:
 
     async def status(self, project_id):
         _, grant, status = await self._grant(project_id)
+        local = None
         if status == "available":
             try:
                 epoch = await self._connection_epoch()
             except InvalidTransition:
                 status = "disconnected"
             else:
-                _, status = await asyncio.to_thread(self._local_root, grant)
+                local, status = await asyncio.to_thread(self._local_root, grant)
                 _, checked, latest = await self._grant(project_id)
                 if latest != "available":
                     status = latest
@@ -168,6 +170,15 @@ class FolderTree:
                 view["can_request_renewal"] = True
         if self.writes_enabled and status == "available":
             view["can_request_write"] = True
+        if self.write_history is not None and local is not None and status == "available":
+            try:
+                if await asyncio.to_thread(self.write_history, grant, local):
+                    await self._finish(project_id, grant, epoch, local)
+                    view["can_review_writes"] = True
+            except WorkspaceReadError:
+                pass
+            except (InvalidTransition, NotFound):
+                return {"status": "disconnected", "alias": None}
         if self.moves_enabled and status == "available":
             view["can_request_move"] = True
         if self.recycle_enabled and status == "available":

@@ -20,7 +20,10 @@ def test_no_default_access(tmp_path):
     store = writes.WorkspaceWrites(state)
     scope = writes.WriteScope(tmp_path / "unopened", "root", "scope", 1)
     assert store.execute(scope, "one", writes.WriteIntent("mkdir", "docs"), authorize=authorized).reason == "disabled"
-    assert store.status(scope, "one", authorize=authorized).reason == "disabled"
+    reason = "operation_missing" if os.name == "nt" else "unsupported_platform"
+    assert store.status(scope, "one", authorize=authorized).reason == reason
+    if os.name == "nt":
+        assert store.recent(scope, authorize=authorized) == []
     assert not state.exists()
 
 
@@ -313,3 +316,41 @@ def test_root_replacement_and_linked_or_streamed_files_fail_closed(local):
     target.write_bytes(EXTERNAL)
     assert _replace(store, scope, "new-root", target.name, current=expected).reason == "root_changed"
     assert _read_other(target) == EXTERNAL and _read_other(moved / target.name) == OLD
+
+
+def test_disabled_writer_uses_current_history_and_recovers_only_interrupted_preimages(local):
+    root, state, store, scope = local
+    path = root / "原件.md"
+    path.write_bytes(OLD)
+    assert _run(store, scope, "completed", "mkdir", "完成目录").status == "applied"
+    _crash(store, scope, state, path.name, 1)
+    off = writes.WorkspaceWrites(state)
+    assert off.status(scope, "completed", authorize=authorized).status == "applied"
+    assert off.status(scope, "crash", authorize=authorized).status == "unknown"
+    assert off.recent(scope, authorize=authorized)[0].recoverable
+    assert _run(off, scope, "new", "mkdir", "拒绝普通写").reason == "disabled"
+    assert _run(off, scope, "ordinary-undo", "undo", previous_id="completed").reason == "disabled"
+    assert _run(off, scope, "completed-recovery", "recover",
+                previous_id="completed").reason == "recovery_requires_interrupted_replacement"
+    assert _run(off, scope, "no-auth", "recover", previous_id="crash",
+                authorize=lambda: False).reason == "authorization_required"
+    renewal = replace(scope, generation=scope.generation + 1)
+    previous = {item.idempotency_key: item for item in off.recent(renewal, authorize=authorized)}
+    assert previous["crash"].previous_generation and not previous["crash"].recoverable
+    assert off.status(renewal, "completed", authorize=authorized, generation=scope.generation).status == "applied"
+    assert off.status(renewal, "crash", authorize=authorized).reason == "previous_generation"
+    assert _run(off, renewal, "old-grant", "recover", previous_id="crash").reason == "no_verified_prior_operation"
+    duplicate = _run(store, renewal, "completed", "mkdir", "新一代目录")
+    assert duplicate.status == "applied" and duplicate.path == "新一代目录"
+    old = off.status(renewal, "completed", authorize=authorized, generation=scope.generation)
+    assert old.path == "完成目录"
+    assert off.status(renewal, "completed", authorize=authorized).path == "新一代目录"
+    assert off.status(scope, "completed", authorize=authorized, generation=renewal.generation).reason == "operation_missing"
+    assert off.status(replace(scope, binding_id="other-project"), "crash",
+                      authorize=authorized).reason == "operation_missing"
+    assert not path.exists()
+    recovered = _run(off, scope, "recover", "recover", previous_id="crash")
+    assert recovered.status == "applied" and _read_other(path) == OLD
+    assert _run(off, scope, "recover", "recover", previous_id="crash") == recovered
+    assert off.status(scope, "crash", authorize=authorized).reason == "original_restored"
+    assert not next(row for row in off.recent(scope, authorize=authorized) if row.idempotency_key == "crash").recoverable

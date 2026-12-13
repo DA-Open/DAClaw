@@ -3,6 +3,7 @@ import { File, FileText, Folder } from "lucide-react";
 import { LocalFolderPlan } from "./HarnessLocalFolderPlan";
 import { LocalFolderRecycle } from "./HarnessLocalFolderRecycle";
 import { HarnessLocalFolderEditor } from "./HarnessLocalFolderEditor";
+import { LocalFolderRecovery } from "./HarnessLocalFolderRecovery";
 import { LocalFolderMove } from "./HarnessLocalFolderMove";
 import { LocalFolderRevision } from "./HarnessLocalFolderRevision";
 import { HarnessError, key, type HarnessClient } from "./harnessClient";
@@ -299,5 +300,7 @@ export function HarnessLocalFolderTree({ client, projectId, connected, onVisit }
             file: /\.(md|txt)$/i.test(receipt.target) ? receipt.target : undefined });
         } else void refresh(current);
       }} />}
+    {canRead && view.gate?.can_review_writes && <LocalFolderRecovery client={client} project={projectId}
+      onRestored={path => void refresh({ directory: path.split("/").slice(0, -1).join("/"), file: path })} />}
   </section>;
 }

@@ -10,12 +10,12 @@ from pathlib import Path
 import re
 from typing import Literal
 
-from fastapi import Header, Request
+from fastapi import Header, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError
 
 from harness.contracts import InvalidRequest, InvalidTransition, NotFound
-from harness.device_workspace import MAX_PATH_BYTES
+from harness.device_workspace import MAX_PATH_BYTES, WorkspaceReadError
 from harness.device_workspace_writes import MAX_TEXT_BYTES, WorkspaceWrites, WriteIntent, WriteScope
 from scripts.harness.local_folder_tree import _NO_STORE, _relative
 
@@ -50,6 +50,10 @@ class _Mutation(_Confirmation):
                            content=content, previous_id=self.previous_id)
 
 
+class _Recover(_Confirmation):
+    previous_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,128}$")
+
+
 async def _confirmed_body(request, model, limit):
     body = bytearray()
     async for block in request.stream():
@@ -80,9 +84,9 @@ class _WriteAccess:
 
 
 class _FolderWrites:
-    def __init__(self, tree, state_directory):
+    def __init__(self, tree, state_directory, *, enabled):
         self.tree = tree
-        self.writer = WorkspaceWrites(state_directory, enabled=True)
+        self.writer = WorkspaceWrites(state_directory, enabled=enabled)
         self.access = {}
 
     def _matching_access(self, project_id, grant, epoch, local):
@@ -116,10 +120,11 @@ class _FolderWrites:
         self.access.pop(project_id, None)
         return self._permission(None)
 
-    async def operation(self, project_id, key, intent=None, *, verify=None):
+    async def operation(self, project_id, key, intent=None, *, verify=None, generation=None):
         grant, epoch, local = await self.tree._start(project_id)
         access = self._matching_access(project_id, grant, epoch, local)
-        if intent is not None and access is None:
+        requires_write_access = intent is not None and intent.kind != "recover"
+        if requires_write_access and access is None:
             raise InvalidTransition("请先确认启用当前项目的本机写权限。")
         scope = WriteScope(local.path, local.identity, grant.binding_id, grant.binding_generation)
         loop = asyncio.get_running_loop()
@@ -128,7 +133,7 @@ class _FolderWrites:
             await self.tree._finish(project_id, grant, epoch, local)
             if verify is not None:
                 await verify()
-            return intent is None or self._matching_access(project_id, grant, epoch, local) is access
+            return not requires_write_access or self._matching_access(project_id, grant, epoch, local) is access
 
         def authorize():
             check = asyncio.run_coroutine_threadsafe(current(), loop)
@@ -139,44 +144,65 @@ class _FolderWrites:
                 return False
 
         if intent is None:
-            return await asyncio.to_thread(self.writer.status, scope, key, authorize=authorize)
+            return await asyncio.to_thread(self.writer.status, scope, key, authorize=authorize, generation=generation)
         return await asyncio.to_thread(self.writer.execute, scope, key, intent, authorize=authorize)
+
+    def records(self, grant, local):
+        scope = WriteScope(local.path, local.identity, grant.binding_id, grant.binding_generation)
+        return self.writer.recent(scope, authorize=lambda: True)
+
+    async def history(self, project_id):
+        grant, epoch, local = await self.tree._start(project_id)
+        try:
+            records = await asyncio.to_thread(self.records, grant, local)
+        except WorkspaceReadError:
+            raise InvalidTransition("暂时无法核对本机历史，请确认原文件夹可用。") from None
+        await self.tree._finish(project_id, grant, epoch, local)
+        return [asdict(item) for item in records]
 
 
 def install_folder_writes(app, tree, folder: Path, available, *, enabled=None):
-    if os.name != "nt" or not (os.environ.get("DARA_ENABLE_LOCAL_FOLDER_WRITES") == "1" if enabled is None else enabled):
+    if os.name != "nt":
         return
-    tree.writes_enabled = True
-    writes = _FolderWrites(tree, folder / "original-file-operations")
+    active = os.environ.get("DARA_ENABLE_LOCAL_FOLDER_WRITES") == "1" if enabled is None else enabled
+    tree.writes_enabled = active
+    writes = _FolderWrites(tree, folder / "original-file-operations", enabled=active)
+    tree.write_history = writes.records
     base = "/projects/{project_id}/local-folder/writes"
 
     def authorize(request):
         if not available(request):
             raise NotFound("本机写入仅限本人版网页。")
 
+    def authorize_write(request):
+        authorize(request)
+        if not active:
+            raise NotFound("本机写入未开启。")
+
     from scripts.harness.local_folder_moves import install_folder_moves
 
-    install_folder_moves(app, tree, writes, authorize)
+    if active:
+        install_folder_moves(app, tree, writes, authorize)
 
     @app.get(base)
     async def permission(project_id: str, request: Request):
-        authorize(request)
+        authorize_write(request)
         return JSONResponse(await writes.view(project_id), headers=_NO_STORE)
 
     @app.post(base + "/access")
     async def allow(project_id: str, request: Request):
-        authorize(request)
+        authorize_write(request)
         await _confirmed_body(request, _Confirmation, 256)
         return JSONResponse(await writes.allow(project_id), headers=_NO_STORE)
 
     @app.delete(base + "/access")
     async def disallow(project_id: str, request: Request):
-        authorize(request)
+        authorize_write(request)
         return JSONResponse(writes.disallow(project_id), headers=_NO_STORE)
 
     @app.post(base + "/operations")
     async def operation(project_id: str, request: Request, key: str | None = Header(None, alias="Idempotency-Key")):
-        authorize(request)
+        authorize_write(request)
         key = _operation_key(key)
         if key.startswith("revision-"):
             raise InvalidRequest("请从已核验的原件修改入口提交此操作。")
@@ -185,10 +211,29 @@ def install_folder_writes(app, tree, folder: Path, available, *, enabled=None):
         return JSONResponse(asdict(result), headers=_NO_STORE)
 
     @app.get(base + "/operations/{key}")
-    async def status(project_id: str, key: str, request: Request):
+    async def status(project_id: str, key: str, request: Request, generation: int | None = Query(None, ge=1)):
         authorize(request)
-        result = await writes.operation(project_id, _operation_key(key))
+        result = await writes.operation(project_id, _operation_key(key), generation=generation)
         return JSONResponse(asdict(result), headers=_NO_STORE)
+
+    @app.get(base + "/operations")
+    async def history(project_id: str, request: Request):
+        authorize(request)
+        return JSONResponse({"items": await writes.history(project_id)}, headers=_NO_STORE)
+
+    @app.post(base + "/recover")
+    async def recover(project_id: str, request: Request, key: str | None = Header(None, alias="Idempotency-Key")):
+        authorize(request)
+        key = _operation_key(key)
+        if key.startswith("revision-"):
+            raise InvalidRequest("请使用专门的恢复操作键。")
+        submitted = await _confirmed_body(request, _Recover, 4096)
+        command = WriteIntent("recover", previous_id=submitted.previous_id)
+        result = await writes.operation(project_id, key, command)
+        return JSONResponse(asdict(result), headers=_NO_STORE)
+
+    if not active:
+        return
 
     from scripts.harness.local_folder_recycle import install_folder_recycle
 
