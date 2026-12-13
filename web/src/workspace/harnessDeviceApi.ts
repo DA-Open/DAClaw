@@ -39,8 +39,15 @@ export type Pairing = {
 };
 
 export const devicesPath = "/me/devices";
+export const projectLocalDevice = (projectId: string) => "/projects/" + pathId(projectId) + "/local-device";
 export const projectWorkspaces = (projectId: string) => "/projects/" + pathId(projectId) + "/workspaces";
 export const projectTableSyncs = (projectId: string) => "/projects/" + pathId(projectId) + "/table-syncs";
+
+// Windows may wait up to 90 seconds for a directory. Leave time for the response.
+export function chooseLocalDirectory(client: HarnessClient, path: string, deviceId: string, alias: string, signal: AbortSignal) {
+  return client.write<{ binding: WorkspaceBinding | null }>(path + "/directory", "POST",
+    { device_id: deviceId, alias }, undefined, AbortSignal.any([signal, AbortSignal.timeout(105000)]));
+}
 
 export function loadWorkspaceBindings(client: HarnessClient, projectId: string, signal?: AbortSignal) {
   return client.get<Page<WorkspaceBinding>>(projectWorkspaces(projectId), signal);

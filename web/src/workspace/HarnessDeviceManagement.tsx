@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { pathId, type HarnessClient, type Page, type Project, type Source } from "./harnessClient";
 import {
-  deviceManagementError, devicesPath, projectTableSyncs, projectWorkspaces,
+  chooseLocalDirectory, deviceManagementError, devicesPath, projectLocalDevice, projectTableSyncs, projectWorkspaces,
   type Device, type Pairing, type TableSync, type WorkspaceBinding,
 } from "./harnessDeviceApi";
 import { SettingsGroup, SettingsRow } from "./HarnessSettingsLayout";
@@ -56,7 +56,7 @@ function useDeviceAction(client: HarnessClient, projectId?: string) {
     return () => active.current?.abort();
   }, [client, projectId]);
 
-  async function run<T>(work: () => Promise<T>, done: (result: T) => void) {
+  async function run<T>(work: (signal: AbortSignal) => Promise<T>, done: (result: T) => void) {
     if (running.current) return;
     running.current = true;
     setBusy(true);
@@ -65,7 +65,7 @@ function useDeviceAction(client: HarnessClient, projectId?: string) {
     active.current = abort;
     const current = () => !abort.signal.aborted && identity.current.client === client && identity.current.projectId === projectId;
     try {
-      const result = await work();
+      const result = await work(abort.signal);
       if (current()) done(result);
     } catch (error) {
       if (current()) setFailure(deviceManagementError(error));
@@ -184,7 +184,8 @@ function DevicePairingForm({ client, projectId, disabled }: { client: HarnessCli
 }
 
 type ProjectDeviceProps = {
-  client: HarnessClient; projectId: string; projectName?: string; sources?: Source[]; management: boolean; sync: boolean; onChange?: () => void;
+  client: HarnessClient; projectId: string; projectName?: string; sources?: Source[]; management: boolean;
+  bridge?: boolean; sync: boolean; onChange?: () => void;
 };
 
 export function HarnessProjectDeviceManagement(props: ProjectDeviceProps) {
@@ -194,11 +195,36 @@ export function HarnessProjectDeviceManagement(props: ProjectDeviceProps) {
   const title = management ? (sync ? "设备与目录授权 · 单表同步" : "设备与目录授权") : "单表同步";
   return <details className="dara-project-devices" onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>{title}</summary>
-    {open && <ProjectDevicePanel {...props} />}
+    {open && <ProjectDevicePanel key={props.projectId} {...props} />}
   </details>;
 }
 
-function ProjectDevicePanel({ client, projectId, projectName, sources = [], management, sync, onChange }: ProjectDeviceProps) {
+type LocalDeviceView = { path: string; client: HarnessClient; read: number; device: Device | null; failure?: string };
+
+function ProjectDevicePanel({ client, projectId, projectName, sources = [], management, bridge, sync, onChange }: ProjectDeviceProps) {
+  const localPath = management && bridge ? projectLocalDevice(projectId) : undefined;
+  const [localView, setLocalView] = useState<LocalDeviceView>();
+  const [localRead, setLocalRead] = useState(0);
+  const [deviceName, setDeviceName] = useState("我的电脑");
+  const [directoryAlias, setDirectoryAlias] = useState("项目资料");
+  const [localNotice, setLocalNotice] = useState("");
+  const [pendingDirectory, setPendingDirectory] = useState<string>();
+  const local = localView?.client === client && localView.path === localPath ? localView : undefined;
+  const connecting = !!localPath && local?.read !== localRead;
+  const localDevice = local?.device?.status === "active" ? local.device : undefined;
+
+  useEffect(() => {
+    if (!localPath) return;
+    const abort = new AbortController();
+    void client.get<{ device: Device | null }>(localPath, abort.signal).then(({device}) => {
+      if (!abort.signal.aborted) setLocalView({ path: localPath, client, read: localRead, device });
+    }).catch(problem => {
+      if (!abort.signal.aborted) setLocalView({
+        path: localPath, client, read: localRead, device: null, failure: deviceManagementError(problem),
+      });
+    });
+    return () => abort.abort();
+  }, [client, localPath, localRead]);
   const devices = useDeviceList<Device>(client, management ? devicesPath : undefined);
   const bindingsPath = projectWorkspaces(projectId);
   const syncPath = projectTableSyncs(projectId);
@@ -211,6 +237,7 @@ function ProjectDevicePanel({ client, projectId, projectName, sources = [], mana
   function refresh() {
     if (management) { devices.refresh(); bindings.refresh(); }
     if (sync) syncs.refresh();
+    if (localPath) setLocalRead(value => value + 1);
   }
 
   function updateBinding(binding: WorkspaceBinding, confirm: boolean) {
@@ -219,24 +246,73 @@ function ProjectDevicePanel({ client, projectId, projectName, sources = [], mana
       () => confirm
         ? client.write<WorkspaceBinding>(path + "/confirm", "POST", { expected_generation: binding.generation })
         : client.write<WorkspaceBinding>(path, "DELETE"),
-      updated => { bindings.apply(updated); refresh(); onChange?.(); },
+      updated => {
+        bindings.apply(updated);
+        if (updated.id === pendingDirectory) { setPendingDirectory(undefined); setLocalNotice(""); }
+        refresh(); onChange?.();
+      },
     );
   }
 
   return <div className="dara-device-management">
     {management && <SettingsGroup title="设备与目录授权">
       <div className="dara-device-tools">
-        <p>设备配对后，在本机选择目录发起授权。设备在线状态由本机确认。</p>
-        <Controls refresh={refresh} loading={devices.loading || bindings.loading || syncs.loading} />
+        <p>{localPath ? "连接本机后，可在网页中选择文件夹。"
+          : "设备配对后，在本机选择目录发起授权。设备在线状态由本机确认。"}</p>
+        <Controls refresh={refresh} loading={action.busy || connecting || devices.loading || bindings.loading || syncs.loading} />
       </div>
-      <DevicePairingForm key={projectId} client={client} projectId={projectId} disabled={!!devices.failure || !!bindings.failure} />
+      {localPath ? <>
+        {connecting && <p role="status">正在核对本机连接…</p>}
+        {local?.failure && <p role="alert">{local.failure}</p>}
+        {localDevice ? <>
+          <p>已连接本机：<strong>{localDevice.name}</strong></p>
+          <form className="dara-device-pairing" onSubmit={event => {
+            event.preventDefault();
+            if (!directoryAlias.trim() || connecting || action.busy) return;
+            setLocalNotice("");
+            void action.run(
+              signal => chooseLocalDirectory(client, localPath, localDevice.id, directoryAlias.trim(), signal),
+              ({binding}) => {
+                if (!binding) { setLocalNotice("未选择文件夹。"); return; }
+                setPendingDirectory(binding.status === "pending" ? binding.id : undefined);
+                setLocalNotice(binding.status === "pending" ? "已选择文件夹，请在项目目录中确认授权。" : "已选择文件夹。");
+                refresh(); onChange?.();
+              },
+            );
+          }}>
+            <label>目录别名<input required maxLength={80} value={directoryAlias} onChange={event => setDirectoryAlias(event.target.value)} /></label>
+            <button type="submit" className="dara-secondary" disabled={action.busy || connecting || !directoryAlias.trim()}>选择文件夹</button>
+          </form>
+          <p>点击后会弹出 Windows 文件夹选择框。</p>
+        </> : local && !local.failure && <form className="dara-device-pairing" onSubmit={event => {
+          event.preventDefault();
+          if (!deviceName.trim() || connecting || action.busy) return;
+          setLocalNotice("");
+          void action.run(
+            signal => client.write<{ device: Device }>(localPath + "/pair", "POST", { device_name: deviceName.trim() }, undefined, signal),
+            ({device}) => { setLocalView({path: localPath, client, read: localRead, device}); refresh(); onChange?.(); },
+          );
+        }}>
+          <label>设备名称<input required maxLength={80} value={deviceName} onChange={event => setDeviceName(event.target.value)} /></label>
+          <button type="submit" className="dara-secondary" disabled={action.busy || connecting || !deviceName.trim()}>连接本机</button>
+        </form>}
+        {localNotice && <p role="status">{localNotice}</p>}
+      </> : <DevicePairingForm key={projectId} client={client} projectId={projectId} disabled={!!devices.failure || !!bindings.failure} />}
       <section aria-label="项目设备" className="dara-device-subgroup">
         <h4>项目设备</h4>
         <ListNotice {...devices} count={projectDevices?.length} empty="此项目还没有已配对设备。" />
         <DeviceRows items={projectDevices} projectName={() => projectName ?? projectId}
           disabled={action.busy || devices.loading || !!devices.failure}
           revoke={device => void action.run(() => client.write<Device>(devicesPath + "/" + pathId(device.id), "DELETE"),
-            updated => { devices.apply(updated); refresh(); onChange?.(); })} />
+            updated => {
+              devices.apply(updated);
+              if (localPath && localDevice?.id === device.id) {
+                setLocalView({path: localPath, client, read: localRead, device: null});
+                setPendingDirectory(undefined);
+                setLocalNotice("已撤销本机设备。可以再次连接。");
+              }
+              refresh(); onChange?.();
+            })} />
       </section>
       <section aria-label="项目目录" className="dara-device-subgroup">
         <h4>项目目录</h4>
@@ -246,7 +322,8 @@ function ProjectDevicePanel({ client, projectId, projectName, sources = [], mana
           return <SettingsRow key={binding.id} title={binding.alias}
             description={<>设备：{devices.items?.find(item => item.id === binding.device_id)?.name ?? binding.device_id} · {bindingStatus[binding.status] ?? "状态未知"} · 到期：{expiry(binding.expires_at)}</>}
             controls={<>
-              {binding.status === "pending" && <button className="dara-secondary" type="button" disabled={disabled}
+              {binding.status === "pending" && <button className={binding.id === pendingDirectory ? "dara-primary" : "dara-secondary"}
+                type="button" disabled={disabled}
                 onClick={() => updateBinding(binding, true)}>确认目录授权</button>}
               {["pending", "active"].includes(binding.status) && <ConfirmButton disabled={disabled}
                 question={"撤销「" + binding.alias + "」的目录授权？相关资料读取与单表同步会失效。"}

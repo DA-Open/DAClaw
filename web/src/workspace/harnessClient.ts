@@ -141,11 +141,12 @@ export class HarnessClient {
     return this.json<T>(path, { signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
   }
 
-  async write<T>(path: string, method: "POST" | "PUT" | "PATCH" | "DELETE", data?: object, idempotency?: string): Promise<T> {
+  async write<T>(path: string, method: "POST" | "PUT" | "PATCH" | "DELETE", data?: object, idempotency?: string,
+                 signal?: AbortSignal): Promise<T> {
     const headers = new Headers();
     if (data) headers.set("Content-Type", "application/json");
     if (idempotency) headers.set("Idempotency-Key", idempotency);
-    return this.json<T>(path, { method, headers, body: data ? JSON.stringify(data) : undefined });
+    return this.json<T>(path, { method, headers, body: data ? JSON.stringify(data) : undefined, signal });
   }
 
   async feishuLogin(signal?: AbortSignal) {

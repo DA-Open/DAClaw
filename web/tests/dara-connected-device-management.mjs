@@ -170,6 +170,115 @@ test("project device pairing, generation confirmation, sync conflicts and revoca
   assert.ok(observed.some(([method, path]) => method === "DELETE" && path === bases[0] + "/device_lab"));
 });
 
+test("the local browser bridge connects, handles picker cancellation and confirmations, and can reconnect after revocation", async t => {
+  const localPath = "/projects/" + project.id + "/local-device";
+  let local = null;
+  let prior = null;
+  let binding = null;
+  let pickerCalls = 0;
+  let releasePicker;
+  const pickerGate = new Promise(resolve => { releasePicker = resolve; });
+  t.after(() => releasePicker());
+  let localReads = 0;
+  let directoryReads = 0;
+  let pairCalls = 0;
+  const requests = [];
+  const page = await browserFixture(t, async ({ path, request }) => {
+    requests.push(path);
+    if (path === "/dialogue/skills") return { json: { ...managed, local_device_bridge: 1 } };
+    if (path === localPath) { localReads++; return { json: { device: local } }; }
+    if (path === localPath + "/pair") {
+      assert.equal(request.method(), "POST");
+      const body = request.postDataJSON();
+      assert.deepEqual(body, { device_name: pairCalls === 0 ? "客厅电脑" : "我的电脑" });
+      pairCalls++;
+      local = { ...device, id: "device_local_" + pairCalls, name: body.device_name };
+      return { json: { device: local } };
+    }
+    if (path === localPath + "/directory") {
+      assert.equal(request.method(), "POST");
+      assert.deepEqual(request.postDataJSON(), { device_id: local.id, alias: "研究资料" });
+      pickerCalls++;
+      if (pickerCalls === 1) return { json: { binding: null } };
+      await pickerGate;
+      binding = { id: "workspace_selected", directory_id: "dir_selected", alias: "研究资料", device_id: local.id,
+        project_id: project.id, generation: 4, status: "pending", expires_at: expiry };
+      return { json: { binding } };
+    }
+    if (path === bases[0]) return { json: { items: [local, prior].filter(Boolean) } };
+    if (path === bases[1]) { directoryReads++; return { json: { items: binding ? [binding] : [] } }; }
+    if (path === bases[1] + "/workspace_selected/confirm") {
+      assert.deepEqual(request.postDataJSON(), { expected_generation: 4 });
+      binding = { ...binding, status: "active", generation: 5 };
+      return { json: binding };
+    }
+    if (path === bases[0] + "/device_local_1" && request.method() === "DELETE") {
+      prior = { ...local, status: "revoked" };
+      local = null;
+      binding = { ...binding, status: "revoked" };
+      return { json: prior };
+    }
+    if (path === bases[2]) return { json: { items: [] } };
+  }, { width: 390, height: 844 });
+  await page.addInitScript(() => {
+    const timeout = AbortSignal.timeout.bind(AbortSignal);
+    window.directoryTimeouts = [];
+    AbortSignal.timeout = value => {
+      window.directoryTimeouts.push(value);
+      return timeout(value);
+    };
+  });
+
+  await page.goto(origin + "/projects/" + project.id);
+  const expansion = page.getByText("设备与目录授权 · 单表同步", { exact: true });
+  await expansion.click();
+  const management = page.getByRole("region", { name: "设备与目录授权" });
+  const projectDevices = management.getByRole("region", { name: "项目设备" });
+  const directories = management.getByRole("region", { name: "项目目录" });
+  const name = management.getByRole("textbox", { name: "设备名称" });
+  await name.waitFor();
+  assert.equal(await name.inputValue(), "我的电脑");
+  await name.fill("客厅电脑");
+  await button(management, "连接本机").click();
+  await management.getByText(/已连接本机：/).waitFor();
+  const alias = management.getByRole("textbox", { name: "目录别名" });
+  assert.equal(await alias.inputValue(), "项目资料");
+  await alias.fill("研究资料");
+  await management.getByText(/Windows 文件夹选择框/).waitFor();
+  await button(management, "选择文件夹").click();
+  await management.getByText("未选择文件夹。").waitFor();
+  await directories.getByText("此项目还没有目录授权。").waitFor();
+
+  await button(management, "选择文件夹").click();
+  await page.waitForFunction(() => window.directoryTimeouts.filter(value => value > 90000).length === 2);
+  assert.ok(await button(management, "选择文件夹").isDisabled());
+  const beforeRefresh = directoryReads;
+  releasePicker();
+  await management.getByText("已选择文件夹，请在项目目录中确认授权。").waitFor();
+  const confirmation = button(directories, "确认目录授权");
+  await confirmation.waitFor();
+  assert.match(await confirmation.getAttribute("class"), /dara-primary/);
+  assert.ok(directoryReads > beforeRefresh);
+  await capture(page, "本机目录待确认-390");
+  await confirmation.click();
+  await directories.getByText(/授权有效/).waitFor();
+
+  const beforeReopen = localReads;
+  await page.goto(origin + "/projects/" + project.id);
+  await expansion.click();
+  await management.getByText(/已连接本机：/).waitFor();
+  await directories.getByText(/授权有效/).waitFor();
+  assert.ok(localReads > beforeReopen);
+
+  await button(projectDevices, "撤销设备授权").click();
+  await directories.getByText(/已撤销/).waitFor();
+  await button(management, "连接本机").click();
+  await management.getByText(/已连接本机：/).waitFor();
+  assert.equal(pairCalls, 2);
+  assert.equal(await button(management, "申请配对").count(), 0);
+  assert.ok(!requests.includes(bases[0] + "/pairings"));
+});
+
 test("account settings show empty and error separately and switch identity without retaining earlier devices", async t => {
   let forbidden = false;
   let revoked = false;
@@ -219,7 +328,7 @@ test("account settings show empty and error separately and switch identity witho
 test("unknown or absent device capabilities retain project data without calling device management", async t => {
   const calls = [];
   const page = await browserFixture(t, ({ path }) => {
-    if (path === "/dialogue/skills") return { json: { items: [], workspace_management: 2 } };
+    if (path === "/dialogue/skills") return { json: { items: [], workspace_management: 2, local_device_bridge: 1 } };
     if (bases.some(base => path.startsWith(base))) calls.push(path);
   });
   await page.goto(origin + "/projects/" + project.id);

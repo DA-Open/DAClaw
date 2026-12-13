@@ -1,5 +1,5 @@
 const featureNames = [
-  "workspace_management", "workspace_wait", "workspace_evidence", "workspace_pages",
+  "workspace_management", "local_device_bridge", "workspace_wait", "workspace_evidence", "workspace_pages",
   "workspace_multi_source", "table_sync", "device_export", "device_revision", "device_fixed_jobs", "dialogue_recovery",
 ] as const;
 

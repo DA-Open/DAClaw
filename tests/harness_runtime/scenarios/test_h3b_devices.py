@@ -124,6 +124,30 @@ async def test_workspace_management_is_opt_in_and_old_dialogue_still_runs(repos,
         assert OLD_TEXT in [item["text"] for item in transcript.json()["items"]]
 
 
+async def test_catalogue_only_advertises_the_local_bridge_for_the_enabled_request(repos, tmp_path):
+    system = _system(tmp_path, repos, Clock())
+    tokens = [
+        {"sha256": token_digest("owner"), "scope_id": ACTOR.scope_id, "actor_id": ACTOR.actor_id},
+        {"sha256": token_digest("peer"), "scope_id": ACTOR.scope_id, "actor_id": "peer"},
+        {"sha256": token_digest("disabled"), "scope_id": "not-enabled", "actor_id": ACTOR.actor_id},
+    ]
+    app = create_app(system, TokenAuth(tokens))
+    async with system.lifespan(), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as api:
+        async def catalogue(token):
+            response = await api.get("/dialogue/skills", headers=_bearer(token))
+            assert response.status_code == 200
+            return response.json()
+
+        default = await catalogue("owner")
+        assert default["workspace_management"] == 1 and "local_device_bridge" not in default
+        app.state.local_device_bridge = lambda request: request.state.actor.actor_id == ACTOR.actor_id
+        assert (await catalogue("owner"))["local_device_bridge"] == 1
+        peer = await catalogue("peer")
+        assert peer["workspace_management"] == 1 and "local_device_bridge" not in peer
+        disabled = await catalogue("disabled")
+        assert "workspace_management" not in disabled and "local_device_bridge" not in disabled
+
+
 async def test_pairing_is_owned_single_use_and_credentials_are_retained_only_as_digests(repos, tmp_path):
     system = _system(tmp_path, repos, Clock())
     async with system.lifespan(), clients(system) as (api, peer, other):

@@ -250,6 +250,9 @@ def routes(system):
             result["foreground_tables"] = {"uploads": 1, "versions": 1}
         if local_devices is not None and local_devices.enabled(_actor(request)):
             result["workspace_management"] = 1
+            bridge = getattr(request.app.state, "local_device_bridge", None)
+            if bridge is not None and bridge(request):
+                result["local_device_bridge"] = 1
         if workspace_evidence is not None and workspace_evidence.enabled(_actor(request)):
             result["workspace_evidence"] = 1
         if workspace_waits is not None and workspace_waits.enabled(_actor(request)):

@@ -127,7 +127,8 @@ export function HarnessProjectFiles({client, project, close, analyze, capabiliti
         onClose={() => setOverview(undefined)} />}</article>)}
     {(capabilities.workspace_management === 1 || capabilities.table_sync === 1) && <HarnessProjectDeviceManagement
       client={client} projectId={project.id} projectName={project.name} sources={sources}
-      management={capabilities.workspace_management === 1} sync={capabilities.table_sync === 1} onChange={onAccessChange} />}
+      management={capabilities.workspace_management === 1} bridge={capabilities.local_device_bridge === 1}
+      sync={capabilities.table_sync === 1} onChange={onAccessChange} />}
     {!sources.length && <p>项目中暂无数据表。</p>}{details && <pre>{details}</pre>}
     {table && <section aria-label={(table.source.name || "数据表") + " · 数据预览"}><h3>{table.source.name || "数据表"}</h3>
       {table.error ? <p role="alert">{table.error} <button type="button" className="dara-chip" disabled={busy}
