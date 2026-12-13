@@ -41,6 +41,8 @@ _REQUEST_HEADERS = {"accept", "authorization", "content-type", "content-length",
                     "if-match", "range", "if-none-match"}
 _RESPONSE_HEADERS = {"cache-control", "content-type", "content-length", "content-disposition", "content-range",
                      "content-encoding", "etag", "retry-after", "x-request-id"}
+_PUBLIC_ASSETS = {"favicon.ico": "image/x-icon", "favicon.svg": "image/svg+xml",
+                  "daraos-wordmark-gradient.png": "image/png", "dara-portrait.jpg": "image/jpeg"}
 _PRIVATE_PATH = re.compile(r"/(?:me/local-(?:session(?:/.*)?|folder-selections|folder-projects/recent)"
                            r"|projects/(?:open-local-folder|[^/]+/local-(?:folder|device)(?:/.*)?))")
 
@@ -314,11 +316,17 @@ def create_bridge(upstream, owner, folder, origin, web_dist, *, chooser=pick_fol
 
     app.mount("/api/harness", api)
     app.mount("/assets", PersonalAssets(directory=web_dist / "assets"), name="assets")
+    if (web_dist / "fonts").is_dir():
+        app.mount("/fonts", StaticFiles(directory=web_dist / "fonts"), name="fonts")
 
     @app.get("/{path:path}")
     async def web(path: str):
-        if path == "favicon.ico" and (web_dist / path).is_file():
-            return FileResponse(web_dist / path)
+        if path in _PUBLIC_ASSETS:
+            if (web_dist / path).is_file():
+                return FileResponse(web_dist / path, media_type=_PUBLIC_ASSETS[path])
+            return Response(status_code=404)
+        if path.startswith("fonts/"):
+            return Response(status_code=404)
         return FileResponse(web_dist / "index.html", headers={"Cache-Control": "no-cache"})
 
     return app

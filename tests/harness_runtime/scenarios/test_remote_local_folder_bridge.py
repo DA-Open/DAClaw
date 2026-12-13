@@ -66,6 +66,9 @@ def build_files(tmp_path):
     web = tmp_path / "web"
     (web / "assets").mkdir(parents=True)
     (web / "assets" / "index.js").write_text("export {};", encoding="utf-8")
+    (web / "fonts").mkdir()
+    (web / "fonts" / "sample.woff2").write_bytes(b"font-fixture")
+    (web / "daraos-wordmark-gradient.png").write_bytes(b"brand-fixture")
     (web / "index.html").write_text("isolated-app-asset", encoding="utf-8")
     folder = tmp_path / "用户合成项目"
     folder.mkdir()
@@ -97,6 +100,12 @@ async def test_remote_open_retry_read_renew_and_revoke(repos, tmp_path, monkeypa
                     asset = await api.get(origin + "/assets/index.js")
                     assert asset.headers["Content-Type"].startswith("text/javascript")
                     assert asset.headers["X-Content-Type-Options"] == "nosniff"
+                    public_image = await api.get(origin + "/daraos-wordmark-gradient.png")
+                    assert public_image.headers["Content-Type"] == "image/png"
+                    assert public_image.content == b"brand-fixture"
+                    assert (await api.get(origin + "/fonts/sample.woff2")).content == b"font-fixture"
+                    assert (await api.get(origin + "/fonts/unknown.woff2")).status_code == 404
+                    assert (await api.get(origin + "/chat/an-existing-project")).text == "isolated-app-asset"
                     skills = await _json_ok(api.get("/dialogue/skills"))
                     assert {"local_folder_projects", "local_folder_tree", "local_folder_renewal"} <= skills.keys()
                     for other in tokens[1:]:
