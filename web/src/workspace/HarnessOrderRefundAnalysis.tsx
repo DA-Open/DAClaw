@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { Dialog } from "./components";
 import { convPath, key, pathId, type Flow, type HarnessClient, type Page, type Source } from "./harnessClient";
 import { localFolderPreview, localFolderStatus, type LocalFolderPreview } from "./harnessLocalFolderTreeApi";
@@ -70,15 +70,17 @@ function ReconciliationForm({client, projectId, conversationId}: {
   const [error, setError] = useState("");
   const pending = useRef<Pending>(undefined);
 
-  async function refresh(signal?: AbortSignal) {
+  const refresh = useCallback(async (signal?: AbortSignal) => {
     const page = await client.get<Page<Source>>(project + "/sources", signal);
-    setSources(page.items.filter(item => item.available && item.revision != null && (item.name || item.path).toLowerCase().endsWith(".csv")));
-  }
+    if (!signal?.aborted) {
+      setSources(page.items.filter(item => item.available && item.revision != null && (item.name || item.path).toLowerCase().endsWith(".csv")));
+    }
+  }, [client, project]);
   useEffect(() => {
     const abort = new AbortController();
     void refresh(abort.signal).catch(problem => { if (!abort.signal.aborted) setError(String(problem)); });
     return () => abort.abort();
-  }, [client, project]);
+  }, [refresh]);
   useEffect(() => {
     if (!flow?.id || ["succeeded", "failed", "cancelled"].includes(flow.phase)) return;
     const abort = new AbortController();

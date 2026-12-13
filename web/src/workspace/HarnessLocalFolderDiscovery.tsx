@@ -224,27 +224,33 @@ function DiscoveryPanel({client, projectId}: {client: HarnessClient; projectId: 
   </div>;
 }
 
-export function HarnessLocalFolderDiscovery({ client, projectId, connected, inline = false }: {
+type DiscoveryProps = {
   client: HarnessClient;
   projectId: string;
-  connected: boolean;
   inline?: boolean;
-}) {
-  const [open, setOpen] = useState(false);
-  const [available, setAvailable] = useState<string>();
+};
+
+export function HarnessLocalFolderDiscovery({ connected, ...props }: DiscoveryProps & { connected: boolean }) {
+  return connected ? <ConnectedDiscovery key={props.projectId} {...props} /> : null;
+}
+
+function ConnectedDiscovery({ client, projectId, inline = false }: DiscoveryProps) {
+  const [openFor, setOpenFor] = useState<HarnessClient>();
+  const [availableFor, setAvailableFor] = useState<HarnessClient>();
   useEffect(() => {
     let check: AbortController | undefined;
-    setOpen(false);
-    setAvailable(undefined);
-    if (!connected) return;
     function refresh() {
       check?.abort();
       const next = new AbortController();
       check = next;
       void localFolderStatus(client, projectId, next.signal).then(status => {
-        if (!next.signal.aborted) setAvailable(status.status === "available" ? projectId : undefined);
+        if (next.signal.aborted) return;
+        setAvailableFor(status.status === "available" ? client : undefined);
+        if (status.status !== "available") setOpenFor(undefined);
       }).catch(() => {
-        if (!next.signal.aborted) setAvailable(undefined);
+        if (next.signal.aborted) return;
+        setAvailableFor(undefined);
+        setOpenFor(undefined);
       });
     }
     refresh();
@@ -253,14 +259,16 @@ export function HarnessLocalFolderDiscovery({ client, projectId, connected, inli
       window.removeEventListener("focus", refresh);
       check?.abort();
     };
-  }, [client, connected, projectId]);
-  if (!connected || available !== projectId) return null;
+  }, [client, projectId]);
+  if (availableFor !== client) return null;
+  const open = openFor === client;
   const panel = open ? <DiscoveryPanel key={projectId} client={client} projectId={projectId} /> : null;
   return <section aria-label="本机资料发现">
-    <button type="button" className="dara-secondary" aria-expanded={open} onClick={() => setOpen(value => !value)}>
+    <button type="button" className="dara-secondary" aria-expanded={open}
+      onClick={() => setOpenFor(open ? undefined : client)}>
       查找本机资料
     </button>
-    {inline ? panel : open && <Dialog title="查找本机资料" close={() => setOpen(false)} className="dara-harness-settings">
+    {inline ? panel : open && <Dialog title="查找本机资料" close={() => setOpenFor(undefined)} className="dara-harness-settings">
       {panel}
     </Dialog>}
   </section>;
