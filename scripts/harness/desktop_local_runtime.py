@@ -182,7 +182,8 @@ def _spec(owner, token, version_root):
     # Uploads, data tools and verification must be able to see their managed
     # version volume. Local source folders remain behind their device grants.
     grants = {role.value: {"paths": [str(version_root)]} for role in AgentRole}
-    return {"tokens": [{"scope_id": scope, "actor_id": owner.actor_id, "sha256": token_digest(token)}],
+    return {"tokens": [{"scope_id": scope, "actor_id": owner.actor_id, "sha256": token_digest(token),
+                        "personal_feishu": True}],
             "disabled_tools": ["feishu.send_message"],
             "users": {scope: grants},
             "features": {scope: features}}
@@ -260,7 +261,7 @@ async def _running(dsn, postgres, folder, web_dist, identity, token, nonce, stop
     config = HarnessConfig(
         database_dsn=dsn, artifact_root=folder / "artifacts", data_version_root=folder / "versions",
         actor_model_key=identity.model_key, remote_local_folders=True, planned_workspace_tasks=True,
-        project_methods=True, project_report_updates=True, feishu_auto_dispatch=False,
+        project_methods=True, project_report_updates=True, feishu_auto_dispatch=False, feishu_personal_schedules=True,
     )
     spec = _spec(owner, token, config.data_version_root)
     system = build_system(config, _PersonalOnly(), policy_spec=spec)

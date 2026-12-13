@@ -58,7 +58,10 @@ def routes(system):
         if payload.kind == "web_change" and payload.schedule.kind == "once":
             baseline = await runner.baseline_for_once(payload)
             await require_active(actor)
-        return await tasks.create(actor, payload, runner.clock(), baseline=baseline)
+        route_key = None
+        if payload.delivery.feishu and runner.personal_feishu_enabled(actor):
+            route_key = await runner.personal_feishu_key(actor, required=True)
+        return await tasks.create(actor, payload, runner.clock(), baseline=baseline, feishu_route_key=route_key)
 
     @router.patch("/{task_id}")
     async def edit(task_id: str, payload: EditIn, request: Request):
@@ -83,7 +86,13 @@ def routes(system):
                 and payload.paused is not True and (expected["status"] != "paused" or payload.paused is False)):
             baseline = await runner.baseline_for_once(spec)
             await require_active(actor)
-        return await tasks.edit(actor, task_id, spec, payload.paused, runner.clock(), expected=expected, baseline=baseline)
+        personal_feishu = runner.personal_feishu_enabled(actor)
+        confirm_feishu = personal_feishu and payload.delivery is not None and payload.delivery.feishu and payload.paused is not True
+        route_key = None
+        if personal_feishu and spec.delivery.feishu and (confirm_feishu or payload.paused is False):
+            route_key = await runner.personal_feishu_key(actor, required=confirm_feishu)
+        return await tasks.edit(actor, task_id, spec, payload.paused, runner.clock(), expected=expected, baseline=baseline,
+                                personal_feishu=personal_feishu, confirm_feishu=confirm_feishu, feishu_route_key=route_key)
 
     @router.delete("/{task_id}")
     async def delete(task_id: str, request: Request):

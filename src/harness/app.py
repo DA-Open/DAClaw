@@ -491,6 +491,7 @@ def build_system(
         scheduled_runner = ScheduledTaskRunner(
             scheduled_tasks, read_public_page, search_public, runner.personal_models, repos.events,
             dispatcher, runtime_clock, auto_dispatch=config.feishu_auto_dispatch,
+            personal_feishu_accounts=feishu_bots.accounts if config.feishu_personal_schedules else (),
             account_gate=web_watch_runner.unavailable_reason, web_origin=config.public_web_origin,
             preferences=lambda actor: scheduled_preferences(dialogue, actor),
         )
@@ -511,6 +512,7 @@ def build_system(
         app_id = os.getenv(config.feishu_app_id_env, "")
         return {
             "auto_dispatch": config.feishu_auto_dispatch,
+            "personal_schedules": config.feishu_personal_schedules,
             "credentials_available": bool(app_id and os.getenv(config.feishu_app_secret_env)),
             "bot_app_id": app_id if re.fullmatch(r"cli_[a-zA-Z0-9]+", app_id) else None,
         }

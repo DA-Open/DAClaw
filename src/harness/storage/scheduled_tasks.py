@@ -200,7 +200,20 @@ def local_plan_id(actor, key):
 
 
 def _rule_view(row):
-    return {**row["spec"], **{key: row[key] for key in _RULE_PUBLIC}}
+    result = {**row["spec"], **{key: row[key] for key in _RULE_PUBLIC}}
+    if row.get("feishu_authorization") is not None:
+        result["feishu_confirmation"] = row["feishu_authorization"].get("confirmation")
+    return result
+
+
+def _personal_feishu_authorization(route_key, now):
+    return {"route_key": route_key, "after": now.isoformat(), "confirmation": uuid4().hex}
+
+
+def _feishu_start(schedule, now):
+    if schedule.kind == "interval":
+        return next_due(schedule, now, now)
+    return first_due(schedule, now)
 
 
 def _new_run_id(rule, ordinal):
@@ -258,12 +271,14 @@ class ScheduledTasks:
                 raise NotFound("没有本机计划回执。")
             return await self._visible_rule(tx, row)
 
-    async def create(self, actor, spec, now, *, baseline=None, key=None):
+    async def create(self, actor, spec, now, *, baseline=None, key=None, feishu_route_key=None):
         identity = local_plan_id(actor, key) if key is not None else new_id("scheduled")
         values = {"id": identity, **_owner(actor), "spec": spec.record(),
                   "status": "enabled", "created_at": now, "updated_at": now, "deleted_at": None,
                   "last_run_at": None, "last_status": None, "lease_until": MINIMUM_LEASE,
                   "claim_token": None, "ordinal": 0, "digest": None, "sample": None, "seen": []} | (baseline or {})
+        if feishu_route_key:
+            values["feishu_authorization"] = _personal_feishu_authorization(feishu_route_key, now)
         async with self.store.transaction() as tx:
             await tx.lock_scope(actor.scope_id)
             if spec.kind == "local_workspace":
@@ -276,9 +291,11 @@ class ScheduledTasks:
                     return _rule_view(existing)
             if len(await tx.rows("scheduled_rules", {**_owner(actor), "deleted_at": None}, limit=MAX_RULES)) >= MAX_RULES:
                 raise InvalidRequest("每个账号最多保留 32 个定时任务。")
-            return _rule_view(await tx.insert("scheduled_rules", values | {"next_run_at": first_due(spec.schedule, now)}))
+            due = _feishu_start(spec.schedule, now) if feishu_route_key else first_due(spec.schedule, now)
+            return _rule_view(await tx.insert("scheduled_rules", values | {"next_run_at": due}))
 
-    async def edit(self, actor, task_id, spec, paused, now, *, expected, baseline=None):
+    async def edit(self, actor, task_id, spec, paused, now, *, expected, baseline=None,
+                   personal_feishu=False, confirm_feishu=False, feishu_route_key=None):
         async with self.store.transaction() as tx:
             if spec.kind == "local_workspace" or expected["kind"] == "local_workspace":
                 await tx.lock_scope(actor.scope_id)
@@ -314,7 +331,24 @@ class ScheduledTasks:
                 next_state = "enabled"
             elif state == "paused":
                 next_run = None
-            if not changed_definition and next_state == state:
+            old_authorization = current.get("feishu_authorization")
+            authorization = old_authorization
+            if not spec.delivery.feishu:
+                authorization = None
+            elif paused is True and changed_definition and (personal_feishu or old_authorization is not None):
+                authorization = {}
+            elif (personal_feishu or old_authorization is not None) and paused is not True:
+                resuming = paused is False and state == "paused"
+                same_route = (old_authorization or {}).get("route_key") == feishu_route_key
+                if feishu_route_key and (confirm_feishu or (resuming and same_route)):
+                    authorization = _personal_feishu_authorization(feishu_route_key, now)
+                    if next_state == "enabled":
+                        next_run = _feishu_start(spec.schedule, now)
+                elif changed_definition:
+                    authorization = {}
+                if resuming and next_state == "enabled":
+                    next_run = _feishu_start(spec.schedule, now)
+            if not changed_definition and next_state == state and authorization == old_authorization:
                 return _rule_view(current)
             changes = {"spec": spec.record(), "updated_at": now, "status": next_state,
                        "next_run_at": next_run, "claim_token": None, "lease_until": MINIMUM_LEASE}
@@ -323,7 +357,9 @@ class ScheduledTasks:
             elif state == "paused" and next_state == "enabled" and spec.kind == "web_change":
                 changes.update(digest=None, sample=None)
             changes.update(baseline or {})
-            if changed_definition or next_state == "paused":
+            if authorization != old_authorization:
+                changes["feishu_authorization"] = authorization
+            if changed_definition or next_state == "paused" or authorization != old_authorization:
                 await self._suppress_future(tx, task_id, now)
             return _rule_view(await tx.update("scheduled_rules", task_id, changes))
 
@@ -560,28 +596,33 @@ class ScheduledTasks:
                         {"claim_token": str(uuid4()), "available_at": now + LEASE}))
         return claims
 
-    async def _claimed_delivery(self, tx, claim, now):
+    async def _claimed_delivery(self, tx, claim, now, *, route_key=None, personal_feishu=False):
         rule = await tx.get("scheduled_rules", claim["task_id"], lock=True)
         if not rule or rule["status"] not in {"enabled", "completed"}:
             return None
         row = await tx.get("scheduled_runs", claim["id"], lock=True)
         if (row and row["ready"] and claim.get("claim_token") and row["claim_token"] == claim["claim_token"]
                 and row["available_at"] > now):
+            authorization = rule.get("feishu_authorization")
+            if route_key is not None and (personal_feishu or authorization is not None):
+                if (not personal_feishu or not authorization or authorization["route_key"] != route_key
+                        or row["scheduled_at"] <= datetime.fromisoformat(authorization["after"])):
+                    return None
             return row
         return None
 
-    async def bind_route(self, claim, key, now):
+    async def bind_route(self, claim, key, now, *, personal_feishu=False):
         async with self.store.transaction() as tx:
-            row = await self._claimed_delivery(tx, claim, now)
+            row = await self._claimed_delivery(tx, claim, now, route_key=key, personal_feishu=personal_feishu)
             if row is None or (row["route_key"] and row["route_key"] != key):
                 return False
             await tx.update("scheduled_runs", row["id"], {"route_key": key,
                 "first_attempt_at": row["first_attempt_at"] or now, "attempts": row["attempts"] + 1})
             return True
 
-    async def delivery_active(self, claim, key, now):
+    async def delivery_active(self, claim, key, now, *, personal_feishu=False):
         async with self.store.transaction() as tx:
-            row = await self._claimed_delivery(tx, claim, now)
+            row = await self._claimed_delivery(tx, claim, now, route_key=key, personal_feishu=personal_feishu)
             return row is not None and row["route_key"] == key
 
     async def finish_delivery(self, claim, now, status, receipt=None):

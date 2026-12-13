@@ -268,7 +268,19 @@ def routes(system):
             reason = "此账号尚未开通机器人管理。可将个人信息中的账号标识发给管理员申请开通。"
         elif not result["enabled"]:
             reason = "服务尚未配置机器人的凭据存储，请联系管理员。"
+        runner = getattr(getattr(system, "scheduler", None), "scheduled_tasks", None)
+        scheduled = "not_enabled"
+        if runner is not None and result["enabled"] and runner.personal_feishu_enabled(actor):
+            if not await runner.personal_feishu_key(actor):
+                scheduled = "needs_verified_bot"
+            elif await runner.unavailable_reason(actor):
+                scheduled = "paused"
+            elif healthy and heartbeat.get("personal_schedules") is True:
+                scheduled = "ready"
+            else:
+                scheduled = "waiting_scheduler"
         return result | {"delivery_available": delivery, "unavailable_reason": reason,
+                         "scheduled_delivery_status": scheduled, "private_chat_status": "not_enabled",
                          "local_personal_entry": not registry.manages(actor) and
                          os.getenv("DARAOS_ENABLE_MANAGED_PERSONAL") == "1"}
 

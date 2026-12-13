@@ -86,6 +86,7 @@ class FeishuBots:
     def _select(self, state, bot_id):
         if state["selected"] != bot_id:
             state["selected_since"] = datetime.fromtimestamp(self.clock(), tz=timezone.utc).isoformat()
+            state["selection_generation"] = str(uuid4())
             state["selected"] = bot_id
 
     async def selected(self, actor):
@@ -95,13 +96,14 @@ class FeishuBots:
             return None
         if key == DEPLOYMENT:
             if self._bound(actor) and state["deployment"]:
-                return {"id": key, "selected_since": state.get("selected_since")}
+                return {"id": key, "selected_since": state.get("selected_since"),
+                        "selection_generation": state.get("selection_generation")}
             return None
         bot = state["bots"].get(key)
         if not bot or not bot["verified"]:
             return None
         return {k: bot[k] for k in ("id", "app_id", "app_secret", "recipient", "name")} | {
-            "selected_since": state.get("selected_since")}
+            "selected_since": state.get("selected_since"), "selection_generation": state.get("selection_generation")}
 
     async def view(self, actor, heartbeat, healthy):
         state = await self._read(actor)
@@ -244,7 +246,7 @@ class FeishuBots:
         async with self._edit(actor) as state:
             self._item(state, actor, bot_id)
             if state["selected"] == bot_id:
-                state["selected"] = None
+                self._select(state, None)
 
     async def delete(self, actor, bot_id):
         async with self._edit(actor) as state:
@@ -254,4 +256,4 @@ class FeishuBots:
             else:
                 del state["bots"][bot_id]
             if state["selected"] == bot_id:
-                state["selected"] = None
+                self._select(state, None)

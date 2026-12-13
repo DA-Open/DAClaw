@@ -14,12 +14,21 @@ type BotRecord = {
 type SavedBots = {
   enabled: boolean; items: BotRecord[]; selected_id: string | null;
   local_personal_entry: boolean; delivery_available: boolean | null; unavailable_reason?: string;
+  scheduled_delivery_status?: "not_enabled" | "needs_verified_bot" | "paused" | "waiting_scheduler" | "ready";
+  private_chat_status?: "not_enabled";
 };
 type Delivery = { id: string; topic: string; updated_at: string; status: string };
 type Panel = { kind: "add" } | { kind: "manage" | "verify" | "remove"; id: string };
 const botsPath = "/me/feishu/bots";
 const botPath = (id: string) => botsPath + "/" + pathId(id);
 const checkedTime = new Intl.DateTimeFormat("zh-CN", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+const scheduledLabels = {
+  not_enabled: "当前运行环境未启用个人定时投递。",
+  needs_verified_bot: "请先验证并选择一个机器人。",
+  paused: "当前账号的后台任务暂不可用。",
+  waiting_scheduler: "已选择收件机器人，等待后台调度状态确认。",
+  ready: "可在定时任务中勾选「本人飞书」并保存。断开或更换机器人后，请重新保存需要投递的任务。",
+};
 
 function availability(bot: BotRecord, reachable: boolean) {
   if (!bot.verified) return "待验证";
@@ -144,6 +153,7 @@ export function HarnessFeishuSettings({ client, nickname }: { client: HarnessCli
   const active = panel && panel.kind !== "add" ? bots?.items.find(bot => bot.id === panel.id) : undefined;
   const notice = <>{problem && <p role="alert">{problem}</p>}{feedback && <p role="status">{feedback}</p>}</>;
   const disabled = busy || !reachable;
+  const personalSchedule = bots?.scheduled_delivery_status !== undefined && bots.scheduled_delivery_status !== "not_enabled";
 
   return <>
     <SettingsGroup title="我的机器人">
@@ -157,16 +167,24 @@ export function HarnessFeishuSettings({ client, nickname }: { client: HarnessCli
       {bots?.enabled && !bots.items.length && <p>还没有添加机器人。</p>}
       {bots?.items.map(bot => <SettingsRow key={bot.id} title={<span className="dara-feishu-name"><Bot size={17} />{bot.name}</span>}
         description={<span className="dara-feishu-state"><span>{availability(bot, reachable)}</span>
-          {bot.selected && <span> · {bots.delivery_available === false ? "提醒投递已暂停" : bot.status === "online" && reachable && bots.delivery_available ? "当前接收提醒" : "已选为收件机器人"}</span>}</span>}
+          {bot.selected && <span> · {personalSchedule ? "已选为收件机器人"
+            : bots.delivery_available === false ? "提醒投递已暂停"
+              : bot.status === "online" && reachable && bots.delivery_available ? "当前接收提醒" : "已选为收件机器人"}</span>}</span>}
         controls={<>
           {bots.enabled && <button type="button" className="dara-secondary" disabled={disabled} onClick={() => {
             if (!bot.verified) show({ kind: "verify", id: bot.id });
             else void change(botPath(bot.id) + (bot.selected ? "/disconnect" : "/select"), "POST");
-          }}>{!bot.verified ? "输入验证码" : bot.selected ? "断开" : "连接"}</button>}
+          }}>{!bot.verified ? "输入验证码" : bot.selected ? "断开" : personalSchedule ? "选择" : "连接"}</button>}
           <button type="button" className="dara-icon" aria-label={"管理" + bot.name}
             disabled={busy} onClick={() => show({ kind: "manage", id: bot.id })}><Ellipsis size={17} /></button>
         </>} />)}
     </SettingsGroup>
+    {bots && <SettingsGroup title="飞书与 Dara">
+      <SettingsRow title="定时私聊投递" description={bots.scheduled_delivery_status && bots.scheduled_delivery_status !== "not_enabled"
+        ? scheduledLabels[bots.scheduled_delivery_status]
+        : bots.delivery_available ? "现有部署已启用提醒投递。" : scheduledLabels.not_enabled} />
+      {bots.private_chat_status === "not_enabled" && <SettingsRow title="飞书私聊中的 Dara" description="双向私聊尚未启用。" />}
+    </SettingsGroup>}
     <SettingsGroup title="投递历史">
       <SettingsRow title="最近的提醒" controls={<button type="button" className="dara-secondary" disabled={loadingHistory}
         onClick={() => { void loadHistory(); }}>{loadingHistory ? "读取中…" : deliveries ? "刷新投递记录" : "查看投递记录"}</button>}>
@@ -201,13 +219,13 @@ export function HarnessFeishuSettings({ client, nickname }: { client: HarnessCli
       {panel.kind === "verify" && active && <form className="dara-dialog-form" onSubmit={event => {
         event.preventDefault();
         const code = String(new FormData(event.currentTarget).get("code") ?? "").trim();
-        void change(botPath(active.id) + "/verify", "POST", { code }, () => { show(); setFeedback("已连接「" + active.name + "」。"); });
+        void change(botPath(active.id) + "/verify", "POST", { code }, () => { show(); setFeedback("已验证并选择「" + active.name + "」。"); });
       }}>
-        <p>输入「{active.name}」私聊里的验证码。验证后，新的 Dara 提醒会发到这个机器人。</p>
+        <p>输入「{active.name}」私聊里的验证码。验证后会选择这个机器人，你可以再到定时任务中核对并保存投递设置。</p>
         <label>验证码<input name="code" required autoComplete="one-time-code" inputMode="numeric" pattern="[0-9]{6}" maxLength={6} placeholder="6 位数字" /></label>
         <div className="dara-feishu-actions"><button type="button" className="dara-secondary" disabled={disabled}
           onClick={() => { void change(botPath(active.id) + "/resend", "POST", undefined, () => setFeedback("新的验证码已发送。")); }}>重新发送</button>
-          <button type="submit" className="dara-primary" disabled={disabled}>验证并连接</button></div>
+          <button type="submit" className="dara-primary" disabled={disabled}>{personalSchedule ? "验证并选择" : "验证并连接"}</button></div>
       </form>}
       {panel.kind === "manage" && active && <div className="dara-dialog-form">
         <p>{availability(active, reachable)}{active.checked_at && <> · 上次检查 <time dateTime={active.checked_at}>{checkedTime.format(new Date(active.checked_at))}</time></>}</p>

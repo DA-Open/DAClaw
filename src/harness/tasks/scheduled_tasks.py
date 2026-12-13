@@ -83,12 +83,31 @@ def notice_projection(run):
 
 class ScheduledTaskRunner:
     def __init__(self, store, reader, search, models, events, dispatcher, clock, *,
-                 auto_dispatch, account_gate=None, web_origin=None, preferences=None, web_search=search_web):
+                 auto_dispatch, personal_feishu_accounts=(), account_gate=None, web_origin=None, preferences=None,
+                 web_search=search_web):
         self.store, self.reader, self.search = store, reader, search
         self.models, self.events, self.dispatcher, self.clock = models, events, dispatcher, clock
         self.auto_dispatch, self.account_gate = auto_dispatch, account_gate
+        self.personal_feishu_accounts = frozenset(personal_feishu_accounts)
         self.web_origin, self.preferences = web_origin, preferences
         self.web_search = web_search
+
+    def personal_feishu_enabled(self, actor):
+        return (actor.scope_id, actor.actor_id) in self.personal_feishu_accounts
+
+    @staticmethod
+    def _route_key(actor, route, *, personal):
+        parts = [actor.scope_id, actor.actor_id, route.bot_id, route.app_id, route.recipient,
+                 route.grant_ref, route.selected_since.isoformat() if route.selected_since else None]
+        if personal:
+            parts.append(route.selection_generation)
+        return sha256(canonical_json(parts).encode()).hexdigest()
+
+    async def personal_feishu_key(self, actor, *, required=False):
+        route = await self.dispatcher.route_for_personal_schedule(actor)
+        if route is None and required:
+            raise InvalidTransition("请先在飞书设置中验证并选择你的私聊机器人，再保存定时投递。")
+        return self._route_key(actor, route, personal=True) if route else None
 
     async def unavailable_reason(self, actor):
         if self.models is None:
@@ -317,22 +336,29 @@ class ScheduledTaskRunner:
         actor = _actor(row)
         reconciling = row["first_attempt_at"] is not None
         refused = "manual_confirmation_required" if reconciling else "suppressed"
-        if not self.auto_dispatch or await self.unavailable_reason(actor):
+        personal = self.personal_feishu_enabled(actor)
+        if (not personal and not self.auto_dispatch) or await self.unavailable_reason(actor):
             return refused, None
-        route = await self.dispatcher.route_for_actor(actor.scope_id, actor.actor_id)
-        if route is None or (route.selected_since is not None and row["created_at"] < route.selected_since):
+
+        async def current_route():
+            if personal:
+                return await self.dispatcher.route_for_personal_schedule(actor)
+            return await self.dispatcher.route_for_actor(actor.scope_id, actor.actor_id)
+
+        route = await current_route()
+        time_field = "scheduled_at" if personal else "created_at"
+        if route is None or (route.selected_since is not None and row[time_field] < route.selected_since):
             return refused, None
-        route_key = sha256(canonical_json([actor.scope_id, actor.actor_id, route.bot_id, route.app_id, route.recipient,
-            route.grant_ref, route.selected_since.isoformat() if route.selected_since else None]).encode()).hexdigest()
+        route_key = self._route_key(actor, route, personal=personal)
         now = self.clock()
         first = row["first_attempt_at"] or now
-        if now - first >= RECONCILE_WINDOW or not await self.store.bind_route(row, route_key, now):
+        if now - first >= RECONCILE_WINDOW or not await self.store.bind_route(row, route_key, now, personal_feishu=personal):
             return refused, None
 
         async def authorized():
             return (not await self.unavailable_reason(actor)
-                    and await self.store.delivery_active(row, route_key, self.clock())
-                    and await self.dispatcher.route_for_actor(actor.scope_id, actor.actor_id) == route)
+                    and await self.store.delivery_active(row, route_key, self.clock(), personal_feishu=personal)
+                    and await current_route() == route)
 
         notice = notice_projection(row)
         links = [source["url"] for source in notice["sources"]][:5]
