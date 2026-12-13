@@ -1,7 +1,10 @@
 import type { FixedJob } from "./HarnessMessageRecovery";
 import type { WorkspaceMessageFields } from "./workspaceEvidenceApi";
 
+import { desktopBridge } from "./desktopSession";
+
 const sessionKey = "daraos-harness-session";
+let desktopSessionToken = "";
 
 export type BrowserSession = { available: boolean; remembered: boolean; pairing?: boolean };
 export type Me = { nickname: string; avatar?: string | null; use_memory: boolean; proactive_paused: boolean; scope_paused: boolean; global_paused: boolean };
@@ -44,10 +47,15 @@ export type Flow = {
 };
 
 export function sessionToken() {
+  if (desktopBridge?.credentialIsolation) return desktopSessionToken;
   try { return sessionStorage.getItem(sessionKey) ?? ""; } catch { return ""; }
 }
 
 export function rememberSession(token: string) {
+  if (desktopBridge?.credentialIsolation) {
+    desktopSessionToken = token;
+    return;
+  }
   try {
     if (token) sessionStorage.setItem(sessionKey, token);
     else sessionStorage.removeItem(sessionKey);
@@ -62,7 +70,7 @@ export function openConversationWindow(conversationId: string, token = sessionTo
   try {
     // Start with a same-origin blank document and sever the opener before navigation.
     child.opener = null;
-    if (token) child.sessionStorage.setItem(sessionKey, token);
+    if (token && !desktopBridge?.credentialIsolation) child.sessionStorage.setItem(sessionKey, token);
     child.location.replace(url.href);
   } catch {
     child.close();

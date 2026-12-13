@@ -32,6 +32,7 @@ import { copyConversationTitle, copyPrivateConversationLink, copyRecentConversat
 import { MessageActions } from "./MessageActions";
 import { convPath, HarnessClient, HarnessError, key, pathId, rememberSession, sessionToken } from "./harnessClient";
 import type { Conversation, Flow, Me, Message, Page, Project, Source, Timeline, UploadedAttachment } from "./harnessClient";
+import { desktopBridge } from "./desktopSession";
 import { messageAnchor, daraMessagePath, useHistoricalMessage } from "./historyAnchor";
 import "./workspace.css";
 import "./data-expert.css";
@@ -77,13 +78,15 @@ export function HarnessWorkspace({ id, research, workspaceEntry }: { id?: string
   const [token, setToken] = useState("");
   const [feishuLogin, setFeishuLogin] = useState(false);
   const [advancedLogin, setAdvancedLogin] = useState(false);
+  const [canRememberDesktop, setCanRememberDesktop] = useState(false);
+  const [rememberDesktop, setRememberDesktop] = useState(false);
   const [pairingAvailable, setPairingAvailable] = useState(false);
   const [usePairing, setUsePairing] = useState(() => new URLSearchParams(window.location.search).get("connect") === "personal");
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
   const navigate = useNavigate();
 
-  const connect = useCallback(async (value: string, signal?: AbortSignal) => {
+  const connect = useCallback(async (value: string, signal?: AbortSignal, desktopIntent?: boolean) => {
     setBusy(true);
     setError("");
     const client = new HarnessClient(value);
@@ -91,6 +94,11 @@ export function HarnessWorkspace({ id, research, workspaceEntry }: { id?: string
       const [identity, me] = await Promise.all([
         client.get<{ account_id: string }>("/me/session", signal), client.get<Me>("/me", signal),
       ]);
+      if (signal?.aborted) return;
+      if (desktopIntent !== undefined && desktopBridge?.credentialIsolation
+          && !await desktopBridge.login(value, desktopIntent)) {
+        throw new Error("无法核验此桌面所配置的账号，或保持登录当前不可用。");
+      }
       if (signal?.aborted) return;
       rememberSession(value);
       setSession({ client, id: identity.account_id, me });
@@ -106,13 +114,20 @@ export function HarnessWorkspace({ id, research, workspaceEntry }: { id?: string
   }, []);
 
   useEffect(() => {
-    const restored = sessionToken();
     const abort = new AbortController();
     async function restore() {
       const client = new HarnessClient("");
       const login = await client.feishuLogin(abort.signal).catch(() => undefined);
       if (abort.signal.aborted) return;
       setFeishuLogin(Boolean(login?.enabled));
+      let restored = sessionToken();
+      if (desktopBridge?.credentialIsolation) {
+        const capabilities = await desktopBridge.capabilities().catch(() => undefined);
+        if (abort.signal.aborted) return;
+        setCanRememberDesktop(Boolean(capabilities?.remember));
+        if (!restored) restored = await desktopBridge.restore().catch(() => null) ?? "";
+        if (abort.signal.aborted) return;
+      }
       if (restored) { await connect(restored, abort.signal); return; }
       if (login?.remembered) { await connect("", abort.signal); return; }
       const issue = new URLSearchParams(window.location.search).get("login");
@@ -148,10 +163,12 @@ export function HarnessWorkspace({ id, research, workspaceEntry }: { id?: string
   if (session) return <SignedWorkspace key={session.id} feishuLogin={feishuLogin} id={id} research={research} workspaceEntry={workspaceEntry} session={session} onMe={me => setSession({ ...session, me })}
     signOut={async () => {
       if (feishuLogin) await session.client.write("/auth/feishu/logout", "POST");
+      if (desktopBridge?.credentialIsolation) await desktopBridge.forget();
       await session.client.clearBrowserSession();
       rememberSession("");
       setSession(undefined);
       setUsePairing(false);
+      setRememberDesktop(false);
       navigate("/", { replace: true });
       void new HarnessClient("").browserSession().then(value => {
         setPairingAvailable(Boolean(value.pairing));
@@ -163,7 +180,7 @@ export function HarnessWorkspace({ id, research, workspaceEntry }: { id?: string
     <form onSubmit={event => {
       event.preventDefault();
       const value = token.trim();
-      if (value) void (pairing ? pair(value) : connect(value));
+      if (value) void (pairing ? pair(value) : connect(value, undefined, rememberDesktop));
     }} autoComplete="off">
       <Wordmark dark={false} />
       <h1>{feishuLogin ? "登录 DaraOS" : "连接 DaraOS"}</h1>
@@ -177,6 +194,11 @@ export function HarnessWorkspace({ id, research, workspaceEntry }: { id?: string
       {(!feishuLogin || advancedLogin) && <>
       <label>{pairing ? "本人配对码" : "Harness 访问令牌"}<input type="password" autoComplete="off" value={token} required
         onChange={event => setToken(event.target.value)} disabled={busy} /></label>
+      {canRememberDesktop && !pairing && <label className="dara-desktop-remember">
+        <input type="checkbox" checked={rememberDesktop} disabled={busy}
+          onChange={event => setRememberDesktop(event.target.checked)} />
+        在此桌面保持登录
+      </label>}
       {pairing && <p>在已连接的本人网页打开「设置 → 个人信息」生成 8 位配对码。连接后，这个浏览器会记住你的本人账号。</p>}
       <button type="submit" className="dara-primary" disabled={busy || !token.trim()}>
         {busy ? "正在连接…" : pairing ? "连接本人账号" : "连接"}
@@ -453,9 +475,10 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
     let cursor: string | undefined;
     let delay = 1500;
     let lastFullRead = 0;
+    const desktopNotices = desktopBridge?.capabilities().then(value => value.notifications).catch(() => false);
     async function load() {
       try {
-        if (document.hidden && !initial) return;
+        if (document.hidden && !initial && !(desktopNotices && await desktopNotices)) return;
         const id = currentConversation!;
         // Full reads also reproject completed device-backed replies after external revocation.
         if (cursor && evidenceVisible.current && Date.now() - lastFullRead >= 12000) cursor = undefined;
@@ -479,6 +502,14 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
             if (partner.kind !== "dara" && partner.unread) clearRecentUnread(id);
           }
         }
+        if (cursor && desktopNotices && await desktopNotices && !signal.aborted && !document.hasFocus()) {
+          for (const message of next.items) {
+            if (message.kind === "reminder" || (message.kind === "assistant" && message.status === "succeeded")) {
+              desktopBridge?.notifyConversation({ conversationId: id, messageId: message.id });
+            }
+          }
+        }
+        if (signal.aborted) return;
         if (!cursor) { setTimeline(next); lastFullRead = Date.now(); }
         else if (next.items.length) setTimeline(previous => {
           const merged = new Map(previous.items.map(item => [item.id, item]));

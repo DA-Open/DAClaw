@@ -1,0 +1,57 @@
+# DaraOS 的 Windows 桌面壳
+
+桌面壳启动现有的本人版 React 页面与 V1-A 本机 Python 桥。常驻 API、账号与项目仍由原服务负责。
+
+## 试跑
+
+需要 Windows x64、Node.js 22.12 或更高版本，以及已可运行 Harness 的 Python 环境。从仓库根目录构建。
+
+```powershell
+npm --prefix web run build
+npm --prefix desktop ci
+npm --prefix desktop test
+npm --prefix desktop start -- --config 'C:\DaraTrial\desktop.json'
+```
+
+将配置保存为当前 Windows 用户的私有文件，替换以下所有示例目录、账号和 API 地址。Python 环境需能从 `cwd` 导入 `scripts.harness.remote_folder_bridge` 和 `harness`。源码开发环境可按已有 Harness 安装方式设置 `PYTHONPATH`。
+
+```json
+{
+  "origin": "http://127.0.0.1:8190",
+  "userData": "C:/DaraTrial/profile",
+  "notifications": false,
+  "python": {
+    "executable": "C:/Env/dara/Scripts/python.exe",
+    "cwd": "C:/Checkout/DAClaw",
+    "argv": [
+      "-m", "scripts.harness.remote_folder_bridge",
+      "--upstream", "https://api.example.org",
+      "--scope", "my-scope", "--actor", "my-account",
+      "--state-dir", "C:/DaraTrial/bridge-state",
+      "--web-dist", "C:/Checkout/DAClaw/daclaw_cli/web_dist",
+      "--port", "8190"
+    ]
+  }
+}
+```
+
+远端 API 使用可信 HTTPS。本机合成测试可用字面地址 `127.0.0.1`。壳只在对应 Python 子进程以本轮 nonce 证明 HTTP 就绪后载入该 loopback 页面。固定端口与专用 Chromium profile 支持稳定登录。同一 profile 的第二次启动聚焦原窗口。支持 `--conversation ID` 及可选的 `--message ID` 打开已授权的原会话。
+
+首次登录时，可以主动勾选「在此桌面保持登录」。Electron 主进程向同一 Python 桥复核令牌和所配置的账号，然后通过 Windows DPAPI 加密保存。普通进程退出后可再次核验和恢复。在「个人设置 → 切换账号」移除该登录。浏览器入口继续使用自己的会话行为。
+
+## 通知和离线
+
+设置 `notifications: true` 后，在已打开的会话收到新提醒或成功回复且桌面窗口无焦点时，可发送系统通知。通知只显示通用文案，点击回到原会话和消息。Windows 原生通知需在受信安装阶段正确登记 `com.daraos.desktop` 的开始菜单快捷方式和系统通知激活信息。这个免安装试包可验证会话定位，系统通知展示仍需在完成登记的环境验收。
+
+本机桥接退出或页面加载失败时，应用会显示可重试的本机连接提示。常驻服务断开时，现有页面显示 API 连接状态。窗口关闭会通知同一 Python 子进程退出，必要时有界回收。诊断或自动测试可加 `hidden: true`，该模式会禁止真实桌面通知。
+
+## 试包、更新与回退
+
+```powershell
+npm --prefix desktop run pack:win -- 'C:\DaraTrial\shell-new'
+& 'C:\DaraTrial\shell-new\DaraOS.exe' --config 'C:\DaraTrial\desktop.json'
+```
+
+试包是可解压运行的 Electron 壳和 Windows 运行时，Python 环境、同版桥接代码和 React 构建按配置路径提供。Electron 版本由 lockfile 固定。更新时在新目录生成试包，退出旧窗口后用新目录启动。保留旧目录、上一版 Python 桥与对应 React 构建可一并回退。也可直接从浏览器访问独立启动的既有回环页面。Windows 安装签名、开始菜单登记和自动更新应在正式分发时配置。
+
+Electron 的相关要求见[桌面应用安全](https://www.electronjs.org/docs/latest/tutorial/security)、[Windows 通知](https://www.electronjs.org/docs/latest/tutorial/notifications#platform-considerations)和[本机凭据加密](https://www.electronjs.org/docs/latest/api/safe-storage)。
