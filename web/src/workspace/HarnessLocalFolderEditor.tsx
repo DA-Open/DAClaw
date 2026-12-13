@@ -49,6 +49,8 @@ function outcomeText(receipt: LocalWriteReceipt) {
   if (receipt.reason === "no_space") return "本机可用空间不足。";
   if (receipt.reason === "operation_missing") return "暂未找到这条操作记录。";
   if (receipt.reason === "private_state_requires_same_volume") return "原件写入要求项目文件夹与本机私有操作目录位于同一磁盘卷。当前文件仍可预览。";
+  if (receipt.reason === "private_state_unavailable") return "此卷无法保留私有的操作记录。请核对本机 NTFS 磁盘权限。当前文件仍可预览。";
+  if (receipt.reason === "unsupported_volume") return "原件写入需要本机 NTFS 磁盘。";
   if (receipt.reason === "authorization_required") return "本机写权限已变化，请重新核对授权。";
   return "操作未完成。请检查本机文件状态。";
 }

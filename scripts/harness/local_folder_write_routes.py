@@ -116,6 +116,19 @@ class _FolderWrites:
 
     async def allow(self, project_id):
         grant, epoch, local = await self.tree._start(project_id)
+        scope = WriteScope(local.path, local.identity, grant.binding_id, grant.binding_generation)
+        try:
+            await asyncio.to_thread(self.writer.prepare, scope)
+        except WorkspaceReadError as exc:
+            reason = str(exc)
+            if reason == "root_changed":
+                raise InvalidTransition("原文件夹已变化，请刷新项目后重新核对。") from None
+            if reason == "unsupported_volume":
+                raise InvalidTransition("此磁盘无法安全写入。请选择本机 NTFS 磁盘中的项目文件夹。") from None
+            raise InvalidTransition(
+                "无法在项目所在磁盘建立仅当前 Windows 账号可访问的写入状态。"
+                "请改用可写的本机 NTFS 磁盘，或联系磁盘管理员。现有文件仍可预览。"
+            ) from None
         await self.tree._finish(project_id, grant, epoch, local)
         now = self.tree.clock()
         self.access = {project: access for project, access in self.access.items() if access.expires > now}

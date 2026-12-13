@@ -126,10 +126,10 @@ def hold(parent, path, *, mutable=False, inspect_only=False, pin=False):
         _close_handle(handle)
 
 
-def _open_relative(parent, filename, access, disposition, options, *, share=_SHARE_READ):
+def _open_relative(parent, filename, access, disposition, options, *, share=_SHARE_READ, security=None):
     length = len(filename.encode("utf-16-le"))
     name = _UnicodeString(length, length + 2, filename)
-    attributes = _ObjectAttributes(ctypes.sizeof(_ObjectAttributes), parent, ctypes.pointer(name), 0x40, None, None)
+    attributes = _ObjectAttributes(ctypes.sizeof(_ObjectAttributes), parent, ctypes.pointer(name), 0x40, security, None)
     handle = wintypes.HANDLE()
     status = _nt_create(ctypes.byref(handle), access | _SYNCHRONIZE,
                         ctypes.byref(attributes), ctypes.byref(_IoStatusBlock()), None, 0, share,

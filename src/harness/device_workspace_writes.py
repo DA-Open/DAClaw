@@ -18,6 +18,7 @@ from .device_workspace import (
 
 if os.name == "nt":
     from . import _device_workspace_winwrite as _win
+    from ._device_workspace_winvolume import open_private_volume
 
 MAX_TEXT_BYTES = 64 * 1024
 MAX_FILE_BYTES = 16 * 1024 * 1024
@@ -277,36 +278,62 @@ class WorkspaceWrites:
         state = self._state_dir
         if root.is_relative_to(state) or state.is_relative_to(root):
             raise _Stopped("rejected", "private_state_overlaps_project")
-        with _tree(root) as workspace, _win.private_tree(state.parent):
+        with _tree(root) as workspace, _win.private_tree(state.parent) as state_parent, ExitStack() as stack:
             if workspace.identity != scope.root_identity:
                 raise _Stopped("conflict", "root_changed")
-            _win.require_ntfs(workspace.handle)
-            if create:
-                state.mkdir(exist_ok=True)
-            with _win.private_tree(state) as private, ExitStack() as stack:
-                if private.volume != workspace.volume:
-                    raise _Stopped("rejected", "private_state_requires_same_volume")
-                yield _Disk(workspace, private, stack)
+            try:
+                _win.require_ntfs(workspace.handle)
+            except WorkspaceReadError:
+                raise _Stopped("rejected", "unsupported_volume") from None
+            if state_parent.volume == workspace.volume:
+                if create:
+                    state.mkdir(exist_ok=True)
+                elif not state.exists():
+                    raise _Stopped("rejected", "operation_missing")
+                private = stack.enter_context(_win.private_tree(state))
+            else:
+                try:
+                    private = stack.enter_context(open_private_volume(workspace, state, create=create))
+                except FileNotFoundError:
+                    reason = "private_state_unavailable" if create else "operation_missing"
+                    raise _Stopped("rejected", reason) from None
+                except (OSError, WorkspaceReadError):
+                    raise _Stopped("rejected", "private_state_unavailable") from None
+            if private.volume != workspace.volume:
+                raise _Stopped("rejected", "private_state_requires_same_volume")
+            yield _Disk(workspace, private, stack)
 
-    @property
-    def _journal(self):
-        return self._state_dir / "workspace-writes.sqlite3"
-
-    def _journal_exists(self):
+    def prepare(self, scope):
         try:
-            info = self._journal.lstat()
+            with self._workspace(scope):
+                return
+        except _Stopped as exc:
+            raise WorkspaceReadError(exc.reason) from None
+        except OSError:
+            raise WorkspaceReadError("private_state_unavailable") from None
+
+    @staticmethod
+    def _journal_exists(path):
+        try:
+            info = path.lstat()
         except FileNotFoundError:
             return False
         if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400 or info.st_nlink != 1:
             raise WorkspaceReadError("The workspace write journal must be a private file.")
         return True
 
-    def _db(self, *, create=True, read_only=False):
-        exists = self._journal_exists()
+    def _may_have_journal(self, scope):
+        if os.path.normcase(scope.root.drive) != os.path.normcase(self._state_dir.drive):
+            return True
+        return self._journal_exists(self._state_dir / "workspace-writes.sqlite3")
+
+    def _db(self, disk, *, create=True, read_only=False):
+        path = disk.private.root / "workspace-writes.sqlite3"
+        exists = self._journal_exists(path)
         if not create and not exists:
             raise _Stopped("rejected", "operation_missing")
         mode = "ro" if read_only else "rw" if exists or not create else "rwc"
-        database = sqlite3.connect(self._journal.as_uri() + "?mode=" + mode, uri=True, timeout=0.25, isolation_level=None)
+        database = sqlite3.connect(path.as_uri() + "?mode=" + mode, uri=True, timeout=0.25, isolation_level=None)
         try:
             if read_only:
                 return database
@@ -539,9 +566,9 @@ class WorkspaceWrites:
         owner = _scope_key(scope)
         fingerprint = _fingerprint(intent)
         create = intent.kind != "recover"
-        if not create and not self._journal_exists():
+        if not create and not self._may_have_journal(scope):
             raise _Stopped("rejected", "operation_missing")
-        with self._workspace(scope, create=create) as disk, closing(self._db(create=create)) as db:
+        with self._workspace(scope, create=create) as disk, closing(self._db(disk, create=create)) as db:
             inserted = db.execute("INSERT OR IGNORE INTO writes (scope, operation, fingerprint) VALUES (?, ?, ?)",
                                   (owner, key, fingerprint)).rowcount
             if not inserted:
@@ -587,9 +614,9 @@ class WorkspaceWrites:
             self._supported(write=False)
             _key(key)
             _authorize(authorize)
-            if not self._journal_exists():
+            if not self._may_have_journal(scope):
                 return WriteReceipt(key, "rejected", reason="operation_missing")
-            with self._workspace(scope, create=False) as disk, closing(self._db(create=False)) as db:
+            with self._workspace(scope, create=False) as disk, closing(self._db(disk, create=False)) as db:
                 owner = _scope_key(scope)
                 row = self._lookup(db, owner, key) if generation is None or generation == scope.generation else None
                 prior = None
@@ -624,9 +651,9 @@ class WorkspaceWrites:
         try:
             self._supported(write=False)
             _authorize(authorize)
-            if not self._journal_exists():
+            if not self._may_have_journal(scope):
                 return []
-            with self._workspace(scope, create=False), closing(self._db(create=False, read_only=True)) as db:
+            with self._workspace(scope, create=False) as disk, closing(self._db(disk, create=False, read_only=True)) as db:
                 lower, upper = _scope_range(scope)
                 rows = db.execute(
                     "SELECT scope, operation, plan, receipt FROM writes WHERE scope >= ? AND scope < ? "
@@ -649,6 +676,8 @@ class WorkspaceWrites:
                 _authorize(authorize)
                 return items
         except _Stopped as exc:
+            if exc.reason == "operation_missing":
+                return []
             raise WorkspaceReadError(exc.reason) from None
         except (OSError, sqlite3.Error):
             raise WorkspaceReadError("operation_history_unavailable") from None

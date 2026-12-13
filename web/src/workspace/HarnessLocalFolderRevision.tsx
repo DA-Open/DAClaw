@@ -51,6 +51,8 @@ function confirmedFailure(reason: string | null, action: "写回" | "撤销") {
     case "source_changed": return "原文件已变化，" + action + "被拒绝。";
     case "file_in_use": return "原文件正被其他程序占用，" + action + "未执行。";
     case "authorization_required": return "本机写权限或确认已失效，" + action + "未执行。";
+    case "private_state_unavailable": return "此卷无法保留私有操作记录，请核对本机 NTFS 磁盘权限。";
+    case "unsupported_volume": return "修订写回需要本机 NTFS 磁盘。";
     case "no_space": return "本机可用空间不足，" + action + "未执行。";
     case "target_exists": return "目标位置已被占用，" + action + "未覆盖该文件。";
     case "parent_changed": return "原文件所在目录已变化，" + action + "被拒绝。";
