@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Dialog } from "./components";
 import { PreviewTable } from "./HarnessArtifacts";
+import { LocalReportExport } from "./HarnessLocalReportExport";
 import { convPath, HarnessError, pathId, type HarnessClient, type Message, type Source } from "./harnessClient";
 import "./harness-message-recovery.css";
 
@@ -266,7 +267,9 @@ function DeviceStatus({ client, conversationId, messageId, id }: { client: Harne
   </section>;
 }
 
-function DeviceSources({ client, conversationId, messageId }: { client: HarnessClient; conversationId: string; messageId: string }) {
+function DeviceSources({ client, conversationId, messageId, projectId }: {
+  client: HarnessClient; conversationId: string; messageId: string; projectId?: string;
+}) {
   const [refresh, setRefresh] = useState(0);
   const load = useCallback((signal: AbortSignal) => client.get<{ items: ExportSource[] }>(
     convPath(conversationId) + "/messages/" + pathId(messageId) + "/device-export-sources", signal), [client, conversationId, messageId]);
@@ -277,17 +280,20 @@ function DeviceSources({ client, conversationId, messageId }: { client: HarnessC
     {state.value ? state.value.items.length ? <ul className="dara-recovery-list">{state.value.items.map(item => <li key={item.artifact_id}>
       <strong>{item.format.toUpperCase()} · {item.size_bytes.toLocaleString()} 字节</strong>
       <span>产物 ID <code>{item.artifact_id}</code></span><span>写入表示摘要 <code>{item.sha256}</code></span>
+      {projectId && item.format === "txt" && <LocalReportExport client={client} projectId={projectId}
+        conversationId={conversationId} messageId={messageId} artifactId={item.artifact_id} />}
     </li>)}</ul> : <p>这条答复目前没有可导出的来源。</p> : <ReadNotice error={state.error} />}
   </section>;
 }
 
-function DevicePanel({ client, conversationId, message, canExport, canRevise, knownId }: Props & { knownId?: string }) {
+function DevicePanel({ client, conversationId, message, projectId, canExport, canRevise, knownId }: Props & { knownId?: string }) {
   const [id, setId] = useState(knownId ?? "");
   const [queried, setQueried] = useState(knownId);
   return <div className="dara-recovery-content">
-    <p>文件选择、预览、确认和写入都在原设备完成。网页只查询来源和操作回执。</p>
-    {canExport && message.status === "succeeded" && <DeviceSources client={client} conversationId={conversationId} messageId={message.id} />}
-    {canExport && <p>在配对设备使用 <code>export init</code> 建立导出目录，再用 <code>export prepare</code> 预览原答复的产物。</p>}
+    <p>核对、确认和写入都在原设备完成。</p>
+    {canExport && message.status === "succeeded" && <DeviceSources client={client} conversationId={conversationId}
+      messageId={message.id} projectId={projectId} />}
+    {canExport && <p>CSV 或较大结果可在配对设备使用 <code>export init</code> 与 <code>export prepare</code> 核对和另存。</p>}
     {canRevise && <p>保存修订版请在设备使用 <code>revision propose</code> 选择原稿并发起建议，用 <code>revision prepare</code> 预览后确认另存。</p>}
     <p>原会话 <code>{conversationId}</code> · 原回复 <code>{message.id}</code></p>
     <ReadOperationForm value={id} onChange={setId} onQuery={() => setQueried(id.trim())} />

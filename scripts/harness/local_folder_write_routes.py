@@ -75,6 +75,13 @@ def _operation_key(key):
     return key
 
 
+def _public_operation_key(key):
+    key = _operation_key(key)
+    if key.startswith(("revision-", "report-", "recycle-")):
+        raise InvalidRequest("请使用当前操作生成的新键。")
+    return key
+
+
 @dataclass(frozen=True)
 class _WriteAccess:
     grant: object
@@ -203,9 +210,7 @@ def install_folder_writes(app, tree, folder: Path, available, *, enabled=None):
     @app.post(base + "/operations")
     async def operation(project_id: str, request: Request, key: str | None = Header(None, alias="Idempotency-Key")):
         authorize_write(request)
-        key = _operation_key(key)
-        if key.startswith("revision-"):
-            raise InvalidRequest("请从已核验的原件修改入口提交此操作。")
+        key = _public_operation_key(key)
         submitted = await _confirmed_body(request, _Mutation, _BODY_LIMIT)
         result = await writes.operation(project_id, key, submitted.intent())
         return JSONResponse(asdict(result), headers=_NO_STORE)
@@ -224,9 +229,7 @@ def install_folder_writes(app, tree, folder: Path, available, *, enabled=None):
     @app.post(base + "/recover")
     async def recover(project_id: str, request: Request, key: str | None = Header(None, alias="Idempotency-Key")):
         authorize(request)
-        key = _operation_key(key)
-        if key.startswith("revision-"):
-            raise InvalidRequest("请使用专门的恢复操作键。")
+        key = _public_operation_key(key)
         submitted = await _confirmed_body(request, _Recover, 4096)
         command = WriteIntent("recover", previous_id=submitted.previous_id)
         result = await writes.operation(project_id, key, command)

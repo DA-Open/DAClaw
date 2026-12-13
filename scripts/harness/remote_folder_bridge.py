@@ -33,6 +33,7 @@ from scripts.harness.local_folder_projects import _mac, install_folder_projects
 from scripts.harness.local_folder_plans import install_local_plans
 from scripts.harness.local_folder_order_refunds import install_order_refunds_bridge
 from scripts.harness.local_folder_revisions import install_local_revisions
+from scripts.harness.local_folder_reports import install_local_reports
 from scripts.harness.local_folder_tree import Grant, install_folder_tree
 from scripts.harness.local_folder_write_routes import install_folder_writes
 from scripts.harness.personal_device_bridge import pick_folder
@@ -250,6 +251,7 @@ def create_bridge(upstream, owner, folder, origin, web_dist, *, chooser=pick_fol
     install_order_refunds_bridge(api, tree=tree, authority=authority, available=available)
     writes = install_folder_writes(api, tree, folder, available)
     install_local_revisions(api, tree=tree, session=session, authority=authority, available=available, writes=writes)
+    install_local_reports(api, tree=tree, writes=writes, authority=authority, available=available)
 
     @app.get(_DEVICE_PREFIX + LOCAL_BRIDGE_PROBE[1])
     async def probe(request: Request):

@@ -14,7 +14,7 @@ from harness.contracts import InvalidRequest, InvalidTransition
 from harness.device_workspace import MAX_PATH_BYTES, WorkspaceReadError
 from harness.device_workspace_writes import EntryVersion, WriteIntent, WriteScope
 from scripts.harness.local_folder_tree import _NO_STORE, _relative
-from scripts.harness.local_folder_write_routes import _Confirmation, _confirmed_body, _operation_key
+from scripts.harness.local_folder_write_routes import _Confirmation, _confirmed_body, _public_operation_key
 
 
 _MAX_LOCAL_RECORDS = 128
@@ -78,9 +78,7 @@ def install_folder_moves(app, tree, writes, authorize):
     @app.post(base)
     async def move(project_id: str, request: Request, key: str | None = Header(None, alias="Idempotency-Key")):
         authorize(request)
-        key = _operation_key(key)
-        if key.startswith("revision-"):
-            raise InvalidRequest("请使用新的改名或移动操作键。")
+        key = _public_operation_key(key)
         payload = await _confirmed_body(request, _Move, 8192)
         source, target = _relative(payload.path), _relative(payload.target)
         command = WriteIntent("move", source, payload.expected_version, target=target)
