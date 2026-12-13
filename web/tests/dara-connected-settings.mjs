@@ -55,6 +55,37 @@ async function screenshot(page, name) {
   if (evidence) await page.screenshot({ path: evidence + "/" + name + ".png", animations: "disabled" });
 }
 
+test("shows the local UI build identity separately from the API requirement and tolerates legacy bundles", async t => {
+  const page = await context(t, { width: 904, height: 881 }, () => undefined);
+  const artifactCommit = process.env.DARA_SETTINGS_REAL_COMMIT;
+  const commit = artifactCommit ?? "a".repeat(40);
+  let hasStamp = true;
+  let stampReads = 0;
+  await page.route("**/assets/dara-release.json", route => {
+    assert.equal(route.request().headers().authorization, undefined);
+    stampReads += 1;
+    if (hasStamp && artifactCommit) return route.continue();
+    return route.fulfill(hasStamp ? { json: { version: "0.2.4", commit, api_compat: "harness-v1", pg_schema: "0024" } }
+      : { status: 404 });
+  });
+  await page.goto(origin);
+  await page.getByRole("button", { name: "验收身份的个人设置" }).click();
+  const settings = page.getByRole("dialog", { name: "设置" });
+  assert.equal(stampReads, 0);
+  await settings.getByRole("button", { name: "版本", exact: true }).click();
+  await settings.getByText("0.2.4", { exact: true }).waitFor();
+  await settings.getByText("构建要求的 API 兼容级别", { exact: true }).waitFor();
+  assert.equal(await settings.getByText("harness-v1", { exact: true }).count(), 1);
+  assert.equal(await settings.getByText(commit.slice(0, 12), { exact: true }).getAttribute("title"), commit);
+  await screenshot(page, "ui-release-version");
+  hasStamp = false;
+  await settings.getByRole("button", { name: "个人信息", exact: true }).click();
+  await settings.getByRole("button", { name: "版本", exact: true }).click();
+  await settings.getByText("此构建未提供版本信息", { exact: true }).waitFor();
+  assert.equal(await settings.getByText("harness-v1", { exact: true }).count(), 0);
+  assert.equal(stampReads, 2);
+});
+
 test("personal account identifies the authentication method and explains disabled webpage and bot access", async t => {
   const reason = "此账号尚未开通网页关注。可将个人信息中的账号标识发给管理员申请开通。";
   const robotReason = "此账号尚未开通机器人管理。可将个人信息中的账号标识发给管理员申请开通。";
