@@ -15,7 +15,11 @@ from .test_local_folder_tree import _create_folder, _socket_server, _tree_path
 from .test_local_folder_writes import _read_other
 from .test_local_session_bridge import _json_ok
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.skipif(os.name != "nt", reason="requires native NTFS semantics")]
+pytestmark = [
+    pytest.mark.asyncio,
+    pytest.mark.windows_ntfs,
+    pytest.mark.skipif(os.name != "nt", reason="requires native NTFS semantics"),
+]
 
 
 async def test_recycle_batch_keeps_changed_file_and_restores_only_to_empty_name(repos, tmp_path, monkeypatch):

@@ -257,6 +257,7 @@ async def test_exact_text_preview_does_not_depend_on_question_terms_or_upload_co
         assert await system.worker().run_once() is None
 
 
+@pytest.mark.browser_bundle
 @pytest.mark.skipif(not os.environ.get("DARA_W1_WEB_DIST"), reason="needs a production bundle and Chromium")
 async def test_chromium_uses_real_bridge_original_project_and_worker(repos, tmp_path):
     dist = Path(os.environ["DARA_W1_WEB_DIST"])

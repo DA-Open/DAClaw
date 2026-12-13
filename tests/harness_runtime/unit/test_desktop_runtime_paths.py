@@ -1,13 +1,17 @@
 """Exercise private Windows aliases with real NTFS handles and isolated directories."""
 
 import os
+import stat
 
 import pytest
 
 from scripts.harness import desktop_runtime_state as runtime
 
 
-pytestmark = pytest.mark.skipif(os.name != "nt", reason="requires native Windows directory junctions")
+pytestmark = [
+    pytest.mark.windows_ntfs,
+    pytest.mark.skipif(os.name != "nt", reason="requires native Windows directory junctions"),
+]
 
 
 @pytest.fixture
@@ -46,8 +50,9 @@ def test_fallback_links_are_private_and_keep_original_targets(tmp_path, monkeypa
     with runtime.native_postgres_paths(*paths) as selected:
         holder = selected[0].parent
         assert holder.parent == temp and selected[1].parent == holder
-        assert all(alias.is_junction() and os.path.samefile(alias, original)
-                   for alias, original in zip(selected, paths, strict=True))
+        for alias, original in zip(selected, paths, strict=True):
+            assert alias.lstat().st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+            assert os.path.samefile(alias, original)
         with win.private_tree(temp) as parent, _private_security(_current_sid()) as (_, expected):
             handle = win._open_relative(parent.handle, holder.name, win._READ_CONTROL, win._NT_OPEN, win._NT_DIRECTORY,
                                         share=0x7)

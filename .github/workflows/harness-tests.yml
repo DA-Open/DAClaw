@@ -70,7 +70,7 @@ jobs:
         run: |
           source .venv/bin/activate
           pytest_rc=0
-          PYTHONPATH=src python -m pytest tests/harness_runtime -q -n0 -o addopts="" -m "not integration" --junitxml=junit-memory.xml || pytest_rc=$?
+          PYTHONPATH=src python -m pytest tests/harness_runtime -q -n0 -o addopts="" -m "not integration and not windows_ntfs and not browser_bundle" --junitxml=junit-memory.xml || pytest_rc=$?
           printf 'rc=%s\n' "$pytest_rc" >> "$GITHUB_OUTPUT"
           exit "$pytest_rc"
 
@@ -80,7 +80,7 @@ jobs:
         env:
           PYTEST_RC: ${{ steps.pytest.outputs.rc }}
         run: |
-          source .venv/bin/activate
+          if [ "$RUNNER_OS" = Windows ]; then source .venv/Scripts/activate; else source .venv/bin/activate; fi
           python - <<'PY'
           import os
           import xml.etree.ElementTree as ET
@@ -138,8 +138,59 @@ jobs:
         run: |
           source .venv/bin/activate
           pytest_rc=0
-          PYTHONPATH=src python -m pytest tests/harness_runtime -q -n0 -o addopts="" -m integration --junitxml=junit-pg16.xml || pytest_rc=$?
+          PYTHONPATH=src python -m pytest tests/harness_runtime -q -n0 -o addopts="" -m "integration and not windows_ntfs and not browser_bundle" --junitxml=junit-pg16.xml || pytest_rc=$?
           printf 'rc=%s\n' "$pytest_rc" >> "$GITHUB_OUTPUT"
           exit "$pytest_rc"
 
       - *test_summary
+
+  # Keep both Linux gates at zero skips. Run the native and browser cases
+  # against memory and a fresh PostgreSQL cluster on the host they need.
+  harness-windows:
+    runs-on: windows-2022
+    env:
+      HARNESS_JUNIT: junit-windows.xml
+      PYTHONUTF8: "1"
+    steps:
+      - *checkout
+      - *setup_uv
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24.15.0'
+      - name: Prepare Windows tests and production Web
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          uv venv .venv --python 3.11
+          uv pip install -e ".[harness,harness-windows,dev]"
+          npm.cmd --prefix web ci --no-audit --no-fund
+          npm.cmd --prefix web run build -- --outDir "$env:RUNNER_TEMP/web-dist"
+          npm.cmd install --prefix "$env:RUNNER_TEMP/browser" --no-audit --no-fund --ignore-scripts playwright-core@1.59.1
+          "DARA_W1_WEB_DIST=$env:RUNNER_TEMP/web-dist" >> $env:GITHUB_ENV
+          "DARA_CHROMIUM=$env:ProgramFiles/Google/Chrome/Application/chrome.exe" >> $env:GITHUB_ENV
+          "DARA_PLAYWRIGHT_RESOLVE_FROM=$env:RUNNER_TEMP/browser/package.json" >> $env:GITHUB_ENV
+      - name: Start a temporary PostgreSQL 16 cluster
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $archive = Join-Path $env:RUNNER_TEMP pg16.zip
+          Invoke-WebRequest 'https://get.enterprisedb.com/postgresql/postgresql-16.16-4-windows-x64-binaries.zip' -OutFile $archive
+          if ((Get-FileHash $archive).Hash -ne '0e826c1a89861d42ebd2cbbb39a98a6ee500e5a4777851b28649351813a9dd96') { throw 'Invalid PostgreSQL archive' }
+          tar.exe -xf $archive -C $env:RUNNER_TEMP pgsql/bin pgsql/lib pgsql/share
+          $pg = "$env:RUNNER_TEMP/pgsql/bin"
+          & "$pg/initdb.exe" -D "$env:RUNNER_TEMP/pg-test" -A trust -U postgres -E UTF8 --locale=C
+          & "$pg/pg_ctl.exe" -D "$env:RUNNER_TEMP/pg-test" -l "$env:RUNNER_TEMP/pg.log" -o "-h 127.0.0.1 -p 55432" -w start
+          "DARAOS_HARNESS_TEST_DSN=postgresql+asyncpg://postgres@127.0.0.1:55432/postgres" >> $env:GITHUB_ENV
+      - name: Run native NTFS and browser tests
+        id: pytest
+        run: |
+          source .venv/Scripts/activate
+          pytest_rc=0
+          PYTHONPATH=src python -m pytest tests/harness_runtime -q -n0 -o addopts="" -m "windows_ntfs or browser_bundle" --junitxml=junit-windows.xml || pytest_rc=$?
+          printf 'rc=%s\n' "$pytest_rc" >> "$GITHUB_OUTPUT"
+          exit "$pytest_rc"
+      - *test_summary
+      - name: Stop the temporary PostgreSQL cluster
+        if: ${{ always() && env.DARAOS_HARNESS_TEST_DSN }}
+        shell: pwsh
+        run: '& "$env:RUNNER_TEMP/pgsql/bin/pg_ctl.exe" -D "$env:RUNNER_TEMP/pg-test" -m fast -w stop'
