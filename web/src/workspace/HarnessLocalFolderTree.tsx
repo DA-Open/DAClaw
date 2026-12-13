@@ -66,6 +66,7 @@ export function HarnessLocalFolderTree({ client, projectId, connected, onVisit, 
 }) {
   const [view, setView] = useState<View>({ target: root, pending: "refresh" });
   const [tablePath, setTablePath] = useState<string>();
+  const [folderCheck, setFolderCheck] = useState(0);
   const current = useRef<AbortController>(undefined);
   const destination = useRef(root);
   const visited = useRef(false);
@@ -81,23 +82,32 @@ export function HarnessLocalFolderTree({ client, projectId, connected, onVisit, 
 
   const readGate = useCallback(async (signal: AbortSignal) =>
     availableGate(await localFolderStatus(client, projectId, signal), connected), [client, connected, projectId]);
+  const forgetFile = useCallback((file: string) => setTablePath(current => current === file ? undefined : current), []);
 
   const refresh = useCallback(async (target: Destination, message?: string) => {
     const request = begin(target);
     // Hide previously visible entries and text before any revalidation.
     setView(previous => ({ target, gate: previous.gate, pending: "refresh" }));
+    setFolderCheck(value => value + 1);
     let gate: LocalFolderStatus | undefined;
     let page: LocalFolderPage | undefined;
     try {
       gate = await readGate(request.signal);
       if (!active(request)) return;
       if (gate.status !== "available") {
+        setTablePath(undefined);
         setView({ target, gate });
         return;
       }
+      if (!gate.remote_project) setTablePath(undefined);
       page = await localFolderPage(client, projectId, target.directory, request.signal);
       assertPath(target.directory, page.path);
       if (!active(request)) return;
+      if (!page.next_cursor && !page.limited) {
+        const { entries } = page;
+        setTablePath(selected => selected && entries.some(entry => entry.kind === "file" &&
+          (target.directory ? target.directory + "/" + entry.name : entry.name) === selected) ? selected : undefined);
+      }
       if (!visited.current) {
         visited.current = true;
         onVisit();
@@ -111,12 +121,16 @@ export function HarnessLocalFolderTree({ client, projectId, connected, onVisit, 
         // A failed preview can be a moved file or a revoked project. Keep
         // metadata only when a fresh status check confirms the grant.
         const checked = await readGate(request.signal).catch(() => undefined);
-        if (active(request)) setView({
-          target, gate: checked, page: checked?.status === "available" ? page : undefined,
-          error: checked && checked.status !== "available" ? undefined
-            : page ? previewError(problem) : "暂时无法读取该目录。请返回上级或刷新。",
-        });
+        if (active(request)) {
+          if (checked && checked.status !== "available") setTablePath(undefined);
+          setView({
+            target, gate: checked, page: checked?.status === "available" ? page : undefined,
+            error: checked && checked.status !== "available" ? undefined
+              : page ? previewError(problem) : "暂时无法读取该目录。请返回上级或刷新。",
+          });
+        }
       } else {
+        if (problem instanceof HarnessError && [401, 403, 404].includes(problem.status)) setTablePath(undefined);
         setView({ target, error: "暂时无法核验本机文件夹，请刷新。" });
       }
     }
@@ -227,8 +241,8 @@ export function HarnessLocalFolderTree({ client, projectId, connected, onVisit, 
     void refresh({ directory });
   };
   const canOpenTable = Boolean(tableOperations && view.gate?.remote_project);
-  const selectedTable = canOpenTable && tablePath && list?.entries.some(entry =>
-    entry.kind === "file" && [...parts, entry.name].join("/") === tablePath) ? tablePath : undefined;
+  const selectedTable = tableOperations && connected && (!status || status === "available") ? tablePath : undefined;
+  const tableReady = canRead && canOpenTable && Boolean(list) && !view.pending;
 
   return <section aria-label="本机文件夹" className="dara-local-folder-tree">
     <header className="dara-harness-row">
@@ -280,7 +294,9 @@ export function HarnessLocalFolderTree({ client, projectId, connected, onVisit, 
         onClick={() => void more()}>下一页</button>}
     </>}
     {selectedTable && <HarnessLocalFixedJob key={selectedTable} client={client} projectId={projectId}
-      filePath={selectedTable} fixedJobsEnabled={fixedJobs === true} onSourcesChanged={onSourcesChanged} />}
+      filePath={selectedTable} fixedJobsEnabled={fixedJobs === true} onSourcesChanged={onSourcesChanged}
+      folderCheck={folderCheck} folderReady={tableReady} onFileUnavailable={forgetFile}
+      onFolderRetry={() => void refresh(destination.current)} />}
     {canRead && file && <section aria-label="文件预览" className="dara-local-file-preview">
       <header className="dara-harness-row"><h4>{file}</h4><button type="button" className="dara-secondary" onClick={() => {
         const target = { directory: view.target.directory };

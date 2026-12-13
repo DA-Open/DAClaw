@@ -1,5 +1,6 @@
 """Exercise browser-bridge CSV routes with separate API and bridge listeners."""
 
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from hashlib import sha256
 
@@ -41,6 +42,127 @@ async def _publish(api, project, raw, key, *, source=None, revision=None):
 async def _approval(api, route, form, headers):
     prepared = await _json_ok(api.post(route + "/prepare", json=form, headers=headers))
     return form | {k: prepared[k] for k in ("sha256", "revision", "approval", "sequence")} | {"confirm": True}
+
+
+class _LateRegistration(Wire):
+    """An upstream request remains in flight after the bridge receives 503."""
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.deferred = None
+        self.registered = False
+
+    async def __call__(self, scope, receive, send):
+        if (scope["type"], scope.get("method"), scope.get("path")) == ("http", "POST", REGISTER):
+            if self.deferred is None and not self.registered:
+                parts = []
+                while True:
+                    message = await receive()
+                    assert message["type"] == "http.request"
+                    parts.append(message)
+                    if not message.get("more_body"):
+                        break
+                self.deferred = scope.copy(), iter(parts)
+                self.calls.append(("POST", REGISTER))
+                await send({"type": "http.response.start", "status": 503, "headers": [(b"content-length", b"0")]})
+                await send({"type": "http.response.body", "body": b""})
+                return
+            if self.deferred is not None:
+                saved, parts = self.deferred
+                results = []
+
+                async def replay():
+                    return next(parts, {"type": "http.disconnect"})
+
+                async def observed(message):
+                    if message["type"] == "http.response.start":
+                        results.append(message["status"])
+
+                await self.app(saved, replay, observed)
+                assert results == [201]
+                self.deferred = None
+                self.registered = True
+        await super().__call__(scope, receive, send)
+
+
+@asynccontextmanager
+async def _binding_recovery(repos, tmp_path, wire_type=Wire):
+    system = _system(tmp_path, repos, ScriptedModelAdapter())
+    system.config = replace(system.config, remote_local_folders=True)
+    auth, tokens = credentials()
+    web, folder = build_files(tmp_path)
+    (folder / "甲.csv").write_bytes(INITIAL)
+    (folder / "乙.csv").write_bytes(CHANGED)
+    async with system.lifespan():
+        with bound_socket() as server_socket, bound_socket() as bridge_socket:
+            wire = wire_type(create_app(system, auth))
+            async with listening(wire, server_socket) as upstream:
+                origin = f"http://127.0.0.1:{bridge_socket.getsockname()[1]}"
+                bridge = create_bridge(upstream, ACTOR, tmp_path / "paired", origin, web, chooser=Chooser(folder), clock=utcnow)
+                async with listening(bridge, bridge_socket), browser(origin, tokens[0]) as api:
+                    await _connect(api)
+                    opened = await _json_ok(_open(api, await _selection(api), "open-bind-recovery"))
+                    project = opened["project"]["id"]
+                    uploaded = await _publish(api, project, INITIAL, "bind-original-source")
+                    yield api, wire, project, uploaded
+
+
+async def test_bind_after_unavailable_registration_requires_current_authority_and_new_approval(repos, tmp_path):
+    async with _binding_recovery(repos, tmp_path) as (api, wire, project, uploaded):
+        route = f"/projects/{project}/local-folder/table-operations"
+        listing = f"/projects/{project}/table-syncs"
+        base = {"source_id": uploaded["source_id"], "operation": "bind"}
+        key_old = {"Idempotency-Key": "confirm-old"}
+        original = await _approval(api, route, base | {"path": "甲.csv"}, key_old)
+        wire.reject.add(("POST", REGISTER))
+        assert (await api.post(route + "/bind", json=original, headers=key_old)).status_code == 503
+        wire.reject.remove(("POST", REGISTER))
+        assert (await _json_ok(api.get(listing)))["items"] == []
+        assert await _json_ok(api.post(route + "/bind-status", json=original, headers=key_old)) == {"status": "not_registered"}
+        changed = await _publish(api, project, CHANGED, "new-foreground-content", source=uploaded["source_id"],
+                                 revision=uploaded["revision"])
+        key_new = {"Idempotency-Key": "confirm-new"}
+        approved = await _approval(api, route, base | {"path": "乙.csv"}, key_new)
+        assert approved["revision"] == changed["revision"]
+        wire.reject.add(("GET", listing))
+        assert (await api.post(route + "/bind-status", json=original, headers=key_old)).status_code == 503
+        assert (await api.post(route + "/bind", json=approved, headers=key_new)).status_code == 503
+        assert wire.calls.count(("POST", REGISTER)) == 1
+        wire.reject.remove(("GET", listing))
+        accepted = await _json_ok(api.post(route + "/bind", json=approved, headers=key_new))
+        assert accepted["status"] == "active"
+        assert await _json_ok(api.post(route + "/bind-status", json=approved, headers=key_new)) == accepted
+        assert (await api.post(route + "/bind-status", json=original, headers=key_old)).status_code == 409
+        assert len((await _json_ok(api.get(listing)))["items"]) == 1
+
+
+async def test_delayed_registration_cannot_be_rebound_to_an_alternative_file(repos, tmp_path):
+    async with _binding_recovery(repos, tmp_path, _LateRegistration) as (api, wire, project, uploaded):
+        route = f"/projects/{project}/local-folder/table-operations"
+        listing = f"/projects/{project}/table-syncs"
+        base = {"source_id": uploaded["source_id"], "operation": "bind"}
+        old_key = {"Idempotency-Key": "file-a"}
+        new_key = {"Idempotency-Key": "file-b"}
+        original = await _approval(api, route, base | {"path": "甲.csv"}, old_key)
+        assert (await api.post(route + "/bind", json=original, headers=old_key)).status_code == 503
+        assert await _json_ok(api.post(route + "/bind-status", json=original, headers=old_key)) == {"status": "not_registered"}
+        approved = await _approval(api, route, base | {"path": "乙.csv"}, new_key)
+        # While the newer request is reaching the same authority, the older
+        # original commits first. At most one source registration can win.
+        assert (await api.post(route + "/bind", json=approved, headers=new_key)).status_code == 409
+        assert wire.registered
+        assert (await api.post(route + "/bind-status", json=approved, headers=new_key)).status_code == 409
+        receipt = await _json_ok(api.post(route + "/bind-status", json=original, headers=old_key))
+        stored, = (await _json_ok(api.get(listing)))["items"]
+        assert receipt["sync_id"] == stored["id"]
+        assert await _json_ok(api.post(route + "/bind", json=original, headers=old_key)) == receipt
+        assert (await api.post(route + "/prepare", json=base | {"operation": "sync", "path": "乙.csv"},
+                               headers=new_key)).status_code == 404
+        assert (await api.post(route + "/prepare", json=base | {"operation": "sync", "path": "甲.csv"},
+                               headers=old_key)).status_code == 200
+        await _json_ok(api.delete(listing + "/" + receipt["sync_id"]))
+        new = await _json_ok(api.post(route + "/bind", json=approved, headers=new_key))
+        assert new["status"] == "active" and new["sync_id"] != receipt["sync_id"]
 
 
 async def test_local_csv_foreground_sync_and_worker_reuse(repos, tmp_path):

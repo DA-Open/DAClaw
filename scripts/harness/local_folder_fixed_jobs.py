@@ -4,6 +4,7 @@ import asyncio
 from contextlib import contextmanager
 from hashlib import sha256
 from hmac import compare_digest
+import os
 from pathlib import Path
 from typing import Literal
 from uuid import uuid4
@@ -17,7 +18,7 @@ from harness.api import errors, fixed_jobs, table_sync
 from harness.api.local_devices import _evidence_key
 from harness.contracts import InvalidRequest, InvalidTransition, NotFound, VersionConflict
 from harness.device_labels import DEVICE_CREDENTIAL
-from harness.device_workspace import WorkspaceReadError, read_selected_table, workspace_contains_credential
+from harness.device_workspace import WorkspaceReadError, _tree, read_selected_table, workspace_contains_credential
 from harness.dialogue_attachments import TABLE_LIMIT
 from harness.fixed_job_recipe import MAX_INPUT_BYTES, RECIPE, ColumnName, _records, count_csv
 from harness.local_devices import _digest
@@ -28,6 +29,7 @@ from scripts.harness.local_folder_tree import _relative
 _ROUTES = "/projects/{project_id}/local-folder/table-operations"
 _HASH = r"^[0-9a-f]{64}$"
 _COLUMN = TypeAdapter(ColumnName)
+_MAX_PENDING_BINDINGS = 8
 
 
 class _PrivateJSON(JSONResponse):
@@ -58,6 +60,37 @@ class Approval(Preparation):
     sequence: int | None = Field(default=None, ge=0, le=10**18 - 1, strict=True)
 
 
+class _Candidate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    binding: device_cli._TableBinding
+    key_digest: str | None = Field(default=None, pattern=_HASH)
+    approved_sha256: str | None = Field(default=None, pattern=_HASH)
+
+
+class _Candidates(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    items: list[_Candidate] = Field(max_length=_MAX_PENDING_BINDINGS)
+
+
+def _pending_bindings(file):
+    # Leave the old single-proposal file readable for CLI/older installs.
+    try:
+        saved = _Candidates.model_validate_json(device_cli._read_private_state(file.with_suffix(".candidates.json")))
+    except FileNotFoundError:
+        saved = _Candidates(items=[])
+    except ValueError:
+        raise InvalidTransition("本机未确认的表绑定记录损坏，不能自动更换。") from None
+    legacy = device_cli._saved_table(file.with_suffix(".pending.json"))
+    if legacy is not None and all(item.binding.selection_id != legacy.selection_id for item in saved.items):
+        saved.items.append(_Candidate(binding=legacy))
+    return saved.items
+
+
+def _save_bindings(file, candidates):
+    values = _Candidates(items=candidates).model_dump(mode="json")
+    device_cli._write_private_state(file.with_suffix(".candidates.json"), values, retry_locked=True)
+
+
 def _read(local, path, *, parent=None, limit=TABLE_LIMIT):
     try:
         raw, parent = read_selected_table(
@@ -73,6 +106,26 @@ def _read(local, path, *, parent=None, limit=TABLE_LIMIT):
     if "\0" in text or workspace_contains_credential(path, text, ""):
         raise InvalidRequest("此文件包含不可共享的内容。")
     return raw, sha256(raw).hexdigest(), parent
+
+
+def _file_missing(local, path):
+    parts = path.split("/")
+    with _tree(local.path) as tree:
+        if tree.identity != local.identity:
+            raise WorkspaceReadError("The confirmed workspace directory has changed.")
+        try:
+            with tree.directory(parts[:-1]) as directory:
+                if isinstance(directory, int):
+                    os.stat(parts[-1], dir_fd=directory, follow_symlinks=False)
+                else:
+                    os.stat(Path(directory) / parts[-1], follow_symlinks=False)
+        except FileNotFoundError:
+            # Catch under the directory handle. The generic workspace wrapper
+            # intentionally obscures other native filesystem errors.
+            tree.verify_root()
+            return True
+        tree.verify_root()
+        return False
 
 
 def _columns(raw):
@@ -205,7 +258,19 @@ def install_local_fixed_jobs(app, *, tree, authority, available):
     @app.post(_ROUTES + "/file", response_class=_PrivateJSON)
     async def inspect(project_id: str, request: Request, data: FileInput):
         path, grant, epoch, local, _, caps = await _begin(project_id, request, data)
-        raw, digest, _ = await asyncio.to_thread(_read, local, path)
+        try:
+            raw, digest, _ = await asyncio.to_thread(_read, local, path)
+        except VersionConflict:
+            # A sharing violation or partial write need not close the panel.
+            # Confirm an actual disappearance through the same rooted reader.
+            try:
+                missing = await asyncio.to_thread(_file_missing, local, path)
+            except WorkspaceReadError:
+                missing = False
+            if missing:
+                await tree._finish(project_id, grant, epoch, local)
+                raise NotFound("已找不到所选本机 CSV。") from None
+            raise
         can_count = caps.get("device_fixed_jobs") == 1 and len(raw) <= MAX_INPUT_BYTES
         columns = []
         if can_count:
@@ -255,70 +320,104 @@ def install_local_fixed_jobs(app, *, tree, authority, available):
         return {"revision": version, "sha256": digest, "size_bytes": len(raw),
                 "sequence": sequence, "approval": await _signature(data, grant, version, digest, parent, sequence, key)} | summary
 
-    @app.post(_ROUTES + "/bind", response_class=_PrivateJSON)
-    async def bind(project_id: str, request: Request, data: Approval,
-                   key: str | None = Header(None, alias="Idempotency-Key")):
+    async def _bind(project_id, request, data, key, *, status_only):
         if data.operation != "bind":
             raise InvalidRequest("请先核对绑定操作。")
+        key = _evidence_key(key)
+        key_digest = sha256(key.encode()).hexdigest()
         path, grant, epoch, local, credential, _ = await _begin(project_id, request, data)
         with _sync_file(tree.state_path(project_id), data.source_id) as file:
             existing = await asyncio.to_thread(device_cli._saved_table, file)
-            pending = file.with_suffix(".pending.json")
-            proposal = await asyncio.to_thread(device_cli._saved_table, pending)
-            listings = await authority.user_api("GET", f"/projects/{project_id}/table-syncs") if (existing or proposal) else {}
-            active = [item for item in listings.get("items", []) if item["status"] in {"active", "conflict"}]
-            if existing is not None and any(item["id"] == existing.sync_id for item in active):
-                if not _matches(existing, grant, local, data.source_id, path):
-                    raise InvalidTransition("该来源已绑定另一份文件。请先撤销旧同步授权。")
-                await _approved(data, grant, existing.parent_identity, key)
-                view = await _check(credential, existing)
-                await tree._finish(project_id, grant, epoch, local)
-                return {"sync_id": view["id"], "revision": view["revision"], "status": view["status"]}
+            candidates = await asyncio.to_thread(_pending_bindings, file)
+            listings = await authority.user_api("GET", f"/projects/{project_id}/table-syncs")
+            rows = [item for item in listings["items"] if item["source_id"] == data.source_id]
+            active = next((item for item in rows if item["status"] in {"active", "conflict"}), None)
+            ended = {item["selection_id"] for item in rows if item["status"] not in {"active", "conflict"}}
 
-            view = None
-            if proposal is not None:
-                if not _matches(proposal, grant, local, data.source_id, path) or proposal.initial_revision != data.revision:
-                    raise InvalidTransition("该来源有未确认的绑定。请用原文件重试，或在项目数据中撤销原授权。")
+            def same(candidate):
+                return (_matches(candidate.binding, grant, local, data.source_id, path)
+                        and candidate.binding.initial_revision == data.revision
+                        and candidate.approved_sha256 in (None, data.sha256))
+
+            original = next((item for item in candidates if item.key_digest == key_digest), None)
+            if original is not None and not same(original):
+                raise InvalidTransition("此确认键已有不同的文件或版本，请保留原绑定并重新核对。")
+            if active is not None:
+                if existing is not None and active["id"] == existing.sync_id:
+                    if original is not None and original.binding.selection_id != existing.selection_id:
+                        raise InvalidTransition("原操作未登记；项目表已有其他同步授权，请先核对。")
+                    if not _matches(existing, grant, local, data.source_id, path):
+                        raise InvalidTransition("该来源已绑定另一份文件。请先撤销旧同步授权。")
+                    await _approved(data, grant, existing.parent_identity, key)
+                    view = await _check(credential, existing)
+                    await tree._finish(project_id, grant, epoch, local)
+                    return {"sync_id": view["id"], "revision": view["revision"], "status": view["status"]}
+                found = next((item for item in candidates if item.binding.selection_id == active["selection_id"]), None)
+                if found is None or not same(found) or original is not None and original != found:
+                    raise InvalidTransition("项目表已有原同步授权。请用它原来选择的本机文件查询，或在项目数据中撤销。")
+                proposal = found.binding
                 await _approved(data, grant, proposal.parent_identity, key)
-                # A committed register may have lost its reply. The owner
-                # listing locates only the original opaque selection. Device
-                # check revalidates its authorization before accepting it.
-                prior = next((item for item in active if item["selection_id"] == proposal.selection_id), None)
-                if prior is not None:
-                    proposal.sync_id = _binding_view(prior, proposal)["id"]
-                    view = await _check(credential, proposal)
+                proposal.sync_id = _binding_view(active, proposal)["id"]
+                view = await _check(credential, proposal)
+            else:
+                if original is not None and original.binding.selection_id in ended:
+                    raise InvalidTransition("原同步授权已失效，请重新核对并单独确认新的绑定。")
+                if status_only:
+                    if original is not None:
+                        await _approved(data, grant, original.binding.parent_identity, key)
+                    await tree._finish(project_id, grant, epoch, local)
+                    return {"status": "not_registered"}
 
-            if view is None:
                 _, digest, parent = await asyncio.to_thread(_read, local, path)
                 await _approved(data, grant, parent, key)
                 if digest != data.sha256:
                     raise VersionConflict("本机 CSV 版本已变化。请重新核对。")
-                if proposal is None:
+                remaining = [item for item in candidates if item.binding.selection_id not in ended]
+                chosen = original or next((item for item in remaining if item.key_digest is None and same(item)), None)
+                if chosen is None:
+                    if len(remaining) >= _MAX_PENDING_BINDINGS:
+                        raise InvalidTransition("仍有多笔绑定无法确认。请查询或撤销原绑定；也可以改选另一个项目表。")
                     proposal = device_cli._TableBinding(
                         project=project_id, source=data.source_id, workspace=grant.binding_id, directory_id=grant.directory_id,
                         selection_id="selection_" + uuid4().hex, filename=str(local.path.joinpath(*path.split("/"))),
                         parent_identity=parent, initial_revision=data.revision,
                     )
-                    await asyncio.to_thread(device_cli._save_table, pending, proposal)
+                    remaining.append(_Candidate(binding=proposal, key_digest=key_digest, approved_sha256=digest))
+                    # A missing listing entry is a snapshot, not a fence: keep
+                    # prior identities if their upstream requests might finish late.
+                    await asyncio.to_thread(_save_bindings, file, remaining)
+                    candidates = remaining
+                else:
+                    proposal = chosen.binding
+                    if parent != proposal.parent_identity:
+                        raise VersionConflict("原文件夹已变化。请重新核对本机选择。")
                 await tree._finish(project_id, grant, epoch, local)
-                try:
-                    view = await authority.device_api(table_sync.REGISTER, credential, {
-                        "project_id": project_id, "source_id": proposal.source, "workspace_binding_id": proposal.workspace,
-                        "directory_id": proposal.directory_id, "selection_id": proposal.selection_id, "format": "csv",
-                        "expected_revision": proposal.initial_revision,
-                    }, expected=(201,))
-                except errors.ApiError as failure:
-                    if failure.status in {400, 401, 403, 404, 409, 422}:
-                        await asyncio.to_thread(pending.unlink, missing_ok=True)
-                    raise
-                view = _binding_view(view, proposal)
+                view = _binding_view(await authority.device_api(table_sync.REGISTER, credential, {
+                    "project_id": project_id, "source_id": proposal.source, "workspace_binding_id": proposal.workspace,
+                    "directory_id": proposal.directory_id, "selection_id": proposal.selection_id, "format": "csv",
+                    "expected_revision": proposal.initial_revision,
+                }, expected=(201,)), proposal)
             if view["sequence"] != 0 or view["revision"] != proposal.initial_revision:
                 raise VersionConflict("项目原同步记录已更新，请在项目数据中核对。")
             await tree._finish(project_id, grant, epoch, local)
             proposal.sync_id, proposal.revision, proposal.sha256 = view["id"], view["revision"], view["sha256"]
             await asyncio.to_thread(device_cli._save_table, file, proposal)
-            await asyncio.to_thread(pending.unlink, missing_ok=True)
+            remaining = [item for item in candidates if item.binding.selection_id not in ended | {proposal.selection_id}]
+            await asyncio.to_thread(_save_bindings, file, remaining)
+            legacy = file.with_suffix(".pending.json")
+            if all(item.key_digest is not None for item in remaining):
+                await asyncio.to_thread(legacy.unlink, missing_ok=True)
             return {"sync_id": view["id"], "revision": view["revision"], "status": view["status"]}
+
+    @app.post(_ROUTES + "/bind", response_class=_PrivateJSON)
+    async def bind(project_id: str, request: Request, data: Approval,
+                   key: str | None = Header(None, alias="Idempotency-Key")):
+        return await _bind(project_id, request, data, key, status_only=False)
+
+    @app.post(_ROUTES + "/bind-status", response_class=_PrivateJSON)
+    async def bind_status(project_id: str, request: Request, data: Approval,
+                          key: str | None = Header(None, alias="Idempotency-Key")):
+        return await _bind(project_id, request, data, key, status_only=True)
 
     @app.post(_ROUTES + "/sync", response_class=_PrivateJSON)
     async def sync(project_id: str, request: Request, data: Approval,
