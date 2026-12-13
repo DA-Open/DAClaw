@@ -512,4 +512,3 @@ def install_local_fixed_jobs(app, *, tree, authority, available):
     @app.post(_ROUTES + "/status", response_class=_PrivateJSON)
     async def status(project_id: str, request: Request, data: Approval, key: str | None = Header(None, alias="Idempotency-Key")):
         return await _fixed(project_id, request, data, key, submit=False)
-

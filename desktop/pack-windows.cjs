@@ -4,8 +4,10 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const target = process.argv[2];
-if (process.platform !== 'win32' || !target || !path.isAbsolute(target)) {
-  console.error('Usage on Windows: npm run pack:win -- <absolute-empty-destination>');
+const releaseVersion = process.argv[3];
+if (process.platform !== 'win32' || !target || !path.isAbsolute(target)
+    || (releaseVersion !== undefined && !/^\d+\.\d+\.\d+$/.test(releaseVersion))) {
+  console.error('Usage on Windows: npm run pack:win -- <absolute-empty-destination> [x.y.z]');
   process.exit(2);
 }
 
@@ -27,7 +29,10 @@ fs.cpSync(runtime, output, {
 fs.renameSync(path.join(output, path.basename(binary)), path.join(output, 'DaraOS.exe'));
 const application = path.join(output, 'resources', 'app');
 fs.mkdirSync(application);
-for (const file of ['package.json', 'main.cjs', 'contract.cjs', 'bridge.cjs', 'credentials.cjs', 'preload.cjs', 'local-runtime.cjs']) {
+const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
+if (releaseVersion !== undefined) manifest.version = releaseVersion;
+fs.writeFileSync(path.join(application, 'package.json'), JSON.stringify(manifest, null, 2) + '\n');
+for (const file of ['main.cjs', 'contract.cjs', 'bridge.cjs', 'credentials.cjs', 'preload.cjs', 'local-runtime.cjs']) {
   fs.copyFileSync(path.join(__dirname, file), path.join(application, file));
 }
 console.log('Created the Windows Electron shell directory.');

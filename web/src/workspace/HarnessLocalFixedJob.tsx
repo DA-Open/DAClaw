@@ -300,4 +300,3 @@ function CsvActions({ client, projectId, filePath, fixedJobsEnabled, onSourcesCh
     </>}
   </div>;
 }
-

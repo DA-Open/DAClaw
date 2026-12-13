@@ -278,4 +278,3 @@ async def test_table_tools_stay_off_without_scope_capability(repos, tmp_path):
                     assert (await _json_ok(api.get(f"/projects/{project}/local-folder")))["status"] == "available"
                     assert (await api.post(f"/projects/{project}/local-folder/table-operations/file",
                                            json={"path": "库存.csv"})).status_code == 404
-

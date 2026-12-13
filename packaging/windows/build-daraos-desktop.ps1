@@ -92,7 +92,7 @@ foreach ($name in @('web', 'desktop')) {
         if ($name -eq 'web') {
             & npm.cmd run build -- --outDir (Join-Path $payload 'web-dist')
         } else {
-            & npm.cmd run pack:win -- (Join-Path $payload 'shell')
+            & npm.cmd run pack:win -- (Join-Path $payload 'shell') $Version
         }
         if ($LASTEXITCODE -ne 0) { throw "Could not build $name." }
     } finally { Pop-Location }
