@@ -422,3 +422,31 @@ class DeviceExports:
             if row["source"].get("operation") == "save_revision":
                 unavailable = unavailable or not self.revisions_enabled(actor)
         return self._view(row, revoked=unavailable)
+
+    async def recovery_receipt(self, actor, cid, reply_id, export_id):
+        self.require(actor)
+        original = await self.store.get(EXPORTS, export_id, actor)
+        if original["conversation_id"] != cid or original["source"]["message_id"] != reply_id:
+            raise NotFound("device operation not found for this turn")
+        operation = original["source"].get("operation", "export")
+        revision = operation == "save_revision"
+        if revision and not self.revisions_enabled(actor):
+            raise NotFound("device revision is unavailable")
+        _, task, _, _ = await self._verified_turn(actor, cid, reply_id, revision=revision)
+        async with self.store.transaction() as tx:
+            row = await tx.owned(EXPORTS, export_id, actor)
+            if row["source"] != original["source"] or row["source"]["task_id"] != task.id:
+                raise NotFound("device operation not found for this turn")
+            device = await tx.owned("local_devices", row["device_id"], actor)
+            binding = await tx.owned("workspace_bindings", row["binding_id"], actor)
+            conversation = await tx.owned("conversations", cid, actor)
+            if (conversation["archived"] or not _live(conversation, device, binding, self.clock())
+                    or device["generation"] != row["device_generation"]
+                    or binding["generation"] != row["binding_generation"]):
+                raise NotFound("device operation is unavailable")
+        view = self._view(row)
+        receipt = view["receipt"]
+        return {"operation_id": export_id, "kind": operation, "status": view["status"],
+                "receipt_outcome": receipt["outcome"] if receipt else None,
+                "receipt_recorded": receipt is not None, "deadline": view["deadline"],
+                "local_file_current": None}

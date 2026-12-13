@@ -997,6 +997,158 @@ def _workspace_pages_command(path, state, args, *, revision=None, question=None,
                              body={"mode": "text", "text": question, "workspace_snapshot_id": snapshot_id}), actor)
 
 
+_MANY_SNAPSHOTS = "/device/v1/workspace-snapshots/many"
+_SNAPSHOT_ID = re.compile(r"snapshot_[a-f0-9]{32}")
+_FILE_HASH = re.compile(r"[a-f0-9]{64}")
+
+
+def _workspace_many_receipt(snapshot, actor, expected):
+    from .workspace_pages import MAX_SNAPSHOT, MAX_SOURCES, visible_text_path
+
+    sources, snapshot_id = snapshot.get("sources"), snapshot.get("snapshot_id")
+    if (not isinstance(snapshot_id, str) or not _SNAPSHOT_ID.fullmatch(snapshot_id) or actor in snapshot_id
+            or not isinstance(sources, list) or not 1 <= len(sources) <= MAX_SOURCES):
+        raise DeviceError("The server returned an invalid multi-source snapshot receipt.")
+    selected = {}
+    used_ids = {snapshot_id}
+    for row in sources:
+        source = _public_view(row, ("relative_path", "file_sha256", "snapshot_id"))
+        path, digest, source_id = source["relative_path"], source["file_sha256"], source["snapshot_id"]
+        if (not visible_text_path(path) or not _FILE_HASH.fullmatch(digest) or not _SNAPSHOT_ID.fullmatch(source_id)
+                or path in selected or source_id in used_ids or any(actor in value for value in source.values())
+                or type(size := row.get("total_bytes")) is not int or not 0 < size <= MAX_SNAPSHOT):
+            raise DeviceError("The server returned an invalid multi-source snapshot receipt.")
+        selected[path] = digest
+        used_ids.add(source_id)
+    if expected and expected != selected:
+        raise DeviceError("This request key belongs to a different file selection or version.")
+    return snapshot_id, selected
+
+
+def _workspace_many_choose(items, max_sources):
+    for number, item in enumerate(items, 1):
+        status = f"{item['required_pages']} pages" if item["eligible"] else "over the per-file byte limit"
+        print(f"{number}. {_display_line(item['relative_path'])} ({item['total_bytes']} UTF-8 bytes, {status}) "
+              f"SHA-256 {item['file_sha256']}", file=sys.stderr)
+        for match in item["preview"]:
+            print(f"   line {match['line']}: {_display_line(match['text'])}", file=sys.stderr)
+    print(f"Select up to {max_sources} file numbers separated by spaces, or Enter to cancel. "
+          "Only selected files will be shared, so the answer may cover only part of the directory.",
+          file=sys.stderr, flush=True)
+    choices = sys.stdin.readline(64).split()
+    if not 1 <= len(choices) <= max_sources or any(not re.fullmatch(r"[1-9][0-9]?", value) for value in choices):
+        raise DeviceError("No valid file selection was made. No files were uploaded.")
+    indices = [int(value) - 1 for value in choices]
+    if len(set(indices)) != len(indices) or max(indices) >= len(items):
+        raise DeviceError("Select distinct numbers from the preview. No files were uploaded.")
+    return {items[index]["relative_path"]: items[index]["file_sha256"] for index in indices}
+
+
+def _workspace_many_payload(root, identity, selected, actor):
+    from .device_workspace import read_selected_text, required_workspace_pages, workspace_contains_credential
+    from .workspace_pages import BYTE_PAGE, MAX_PAGES, MAX_SNAPSHOT, MAX_TOTAL
+
+    sources = []
+    total_bytes = total_pages = 0
+    for path, digest in selected.items():
+        data = read_selected_text(root, path, expected_root=identity, limit=MAX_SNAPSHOT)
+        if sha256(data).hexdigest() != digest:
+            raise DeviceError("A selected file changed after preview. Preview and confirm the current version first.")
+        body = data.decode("utf-8", "strict")
+        if b"\0" in data or workspace_contains_credential(path, body, actor):
+            raise DeviceError("A selected file contains sensitive or unsupported data. No files were uploaded.")
+        total_bytes += len(data)
+        total_pages += required_workspace_pages(data, BYTE_PAGE)
+        if total_bytes > MAX_TOTAL or total_pages > MAX_PAGES:
+            raise DeviceError(f"The selection exceeds {MAX_TOTAL} UTF-8 bytes or {MAX_PAGES} readable pages. Select fewer files.")
+        sources.append({"relative_path": path, "file_sha256": digest, "content_base64": b64encode(data).decode("ascii")})
+    return sources
+
+
+def _workspace_many_command(path, state, args):
+    from .device_workspace import WorkspaceReadError, find_workspace_sources
+    from .workspace_pages import BYTE_PAGE, MAX_PAGES, MAX_SNAPSHOT, MAX_SOURCES, MAX_TOTAL, visible_text_path
+
+    c, binding = args.conversation, args.binding
+    if not re.fullmatch(r"conv_[a-f0-9]{32}", c) or not re.fullmatch(r"workspace_[a-f0-9]{32}", binding):
+        raise DeviceError("Select a valid project conversation and workspace binding.")
+    if not args.preview and not args.select and not _interactive_stdin():
+        raise DeviceError("Use --preview or provide explicitly approved --select PATH SHA256 entries.")
+    if args.select and not args.idempotency_key:
+        raise DeviceError("Use --idempotency-key with --select, and retain it for a retry.")
+    if args.preview and args.idempotency_key:
+        raise DeviceError("--preview does not stage a snapshot and does not need an operation key.")
+    actor, question = _user_token(), _question()
+    selected = dict(args.select or [])
+    if (len(selected) != len(args.select or []) or len(selected) > MAX_SOURCES
+            or any(not visible_text_path(name) or not _FILE_HASH.fullmatch(digest) or actor in name
+                   for name, digest in selected.items())):
+        raise DeviceError(f"Select up to {MAX_SOURCES} distinct relative paths with their preview SHA-256 values.")
+    key = None if args.preview else args.idempotency_key or "device-many-" + uuid4().hex
+    if (actor in question or DEVICE_CREDENTIAL.search(question)
+            or key is not None and (not _REQUEST_KEY.fullmatch(key) or actor in key or DEVICE_CREDENTIAL.search(key))):
+        raise DeviceError("Use a valid operation key and keep credentials separate from the question.")
+    target = {"conversation_id": c, "binding_id": binding}
+    if key is not None:
+        target["question_sha256"] = sha256(question.encode("utf-8")).hexdigest()
+    token = state.device_token.get_secret_value()
+    try:
+        found = _request(state.server, "POST", _MANY_SNAPSHOTS + "/check", token, body=target,
+                         project_user_token=actor, idempotency_key=key)
+        view = _public_view(found, _ACTIVE_WORKSPACE_FIELDS)
+        if (view["binding_id"] != binding or view["conversation_id"] != c
+                or any(actor in item for item in view.values() if isinstance(item, str))):
+            raise DeviceError("The server returned a different workspace scope.")
+        if found.get("snapshot_id"):
+            snapshot_id, existing = _workspace_many_receipt(found, actor, selected)
+            if not selected:
+                for name, digest in existing.items():
+                    print(f"{_display_line(name)} SHA-256 {digest}", file=sys.stderr)
+                _confirmed("Resume submission with these already uploaded versions?", False,
+                           declined="The existing snapshot was not submitted again.")
+        else:
+            root, identity = _selected_root(path, state, view["directory_id"])
+            items = find_workspace_sources(root, question, expected_root=identity, user_token=actor,
+                                           max_source_bytes=MAX_SNAPSHOT, page_size=BYTE_PAGE)
+            if args.preview:
+                return {"items": items, "max_sources": MAX_SOURCES, "max_bytes_per_source": MAX_SNAPSHOT,
+                        "max_total_bytes": MAX_TOTAL, "max_total_pages": MAX_PAGES,
+                        "notice": ("Only matches in eligible local text are shown. If the search reaches its time, byte, "
+                                   "entry or file limit, it stops with an error. Preview uploads nothing. "
+                                   "Selection authorizes uploading each entire chosen file.")}
+            if not items:
+                raise DeviceError("No matching local text was found within the search limits. No files were uploaded.")
+            if not selected:
+                selected = _workspace_many_choose(items, MAX_SOURCES)
+                _confirmed("Upload the full text of each chosen file for this question?", False,
+                           declined="No files were uploaded.")
+            by_path = {item["relative_path"]: item for item in items}
+            for name, digest in selected.items():
+                item = by_path.get(name)
+                if not item or item["file_sha256"] != digest:
+                    raise DeviceError("A chosen match or version changed. Preview again. No files were uploaded.")
+                if not item["eligible"]:
+                    raise DeviceError(f"A chosen file exceeds {MAX_SNAPSHOT} UTF-8 bytes. No files were uploaded.")
+            sources = _workspace_many_payload(root, identity, selected, actor)
+            print(f"Submitting {len(sources)} of {len(items)} matched files with operation key {key}. "
+                  "This uploads the full text of each selected file. "
+                  "The answer only covers selected sources.", file=sys.stderr, flush=True)
+            snapshot = _request(state.server, "POST", _MANY_SNAPSHOTS, token, project_user_token=actor,
+                                idempotency_key=key, body=target | {"expected_generation": view["generation"],
+                                                                    "sources": sources})
+            snapshot_id, _ = _workspace_many_receipt(snapshot, actor, selected)
+        return _receipt(_request(state.server, "POST", f"/conversations/{c}/messages", actor, idempotency_key=key,
+                                 body={"mode": "text", "text": question, "workspace_snapshot_id": snapshot_id}), actor)
+    except WorkspaceReadError as exc:
+        raise DeviceError(str(exc)) from None
+    except UnicodeDecodeError:
+        raise DeviceError("Select only valid UTF-8 files. No files were uploaded.") from None
+    except _DeviceRequestError as exc:
+        if exc.retryable and key is not None:
+            raise DeviceError(f"{exc} Retry the same question and selection with --idempotency-key {key}.") from None
+        raise
+
+
 _EXPORT_ID = re.compile(r"export_[a-f0-9]{32}")
 _EXPORT_ROUTE = "/device/v1/exports/"
 _EXPORT_TERMINAL = {"written", "cancelled", "conflict", "not_written", "expired", "revoked"}
@@ -1463,7 +1615,7 @@ def main(argv: list[str] | None = None) -> int:
     resume = commands.add_parser("resume-wait", help="review and continue one waiting project question")
     resume.add_argument("--wait", required=True)
     resume.add_argument("--confirm", action="store_true", help="preapprove this question and its bounded local excerpts")
-    workspace = commands.add_parser("workspace", help="choose one text file for paged reading")
+    workspace = commands.add_parser("workspace", help="choose workspace text for paged reading")
     workspace_commands = workspace.add_subparsers(dest="workspace_command", required=True)
     listing = workspace_commands.add_parser("list", help="locally list visible authorized text names")
     listing.add_argument("--match", default="", help="filter by a literal part of the relative name")
@@ -1471,7 +1623,14 @@ def main(argv: list[str] | None = None) -> int:
     long.add_argument("--file", required=True, help="relative name from workspace list")
     long.add_argument("--idempotency-key")
     long.add_argument("--confirm", action="store_true", help="preapprove uploading this single text snapshot")
-    for workspace_command in (listing, long):
+    many = workspace_commands.add_parser("ask-many", help="find local matches and choose text files for a project question")
+    many_selection = many.add_mutually_exclusive_group()
+    many_selection.add_argument("--preview", action="store_true",
+                                help="show local matches without upload (scan limits stop the search with an error)")
+    many_selection.add_argument("--select", nargs=2, metavar=("PATH", "SHA256"), action="append",
+                                help="approve uploading a full file from a preview (repeat for each file)")
+    many.add_argument("--idempotency-key", help="reuse this key for the same question and file versions")
+    for workspace_command in (listing, long, many):
         workspace_command.add_argument("--conversation", required=True)
         workspace_command.add_argument("--binding", required=True)
     sync = commands.add_parser("sync", help="publish updates to one locally selected project table")
@@ -1542,7 +1701,8 @@ def main(argv: list[str] | None = None) -> int:
             elif args.command == "resume-wait":
                 result = _resume_wait(path, state, args.wait, confirmed=args.confirm)
             elif args.command == "workspace":
-                result = _workspace_pages_command(path, state, args)
+                operation = _workspace_many_command if args.workspace_command == "ask-many" else _workspace_pages_command
+                result = operation(path, state, args)
             elif args.command == "fixed-job":
                 result = _fixed_job(path, state, args)
             elif args.command in {"export", "revision"}:
@@ -1590,7 +1750,16 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     except KeyboardInterrupt:
         return 130
-    print(json.dumps(result, ensure_ascii=False))
+    if args.command == "workspace" and args.workspace_command == "ask-many":
+        rendered = json.dumps(result, ensure_ascii=False)
+        # Redirected Windows output can use a legacy code page. Preserve all preview text in JSON.
+        try:
+            rendered.encode(sys.stdout.encoding or "utf-8")
+        except UnicodeEncodeError:
+            rendered = json.dumps(result, ensure_ascii=True)
+        print(rendered)
+    else:
+        print(json.dumps(result, ensure_ascii=False))
     if args.command in {"export", "revision"} and args.export_command in {"run", "save"} and result["status"] != "written":
         return 1
     return 0

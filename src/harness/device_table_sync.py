@@ -77,6 +77,24 @@ class DeviceTableSync:
                                                       lock_project=lock_project)
         return source, current
 
+    async def recovery_version(self, actor, conversation, job):
+        """Return an already-linked job's sync version without polling its device."""
+        self._require(actor)
+        async with self.store.transaction() as tx:
+            row = await tx.owned(_TABLE, job["sync_id"], actor)
+            if (row["project_id"] != conversation["project_id"] or row["device_id"] != job["device_id"]
+                    or row["workspace_binding_id"] != job["binding_id"] or row["source_id"] != job["source_id"]
+                    or row["device_generation"] != job["device_generation"]
+                    or row["workspace_generation"] != job["binding_generation"]):
+                raise NotFound("table sync is unavailable")
+            device, binding = await self._grant(tx, actor, row["project_id"], row["workspace_binding_id"], row["device_id"])
+            if not self._matches(row, device, binding) or not self._live(device, binding):
+                raise NotFound("table sync is unavailable")
+            _, version = await self._target(tx, actor, row["project_id"], row["source_id"], lock_project=False)
+        return {"sync_id": row["id"], "last_synced_revision": row["revision"], "current_revision": version.seq,
+                "at_last_sync": (version.seq, version.payload["sha256"]) == (row["revision"], row["sha256"]),
+                "local_file_current": None}
+
     async def register(self, actor, authenticated, *, project_id, workspace_binding_id, directory_id, source_id,
                        selection_id, format, expected_revision):
         self._require(actor)

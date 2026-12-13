@@ -974,6 +974,8 @@ class FeatureFlags(_Model):
     table_sync: StrictBool = Field(default=False, exclude_if=lambda value: not value)
     device_fixed_jobs: StrictBool = Field(default=False, exclude_if=lambda value: not value)
     workspace_pages: StrictBool = Field(default=False, exclude_if=lambda value: not value)
+    workspace_multi_source: StrictBool = Field(default=False, exclude_if=lambda value: not value)
+    dialogue_recovery: StrictBool = Field(default=False, exclude_if=lambda value: not value)
     device_export: StrictBool = Field(default=False, exclude_if=lambda value: not value)
     device_revision: StrictBool = Field(default=False, exclude_if=lambda value: not value)
 

@@ -1,17 +1,18 @@
-"""One authorized immutable text snapshot, bound to a single project turn."""
+"""Authorized immutable text sources, bound to a single project turn."""
 
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from datetime import timedelta
 from hashlib import sha256
 import hmac
+import json
 import re
 from secrets import token_bytes
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from .contracts import Actor, AgentRole, IdempotencyConflict, InvalidRequest, LimitsExceeded, NotFound, new_id
+from .contracts import Actor, AgentRole, IdempotencyConflict, InvalidRequest, LimitsExceeded, NotFound, canonical_json, new_id
 from .device_labels import DEVICE_CREDENTIAL
 from .device_workspace import MAX_PATH_BYTES, _visible_name
 from .workspace_evidence import DRAFT_TTL, _live, _ownership, text_digest
@@ -25,10 +26,14 @@ MAX_SNAPSHOT = 24 * 1024
 BYTE_PAGE = 4096
 MAX_TOTAL = 32 * 1024
 MAX_PAGES = 8
+MAX_SOURCES = 4
 SNAPSHOT_TTL = timedelta(hours=1)
 PRIVATE_URI = "workspace-private:"
 _CURSOR = re.compile(r"w1:(0|[1-9][0-9]{0,5}):([a-f0-9]{64})")
 _ACTIVE = ContextVar("workspace_snapshot", default=None)
+# A reserved, invalid local path identifies the new sealed format without
+# changing migration 0020 or treating a bundle as a single editable draft.
+_MULTI_PATH = ":workspace-sources-v1"
 
 
 def active_snapshot():
@@ -82,6 +87,67 @@ def _sign(row, offset):
     return hmac.digest(row["seal_key"], message, "sha256").hex()
 
 
+def _sealed_name(relative_path, name):
+    # Older readers use the bare name and cannot decrypt the new format.
+    return f"workspace-sources-v1:{name}" if relative_path == _MULTI_PATH else name
+
+
+def _valid_source(relative_path, file_sha256, data):
+    try:
+        text = data.decode("utf-8", "strict")
+    except UnicodeDecodeError:
+        raise InvalidRequest("workspace snapshot must contain valid UTF-8") from None
+    if (not 0 < len(data) <= MAX_SNAPSHOT or not visible_text_path(relative_path)
+            or sha256(data).hexdigest() != file_sha256 or DEVICE_CREDENTIAL.search(text)):
+        raise InvalidRequest("invalid workspace snapshot path, byte count, hash, or content")
+    return text
+
+
+def _source_id(row, position):
+    msg = f"workspace-source-v1\0{row['id']}\0{position}".encode()
+    return "snapshot_" + hmac.digest(row["seal_key"], msg, "sha256").hex()[:32]
+
+
+def _sources(row):
+    payload = _open(row["seal_key"], row["payload"], _sealed_name(row["relative_path"], row["id"]))
+    if sha256(payload).hexdigest() != row["file_sha256"]:
+        raise NotFound("workspace snapshot is unavailable")
+    offset = 0
+    for i, (path, digest, text) in enumerate(json.loads(payload)):
+        source = text.encode("utf-8")
+        yield {"snapshot_id": _source_id(row, i), "relative_path": path, "file_sha256": digest,
+               "total_bytes": len(source)}, offset, source
+        offset += len(source)
+
+
+def _manifest(row, *, include_ranges=False):
+    if row["relative_path"] != _MULTI_PATH:
+        meta = _metadata(row)
+        if include_ranges:
+            meta["page_ranges"] = sorted({tuple(span) for span in row["pages"].values()})
+        return meta
+    sources = []
+    for source, offset, data in _sources(row):
+        if include_ranges:
+            source["page_ranges"] = sorted({(lo - offset, hi - offset) for lo, hi in row["pages"].values()
+                                            if offset <= lo < hi <= offset + len(data)})
+        sources.append(source)
+    return {"snapshot_id": row["id"], "expires_at": row["expires_at"].isoformat(), "sources": sources}
+
+
+def _page_source(row, ref):
+    if row["relative_path"] == _MULTI_PATH:
+        for meta, offset, data in _sources(row):
+            if meta["snapshot_id"] == ref:
+                return meta, offset, data
+    elif row["id"] == ref:
+        data = _open(row["seal_key"], row["payload"], row["id"])
+        if sha256(data).hexdigest() == row["file_sha256"]:
+            meta = {"relative_path": row["relative_path"], "file_sha256": row["file_sha256"], "total_bytes": len(data)}
+            return meta, 0, data
+    raise NotFound("workspace snapshot is unavailable")
+
+
 class WorkspacePages:
     def __init__(self, dialogue, devices, clock):
         self.dialogue, self.devices, self.clock = dialogue, devices, clock
@@ -99,9 +165,16 @@ class WorkspacePages:
                         capability_ref="dialogue_text@1",
                     ).allowed)
 
-    def _require(self, actor):
-        if not self.enabled(actor):
+    def multi_enabled(self, actor):
+        flags = self.dialogue.delivery.policy.features.get(actor.scope_id)
+        return bool(flags and flags.workspace_multi_source and self.enabled(actor))
+
+    def _require(self, actor, *, many=False):
+        if not (self.multi_enabled(actor) if many else self.enabled(actor)):
             raise NotFound("workspace snapshots are unavailable")
+
+    def _require_row(self, actor, row):
+        self._require(actor, many=row["relative_path"] == _MULTI_PATH)
 
     async def _target(self, tx, actor, authenticated, cid, binding_id, *, lock):
         self._require(actor)
@@ -114,7 +187,8 @@ class WorkspacePages:
             raise NotFound("workspace binding is unavailable")
         return conversation, device, binding, now
 
-    async def check(self, actor, authenticated, conversation_id, binding_id, key=None, question_sha256=None):
+    async def check(self, actor, authenticated, conversation_id, binding_id, key=None, question_sha256=None, *, many=False):
+        self._require(actor, many=many)
         async with self.store.transaction() as tx:
             _, device, binding, now = await self._target(tx, actor, authenticated, conversation_id, binding_id, lock=False)
             result = {"conversation_id": conversation_id, "project_id": binding["project_id"], "binding_id": binding_id,
@@ -124,7 +198,9 @@ class WorkspacePages:
                 prior = await self._prior(tx, device, conversation_id, key)
                 if prior:
                     self._replay(prior, device, binding, now, question_sha256)
-                    result.update(_metadata(prior))
+                    if (prior["relative_path"] == _MULTI_PATH) != many:
+                        raise IdempotencyConflict("workspace snapshot key is tied to a different snapshot format")
+                    result.update(_manifest(prior))
             return result
 
     @staticmethod
@@ -143,13 +219,38 @@ class WorkspacePages:
 
     async def upload(self, actor, authenticated, key, *, conversation_id, binding_id, expected_generation,
                      question_sha256, relative_path, file_sha256, data):
-        try:
-            text = data.decode("utf-8", "strict")
-        except UnicodeDecodeError:
-            raise InvalidRequest("workspace snapshot must contain valid UTF-8") from None
-        if (not 0 < len(data) <= MAX_SNAPSHOT or not visible_text_path(relative_path)
-                or sha256(data).hexdigest() != file_sha256 or DEVICE_CREDENTIAL.search(text)):
-            raise InvalidRequest("invalid workspace snapshot path, byte count, hash, or content")
+        _valid_source(relative_path, file_sha256, data)
+        return await self._upload(actor, authenticated, key, conversation_id, binding_id, expected_generation,
+                                  question_sha256, relative_path, file_sha256, len(data), data)
+
+    async def upload_many(self, actor, authenticated, key, *, conversation_id, binding_id, expected_generation,
+                          question_sha256, sources):
+        from .device_workspace import required_workspace_pages
+
+        self._require(actor, many=True)
+        if not 1 <= len(sources) <= MAX_SOURCES:
+            raise InvalidRequest("invalid workspace source count")
+        paths = set()
+        total = page_count = 0
+        body = []
+        for path, digest, data in sorted(sources, key=lambda source: source[0]):
+            if b"\0" in data:
+                raise InvalidRequest("workspace source must contain UTF-8 text")
+            text = _valid_source(path, digest, data)
+            if path in paths:
+                raise InvalidRequest("workspace source paths must be distinct")
+            paths.add(path)
+            total += len(data)
+            page_count += required_workspace_pages(data, BYTE_PAGE)
+            body.append([path, digest, text])
+        if total > MAX_TOTAL or page_count > MAX_PAGES:
+            raise LimitsExceeded("selected files exceed the workspace byte or page limit")
+        payload = canonical_json(body).encode("utf-8")
+        return await self._upload(actor, authenticated, key, conversation_id, binding_id, expected_generation,
+                                  question_sha256, _MULTI_PATH, sha256(payload).hexdigest(), total, payload)
+
+    async def _upload(self, actor, authenticated, key, conversation_id, binding_id, expected_generation,
+                      question_sha256, relative_path, file_sha256, size, data):
         async with self.store.transaction() as tx:
             conversation, device, binding, now = await self._target(
                 tx, actor, authenticated, conversation_id, binding_id, lock=True,
@@ -161,7 +262,7 @@ class WorkspacePages:
                 self._replay(prior, device, binding, now, question_sha256)
                 if (prior["relative_path"], prior["file_sha256"]) != (relative_path, file_sha256):
                     raise IdempotencyConflict("workspace snapshot key is tied to a different file version")
-                return _metadata(prior)
+                return _manifest(prior)
             ref, secret = new_id("snapshot"), token_bytes(32)
             expiry = min(now + DRAFT_TTL, device["expires_at"], binding["expires_at"])
             row = await tx.insert(SNAPSHOTS, {
@@ -169,10 +270,11 @@ class WorkspacePages:
                 "conversation_id": conversation_id, "device_id": device["id"], "binding_id": binding_id,
                 "device_generation": device["generation"], "binding_generation": binding["generation"],
                 "key_digest": text_digest(key), "question_sha256": question_sha256, "relative_path": relative_path,
-                "file_sha256": file_sha256, "size": len(data), "claim_by": expiry, "expires_at": expiry,
-                "claimed_task_id": None, "seal_key": secret, "payload": _seal(secret, data, ref), "pages": {},
+                "file_sha256": file_sha256, "size": size, "claim_by": expiry, "expires_at": expiry,
+                "claimed_task_id": None, "seal_key": secret,
+                "payload": _seal(secret, data, _sealed_name(relative_path, ref)), "pages": {},
             })
-            return _metadata(row)
+            return _manifest(row)
 
     async def claim(self, tx, actor, conversation, snapshot_id, key, task):
         self._require(actor)
@@ -180,6 +282,7 @@ class WorkspacePages:
         device = await tx.owned("local_devices", hint["device_id"], actor, lock=True)
         binding = await tx.owned("workspace_bindings", hint["binding_id"], actor, lock=True)
         row = await tx.owned(SNAPSHOTS, snapshot_id, actor, lock=True)
+        self._require_row(actor, row)
         now = self.clock()
         if (row["conversation_id"] != conversation["id"] or not _live(conversation, device, binding, now)
                 or row["claim_by"] <= now or row["seal_key"] is None):
@@ -195,12 +298,13 @@ class WorkspacePages:
         async with self.store.transaction() as tx:
             await tx.owned("projects", conversation["project_id"], actor)
             row = await consumed_snapshot(tx, actor, conversation, snapshot_id, task_id, self.clock())
-            return _metadata(row) | {"page_ranges": sorted({tuple(span) for span in row["pages"].values()})}
+            self._require_row(actor, row)
+            return _manifest(row, include_ranges=True)
 
     async def revision_base(self, task, snapshot_id, binding_id):
         async with self.store.transaction() as tx:
             row = await self._task_row(tx, task, snapshot_id)
-            if row["binding_id"] != binding_id:
+            if row["relative_path"] == _MULTI_PATH or row["binding_id"] != binding_id:
                 raise NotFound("the revision must use the original workspace binding")
         data = _open(row["seal_key"], row["payload"], row["id"])
         if sha256(data).hexdigest() != row["file_sha256"]:
@@ -215,19 +319,30 @@ class WorkspacePages:
         if (not entry or entry["task_id"] != task.id or entry["position"] <= conversation["cleared"]
                 or entry["body"].get("workspace_snapshot_id") != snapshot_id):
             raise NotFound("workspace snapshot is unavailable")
-        return await consumed_snapshot(tx, actor, conversation, snapshot_id, task.id, self.clock(), lock=lock)
+        row = await consumed_snapshot(tx, actor, conversation, snapshot_id, task.id, self.clock(), lock=lock)
+        self._require_row(actor, row)
+        return row
 
     @staticmethod
     async def _entry(tx, task_id):
         run = await tx.get("runs", task_id)
         return await tx.get("entries", run["entry_id"]) if run else None
 
-    async def authorize_tool(self, task, snapshot_id):
+    @staticmethod
+    def _active_ref(task):
         current = active_snapshot()
-        if current is None or current[0] != task.id or current[1] != snapshot_id:
+        if current is None or (current[0], current[2], current[3]) != (task.id, task.scope_id, task.actor_id):
             raise NotFound("workspace snapshot is unavailable")
+        return current[1]
+
+    async def authorize_tool(self, task, snapshot_id):
+        container_ref = self._active_ref(task)
         async with self.store.transaction() as tx:
-            await self._task_row(tx, task, snapshot_id)
+            row = await self._task_row(tx, task, container_ref)
+            if row["relative_path"] == _MULTI_PATH:
+                _page_source(row, snapshot_id)
+            elif row["id"] != snapshot_id:
+                raise NotFound("workspace snapshot is unavailable")
 
     @asynccontextmanager
     async def attempt(self, task):
@@ -244,9 +359,13 @@ class WorkspacePages:
     async def page(self, task, action_id, snapshot_id, cursor):
         from .tools.connectors.files import utf8_page
 
-        await self.authorize_tool(task, snapshot_id)
+        container_ref = self._active_ref(task)
         async with self.store.transaction() as tx:
-            row = await self._task_row(tx, task, snapshot_id, lock=True)
+            row = await self._task_row(tx, task, container_ref, lock=True)
+            meta, offset, data = _page_source(row, snapshot_id)
+            cursor_row = row
+            if row["relative_path"] == _MULTI_PATH:
+                cursor_row = row | {"id": snapshot_id, "file_sha256": meta["file_sha256"]}
             if cursor == "start":
                 start = 0
             else:
@@ -254,25 +373,22 @@ class WorkspacePages:
                 if not matched:
                     raise InvalidRequest("invalid workspace page cursor")
                 start = int(matched[1])
-                if start >= row["size"] or not hmac.compare_digest(matched[2], _sign(row, start)):
+                if start >= len(data) or not hmac.compare_digest(matched[2], _sign(cursor_row, start)):
                     raise InvalidRequest("workspace page cursor is outside this snapshot")
             if action_id not in row["pages"] and len(row["pages"]) >= MAX_PAGES:
                 raise LimitsExceeded("workspace page call limit reached")
-            data = _open(row["seal_key"], row["payload"], row["id"])
-            if sha256(data).hexdigest() != row["file_sha256"]:
-                raise NotFound("workspace snapshot is unavailable")
             text, end = utf8_page(data, start, BYTE_PAGE)
+            span = [offset + start, offset + end]
             previous = row["pages"].get(action_id)
-            if previous is not None and previous != [start, end]:
+            if previous is not None and previous != span:
                 raise IdempotencyConflict("workspace page action is tied to a different cursor")
             if previous is None:
                 if sum(hi - lo for lo, hi in row["pages"].values()) + end - start > MAX_TOTAL:
                     raise LimitsExceeded("workspace page byte limit reached")
-                await tx.update(SNAPSHOTS, snapshot_id, {"pages": row["pages"] | {action_id: [start, end]}})
+                await tx.update(SNAPSHOTS, container_ref, {"pages": row["pages"] | {action_id: span}})
             eof = end == len(data)
-            return {"relative_path": row["relative_path"], "file_sha256": row["file_sha256"], "start_byte": start,
-                    "end_byte": end, "total_bytes": len(data), "eof": eof,
-                    "next_cursor": None if eof else f"w1:{end}:{_sign(row, end)}"}, text
+            return meta | {"start_byte": start, "end_byte": end, "eof": eof,
+                           "next_cursor": None if eof else f"w1:{end}:{_sign(cursor_row, end)}"}, text
 
     async def put_sealed(self, artifact_id, content, context):
         task_id, snapshot_id, scope_id, actor_id = context
@@ -283,7 +399,8 @@ class WorkspacePages:
                 # Keep the protected write path even if revocation won the race.
                 return
             await tx.insert(SEALED_ARTIFACTS, {"id": artifact_id, "snapshot_id": snapshot_id,
-                                               "payload": _seal(row["seal_key"], content, artifact_id)})
+                                               "payload": _seal(row["seal_key"], content,
+                                                                _sealed_name(row["relative_path"], artifact_id))})
 
     async def get_sealed(self, artifact, actor):
         context = active_snapshot()
@@ -301,8 +418,9 @@ class WorkspacePages:
             self._require(actor)
             conversation = await tx.owned("conversations", snapshot["conversation_id"], actor)
             row = await consumed_snapshot(tx, actor, conversation, snapshot["id"], snapshot["claimed_task_id"], self.clock())
+            self._require_row(actor, row)
             entry = await self._entry(tx, row["claimed_task_id"])
             if (not entry or entry["task_id"] != row["claimed_task_id"] or entry["position"] <= conversation["cleared"]
                     or entry["body"].get("workspace_snapshot_id") != row["id"]):
                 raise NotFound("workspace content is unavailable")
-            return _open(row["seal_key"], body["payload"], artifact.id)
+            return _open(row["seal_key"], body["payload"], _sealed_name(row["relative_path"], artifact.id))

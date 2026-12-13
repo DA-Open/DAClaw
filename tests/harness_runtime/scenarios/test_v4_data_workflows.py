@@ -237,8 +237,10 @@ async def test_failed_workflow_restarts_with_its_original_attachment(repos, tmp_
 
 
 @pytest.mark.parametrize("historical", [False, True], ids=["analysis-only", "older-full-rerun"])
-async def test_workflow_retries_only_failed_analysis_with_same_verified_version(repos, tmp_path, historical):
+async def test_workflow_retries_only_failed_analysis_with_same_verified_version(repos, tmp_path, historical, monkeypatch):
+    from harness.contracts import Event, EventType, NotFound
     from harness.runtime.models.base import ModelError
+    from harness.workflow_costs import workflow_cost_report
 
     def unavailable(_):
         raise ModelError("Fixture analysis unavailable")
@@ -248,7 +250,7 @@ async def test_workflow_retries_only_failed_analysis_with_same_verified_version(
     model = ScriptedModelAdapter()
     system = setup(tmp_path, repos, model)
     async with system.lifespan(), clients(system) as (api, peer, _):
-        _, cid, source = await project_source(api, path)
+        pid, cid, source = await project_source(api, path)
         base = f"/conversations/{cid}/data-workflows"
         run = await response_json(api.post(base, headers={"Idempotency-Key": "run"}, json={
             "transform": "Summarize arrivals", "analysis": "Read total seats", "source_ids": [source],
@@ -264,6 +266,12 @@ async def test_workflow_retries_only_failed_analysis_with_same_verified_version(
         assert (await response_json(api.get(base + "/" + run["id"])))["phase"] == "failed"
 
         restart = base + "/" + run["id"] + "/restart"
+        async def costs(flow_id=run["id"]):
+            return await workflow_cost_report(system.dialogue, ACTOR, cid, flow_id)
+
+        incomplete = await costs()
+        assert incomplete["succeeded_tasks"] == 1 and incomplete["delivered_workflows"] == 0
+        assert incomplete["settled_tokens_per_delivered_workflow"] is None
         if historical:
             await response_json(send(api, cid, "later conversation", "later"))
             assert (await api.post(restart + "?analysis_only=true",
@@ -275,6 +283,10 @@ async def test_workflow_retries_only_failed_analysis_with_same_verified_version(
             rerun = await system.dialogue.store.run_entry(entire["transform_task_id"])
             initial = await system.dialogue.store.run_entry(original["transform_task_id"])
             assert rerun["body"]["selected"] == initial["body"]["selected"]
+            assert {row["task_id"] for row in (await costs())["tasks"]} == {
+                original["transform_task_id"], original["analysis_task_id"],
+            }
+            assert {row["task_id"] for row in (await costs(entire["id"]))["tasks"]} == {entire["id"]}
             return
 
         restart += "?analysis_only=true"
@@ -287,6 +299,12 @@ async def test_workflow_retries_only_failed_analysis_with_same_verified_version(
         for field in ("id", "transform_task_id", "version_event", "transform_result_ref"):
             assert restarted[field] == original[field]
 
+        model._script.append(unavailable)
+        failed_retry = await worker.run_once()
+        assert failed_retry.task_id == restarted["analysis_task_id"] and failed_retry.status is TaskStatus.FAILED
+        final_headers = {"Idempotency-Key": "another-analysis-retry"}
+        last_retry = await response_json(api.post(restart, headers=final_headers))
+        assert last_retry["analysis_task_id"] not in {failed.task_id, failed_retry.task_id}
         event = await repos.subscriptions.event(ACTOR.scope_id, restarted["version_event"])
 
         def write_total(context):
@@ -300,11 +318,57 @@ async def test_workflow_retries_only_failed_analysis_with_same_verified_version(
             lambda context: analysis_result(context, "recompute"),
         ])
         recovered = await worker.run_once()
-        assert recovered.task_id == restarted["analysis_task_id"] and recovered.status == TaskStatus.SUCCEEDED
+        assert recovered.task_id == last_retry["analysis_task_id"] and recovered.status == TaskStatus.SUCCEEDED
         current = await response_json(api.get(base + "/" + run["id"]))
         assert current["phase"] == "succeeded"
-        assert (await response_json(api.post(restart, headers=headers)))["analysis_task_id"] == recovered.task_id
+        assert (await response_json(api.post(restart, headers=final_headers)))["analysis_task_id"] == recovered.task_id
         assert await worker.run_once() is None
+
+        expected = await costs()
+        rows = {row["task_id"]: row for row in expected["tasks"]}
+        assert rows.keys() == {first.task_id, failed.task_id, failed_retry.task_id, recovered.task_id}
+        assert rows[failed.task_id]["initial"] is True and not rows[failed.task_id]["current"]
+        assert rows[failed_retry.task_id]["initial"] is False and not rows[failed_retry.task_id]["current"]
+        assert rows[recovered.task_id]["current"] is True
+        assert expected["visible_model_call_events"] == 8
+        assert expected["settled_task_budget"]["model_calls"] == 6
+        assert expected["succeeded_tasks"] == 2 and expected["delivered_workflows"] == 1
+        assert expected["settled_tokens_per_delivered_workflow"] > expected["settled_tokens_per_succeeded_task"]
+        assert expected["measured_calls"] == 0
+        assert expected["linked_history_complete"] and expected["event_scan_complete"]
+        assert expected["missing_model_call_events_lower_bound"] == 0
+        assert all(group["protocol"] == "unknown" and not group["native_fields"]
+                   and group["http_dispatch_lower_bound"]["sum_reported"] is None for group in expected["groups"])
+        assert str(path) not in str(expected) and "Fixture analysis unavailable" not in str(expected)
+        with pytest.raises(NotFound):
+            await workflow_cost_report(system.dialogue, ACTOR.model_copy(update={"actor_id": "peer"}), cid, run["id"])
+        assert await costs() == expected
+
+        list_events = type(repos.events).list
+
+        async def partly_observed(repository, *args, **kwargs):
+            rows = await list_events(repository, *args, **kwargs)
+            return [row for row in rows if row.task_id != failed.task_id or row.type is not EventType.MODEL_CALL]
+
+        with monkeypatch.context() as patch:
+            patch.setattr(type(repos.events), "list", partly_observed)
+            missing = await costs()
+        assert missing["event_scan_complete"] and missing["visible_model_call_events"] == 7
+        assert missing["missing_model_call_events_lower_bound"] == 1
+        assert missing["settled_task_budget"] == expected["settled_task_budget"]
+
+        events = await repos.events.list(ACTOR.scope_id, task_id=failed.task_id)
+        old, = [e for e in events if e.type is EventType.MODEL_CALL]
+        await repos.events.append(Event(scope_id=old.scope_id, task_id=old.task_id, attempt_id=old.attempt_id,
+                                        type=old.type, payload=old.payload))
+        duplicate = await costs()
+        assert duplicate["visible_model_call_events"] == 8
+        recorded = next(row for row in duplicate["tasks"] if row["task_id"] == failed.task_id)
+        assert recorded["duplicate_events"] == 1
+
+        assert (await api.delete(f"/projects/{pid}/sources/{source}")).status_code == 200
+        with pytest.raises(NotFound):
+            await costs()
 
 
 @pytest.mark.parametrize("owner_kind", ["dara", "project", "project-chat"])

@@ -451,6 +451,52 @@ remain visible to authorized users through the existing Inbox. The failure
 item uses the same persisted acknowledgement and feedback lifecycle as other
 Inbox results. See the [pilot API contract](../../docs/plans/harness-pilot-contract.md#转换下游分析与手动检查).
 
+### Multi-file workspace questions
+
+Enable `features.<scope>.workspace_multi_source` on the API and worker after
+upgrading both. It defaults to false and requires `local_devices`,
+`workspace_pages` and the foreground Main grant for `workspace.read_page`.
+Pair the device, register the local directory and confirm its binding in the
+project. Use the project owner's bearer token when prompted, or supply
+`DARA_DEVICE_USER_TOKEN` for piped input. The CLI also uses the paired device
+credential from its state file. See the [Compose TLS setup](../../docker/harness/README.md#设备可信-https-入口)
+for access through the web ingress.
+
+```bash
+QUESTION='Compare the two inventory notes for the latest shipment.'
+printf '%s\n' "$QUESTION" | python -m harness.device_cli workspace ask-many \
+  --conversation "$CONV" --binding "$BINDING" --preview
+
+# Set each path and SHA-256 from the preview before approving the upload.
+printf '%s\n' "$QUESTION" | python -m harness.device_cli workspace ask-many \
+  --conversation "$CONV" --binding "$BINDING" \
+  --select "$FIRST_PATH" "$FIRST_SHA256" --select "$SECOND_PATH" "$SECOND_SHA256" \
+  --idempotency-key inventory-notes-1
+```
+
+Preview checks the binding and lists local matches with relative paths, SHA-256
+values, snippets and page counts. It creates no task and uploads no file content.
+Each `--select` approves the full text of the chosen version. Use `/` in
+relative paths. From a terminal, run without `--preview` or `--select` to review
+matches and confirm interactively.
+
+If a file changes before upload, preview again. After a lost response, repeat
+the same question, binding, paths, hashes and operation key to recover the
+original submission. Use a new key for a new question or selection.
+
+Select up to four eligible UTF-8 `.txt` or `.md` files, with up to 24 KiB per
+file, 32 KiB combined and eight UTF-8 pages of up to 4096 bytes across the
+selection. The bounded local search reports an error at its scan limits. The
+original conversation reply lists the selected versions and their read byte
+ranges under `workspace_snapshot.sources`. Access follows the live binding
+and snapshot expiry.
+
+For rollback, stop new submissions and drain or cancel queued multi-file
+turns with updated workers. Disable the feature, then remove its policy field
+before starting an older binary. Older readers cannot decrypt multi-file
+snapshots or their protected replies. `ask` and `workspace ask-long` retain
+their existing formats. No migration is required.
+
 ### Paired-device CSV column counts
 
 Upgrade the foreground workers and any parser containers before enabling
@@ -463,14 +509,12 @@ machine as the device CLI. Pair against a literal loopback URL such as
 `http://127.0.0.1:8090`, confirm the workspace, and bind one CSV with the
 existing table sync commands.
 
-The existing Compose web ingress returns 404 for device listing and pairing
-management (`/me/devices`, `/me/devices/pairings`) and project workspace and
-sync management (`/projects/{id}/workspaces`, `/projects/{id}/table-syncs`).
-Its skills endpoint can still advertise the feature when enabled. Pairing
-through that web ingress and the remote workflow require a deployment
-integration that exposes and tests the management and device API routes
-together. The device CLI requires HTTPS with a valid, trusted certificate
-for any non-loopback server. See the [Compose deployment notes](../../docker/harness/README.md#设备固定作业试用入口).
+The Compose web ingress serves account and project device management under
+`/api/harness`. For the device CLI, enable the optional TLS listener and
+pair against a URL such as `https://device.example:8443/api/harness` with a
+certificate trusted by the CLI. The base Compose listener keeps browser access
+on loopback HTTP. Device-authenticated requests through Compose use HTTPS.
+See the [Compose deployment notes](../../docker/harness/README.md#设备可信-https-入口).
 
 ```bash
 python -m harness.device_cli fixed-job run --conversation CONV --source SOURCE --column Warehouse --idempotency-key inventory-1
@@ -522,6 +566,12 @@ rebuilds current system instructions and permissions before restoring the
 saved conversation. The Runner replays pending calls with their original
 keys, so the Gateway reuses earlier successes. An unreadable checkpoint
 fails the task with its reference instead of restarting its work.
+
+After replay, a restored run that exceeds its input budget keeps the current
+authorized context and as many complete recent assistant rounds as fit.
+Tool calls stay with their replies. If the required context alone exceeds the
+budget, the normal budget check rejects the model call. This behavior needs
+no feature flag.
 
 `Recovery.tick(now)` reclaims expired running or cancelling attempts in
 memory and PostgreSQL. Cancellation wins; unresolved side effects wait for
@@ -692,6 +742,35 @@ python -m harness.api --port 8090 --with-worker --model-config model.yaml
 It binds 127.0.0.1 by default. See the PostgreSQL example below for separate
 processes.
 
+### Conversation recovery
+
+Enable `features.<scope>.dialogue_recovery` to let the conversation owner
+inspect one operation. It defaults to false. The route uses the normal bearer
+token and accepts the full `message_id` or `reply_id` from the submission
+receipt. Prefix the path with `/api/harness` through Compose.
+
+```http
+GET /conversations/{cid}/messages/{message_id}/recovery
+Authorization: Bearer <project-user-token>
+```
+
+The read-only view includes current and prior task attempts, input revisions,
+output and `next_action`. Top-level `inputs` describe the requested message.
+For a DE-to-DA workflow, `workflow.transform.inputs` and
+`workflow.analysis.inputs` show the inputs for each stage. Both stages inform
+the next action. If an original input advances to a new revision, either
+message can suggest selecting current inputs while preserving the verified
+historical result. Re-read the view after a 409 caused by a concurrent change.
+
+For a fixed job, `output` combines the recorded verification with the
+published project table's current availability. An unbound table can still
+show as previously published. To check a known export or revision, append
+`?device_operation_id=<export_id>` for that message's operation. A write
+without a final receipt can be `unknown`. A `written` receipt records what the
+device reported at that time. `local_file_current: null` means the service
+has no current observation of that file. Cleared turns and revoked inputs
+follow the usual access checks.
+
 ## Model adapters
 
 `runtime/models/`. One adapter per wire protocol; a provider preset fills in
@@ -725,6 +804,29 @@ message's `native` field and replayed only to the same protocol.
 
 `ScriptedModelAdapter` is the fake model for tests. `scripts/harness_runner_smoke.py`
 runs one real model through the Runner with fake tools, for a manual check.
+
+### Workflow cost diagnostics
+
+Call the internal read-only report from a running harness with the
+conversation owner's `Actor`, conversation ID and workflow ID.
+
+```python
+from harness.workflow_costs import workflow_cost_report
+
+report = await workflow_cost_report(system.dialogue, actor, conversation_id, workflow_id)
+```
+
+The report follows the transform and analysis tasks, including failed analysis
+attempts. A full workflow restart has its own workflow ID and report.
+Read `settled_task_budget` alongside `visible_model_call_events`,
+`missing_model_call_events_lower_bound` and `http_dispatch_lower_bound`.
+Successful subtask and delivered workflow denominators are separate.
+Optional Runner measurements are enabled by
+`DARAOS_HARNESS_MODEL_CALL_MEASUREMENT=1` and grouped by protocol and model
+fingerprint. Native counters carry their reporting coverage, so unknown
+values remain distinguishable from reported zeroes. The report covers Runner
+model calls. Provider billing, connectivity checks and direct adapter calls
+are outside that coverage. It has no public HTTP endpoint.
 
 ## PostgreSQL
 
