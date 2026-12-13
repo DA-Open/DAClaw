@@ -111,3 +111,25 @@ def workspace_snapshot_tables(metadata):
     )
     sa.Index("ix_workspace_sealed_artifact_snapshot", bodies.c.snapshot_id)
     return snapshots, bodies
+
+
+def device_export_table(metadata):
+    stamp = sa.DateTime(timezone=True)
+    table = sa.Table(
+        "device_exports", metadata,
+        sa.Column("id", sa.Text, primary_key=True),
+        sa.Column("scope_id", sa.Text, nullable=False), sa.Column("actor_id", sa.Text, nullable=False),
+        sa.Column("project_id", sa.Text, nullable=False), sa.Column("conversation_id", sa.Text, nullable=False),
+        sa.Column("device_id", sa.Text, nullable=False), sa.Column("binding_id", sa.Text, nullable=False),
+        sa.Column("device_generation", sa.Integer, nullable=False), sa.Column("binding_generation", sa.Integer, nullable=False),
+        sa.Column("key_digest", sa.Text, nullable=False),
+        sa.Column("request_hash", sa.Text, nullable=False),
+        sa.Column("source", JSONB, nullable=False),
+        sa.Column("destination_digest", sa.Text, nullable=False),
+        sa.Column("created_at", stamp, nullable=False), sa.Column("deadline", stamp, nullable=False),
+        sa.Column("status", sa.Text, nullable=False),
+        sa.Column("permit", sa.Text), sa.Column("write_expires_at", stamp),
+        sa.Column("receipt", JSONB(none_as_null=True)),
+        sa.UniqueConstraint("device_id", "conversation_id", "key_digest", name="uq_device_export_key"),
+    )
+    return table

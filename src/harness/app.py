@@ -420,6 +420,9 @@ def build_system(
     if local_devices is not None and any(flags.local_devices and flags.table_sync for flags in features.values()):
         from .device_table_sync import DeviceTableSync
         dialogue.table_syncs = DeviceTableSync(dialogue, local_devices)
+    if local_devices is not None and any(flags.local_devices and flags.device_export for flags in features.values()):
+        from .device_exports import DeviceExports
+        dialogue.device_exports = DeviceExports(dialogue, local_devices, runtime_clock)
     if dialogue is not None:
         dialogue.workspace_waits = WorkspaceWaits(dialogue, dialogue.workspace_evidence, runtime_clock)
         from .workspace_pages import WorkspacePages

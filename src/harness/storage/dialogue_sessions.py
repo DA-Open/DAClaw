@@ -26,9 +26,10 @@ _TABLES.update(local_devices=schema.local_devices, device_pairings=schema.device
                workspace_bindings=schema.workspace_bindings, workspace_evidence=schema.workspace_evidence)
 _TABLES["device_table_syncs"] = schema.device_table_syncs
 _TABLES.update(workspace_snapshots=schema.workspace_snapshots, workspace_sealed_artifacts=schema.workspace_sealed_artifacts)
+_TABLES["device_exports"] = schema.device_exports
 _NAMES = (*_NAMES, "web_rules", "web_changes", "scheduled_rules", "scheduled_runs", "research_runs", "research_run_exports",
           "version_receipts", "local_devices", "device_pairings", "workspace_bindings", "workspace_evidence", "device_table_syncs",
-          "workspace_snapshots", "workspace_sealed_artifacts")
+          "workspace_snapshots", "workspace_sealed_artifacts", "device_exports")
 _KEY = {name: "task_id" if name == "runs" else "id" for name in _NAMES}
 _TERMINAL = ("succeeded", "failed", "cancelled")
 _RESOURCE_FIELDS = ("sources", "selected", "attachments", "images", "notices", "personal_refs", "workspace_evidence_id",
