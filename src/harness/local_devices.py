@@ -73,13 +73,16 @@ class LocalDevices:
         })
 
     @staticmethod
-    async def _insert_binding(tx, device, directory_id, alias, now, *, confirmed=False):
-        expiry = WORKSPACE_TTL if confirmed else PENDING_TTL
+    async def _insert_binding(tx, device, directory_id, alias, now, *, confirmed=False, expires_by=None):
+        ttl = WORKSPACE_TTL if confirmed else PENDING_TTL
+        expiry = min(now + ttl, device["expires_at"])
+        if expires_by is not None:
+            expiry = min(expiry, expires_by)
         return await tx.insert("workspace_bindings", {
             "id": new_id("workspace"), "scope_id": device["scope_id"], "actor_id": device["actor_id"],
             "project_id": device["project_id"], "device_id": device["id"], "directory_id": directory_id,
             "alias": alias, "status": "active" if confirmed else "pending", "generation": 2 if confirmed else 1,
-            "expires_at": min(now + expiry, device["expires_at"]),
+            "expires_at": expiry,
         })
 
     async def start_pairing(self, actor, project_id, name):

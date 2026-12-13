@@ -54,7 +54,8 @@ async def _assert_empty(api, repos):
 
 
 async def test_native_folder_cancel_drop_response_and_open_original_conversation(repos, tmp_path):
-    system = _system(tmp_path, repos, Clock(utcnow()), model=ScriptedModelAdapter([result_step(ANSWER)]))
+    clock = Clock(utcnow())
+    system = _system(tmp_path, repos, clock, model=ScriptedModelAdapter([result_step(ANSWER)]))
     directory = tmp_path / "Native project"
     directory.mkdir()
     sample = directory / "notes.txt"
@@ -78,6 +79,7 @@ async def test_native_folder_cancel_drop_response_and_open_original_conversation
                 assert (await _open(owner, selected, "folder-1", permission="write")).status_code == 400
                 assert (await _open(peer, selected, "folder-1")).status_code == 404
 
+                clock.advance(2)
                 wire.drop_once.add(("POST", OPEN))
                 with pytest.raises(httpx.RemoteProtocolError):
                     await _open(owner, selected, "folder-1", name="Quarterly notes")
@@ -95,6 +97,7 @@ async def test_native_folder_cancel_drop_response_and_open_original_conversation
                 assert project == {"id": owned[0]["id"], "name": "Quarterly notes"}
                 assert binding["project_id"] == project["id"] and binding["status"] == "active"
                 assert binding["permission"] == "read"
+                assert binding["expires_at"] == selected["access_expires_at"]
                 assert (await _open(owner, selected, "folder-1", name="Other meaning")).status_code == 409
                 assert (await _json_ok(owner.get("/me/devices")))["items"][0]["id"] == binding["device_id"]
                 assert (await peer.get(f"/projects/{project['id']}")).status_code == 404

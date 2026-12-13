@@ -51,6 +51,7 @@ class SelectedFolder:
     alias: str
     epoch: int
     expiry: datetime
+    grant_expiry: datetime
 
 
 def _mac(key, owner, purpose, value):
@@ -112,9 +113,10 @@ class FolderProjects:
         except ValueError:
             alias = "本地文件夹"
         now = self.clock()
-        folder = SelectedFolder(path, identity, folder_id, locator_id, alias, epoch, now + _SELECTION_TTL)
+        folder = SelectedFolder(path, identity, folder_id, locator_id, alias, epoch,
+                                now + _SELECTION_TTL, now + WORKSPACE_TTL)
         existing_project = None
-        expires = now + WORKSPACE_TTL
+        expires = folder.grant_expiry
         async with self.store.transaction() as tx:
             await self._same_locator(tx, folder)
             if link := await tx.get(_ROOTS, folder_id):
@@ -187,7 +189,9 @@ class FolderProjects:
                     "id": new_id("project"), "name": data.name, "created_at": now, "pinned": False, "deleted_at": None,
                 })
                 device = await self.devices._insert_device(tx, self.owner, project["id"], "我的电脑", credential, now)
-                binding = await self.devices._insert_binding(tx, device, new_id("dir"), folder.alias, now, confirmed=True)
+                binding = await self.devices._insert_binding(
+                    tx, device, new_id("dir"), folder.alias, now, confirmed=True, expires_by=folder.grant_expiry,
+                )
                 link = await tx.insert(_ROOTS, owner | {
                     "id": folder.folder_id, "locator_id": folder.locator_id, "project_id": project["id"],
                     "device_id": device["id"], "binding_id": binding["id"],
