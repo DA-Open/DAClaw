@@ -85,7 +85,7 @@ function ModelEditor({ client, profile, active, busy, run, save, cancel }: {
   </form>;
 }
 
-export function HarnessModelSettings({ client }: { client: HarnessClient }) {
+export function HarnessModelSettings({ client, localMode = false }: { client: HarnessClient; localMode?: boolean }) {
   const [view, setView] = useState<Profiles>();
   const [reload, setReload] = useState(0);
   const [panel, setPanel] = useState<Panel>();
@@ -161,7 +161,8 @@ export function HarnessModelSettings({ client }: { client: HarnessClient }) {
       </button>
     </div>
     {view.selection_required && <p className="dara-model-attention" role="status">
-      当前没有启用的个人模型。启用一条配置后，可继续普通文本聊天和 Dara 对话。
+      {localMode ? "当前没有启用的个人模型。添加服务地址和密钥后，可使用聊天和需要模型的数据任务。"
+        : "当前没有启用的个人模型。启用一条配置后，可继续普通文本聊天和 Dara 对话。"}
     </p>}
     <ul className="dara-model-list" aria-label="已保存的模型配置">
       {view.items.map(profile => {
@@ -195,7 +196,9 @@ export function HarnessModelSettings({ client }: { client: HarnessClient }) {
       title={panel.kind === "add" ? "添加模型配置" : panel.kind === "edit" ? "编辑模型配置" : "删除模型配置"}>
       {panel.kind === "delete" ? <div className="dara-dialog-form">
         <p>删除「{panel.profile.name}」及其保存的密钥？</p>
-        {panel.profile.id === view.active_id && <p>删除当前配置后，普通文本聊天和 Dara 对话需要重新启用个人模型。系统不会自动启用其他服务。</p>}
+        {panel.profile.id === view.active_id && <p>{localMode
+          ? "删除当前配置后，需要模型的聊天和数据任务须重新启用个人模型。"
+          : "删除当前配置后，普通文本聊天和 Dara 对话需要重新启用个人模型。系统不会自动启用其他服务。"}</p>}
         <div className="dara-settings-form-actions">
           <button type="button" className="dara-secondary" disabled={busy} onClick={() => show()}>取消</button>
           <button type="button" className="dara-primary" disabled={busy} onClick={() => {

@@ -165,15 +165,18 @@ async def _database(bin_dir: Path, folder: Path, password: str, stop: asyncio.Ev
                     await postgres.wait()
 
 
-def _spec(owner, token):
+def _spec(owner, token, version_root):
     scope = owner.scope_id
     features = dict.fromkeys((
         "local_devices", "workspace_evidence", "workspace_wait", "table_sync", "device_fixed_jobs",
         "workspace_pages", "workspace_multi_source", "dialogue_recovery", "device_export", "device_revision",
     ), True)
+    # Uploads, data tools and verification must be able to see their managed
+    # version volume. Local source folders remain behind their device grants.
+    grants = {role.value: {"paths": [str(version_root)]} for role in AgentRole}
     return {"tokens": [{"scope_id": scope, "actor_id": owner.actor_id, "sha256": token_digest(token)}],
             "disabled_tools": ["feishu.send_message"],
-            "users": {scope: {role.value: {} for role in AgentRole}},
+            "users": {scope: grants},
             "features": {scope: features}}
 
 
@@ -220,7 +223,7 @@ async def _running(dsn, postgres, folder, web_dist, identity, token, nonce, stop
         actor_model_key=identity.model_key, remote_local_folders=True, planned_workspace_tasks=True,
         project_methods=True, project_report_updates=True, feishu_auto_dispatch=False,
     )
-    spec = _spec(owner, token)
+    spec = _spec(owner, token, config.data_version_root)
     system = build_system(config, _PersonalOnly(), policy_spec=spec)
     system.runner.personal_model_owner = owner
     lanes = [RunLane.FOREGROUND, RunLane.BACKGROUND]

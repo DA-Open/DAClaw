@@ -1,5 +1,6 @@
 type DesktopBridge = {
   credentialIsolation: boolean;
+  managedLocal?: boolean;
   capabilities(): Promise<{ remember: boolean; notifications: boolean }>;
   login(token: string, remember: boolean): Promise<boolean>;
   restore(): Promise<string | null>;

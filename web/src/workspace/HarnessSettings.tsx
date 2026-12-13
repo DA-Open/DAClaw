@@ -11,6 +11,7 @@ import { HarnessWatchSettings } from "./HarnessWatchSettings";
 import { SettingsGroup, SettingsRow } from "./HarnessSettingsLayout";
 import type { BrowserSession, HarnessClient, Me, Page, Project, Watch } from "./harnessClient";
 import type { LocalSessionControls } from "./useHarnessLocalSession";
+import { desktopBridge } from "./desktopSession";
 
 const sections = {
   个人信息: { icon: CircleUser, description: "设置在对话中显示的昵称和头像。" },
@@ -59,6 +60,7 @@ export function HarnessSettings({ feishuLogin, client, dara, me, onMe, close, si
   const [status, setStatus] = useState("");
   const [runtime, setRuntime] = useState<RuntimeStatus>();
   const [busy, setBusy] = useState(false);
+  const managedLocal = desktopBridge?.managedLocal === true;
 
   useEffect(() => {
     const ctrl = new AbortController();
@@ -130,7 +132,9 @@ export function HarnessSettings({ feishuLogin, client, dara, me, onMe, close, si
         }}><Icon size={17}/>{name}</button>;
     })}{!sectionNames.some(name => name.includes(filter.trim())) && <p>没有匹配的设置</p>}</nav></aside>
     <section className="dara-harness-settings-body dara-settings-pane" aria-label={section} key={section}>
-      <div className="dara-settings-page-title"><h2>{section}</h2><p>{sections[section].description}</p></div>
+      <div className="dara-settings-page-title"><h2>{section}</h2><p>{managedLocal && section === "模型"
+        ? "启用的个人模型用于本机聊天和需要模型的数据任务。固定计算可直接在本机执行。"
+        : sections[section].description}</p></div>
       {section === "设备" && <>
         {localSession && <LocalSessionSettings session={localSession} />}
         {devices && <HarnessAccountDeviceManagement client={client} management={devices} localDeviceBridge={localDeviceBridge} appLocalSession={!!localSession}
@@ -173,17 +177,17 @@ export function HarnessSettings({ feishuLogin, client, dara, me, onMe, close, si
         </div>
         <SettingsGroup title="当前账号">
           {identity && <>
-            <SettingsRow title="登录方式" controls={<span>{loginMethods[identity.login_method] ?? "未知"}</span>} />
+            <SettingsRow title="登录方式" controls={<span>{managedLocal ? "本机私有账号" : loginMethods[identity.login_method] ?? "未知"}</span>} />
             <SettingsRow title="账号标识" description={<span title={identity.account_id}>{identity.account_id.slice(0, 12)}…{identity.account_id.slice(-6)}</span>}
               controls={button("复制账号标识", () => { void run(() => navigator.clipboard.writeText(identity.account_id), "已复制账号标识"); })} />
           </>}
-          {!feishuLogin && browserSession?.available && <SettingsRow title="本人账号" description={browserSession.remembered
+          {!managedLocal && !feishuLogin && browserSession?.available && <SettingsRow title="本人账号" description={browserSession.remembered
             ? "此浏览器可自动恢复本人登录。切换账号会结束这次登录。"
             : "可在此浏览器保留登录，重新打开网页时直接进入本人账号。"}
             controls={browserSession.remembered ? <span>已保持登录</span> : button("在此浏览器保持登录", () => {
               void run(async () => setBrowserSession(await client.write<BrowserSession>("/me/browser-session", "POST")), "已保持本人登录");
             })} />}
-          {!feishuLogin && browserSession?.available && <SettingsRow title="在另一浏览器使用本人账号"
+          {!managedLocal && !feishuLogin && browserSession?.available && <SettingsRow title="在另一浏览器使用本人账号"
             description="生成的配对码在 5 分钟内有效，只能用一次。"
             controls={button("生成配对码", () => {
               void run(async () => {
@@ -196,11 +200,11 @@ export function HarnessSettings({ feishuLogin, client, dara, me, onMe, close, si
               {button("复制配对码", () => { void run(() => navigator.clipboard.writeText(pairingCode), "已复制配对码"); })}
             </div>}
           </SettingsRow>}
-          <SettingsRow title="切换账号" description={feishuLogin ? "返回登录页。换浏览器时，也可以用同一飞书账号登录。" : "返回登录页，使用另一账号连接。"}
-            controls={button("切换账号", () => { void run(signOut, ""); })} />
+          {!managedLocal && <SettingsRow title="切换账号" description={feishuLogin ? "返回登录页。换浏览器时，也可以用同一飞书账号登录。" : "返回登录页，使用另一账号连接。"}
+            controls={button("切换账号", () => { void run(signOut, ""); })} />}
         </SettingsGroup>
       </form>}
-      {section === "模型" && <HarnessModelSettings client={client} />}
+      {section === "模型" && <HarnessModelSettings client={client} localMode={managedLocal} />}
       {section === "记忆" && <HarnessMemorySettings client={client} enabled={me.use_memory} busy={busy}
         onToggle={() => void run(async () =>
           onMe(await client.write<Me>("/me", "PATCH", { use_memory: !me.use_memory })))} />}
