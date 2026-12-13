@@ -11,7 +11,7 @@ const retryUrl = 'dara-desktop-action://retry/';
 const startupFailure = {
   state: '未能初始化本机用户状态。请检查安装是否完整、用户数据目录是否可写，然后重试。',
   database: '未能打开本机数据库。请检查磁盘空间与安装完整性，然后重试。',
-  database_path: '本机数据库无法识别当前 Windows 路径。请在英文路径下安装，再重试。',
+  database_path: '本机数据库无法使用当前安装或用户数据路径，也未找到可用的私有临时目录。请检查 Windows 临时目录权限，或将 TEMP 设为使用 ASCII 路径的可写本机 NTFS 目录后重启。现有数据保留在原处。',
   migration: '未能升级本机数据库。请保留原有数据，核对安装版本后再重试。',
   services: '本机服务已停止。请重试启动。',
 };

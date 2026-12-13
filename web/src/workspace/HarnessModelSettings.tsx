@@ -21,11 +21,12 @@ function describeError(problem: unknown, apiKey?: string) {
   return apiKey && message.includes(apiKey) ? "服务未能完成操作，请核对模型配置后再试。" : message;
 }
 
-function ModelEditor({ client, profile, active, busy, run, save, cancel }: {
+function ModelEditor({ client, profile, active, busy, localMode, run, save, cancel }: {
   client: HarnessClient;
   profile?: ModelProfile;
   active: boolean;
   busy: boolean;
+  localMode: boolean;
   run: (action: () => Promise<void>, success?: string, sensitive?: string) => Promise<void>;
   save: (body: ModelDraft) => Promise<void>;
   cancel: () => void;
@@ -53,7 +54,10 @@ function ModelEditor({ client, profile, active, busy, run, save, cancel }: {
       onChange={event => setName(event.target.value)} placeholder="例如 工作模型" /></label>
     <label>模型服务 URL<input type="url" maxLength={512} value={url} required disabled={busy} spellCheck={false}
       onChange={event => { setUrl(event.target.value); setAvailable(undefined); }} placeholder="https://api.example.com/v1" /></label>
-    <p className="dara-settings-description">填写兼容 OpenAI Chat Completions 的服务基础 URL。</p>
+    <p className="dara-settings-description">{localMode
+      ? "填写可从本机直连的公网 HTTPS（443 端口）基础 URL，服务需兼容 OpenAI Chat Completions。"
+      : "填写兼容 OpenAI Chat Completions 的服务基础 URL。"}</p>
+    {localMode && <p className="dara-settings-description">模型请求不使用系统代理，也不支持 localhost、回环地址或本机 API。</p>}
     <label>API 密钥<input type="password" autoComplete="new-password" maxLength={512} value={secret}
       required={keyRequired} disabled={busy} placeholder={keyRequired ? "输入此服务的 API 密钥" : "留空保留原密钥"}
       onChange={event => { setSecret(event.target.value); setAvailable(undefined); }} /></label>
@@ -208,7 +212,7 @@ export function HarnessModelSettings({ client, localMode = false }: { client: Ha
             }, "模型配置已删除。");
           }}>确认删除</button>
         </div>
-      </div> : <ModelEditor client={client} profile={panel.kind === "edit" ? panel.profile : undefined}
+      </div> : <ModelEditor client={client} profile={panel.kind === "edit" ? panel.profile : undefined} localMode={localMode}
         active={panel.kind === "edit" && panel.profile.id === view.active_id} busy={busy} run={run} save={save} cancel={() => show()} />}
       {notice}
     </Dialog>}
