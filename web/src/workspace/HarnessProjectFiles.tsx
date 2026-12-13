@@ -7,15 +7,16 @@ import { loadTablePreview, TablePreviewError, tablePreviewMessage } from "./harn
 import { HarnessProjectOverview } from "./HarnessProjectOverview";
 import { HarnessProjectDeviceManagement } from "./HarnessDeviceManagement";
 import { HarnessLocalFolderTree } from "./HarnessLocalFolderTree";
-import { HarnessLocalFolderDiscovery } from "./HarnessLocalFolderDiscovery";
+import { HarnessLocalFolderDiscovery, type DiscoveryHandoff } from "./HarnessLocalFolderDiscovery";
 
 type ProjectPreview = { source: Source; requestKey: string; value?: unknown; error?: string; taskEnded?: boolean };
 
-export function HarnessProjectFiles({client, project, close, analyze, capabilities, localConnection, accessVersion, onLocalVisit, onAccessChange, capabilityLoading, capabilityError, retryCapabilities}: {
+export function HarnessProjectFiles({client, project, close, analyze, capabilities, localConnection, accessVersion, onLocalVisit, onAccessChange, onDiscoveryHandoff, capabilityLoading, capabilityError, retryCapabilities}: {
   client: HarnessClient; project: Project; close: () => void; analyze: (s: Source) => void; capabilities: HarnessCapabilities;
   onAccessChange: () => void; capabilityLoading: boolean; capabilityError?: string; retryCapabilities: () => void;
   localConnection?: boolean;
   accessVersion: number; onLocalVisit: () => void;
+  onDiscoveryHandoff?: (value: DiscoveryHandoff) => void;
 }) {
   const path = "/projects/" + pathId(project.id);
   const [sources, setSources] = useState<Source[]>([]);
@@ -101,7 +102,9 @@ export function HarnessProjectFiles({client, project, close, analyze, capabiliti
       tableOperations={capabilities.local_folder_table_operations === 1} fixedJobs={capabilities.device_fixed_jobs === 1}
       onSourcesChanged={() => { void refreshSources().catch(problem => setError(String(problem))); }} />}
     {capabilities.local_folder_discovery === 1 && <HarnessLocalFolderDiscovery inline
-      key={project.id + "/" + accessVersion} client={client} projectId={project.id} connected={localConnection === true} />}
+      key={project.id + "/" + accessVersion} client={client} projectId={project.id} connected={localConnection === true}
+      evidence={capabilities.local_workspace_snapshots === 1} onHandoff={onDiscoveryHandoff}
+      reconciliation={capabilities.order_refund_reconciliation === 1 && capabilities.local_order_refund_intake === 1} />}
     {error && <p role="alert">{error}</p>}
     {uploadNotice && <p role="status">{uploadNotice}</p>}
     <div className="dara-harness-row">{upload()}<button type="button" className="dara-secondary" disabled={busy}

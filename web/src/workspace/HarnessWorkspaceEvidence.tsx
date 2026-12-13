@@ -56,20 +56,25 @@ type PreviewSource = {
 type SourcePreview = { items: PreviewSource[]; max_sources: number; max_bytes_per_source: number; max_total_bytes: number; max_total_pages: number };
 type EvidenceProps = { client: HarnessClient; projectId: string; conversationId: string };
 
-export function LocalEvidenceComposer({ client, projectId, conversationId, question, blocked, onSubmitted }: EvidenceProps & {
-  question: string; blocked: boolean; onSubmitted: () => void;
+export function LocalEvidenceComposer({ client, projectId, conversationId, question, suggestedPaths, blocked, onSubmitted }: EvidenceProps & {
+  question: string; suggestedPaths?: string[]; blocked: boolean; onSubmitted: () => void;
 }) {
-  const [opened, setOpened] = useState<string>();
+  const [opened, setOpened] = useState<{ question: string; requested?: string[] }>();
+  const tooLong = Array.from(question.trim()).length > 8000;
   return <div className="dara-workspace-composer">
-    <button type="button" className="dara-secondary" disabled={blocked || !question.trim() || Array.from(question.trim()).length > 8000}
-      onClick={() => setOpened(question.trim())}>选本机资料提问</button>
-    {opened && <LocalSourcesDialog client={client} projectId={projectId} conversationId={conversationId} question={opened}
+    <button type="button" className="dara-secondary" disabled={blocked || !question.trim() || tooLong}
+      onClick={() => setOpened({ question: question.trim(), requested: suggestedPaths })}>
+      {suggestedPaths?.length ? "核对选中的本机资料" : "选本机资料提问"}
+    </button>
+    {tooLong && suggestedPaths?.length ? <p role="status">问题超过 8000 字，请缩短后再核对资料。</p> : null}
+    {opened && <LocalSourcesDialog client={client} projectId={projectId} conversationId={conversationId}
+      question={opened.question} requested={opened.requested}
       close={() => setOpened(undefined)} onSubmitted={() => { setOpened(undefined); onSubmitted(); }} />}
   </div>;
 }
 
-function LocalSourcesDialog({ client, projectId, conversationId, question, close, onSubmitted }: EvidenceProps & {
-  question: string; close: () => void; onSubmitted: () => void;
+function LocalSourcesDialog({ client, projectId, conversationId, question, requested, close, onSubmitted }: EvidenceProps & {
+  question: string; requested?: string[]; close: () => void; onSubmitted: () => void;
 }) {
   const [preview, setPreview] = useState<SourcePreview>();
   const [selected, setSelected] = useState<string[]>([]);
@@ -81,14 +86,20 @@ function LocalSourcesDialog({ client, projectId, conversationId, question, close
   const size = sources.reduce((sum, item) => sum + item.total_bytes, 0);
   const pages = sources.reduce((sum, item) => sum + (item.required_pages ?? 0), 0);
   const over = !!preview && (size > preview.max_total_bytes || pages > preview.max_total_pages);
+  const missing = preview && requested?.filter(path => !preview.items.some(item => item.approval && item.relative_path === path));
 
   const search = () => run(async signal => {
     setPreview(undefined);
     setSelected([]);
     setRejected(false);
     setAttempt(undefined);
-    const result = await client.write<SourcePreview>(localPath(projectId) + "/preview", "POST", target, undefined, signal);
-    if (!signal.aborted) setPreview(result);
+    const input = requested ? { ...target, requested_paths: requested } : target;
+    const result = await client.write<SourcePreview>(localPath(projectId) + "/preview", "POST", input, undefined, signal);
+    if (!signal.aborted) {
+      const items = requested ? result.items.filter(item => requested.includes(item.relative_path)) : result.items;
+      setPreview({ ...result, items });
+      if (requested) setSelected(items.filter(item => item.approval).map(item => item.relative_path));
+    }
   });
   const submit = () => run(async signal => {
     const request = attempt ?? key();
@@ -112,15 +123,17 @@ function LocalSourcesDialog({ client, projectId, conversationId, question, close
   return <Dialog title="选择用于本次提问的本机资料" className="dara-harness-settings" close={() => { if (!busy) close(); }}>
     <div className="dara-harness-settings-body dara-workspace-evidence">
       <p className="dara-workspace-question">{question}</p>
-      <p>先在本机授权目录内搜索 TXT 或 Markdown。预览只在本机显示。确认发送后，所选版本的完整文件会交给原会话处理。</p>
+      <p>{requested ? "核对所选文件的当前版本与正文节选。" : "先在本机授权目录内搜索 TXT 或 Markdown。"}
+        预览只在本机显示。确认发送后，所选版本的完整文件会交给原会话处理。</p>
       {!attempt || rejected ? <button type="button" className="dara-secondary" disabled={busy} onClick={() => { void search(); }}>
-        {preview || failure ? "重新搜索本机资料" : "搜索本机资料"}</button> : null}
+        {requested ? "核对所选文件当前版本" : preview || failure ? "重新搜索本机资料" : "搜索本机资料"}</button> : null}
       {preview && !preview.items.length && <p role="status">在本机搜索范围内未找到匹配的文本资料。可关闭后补充文件名或关键词。</p>}
+      {!!missing?.length && <p role="alert">以下资料无法在本次限制内核对：{missing.join("、")}。请返回查找后调整选择。</p>}
       {preview && preview.items.length > 0 && <fieldset className="dara-workspace-local-files" disabled={busy || !!attempt}>
         <legend>最多选择 {preview.max_sources} 份，合计不超过 {preview.max_total_bytes} 字节和 {preview.max_total_pages} 页</legend>
         {preview.items.map(item => <div key={item.relative_path}>
           <label><input type="checkbox" checked={selected.includes(item.relative_path)}
-            disabled={!item.approval || !selected.includes(item.relative_path) && selected.length >= preview.max_sources}
+            disabled={Boolean(requested) || !item.approval || !selected.includes(item.relative_path) && selected.length >= preview.max_sources}
             onChange={event => setSelected(previous => event.target.checked ? [...previous, item.relative_path] : previous.filter(path => path !== item.relative_path))} />
             <strong>{item.relative_path}</strong></label>
           <p title={item.file_sha256}>版本 {item.file_sha256.slice(0, 12)} · {item.total_bytes} 字节 · {item.approval ? `${item.required_pages} 页` : "超过单份文件上限"}</p>
@@ -129,7 +142,7 @@ function LocalSourcesDialog({ client, projectId, conversationId, question, close
       </fieldset>}
       {over && <p role="alert">所选资料超过总字节数或总页数上限，请减少文件。</p>}
       {failure && <p role="alert">{failure}{attempt && !rejected ? " 接收结果待确认，请用原选择重试或在原会话查询。" : ""}</p>}
-      {sources.length > 0 && !rejected && <button type="button" className="dara-primary" disabled={busy || over}
+      {sources.length > 0 && !rejected && <button type="button" className="dara-primary" disabled={busy || over || !!missing?.length}
         onClick={() => { void submit(); }}>{attempt ? "用原批准版本重试" : "确认发送所选完整文件"}</button>}
     </div>
   </Dialog>;

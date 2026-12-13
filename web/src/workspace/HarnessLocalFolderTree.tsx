@@ -28,6 +28,7 @@ type View = {
 };
 
 const root: Destination = { directory: "" };
+type PlanFile = Pick<LocalFolderPreview, "path" | "version" | "size_bytes">;
 const unavailable: Record<Exclude<LocalFolderStatus["status"], "available" | "unbound">, string> = {
   disconnected: "本机未连接。请在设置的设备页重新连接后刷新。",
   revoked: "此项目的本机目录授权已撤销。请在设备与目录授权中查看。",
@@ -66,6 +67,7 @@ export function HarnessLocalFolderTree({ client, projectId, connected, onVisit, 
 }) {
   const [view, setView] = useState<View>({ target: root, pending: "refresh" });
   const [tablePath, setTablePath] = useState<string>();
+  const [planFile, setPlanFile] = useState<PlanFile>();
   const [folderCheck, setFolderCheck] = useState(0);
   const current = useRef<AbortController>(undefined);
   const destination = useRef(root);
@@ -114,7 +116,10 @@ export function HarnessLocalFolderTree({ client, projectId, connected, onVisit, 
       }
       const preview = target.file ? await localFolderPreview(client, projectId, target.file, request.signal) : undefined;
       if (preview) assertPath(target.file!, preview.path);
-      if (active(request)) setView({ target, gate, page, preview, message });
+      if (active(request)) {
+        if (preview) setPlanFile({ path: preview.path, version: preview.version, size_bytes: preview.size_bytes });
+        setView({ target, gate, page, preview, message });
+      }
     } catch (problem) {
       if (!active(request)) return;
       if (gate?.status === "available") {
@@ -155,7 +160,10 @@ export function HarnessLocalFolderTree({ client, projectId, connected, onVisit, 
     try {
       const preview = await localFolderPreview(client, projectId, file, request.signal);
       assertPath(file, preview.path);
-      if (active(request)) setView({ target, gate, page, preview });
+      if (active(request)) {
+        setPlanFile({ path: preview.path, version: preview.version, size_bytes: preview.size_bytes });
+        setView({ target, gate, page, preview });
+      }
     } catch (problem) {
       if (!active(request)) return;
       setView({ target, gate, pending: "preview" });
@@ -308,8 +316,8 @@ export function HarnessLocalFolderTree({ client, projectId, connected, onVisit, 
         <span>版本 <code title={preview.version} aria-label={"文件版本 " + preview.version}>{preview.version.slice(0, 12)}</code></span>
         <span>{preview.size_bytes} 字节</span>
       </p><pre>{preview.text}</pre></>}
-      {preview && view.gate?.remote_project && <LocalFolderPlan key={preview.version} client={client}
-        project={projectId} file={preview} />}
+      {planFile && planFile.path === view.target.file && view.gate?.remote_project && <LocalFolderPlan key={planFile.path}
+        client={client} project={projectId} file={planFile} checked={Boolean(preview && !view.pending)} />}
     </section>}
     {canRead && view.gate?.can_request_recycle && <LocalFolderRecycle key={projectId + "/" + view.target.directory}
       client={client} project={projectId} entries={(list?.entries ?? []).filter(entry => entry.kind === "file")

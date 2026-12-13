@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Dialog } from "./components";
-import { pathId, type HarnessClient } from "./harnessClient";
+import { HarnessError, pathId, type HarnessClient } from "./harnessClient";
 import { localFolderPreview, localFolderStatus, type LocalFolderPreview } from "./harnessLocalFolderTreeApi";
 
 type Omission = { code: string; count: number; paths: string[] };
@@ -62,7 +62,13 @@ function CandidateDetails({ item }: { item: Candidate }) {
   </>;
 }
 
-function DiscoveryPanel({client, projectId}: {client: HarnessClient; projectId: string}) {
+export type DiscoveryHandoff = { kind: "evidence"; paths: string[] } | { kind: "csv" | "policy"; path: string };
+
+function DiscoveryPanel({client, projectId, checking, onEvidence, onReconciliation}: {
+  client: HarnessClient; projectId: string; checking: boolean;
+  onEvidence?: (paths: string[]) => void;
+  onReconciliation?: (file: { kind: "csv" | "policy"; path: string }) => void;
+}) {
   const [question, setQuestion] = useState("");
   const [months, setMonths] = useState("");
   const [exclude, setExclude] = useState("");
@@ -82,7 +88,6 @@ function DiscoveryPanel({client, projectId}: {client: HarnessClient; projectId: 
       setResults(undefined);
       setDetails(undefined);
       setPreview(undefined);
-      setPicked([]);
       setBusy(false);
     }
     window.addEventListener("focus", clearOnFocus);
@@ -103,6 +108,7 @@ function DiscoveryPanel({client, projectId}: {client: HarnessClient; projectId: 
 
   async function search(event: FormEvent) {
     event.preventDefault();
+    if (checking) return;
     const request = begin();
     setResults(undefined);
     setDetails(undefined);
@@ -123,6 +129,7 @@ function DiscoveryPanel({client, projectId}: {client: HarnessClient; projectId: 
   }
 
   async function inspect(path: string) {
+    if (checking) return;
     const request = begin();
     setDetails(undefined);
     setPreview(undefined);
@@ -145,6 +152,7 @@ function DiscoveryPanel({client, projectId}: {client: HarnessClient; projectId: 
   }
 
   async function openText(path: string) {
+    if (checking) return;
     const request = begin();
     setPreview(undefined);
     try {
@@ -168,6 +176,7 @@ function DiscoveryPanel({client, projectId}: {client: HarnessClient; projectId: 
       ? value : [value.trim(), parent].filter(Boolean).join("\n"));
   }
 
+  const pickedText = picked.filter(path => /\.(txt|md)$/i.test(path));
   return <div className="dara-harness-settings-body">
     <p>仅在本机查找。选中的资料留在本机，供你核对。</p>
     <form className="dara-dialog-form" onSubmit={event => void search(event)}>
@@ -177,31 +186,39 @@ function DiscoveryPanel({client, projectId}: {client: HarnessClient; projectId: 
         placeholder="例如 2026-01, 2026-02" /></label>
       <label>排除相对目录（每行一个）<textarea value={exclude} maxLength={1024}
         onChange={event => setExclude(event.target.value)} placeholder="例如 归档/旧报表" /></label>
-      <button className="dara-primary" disabled={busy || question.trim().length < 2}>
+      <button className="dara-primary" disabled={busy || checking || question.trim().length < 2}>
         {results ? "按当前条件重新查找" : "开始查找"}
       </button>
     </form>
     <form className="dara-dialog-form" onSubmit={event => { event.preventDefault(); void inspect(exactPath.trim()); }}>
       <label>直接核对一个相对文件<input value={exactPath} maxLength={512} onChange={event => setExactPath(event.target.value)}
         placeholder="例如 2026-02/退款.csv" /></label>
-      <button className="dara-secondary" disabled={busy || !exactPath.trim()}>核对指定文件</button>
+      <button className="dara-secondary" disabled={busy || checking || !exactPath.trim()}>核对指定文件</button>
     </form>
     {busy && <p role="status">正在读取本机资料…</p>}
     {error && <p role="alert">{error}</p>}
     {!!picked.length && <section aria-label="本机已选择的资料">
-      <p role="status">已选 {picked.length} 项</p>
-      <ul>{picked.map(path => <li key={path}>{path} <button type="button" className="dara-chip" onClick={() => {
+      <p role="status">{checking ? "正在核对目录授权，已选资料暂不可用。" : "已选 " + picked.length + " 项"}</p>
+      {!!pickedText.length && onEvidence && <button type="button" className="dara-secondary"
+        disabled={checking || busy || pickedText.length > 4} onClick={() => onEvidence(pickedText)}>将选中文本带入提问</button>}
+      {onEvidence && pickedText.length > 4 && <p>每次提问最多选择四份文本。</p>}
+      {!checking && <ul>{picked.map(path => <li key={path}>{path} <button type="button" className="dara-chip" onClick={() => {
         setPicked(items => items.filter(value => value !== path));
         if (details?.path === path) {
           setDetails(undefined);
           setPreview(undefined);
         }
-      }}>移除</button></li>)}</ul>
+      }}>移除</button>
+        {onReconciliation && /\.csv$/i.test(path) && <button type="button" className="dara-chip" disabled={busy || checking}
+          onClick={() => onReconciliation({ kind: "csv", path })}>带入订单退款核算</button>}
+        {onReconciliation && /\.(txt|md)$/i.test(path) && <button type="button" className="dara-chip" disabled={busy || checking}
+          onClick={() => onReconciliation({ kind: "policy", path })}>作为核算口径</button>}
+      </li>)}</ul>}
     </section>}
     {details && <section aria-label="选中文件">
       <h4>{details.path}</h4>
       <CandidateDetails item={details} />
-      {textFile(details) && <button type="button" className="dara-secondary" disabled={busy || details.size_bytes > 64 * 1024}
+      {textFile(details) && <button type="button" className="dara-secondary" disabled={busy || checking || details.size_bytes > 64 * 1024}
         onClick={() => void openText(details.path)}>{details.size_bytes > 64 * 1024 ? "正文超过 64 KiB" : "预览正文"}</button>}
       {preview && <pre>{preview.text}</pre>}
     </section>}
@@ -214,7 +231,7 @@ function DiscoveryPanel({client, projectId}: {client: HarnessClient; projectId: 
       <ul>{results.candidates.map(candidate => <li key={candidate.path}>
         <h4>{candidate.path}</h4>
         <CandidateDetails item={candidate} />
-        <button type="button" className="dara-chip" disabled={busy} onClick={() => void inspect(candidate.path)}>
+        <button type="button" className="dara-chip" disabled={busy || checking} onClick={() => void inspect(candidate.path)}>
           {picked.includes(candidate.path) ? "重新核对" : "选择并核对"}
         </button>
         {candidate.path.includes("/") && <button type="button" className="dara-chip" disabled={busy}
@@ -228,30 +245,42 @@ type DiscoveryProps = {
   client: HarnessClient;
   projectId: string;
   inline?: boolean;
+  onHandoff?: (value: DiscoveryHandoff) => void;
+  evidence?: boolean;
+  reconciliation?: boolean;
 };
 
 export function HarnessLocalFolderDiscovery({ connected, ...props }: DiscoveryProps & { connected: boolean }) {
   return connected ? <ConnectedDiscovery key={props.projectId} {...props} /> : null;
 }
 
-function ConnectedDiscovery({ client, projectId, inline = false }: DiscoveryProps) {
+function ConnectedDiscovery({ client, projectId, inline = false, onHandoff, evidence, reconciliation }: DiscoveryProps) {
   const [openFor, setOpenFor] = useState<HarnessClient>();
   const [availableFor, setAvailableFor] = useState<HarnessClient>();
+  const [checking, setChecking] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [retry, setRetry] = useState(0);
   useEffect(() => {
     let check: AbortController | undefined;
     function refresh() {
       check?.abort();
       const next = new AbortController();
       check = next;
+      setChecking(true);
+      setFailed(false);
       void localFolderStatus(client, projectId, next.signal).then(status => {
         if (next.signal.aborted) return;
         setAvailableFor(status.status === "available" ? client : undefined);
         if (status.status !== "available") setOpenFor(undefined);
-      }).catch(() => {
+      }).catch(problem => {
         if (next.signal.aborted) return;
-        setAvailableFor(undefined);
-        setOpenFor(undefined);
-      });
+        if (problem instanceof HarnessError && [401, 403, 404].includes(problem.status)) {
+          setAvailableFor(undefined);
+          setOpenFor(undefined);
+        } else {
+          setFailed(true);
+        }
+      }).finally(() => { if (!next.signal.aborted) setChecking(false); });
     }
     refresh();
     window.addEventListener("focus", refresh);
@@ -259,10 +288,19 @@ function ConnectedDiscovery({ client, projectId, inline = false }: DiscoveryProp
       window.removeEventListener("focus", refresh);
       check?.abort();
     };
-  }, [client, projectId]);
+  }, [client, projectId, retry]);
   if (availableFor !== client) return null;
   const open = openFor === client;
-  const panel = open ? <DiscoveryPanel key={projectId} client={client} projectId={projectId} /> : null;
+  function handoff(value: DiscoveryHandoff) {
+    if (checking || failed) return;
+    setOpenFor(undefined);
+    onHandoff?.(value);
+  }
+  const panel = open ? <>{failed && <div role="alert">暂未收到目录核验结果。
+    <button type="button" className="dara-secondary" onClick={() => setRetry(value => value + 1)}>重查目录授权</button></div>}
+    <DiscoveryPanel key={projectId} client={client} projectId={projectId} checking={checking || failed}
+    onEvidence={evidence && onHandoff ? paths => handoff({ kind: "evidence", paths }) : undefined}
+    onReconciliation={reconciliation && onHandoff ? handoff : undefined} /></> : null;
   return <section aria-label="本机资料发现">
     <button type="button" className="dara-secondary" aria-expanded={open}
       onClick={() => setOpenFor(open ? undefined : client)}>

@@ -15,7 +15,7 @@ export function HarnessLocalFolderProject({ client, session, onEmpty, onOpened, 
   client: HarnessClient;
   session: LocalSessionControls;
   onEmpty: () => void;
-  onOpened: (project: LocalFolderProject) => void;
+  onOpened: (project: LocalFolderProject, showFiles?: boolean) => void;
   openSettings: () => void;
   close: () => void;
 }) {
@@ -24,6 +24,7 @@ export function HarnessLocalFolderProject({ client, session, onEmpty, onOpened, 
   const [confirmed, setConfirmed] = useState<{ request: string; name: string }>();
   const [stage, setStage] = useState<"selecting" | "opening">();
   const [error, setError] = useState("");
+  const [originalUnavailable, setOriginalUnavailable] = useState(false);
   const pending = useRef<AbortController>(undefined);
   const connected = session.state?.status === "connected";
 
@@ -41,6 +42,7 @@ export function HarnessLocalFolderProject({ client, session, onEmpty, onOpened, 
       if (!chosen) return;
       setSelection(chosen);
       setName(chosen.existing_project?.name ?? chosen.alias);
+      setOriginalUnavailable(false);
     } catch (problem) {
       if (!request.signal.aborted) setError(deviceManagementError(problem));
     } finally {
@@ -66,7 +68,9 @@ export function HarnessLocalFolderProject({ client, session, onEmpty, onOpened, 
     } catch (problem) {
       if (!request.signal.aborted) {
         const detail = deviceManagementError(problem);
-        setError(problem instanceof HarnessError && problem.status === 409 ? detail : detail + " 可以重试本次确认。");
+        const conflict = problem instanceof HarnessError && problem.status === 409;
+        setOriginalUnavailable(conflict && Boolean(selection.existing_project));
+        setError(conflict ? detail : detail + " 可以重试本次确认。");
       }
     } finally {
       if (!request.signal.aborted) {
@@ -81,6 +85,8 @@ export function HarnessLocalFolderProject({ client, session, onEmpty, onOpened, 
     close();
   }
 
+  const original = selection?.existing_project;
+  const showOriginal = selection && original && (originalUnavailable || Date.parse(selection.access_expires_at) <= Date.now());
   return <Dialog title={selection ? "确认本地文件夹项目" : "添加项目"} close={dismiss}>
     {selection ? <form className="dara-dialog-form" onSubmit={event => void submit(event)}>
       <label>项目名称<input required maxLength={100} value={name} disabled={Boolean(stage)}
@@ -92,11 +98,14 @@ export function HarnessLocalFolderProject({ client, session, onEmpty, onOpened, 
         <p>本次选择有效期至：{dateLabel(selection.expires_at)}</p>
       </div>
       {error && <p role="alert">{error}</p>}
+      {showOriginal && <p>可在原项目文件中核对目录状态。已到期的原目录可单独确认续期。</p>}
       <footer>
         <button type="button" className="dara-secondary" disabled={Boolean(stage)} onClick={close}>取消</button>
-        <button className="dara-primary" disabled={!connected || !name.trim() || Boolean(stage)}>
+        {showOriginal && <button type="button" className="dara-primary" disabled={Boolean(stage)}
+          onClick={() => onOpened(original, true)}>打开原项目文件</button>}
+        {!showOriginal && <button className="dara-primary" disabled={!connected || !name.trim() || Boolean(stage)}>
           {stage === "opening" ? "正在打开…" : confirmed ? "重试本次确认" : selection.existing_project ? "确认打开项目" : "确认创建并打开"}
-        </button>
+        </button>}
       </footer>
     </form> : <div className="dara-harness-settings-body">
       <div className="dara-harness-row">

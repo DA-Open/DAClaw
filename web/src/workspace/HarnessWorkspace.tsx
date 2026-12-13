@@ -21,6 +21,7 @@ import { HarnessLocalFolderProject } from "./HarnessLocalFolderProject";
 import type { LocalFolderProject } from "./harnessDeviceApi";
 import { useHarnessLocalSession } from "./useHarnessLocalSession";
 import { useRecentLocalFolders } from "./useRecentLocalFolders";
+import { localFolderPage } from "./harnessLocalFolderTreeApi";
 import { HarnessAttentionPage } from "./HarnessAttentionPage";
 import { HarnessScheduledTasks } from "./HarnessScheduledTasks";
 import { HarnessTaskPanel } from "./HarnessTaskPanel";
@@ -31,7 +32,7 @@ import { useLocalEvidenceFolder } from "./useLocalEvidenceFolder";
 import type { WorkspaceBinding, WorkspaceWaitReceipt } from "./workspaceEvidenceApi";
 import { HarnessMessageRecovery } from "./HarnessMessageRecovery";
 import { HarnessProjectFiles } from "./HarnessProjectFiles";
-import { HarnessLocalFolderDiscovery } from "./HarnessLocalFolderDiscovery";
+import { HarnessLocalFolderDiscovery, type DiscoveryHandoff } from "./HarnessLocalFolderDiscovery";
 import { HarnessOrderRefundAnalysis } from "./HarnessOrderRefundAnalysis";
 import { HarnessRecentMenu } from "./HarnessRecentMenu";
 import { copyConversationTitle, copyPrivateConversationLink, copyRecentConversationText, exportRecentConversationMarkdown } from "./harnessConversationActions";
@@ -325,6 +326,9 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   const [reminder, setReminder] = useState<Message>();
   const [parent, setParent] = useState<string>();
   const [workspaceInput, setWorkspaceInput] = useState<{ draft: string; binding: WorkspaceBinding }>();
+  const [discoveryDraft, setDiscoveryDraft] = useState<{
+    project: string; conversation?: string; access: number; value: DiscoveryHandoff;
+  }>();
   const [timelineRefresh, setTimelineRefresh] = useState(0);
   const evidenceVisible = useRef(false);
   const [sending, setSending] = useState(false);
@@ -350,6 +354,10 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   const active = anchor ? historical.conversation : conversation?.id === currentConversation ? conversation : undefined;
   const maxPages = currentConversation === historyLimit.id ? historyLimit.pages : 1;
   const activeProject = id ? active?.project_id : project;
+  const reconciliationEnabled = capabilities.order_refund_reconciliation === 1 && capabilities.local_order_refund_intake === 1;
+  const handoffDraft = discoveryDraft?.project === activeProject && discoveryDraft?.access === accessVersion &&
+    discoveryDraft?.conversation === currentConversation && localConnection === true ? discoveryDraft?.value : undefined;
+  const evidencePaths = handoffDraft?.kind === "evidence" ? handoffDraft.paths : undefined;
   const localEvidenceFolder = useLocalEvidenceFolder(client, activeProject, localConnection === true &&
     (capabilities.local_workspace_snapshots === 1 || capabilities.local_workspace_wait_resume === 1), accessVersion);
   const draftKey = id ? "chat:" + id : "new:" + (project ?? "");
@@ -378,7 +386,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   const quoteMessage = quote ? textQuoteMessage(text.trim(), quote.file) : "";
   const quoteTooLong = Boolean(quote && countMessageCharacters(quoteMessage) > textQuoteLimit);
   const workspaceBlocked = sending || conflictingInputs || !!quote;
-  const canSend = !!text.trim() && !sending && readingQuote !== quoteScope && !waitingForDara && !waitingOnDevice &&
+  const canSend = !!text.trim() && !evidencePaths && !sending && readingQuote !== quoteScope && !waitingForDara && !waitingOnDevice &&
     (quote ? !quoteBlocked && !quoteTooLong && !quote.attempt :
       workspaceBinding ? !workspaceBlocked : (!skillId || !!selectedSkill?.enabled) &&
         (!sourceKind || !!selection?.length) && (sourceKind !== "table" || (selection?.length ?? 0) <= tableLimit));
@@ -403,6 +411,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   function refreshAfterDeviceChange() {
     setAccessVersion(value => value + 1);
     setWorkspaceInput(undefined);
+    setDiscoveryDraft(undefined);
     if (anchor) historical.retry();
     else {
       setTimeline(previous => ({ ...previous, items: previous.items.map(item =>
@@ -613,6 +622,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
     setConnectionIssue("");
     if (to !== location.pathname + location.search) { setConversation(undefined); setTimeline({ items: [] }); setFlows({}); }
     setParent(undefined); setWorkspaceInput(undefined); setPickerProject(undefined); closeComposerMenu(); setReminder(undefined);
+    setDiscoveryDraft(undefined);
     quoteRead.current += 1;
     quoteSend.current?.abort();
     setQuoteDraft(undefined);
@@ -759,6 +769,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
         return Object.fromEntries(entries.slice(-40));
       });
       go("/chat/" + pathId(next));
+      if (handoffDraft) setDiscoveryDraft({ project: activeProject, conversation: next, access: accessVersion, value: handoffDraft });
       void refreshNavigation().catch(() => {});
     } catch {
       setError("未收到新对话的回执。请先在最近对话中核对，再继续。");
@@ -766,6 +777,19 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
     } finally {
       setSending(false);
     }
+  }
+
+  function bringDiscoveredFile(projectId: string, value: DiscoveryHandoff) {
+    if (localConnection !== true) return;
+    const thread = active?.project_id === projectId ? active.id : undefined;
+    if (thread) {
+      if (anchor) go("/chat/" + pathId(thread), true);
+      setFileProject(undefined);
+    } else {
+      setProject(projectId);
+      if (workspaceEntry?.panel === "projects") go("/");
+    }
+    setDiscoveryDraft({ project: projectId, conversation: thread, access: accessVersion, value });
   }
 
   async function selectTextQuote(files: File[]) {
@@ -1047,13 +1071,16 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
     if (!canOpenLocalProject) { openProjectForm(); return; }
     setDrawer(false); setPeek(undefined); setProjectEntryOpen(true);
   }
-  function enterLocalProject(value: LocalFolderProject) {
+  function enterLocalProject(value: LocalFolderProject, showFiles = false) {
     setProjectEntryOpen(false);
     updateLocalVisits();
     setProjects(page => ({ ...page, items: page.items.some(project => project.id === value.id)
       ? page.items : [{ ...value, pinned: false }, ...page.items] }));
     setProject(value.id);
-    go("/");
+    go(showFiles && localFolderTree ? "/projects/" + pathId(value.id) : "/");
+    if (!showFiles && localFolderTree) {
+      void localFolderPage(client, value.id, "", AbortSignal.timeout(15000)).then(updateLocalVisits).catch(() => {});
+    }
   }
   function openLocalDeviceSettings() {
     setProjectEntryOpen(false);
@@ -1227,11 +1254,13 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
           {capabilities.local_folder_discovery === 1 && activeProject && !research && !attention && !scheduled
             && workspaceEntry?.panel !== "projects" && <HarnessLocalFolderDiscovery
               key={activeProject + "/" + accessVersion} client={client} projectId={activeProject}
-              connected={localConnection === true} />}
-          {capabilities.order_refund_reconciliation === 1 && capabilities.local_order_refund_intake === 1
+              connected={localConnection === true} evidence={capabilities.local_workspace_snapshots === 1}
+              reconciliation={reconciliationEnabled} onHandoff={value => bringDiscoveredFile(activeProject, value)} />}
+          {reconciliationEnabled
             && activeProject && currentConversation && !research && !attention && !scheduled && <HarnessOrderRefundAnalysis
               key={currentConversation + "/" + accessVersion} client={client} projectId={activeProject}
-              conversationId={currentConversation} connected={localConnection === true} />}
+              conversationId={currentConversation} connected={localConnection === true}
+              handoff={handoffDraft?.kind !== "evidence" ? handoffDraft : undefined} />}
           <button type="button" className="dara-icon" aria-label={dark ? "切换浅色" : "切换深色"} onClick={setTheme}>{dark ? <Sun /> : <Moon />}</button>
         </div>
       </header>
@@ -1357,13 +1386,20 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
               }} />}
             {localEvidenceFolder && capabilities.local_workspace_snapshots === 1 && activeProject && active && !anchor &&
               <LocalEvidenceComposer key={active.id + "/" + accessVersion} client={client} projectId={activeProject}
-                conversationId={active.id} question={text} blocked={workspaceBlocked || !!workspaceBinding}
+                conversationId={active.id} question={text} suggestedPaths={evidencePaths} blocked={workspaceBlocked || !!workspaceBinding}
                 onSubmitted={() => {
+                  setDiscoveryDraft(undefined);
                   setText(""); retry.current = undefined; follow.current = true;
                   setTimelineRefresh(value => value + 1);
                   void refreshNavigation().catch(() => {});
                 }} />}
-            {localEvidenceFolder && capabilities.local_workspace_snapshots === 1 && activeProject && !id &&
+            {handoffDraft && <p className="dara-harness-source">
+              {handoffDraft.kind === "evidence" ? "待核对 " + handoffDraft.paths.length + " 份本机文本"
+                : !currentConversation ? "已带入核算草稿，先打开项目会话" : "已带入文件，打开核算后核对版本"}
+              <button type="button" className="dara-chip" onClick={() => setDiscoveryDraft(undefined)}>清除本机选择</button>
+            </p>}
+            {localConnection === true && activeProject && !id &&
+              (localEvidenceFolder && capabilities.local_workspace_snapshots === 1 || Boolean(handoffDraft)) &&
               <button type="button" className="dara-secondary" disabled={workspaceBlocked || !!workspaceBinding}
                 onClick={() => void openEvidenceConversation()}>新建项目资料对话</button>}
             {reuseChoice?.draft === draftKey && reuseChoice.question === text.trim() && !selection?.length && !parent &&
@@ -1449,6 +1485,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
     {taskId && <HarnessTaskPanel key={taskId} id={taskId} client={client} close={() => setTaskId(undefined)} />}
     {fileProject && <HarnessProjectFiles key={fileProject.id} project={fileProject} client={client}
       capabilities={capabilities} localConnection={localConnection} accessVersion={accessVersion} onLocalVisit={updateLocalVisits}
+      onDiscoveryHandoff={value => bringDiscoveredFile(fileProject.id, value)}
       onAccessChange={refreshAfterDeviceChange}
       capabilityLoading={!catalog && !catalogError} capabilityError={catalogError} retryCapabilities={() => setCatalogRetry(count => count + 1)} close={() => setFileProject(undefined)} analyze={s => {
       setProject(fileProject.id); go("/");
@@ -1457,6 +1494,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
     }}/>}
     {projectEntryId && entryProject?.id === projectEntryId && <HarnessProjectFiles key={projectEntryId} project={entryProject} client={client}
       capabilities={capabilities} localConnection={localConnection} accessVersion={accessVersion} onLocalVisit={updateLocalVisits}
+      onDiscoveryHandoff={value => bringDiscoveredFile(entryProject.id, value)}
       onAccessChange={refreshAfterDeviceChange}
       capabilityLoading={!catalog && !catalogError} capabilityError={catalogError} retryCapabilities={() => setCatalogRetry(count => count + 1)} close={() => navigate("/", { replace: true })} analyze={source => {
         setProject(entryProject.id); go("/");

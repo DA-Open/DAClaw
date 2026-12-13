@@ -14,7 +14,10 @@ from harness.api.errors import ApiError
 from harness.api.local_devices import WAIT_DETAIL, WAIT_SUBMIT, _evidence_body, _evidence_key
 from harness.api.workspace_pages import CHECK_MANY, UPLOAD_MANY
 from harness.contracts import ErrorCode, InvalidRequest, InvalidTransition, NotFound
-from harness.device_workspace import MAX_PATH_BYTES, WorkspaceReadError, find_workspace_sources, workspace_contains_credential
+from harness.device_workspace import (
+    MAX_FRAGMENT_BYTES, MAX_PATH_BYTES, WorkspaceReadError, find_workspace_sources, read_selected_text,
+    required_workspace_pages, workspace_contains_credential,
+)
 from harness.workspace_pages import BYTE_PAGE, MAX_PAGES, MAX_SNAPSHOT, MAX_SOURCES, MAX_TOTAL, visible_text_path
 from scripts.harness.local_folder_projects import _mac
 from scripts.harness.local_folder_tree import _NO_STORE
@@ -23,6 +26,7 @@ from scripts.harness.local_folder_tree import _NO_STORE
 _Conversation = Annotated[str, Field(pattern=r"^conv_[a-f0-9]{32}$")]
 _Hash = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 _Wait = Annotated[str, Field(pattern=r"^msg_[a-f0-9]{32}$")]
+_RelativePath = Annotated[str, Field(min_length=1, max_length=MAX_PATH_BYTES)]
 
 
 class _WaitTarget(BaseModel):
@@ -30,8 +34,12 @@ class _WaitTarget(BaseModel):
     conversation_id: _Conversation
 
 
-class _Preview(_WaitTarget):
+class _Question(_WaitTarget):
     question: str = Field(min_length=1, max_length=8000)
+
+
+class _Preview(_Question):
+    requested_paths: list[_RelativePath] | None = Field(default=None, min_length=1, max_length=MAX_SOURCES)
 
 
 class _Selection(BaseModel):
@@ -41,7 +49,7 @@ class _Selection(BaseModel):
     approval: _Hash
 
 
-class _Submit(_Preview):
+class _Submit(_Question):
     confirm: StrictBool
     sources: list[_Selection] = Field(min_length=1, max_length=MAX_SOURCES)
 
@@ -73,6 +81,37 @@ def _snapshot_receipt(response, actor):
         return device_cli._workspace_many_receipt(response, actor, {})
     except (AttributeError, TypeError, device_cli.DeviceError):
         raise _unverified() from None
+
+
+def _exact_sources(local, paths, actor):
+    if len(set(paths)) != len(paths) or any(
+        not visible_text_path(path) or workspace_contains_credential(path, "", actor) for path in paths
+    ):
+        raise InvalidRequest("请选择互不重复的项目相对 TXT/MD 路径。")
+    results = []
+    total_bytes = total_pages = 0
+    for path in paths:
+        try:
+            raw = read_selected_text(local.path, path, expected_root=local.identity, limit=MAX_SNAPSHOT)
+            text = raw.decode("utf-8-sig", "strict")
+        except (OSError, UnicodeError, WorkspaceReadError):
+            continue
+        if not text.strip() or "\0" in text or workspace_contains_credential(path, text, actor):
+            continue
+        pages = required_workspace_pages(raw, BYTE_PAGE)
+        total_bytes += len(raw)
+        total_pages += pages
+        if total_bytes > MAX_TOTAL or total_pages > MAX_PAGES:
+            raise InvalidTransition("所选资料超过本次快照的总字节数或页数，请减少文件。")
+        snippets = []
+        for number, line in enumerate(text.splitlines(), 1):
+            if line.strip():
+                snippets.append({"line": number, "text": line.encode()[:MAX_FRAGMENT_BYTES].decode("utf-8", "ignore")})
+            if len(snippets) == 2:
+                break
+        results.append({"relative_path": path, "file_sha256": sha256(raw).hexdigest(),
+                        "total_bytes": len(raw), "required_pages": pages, "preview": snippets, "eligible": True})
+    return results
 
 
 def install_local_evidence(app, *, tree, authority, available, browser_token):
@@ -115,13 +154,16 @@ def install_local_evidence(app, *, tree, authority, available, browser_token):
         question = _question(data.question, actor)
         grant, epoch, local, token = await start(project_id)
         await check_snapshot(grant, token, data.conversation_id)
-        try:
-            items = await asyncio.to_thread(
-                find_workspace_sources, local.path, question, expected_root=local.identity,
-                user_token=actor, max_source_bytes=MAX_SNAPSHOT, page_size=BYTE_PAGE,
-            )
-        except (OSError, WorkspaceReadError):
-            raise InvalidTransition("无法完成本机搜索，可能已达到搜索限制，或目录已变化。未发送资料。") from None
+        if data.requested_paths:
+            items = await asyncio.to_thread(_exact_sources, local, data.requested_paths, actor)
+        else:
+            try:
+                items = await asyncio.to_thread(
+                    find_workspace_sources, local.path, question, expected_root=local.identity,
+                    user_token=actor, max_source_bytes=MAX_SNAPSHOT, page_size=BYTE_PAGE,
+                )
+            except (OSError, WorkspaceReadError):
+                raise InvalidTransition("无法完成本机搜索，可能已达到搜索限制，或目录已变化。未发送资料。") from None
         await tree._finish(project_id, grant, epoch, local)
         for item in items:
             if item["eligible"]:

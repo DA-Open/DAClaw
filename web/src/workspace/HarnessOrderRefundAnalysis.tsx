@@ -24,8 +24,11 @@ const defaultColumns: Columns = {
   refunds: { key: "订单号", date: "退款入账日期", amount: "退款金额" },
 };
 
-export function HarnessOrderRefundAnalysis({client, projectId, conversationId, connected}: {
+type ReconciliationHandoff = { kind: "csv" | "policy"; path: string };
+
+export function HarnessOrderRefundAnalysis({client, projectId, conversationId, connected, handoff}: {
   client: HarnessClient; projectId: string; conversationId: string; connected: boolean;
+  handoff?: ReconciliationHandoff;
 }) {
   const [available, setAvailable] = useState(false);
   const [open, setOpen] = useState(false);
@@ -41,13 +44,14 @@ export function HarnessOrderRefundAnalysis({client, projectId, conversationId, c
   return <>
     <button type="button" className="dara-chip" onClick={() => setOpen(true)}>核对订单和退款</button>
     {open && <Dialog title="核对订单和退款" className="dara-harness-settings" close={() => setOpen(false)}>
-      <ReconciliationForm client={client} projectId={projectId} conversationId={conversationId} />
+      <ReconciliationForm client={client} projectId={projectId} conversationId={conversationId} handoff={handoff} />
     </Dialog>}
   </>;
 }
 
-function ReconciliationForm({client, projectId, conversationId}: {
+function ReconciliationForm({client, projectId, conversationId, handoff}: {
   client: HarnessClient; projectId: string; conversationId: string;
+  handoff?: ReconciliationHandoff;
 }) {
   const project = "/projects/" + pathId(projectId);
   const workflows = convPath(conversationId) + "/data-workflows";
@@ -58,9 +62,9 @@ function ReconciliationForm({client, projectId, conversationId}: {
   const [columns, setColumns] = useState<Columns>(defaultColumns);
   const [method, setMethod] = useState<string>();
   const [output, setOutput] = useState<Output>("summary");
-  const [tablePath, setTablePath] = useState("");
+  const [tablePath, setTablePath] = useState(handoff?.kind === "csv" ? handoff.path : "");
   const [table, setTable] = useState<{ data: LocalTable; key: string }>();
-  const [policyPath, setPolicyPath] = useState("");
+  const [policyPath, setPolicyPath] = useState(handoff?.kind === "policy" ? handoff.path : "");
   const [policy, setPolicy] = useState<LocalFolderPreview>();
   const [confirm, setConfirm] = useState(false);
   const [flow, setFlow] = useState<Flow>();
@@ -201,7 +205,7 @@ function ReconciliationForm({client, projectId, conversationId}: {
         </p>)}
       </details>}
     </> : <>
-      <details>
+      <details open={handoff?.kind === "csv" || undefined}>
         <summary>从本机文件夹发布一张 CSV</summary>
         <p>确认后，项目服务会保存所选 CSV 的副本。</p>
         <form className="dara-dialog-form" onSubmit={verifyTable}>

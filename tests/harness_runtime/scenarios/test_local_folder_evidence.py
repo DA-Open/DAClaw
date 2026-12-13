@@ -232,6 +232,31 @@ async def test_wait_and_snapshots_disabled_leave_normal_project_available(repos,
         assert (await system.worker().run_once()).status is TaskStatus.SUCCEEDED
 
 
+async def test_exact_text_preview_does_not_depend_on_question_terms_or_upload_content(repos, tmp_path):
+    async with _journey(repos, tmp_path, []) as (system, wire, api, _, _, folder, opened, cid):
+        base = _evidence_path(opened)
+        target = {"conversation_id": cid, "question": "Please outline the key considerations."}
+        empty = await _json_ok(api.post(base + "/preview", json=target))
+        assert empty["items"] == []
+        (folder / "无效.md").write_bytes(b"\xff")
+        (folder / "空白.md").write_text("  \n", encoding="utf-8")
+        exact = await _json_ok(api.post(base + "/preview", json=target | {
+            "requested_paths": ["东区/记录.md", "不存在.md", "无效.md", "空白.md"],
+        }))
+        selected, = exact["items"]
+        assert selected["relative_path"] == "东区/记录.md" and selected["eligible"] and selected["approval"]
+        assert selected["file_sha256"] == sha256((folder / "东区/记录.md").read_bytes()).hexdigest()
+        assert selected["preview"] == [{"line": 1, "text": SOURCES["东区/记录.md"]}]
+        for paths in (["../记录.md"], ["东区/记录.md"] * 2, ["东区/记录.md"] * 5, ["不能共享.md"]):
+            response = await api.post(base + "/preview", json=target | {"requested_paths": paths})
+            if paths == ["不能共享.md"]:
+                assert response.status_code == 200 and not response.json()["items"]
+            else:
+                assert response.status_code == 400
+        assert ("POST", UPLOAD_MANY) not in wire.calls
+        assert await system.worker().run_once() is None
+
+
 @pytest.mark.skipif(not os.environ.get("DARA_W1_WEB_DIST"), reason="needs a production bundle and Chromium")
 async def test_chromium_uses_real_bridge_original_project_and_worker(repos, tmp_path):
     dist = Path(os.environ["DARA_W1_WEB_DIST"])
