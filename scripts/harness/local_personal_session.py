@@ -12,10 +12,19 @@ import sqlite3
 import time
 
 from harness.api.auth import token_digest
+from harness.api.device_exports import EXPORT_CALLS
+from harness.api.fixed_jobs import FIXED_JOB_CALLS
+from harness.api.local_devices import DEVICE_CALLS, EVIDENCE_CALLS, PAIR_CALL, WAIT_CALLS
+from harness.api.table_sync import SYNC_CALLS
+from harness.api.workspace_pages import SNAPSHOT_CALLS
 
 
 _PAIRING_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
 _PAIRING_PATTERN = re.compile(r"[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{8}")
+_PERSONAL_DEVICE_PREFIX = "/personal-device"
+_PERSONAL_DEVICE_CALLS = (
+    {PAIR_CALL} | DEVICE_CALLS | EVIDENCE_CALLS | WAIT_CALLS | SYNC_CALLS | SNAPSHOT_CALLS | EXPORT_CALLS | FIXED_JOB_CALLS
+)
 
 
 def _prepare(database):
@@ -152,6 +161,19 @@ class LoopbackPersonalSession:
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             await self.normal(scope, receive, send)
+            return
+        path = scope["path"]
+        if self.web_login and (path == _PERSONAL_DEVICE_PREFIX or path.startswith(_PERSONAL_DEVICE_PREFIX + "/")):
+            device_path = path.removeprefix(_PERSONAL_DEVICE_PREFIX)
+            if (scope["method"], device_path) not in _PERSONAL_DEVICE_CALLS:
+                await self._respond(send, 404, {"message": "未找到设备接口。"})
+                return
+            # The device API still owns transport checks and both credentials.
+            headers = [(name, value) for name, value in scope["headers"] if name != b"cookie"]
+            await self.personal(
+                scope | {"path": device_path, "raw_path": device_path.encode("ascii"), "headers": headers},
+                receive, send,
+            )
             return
         headers = dict(scope["headers"])
         auth = headers.get(b"authorization", b"")
