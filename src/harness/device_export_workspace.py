@@ -17,7 +17,7 @@ _STAGE = re.compile(r"\.dara-export-[0-9a-f]{32}\.tmp")
 
 def valid_export_name(name):
     return (_visible_name(name) and len(name.encode("utf-8")) <= 160
-            and Path(name).suffix.lower() in {".txt", ".csv"})
+            and Path(name).suffix.lower() in {".txt", ".csv", ".md"})
 
 
 def _stage_name(name):
@@ -27,7 +27,7 @@ def _stage_name(name):
 
 def _file_name(name):
     if not valid_export_name(name):
-        raise WorkspaceReadError("Choose one safe TXT or CSV filename.")
+        raise WorkspaceReadError("Choose one safe output filename.")
 
 
 class _ExportFolder:

@@ -197,6 +197,16 @@ class WorkspacePages:
             row = await consumed_snapshot(tx, actor, conversation, snapshot_id, task_id, self.clock())
             return _metadata(row) | {"page_ranges": sorted({tuple(span) for span in row["pages"].values()})}
 
+    async def revision_base(self, task, snapshot_id, binding_id):
+        async with self.store.transaction() as tx:
+            row = await self._task_row(tx, task, snapshot_id)
+            if row["binding_id"] != binding_id:
+                raise NotFound("the revision must use the original workspace binding")
+        data = _open(row["seal_key"], row["payload"], row["id"])
+        if sha256(data).hexdigest() != row["file_sha256"]:
+            raise NotFound("workspace snapshot is unavailable")
+        return data, row["relative_path"], row["file_sha256"], row["expires_at"]
+
     async def _task_row(self, tx, task, snapshot_id, *, lock=False):
         actor = Actor(scope_id=task.scope_id, actor_id=task.actor_id)
         self._require(actor)

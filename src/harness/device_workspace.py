@@ -243,6 +243,14 @@ def list_text_files(root: Path, *, expected_root: str, match: str = "") -> list[
 
 
 def read_selected_text(root: Path, relative: str, *, expected_root: str, limit: int) -> bytes:
+    return _read_selected_text(root, relative, expected_root, limit, with_version=False)
+
+
+def read_selected_text_version(root: Path, relative: str, *, expected_root: str, limit: int) -> tuple[bytes, str]:
+    return _read_selected_text(root, relative, expected_root, limit, with_version=True)
+
+
+def _read_selected_text(root, relative, expected_root, limit, *, with_version):
     parts = tuple(relative.split("/"))
     if (not all(_visible_name(part) for part in parts) or not relative.lower().endswith((".txt", ".md"))
             or len(relative.encode("utf-8")) > MAX_PATH_BYTES):
@@ -250,11 +258,11 @@ def read_selected_text(root: Path, relative: str, *, expected_root: str, limit: 
     with _tree(root) as tree:
         if tree.identity != expected_root:
             raise WorkspaceReadError("The confirmed workspace directory has changed.")
-        data = tree.read(parts, _Budget(limit), max_bytes=limit)
-        if not data:
+        result = tree.read(parts, _Budget(limit), max_bytes=limit, with_version=with_version)
+        if not result or (with_version and not result[0]):
             raise WorkspaceReadError("The selected text is empty, unsafe, unstable, or exceeds its size limit.")
         tree.verify_root()
-        return data
+        return result
 
 
 def read_selected_table(root: Path, target: Path, *, expected_root: str,
@@ -359,7 +367,7 @@ class _PosixTree:
                     raise OSError("outside workspace filesystem")
             yield current
 
-    def read(self, parts, budget, *, max_bytes=None):
+    def read(self, parts, budget, *, max_bytes=None, with_version=False):
         limit = MAX_FILE_BYTES if max_bytes is None else max_bytes
         with self.directory(parts[:-1]) as directory, ExitStack() as handles:
             fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
@@ -373,7 +381,7 @@ class _PosixTree:
             if (len(data) != before.st_size or self._version(before) != self._version(after)
                     or self._version(after) != self._current_version(parts)):
                 return None
-            return data
+            return (data, sha256(repr(self._version(after)).encode()).hexdigest()) if with_version else data
 
     def _current_version(self, parts):
         # Rewalk from the held root so moving a pinned child directory out
@@ -518,7 +526,7 @@ if os.name == "nt":
                         raise OSError("outside workspace volume")
                 yield _WIN_PATH_PREFIX + str(path)
 
-        def read(self, parts, budget, *, max_bytes=None):
+        def read(self, parts, budget, *, max_bytes=None, with_version=False):
             limit = MAX_FILE_BYTES if max_bytes is None else max_bytes
             path = self.root.joinpath(*parts)
             with self.directory(parts[:-1]), _win_open(path, directory=False, hide=True) as (handle, before):
@@ -528,7 +536,7 @@ if os.name == "nt":
                 after = _win_checked(handle, path, directory=False, hide=True)
                 if len(content) != before.size or before.version != after.version:
                     return None
-                return content
+                return (content, sha256(repr(after.version).encode()).hexdigest()) if with_version else content
 
         def verify_root(self):
             if _win_checked(self.handle, self.root, directory=True).identity != self.identity:

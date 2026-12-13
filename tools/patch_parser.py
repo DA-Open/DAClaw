@@ -66,12 +66,13 @@ class PatchOperation:
     content: Optional[str] = None  # For add file operations
 
 
-def parse_v4a_patch(patch_content: str) -> Tuple[List[PatchOperation], Optional[str]]:
+def parse_v4a_patch(patch_content: str, *, exact_boundaries: bool = False) -> Tuple[List[PatchOperation], Optional[str]]:
     """
     Parse a V4A format patch.
     
     Args:
         patch_content: The patch text in V4A format
+        exact_boundaries: Recognize boundary markers only on complete lines.
     
     Returns:
         Tuple of (operations, error_message)
@@ -85,10 +86,17 @@ def parse_v4a_patch(patch_content: str) -> Tuple[List[PatchOperation], Optional[
     start_idx = None
     end_idx = None
     
+    begin = ('*** Begin Patch', '***Begin Patch')
+    end = ('*** End Patch', '***End Patch')
     for i, line in enumerate(lines):
-        if '*** Begin Patch' in line or '***Begin Patch' in line:
+        if exact_boundaries:
+            is_begin, is_end = line in begin, line in end
+        else:
+            is_begin = any(marker in line for marker in begin)
+            is_end = any(marker in line for marker in end)
+        if is_begin:
             start_idx = i
-        elif '*** End Patch' in line or '***End Patch' in line:
+        elif is_end:
             end_idx = i
             break
     
