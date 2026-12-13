@@ -1,12 +1,16 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
 const { createHash, generateKeyPairSync, sign } = require('node:crypto');
+const { EventEmitter, once } = require('node:events');
 const fs = require('node:fs/promises');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
+const readline = require('node:readline');
 const test = require('node:test');
+const vm = require('node:vm');
 const { createUpdater, loadUpdateSettings, releasePin, updateTrustFile } = require('../updates.cjs');
 const { createUpdateUi } = require('../update-ui.cjs');
 const { makeUpdateStage, prepareInstaller } = require('../update-windows.cjs');
@@ -201,6 +205,100 @@ test('startup and manual checks are serialized and download/installation require
   assert.deepEqual(effects, ['check', 'offer', 'check', 'offer', 'download ' + nextVersion, 'install ' + nextVersion]);
 });
 
+test('cold desktop waits for the ready bridge and first displayed product page before checking', async () => {
+  const origin = 'http://127.0.0.1:45123';
+  const effects = [];
+  const app = Object.assign(new EventEmitter(), {
+    getVersion: () => build.version,
+    isPackaged: true,
+    setPath() {},
+    requestSingleInstanceLock: () => true,
+    whenReady: async () => {},
+    setAppUserModelId() {},
+    quit() {},
+  });
+  let window;
+  class Window extends EventEmitter {
+    constructor() {
+      super();
+      this.webContents = Object.assign(new EventEmitter(), {
+        getURL: () => this.url ?? 'about:blank', setWindowOpenHandler() {},
+      });
+      window = this;
+    }
+    static getAllWindows() { return [window]; }
+    isDestroyed() { return false; }
+    isMinimized() { return false; }
+    isVisible() { return this.visible === true; }
+    show() { this.visible = true; effects.push('shown'); }
+    focus() {}
+    async loadURL(url) { this.url = url; }
+  }
+  let bridgeCallbacks, manual, install;
+  const fake = {
+    electron: {
+      app, BrowserWindow: Window, ipcMain: { handle() {}, on() {} },
+      Menu: { buildFromTemplate: value => value, setApplicationMenu(value) {
+        manual = value[0].submenu.find(item => item.accelerator === 'CmdOrCtrl+Shift+U');
+      } },
+      session: { defaultSession: {
+        setPermissionCheckHandler() {}, setPermissionRequestHandler() {}, webRequest: { onBeforeRequest() {} },
+      } },
+    },
+    './local-runtime.cjs': {
+      desktopLaunch: () => ({ invocation: {}, config: { userData: 'fixture', managedLocal: false } }),
+    },
+    './bridge.cjs': { startBridge(callbackConfig, callbacks) {
+      bridgeCallbacks = callbacks;
+      return { async stop() { effects.push('stopped bridge'); return true; } };
+    } },
+    './credentials.cjs': { credentialStore: () => ({}), rememberBinding: () => false },
+    './updates.cjs': {
+      createUpdater() {}, loadUpdateSettings: () => ({ status: 'configured', currentVersion: build.version }),
+      UpdateError: class extends Error {},
+    },
+    './update-ui.cjs': {
+      createUpdateUi({ startInstaller }) {
+        install = startInstaller;
+        return { check: async (manual) => { effects.push(manual ? 'manual' : 'automatic'); } };
+      },
+      updateStateLabel: () => '',
+    },
+    './update-windows.cjs': {
+      async prepareInstaller() { effects.push('prepared'); return { abort() {}, async arm() {} }; },
+    },
+    './contract.cjs': require('../contract.cjs'),
+  };
+  const source = await fs.readFile(path.join(__dirname, '..', 'main.cjs'), 'utf8');
+  const run = vm.runInNewContext('(function(require, __dirname) {\n' + source + '\n})', { process, console });
+  run(module => Object.hasOwn(fake, module) ? fake[module] : require(module), path.dirname(__dirname));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(manual.enabled, false);
+  manual.click();
+  await assert.rejects(install({}), { message: 'handoff' });
+  assert.deepEqual(effects, []);
+
+  // A failed boot produces a manual check path. The later bridge ready event
+  // alone still must not trigger the first automatic check.
+  bridgeCallbacks.onClose('services');
+  window.emit('ready-to-show');
+  window.webContents.emit('did-finish-load');
+  assert.equal(manual.enabled, true);
+  manual.click();
+  assert.deepEqual(effects, ['shown', 'manual']);
+  assert.match(window.url, /^data:text/);
+  const retry = { url: 'dara-desktop-action://retry/', preventDefault() {}, isMainFrame: true };
+  window.webContents.emit('will-frame-navigate', retry);
+  bridgeCallbacks.onReady(origin);
+  assert.equal(manual.enabled, false);
+  assert.deepEqual(effects, ['shown', 'manual']);
+  window.webContents.emit('did-finish-load');
+  assert.equal(manual.enabled, true);
+  assert.deepEqual(effects, ['shown', 'manual', 'automatic']);
+  window.webContents.emit('did-finish-load');
+  assert.equal(effects.filter(item => item === 'automatic').length, 1);
+});
+
 test('Windows private stage and native handoff pin the own process and retain locked bytes before approval', {
   skip: process.platform !== 'win32',
 }, async t => {
@@ -226,4 +324,68 @@ test('Windows private stage and native handoff pin the own process and retain lo
       await new Promise(resolve => setTimeout(resolve, 50));
     }
   }
+});
+
+test('Windows handoff waits for sibling images and open handles and reclaims a cancelled installer', {
+  skip: process.platform !== 'win32', timeout: 30_000,
+}, async t => {
+  const root = await testFolder(t);
+  const appPath = path.join(root, 'DaraFixture.exe');
+  await fs.copyFile(process.execPath, appPath);
+  async function startOldApp() {
+    const child = spawn(appPath, ['-e', "console.log('ready'); process.stdin.resume()"], { windowsHide: true });
+    const lines = readline.createInterface({ input: child.stdout });
+    t.after(() => child.kill());
+    assert.equal((await once(lines, 'line'))[0], 'ready');
+    return child;
+  }
+  const parent = await startOldApp();
+  const sibling = await startOldApp();
+  const directory = await makeUpdateStage(root);
+  const file = path.join(directory, assetName);
+  const system = path.join(process.env.SystemRoot, 'System32');
+  const fakeInstaller = path.join(system, 'where.exe');
+  // With no arguments the standard system executable returns nonzero promptly,
+  // exercising the same cleanup path as Cancel without an interactive installer.
+  const bytes = await fs.readFile(fakeInstaller);
+  await fs.writeFile(file, bytes);
+  const script = await fs.readFile(path.join(__dirname, '..', 'update-handoff.ps1'), 'utf8');
+  const helper = spawn(path.join(system, 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+    ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], {
+      windowsHide: true,
+      env: {
+        ...process.env,
+        DARA_UPDATE_OPERATION: 'handoff', DARA_UPDATE_STAGE: directory, DARA_UPDATE_FILE: file,
+        DARA_UPDATE_BYTES: String(bytes.length), DARA_UPDATE_EXPIRES: String(Date.now() + 25_000),
+        DARA_UPDATE_SHA256: sha(bytes), DARA_UPDATE_APP: appPath, DARA_UPDATE_PID: String(parent.pid),
+      },
+    });
+  const lines = readline.createInterface({ input: helper.stdout });
+  const exited = once(helper, 'close');
+  t.after(() => helper.kill());
+  assert.equal((await Promise.race([once(lines, 'line'), exited]))[0], 'READY');
+  const armed = once(lines, 'line');
+  helper.stdin.end('GO\n');
+  assert.equal((await Promise.race([armed, exited]))[0], 'ARMED');
+
+  const releaseParent = once(parent, 'close');
+  parent.stdin.end();
+  await releaseParent;
+  await new Promise(resolve => setTimeout(resolve, 400));
+  assert.equal(helper.exitCode, null);
+  await fs.access(file);
+
+  const extraHandle = await fs.open(appPath, 'r');
+  try {
+    const releaseSibling = once(sibling, 'close');
+    sibling.stdin.end();
+    await releaseSibling;
+    await new Promise(resolve => setTimeout(resolve, 400));
+    assert.equal(helper.exitCode, null);
+    await fs.access(file);
+  } finally {
+    await extraHandle.close();
+  }
+  assert.equal((await exited)[0], 0);
+  await assert.rejects(fs.access(directory), { code: 'ENOENT' });
 });

@@ -20,6 +20,42 @@ function Assert-PrivateStage($directory) {
     if ($allowed.Count -ne 0) { throw 'acl' }
 }
 
+function Test-ApplicationReleased($appPath) {
+    $name = [IO.Path]::GetFileNameWithoutExtension($appPath)
+    $processes = [Diagnostics.Process]::GetProcessesByName($name)
+    try {
+        foreach ($process in $processes) {
+            try {
+                if (!$process.HasExited -and (Same-Path $process.MainModule.FileName $appPath)) { return $false }
+            } catch {
+                # A same-name process may be exiting. An unidentifiable live
+                # image is not evidence that the executable can be replaced.
+                return $false
+            }
+        }
+        try {
+            # Check sharing without changing the installed executable.
+            $image = [IO.File]::Open($appPath, 'Open', 'Read', 'None')
+            $image.Dispose()
+            return $true
+        } catch [IO.IOException] {
+            return $false
+        }
+    } finally {
+        foreach ($process in $processes) { $process.Dispose() }
+    }
+}
+
+function Wait-ApplicationReleased($oldApp, $appPath, $expires) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while ($clock.ElapsedMilliseconds -lt 90000 -and $expires -gt [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) {
+        if (!$oldApp.WaitForExit(100)) { continue }
+        if (Test-ApplicationReleased $appPath) { return }
+        Start-Sleep -Milliseconds 100
+    }
+    throw 'process'
+}
+
 try {
     $script:owner = [Security.Principal.WindowsIdentity]::GetCurrent().User
     $directory = $env:DARA_UPDATE_STAGE
@@ -66,9 +102,10 @@ try {
         [Console]::WriteLine('READY')
         if ([Console]::ReadLine() -cne 'GO') { exit 1 }
         [Console]::WriteLine('ARMED')
-        if (!$oldApp.WaitForExit(90000) -or $expires -le [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) { throw 'process' }
+        Wait-ApplicationReleased $oldApp $appPath $expires
         $stream.Position = 0
-        if (([BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '').ToLowerInvariant()) -cne $digest) {
+        if (([BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '').ToLowerInvariant()) -cne $digest -or
+            $expires -le [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) {
             throw 'verify'
         }
         $installer = Start-Process -FilePath $file -WorkingDirectory $directory -PassThru
@@ -78,10 +115,13 @@ try {
         $oldApp.Dispose()
     }
     $installer.WaitForExit()
-    if ($installer.ExitCode -eq 0) {
-        [IO.File]::Delete($file)
-        [IO.Directory]::Delete($directory)
-    }
+    # On a known installer exit, including Cancel, remove only this validated
+    # package and its now-empty stage. A failure before launch leaves it for a
+    # verified retry. Any unexpected files in the directory are left untouched.
+    Assert-PrivateStage $directory
+    if ([IO.File]::GetAttributes($file) -band [IO.FileAttributes]::ReparsePoint) { throw 'file' }
+    [IO.File]::Delete($file)
+    [IO.Directory]::Delete($directory)
 } catch {
     exit 1
 }

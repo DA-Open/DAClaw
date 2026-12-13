@@ -59,6 +59,9 @@ let origin;
 let localSession;
 let quitting = false;
 let permitQuit = false;
+let firstFramePainted = false;
+let bridgePageLoaded = false;
+let automaticUpdateChecked = false;
 let queuedRoute = invocation.route;
 let pageGeneration = 0;
 const notices = new Map();
@@ -104,9 +107,9 @@ function smoke(event, detail = {}) {
 }
 
 function focusWindow() {
-  if (config.hidden || !window || window.isDestroyed()) return;
+  if (!firstFramePainted || config.hidden || !window || window.isDestroyed()) return;
   if (window.isMinimized()) window.restore();
-  window.show();
+  if (!window.isVisible()) window.show();
   window.focus();
 }
 
@@ -121,16 +124,30 @@ function setDesktopMenu() {
     } },
     { type: 'separator' },
     { label: updateStateLabel(updateState, updateSettings.currentVersion), enabled: false },
-    { label: '检查更新…', accelerator: 'CmdOrCtrl+Shift+U', enabled: !updateBusy, click: () => { void updateUi.check(true); } },
+    { label: '检查更新…', accelerator: 'CmdOrCtrl+Shift+U', enabled: !updateBusy && canCheckForUpdate(),
+      click: () => { if (canCheckForUpdate()) void updateUi.check(true); } },
     { type: 'separator' },
     { role: 'quit', label: '退出' },
   ] }]));
 }
 
+function canCheckForUpdate() {
+  // An offline window can check manually, provided no new bridge is starting.
+  return firstFramePainted && !quitting && (!bridge || bridgePageLoaded);
+}
+
+function updateWindowReady() {
+  setDesktopMenu();
+  if (!automaticUpdateChecked && bridge && bridgePageLoaded && canCheckForUpdate()) {
+    automaticUpdateChecked = true;
+    void updateUi.check(false);
+  }
+}
+
 async function quitForInstaller(download) {
-  if (quitting) throw new UpdateError('handoff');
+  if (!canCheckForUpdate()) throw new UpdateError('handoff');
   const installer = await prepareInstaller(download);
-  if (quitting) {
+  if (!canCheckForUpdate()) {
     installer.abort();
     throw new UpdateError('handoff');
   }
@@ -189,14 +206,17 @@ function connect() {
     },
     onClose(phase) {
       bridge = undefined;
+      bridgePageLoaded = false;
       origin = undefined;
       localSession = undefined;
       if (phase) diagnosticUrl = diagnosticPage(startupFailure[phase]);
       if (phase && !quitting) smoke('managed_runtime_stopped', { phase });
       pageGeneration++;
       offline();
+      setDesktopMenu();
     },
   });
+  setDesktopMenu();
 }
 
 function protect(contents) {
@@ -330,14 +350,23 @@ app.whenReady().then(() => {
     if (quitting && !permitQuit) event.preventDefault();
   });
   window.on('closed', () => app.quit());
-  window.webContents.on('did-finish-load', () => {
-    if (localOriginFor(window.webContents.getURL(), origin)) smoke('desktop_page_loaded');
+  window.once('ready-to-show', () => {
+    firstFramePainted = true;
+    smoke('desktop_first_frame');
     focusWindow();
+    updateWindowReady();
+  });
+  window.webContents.on('did-finish-load', () => {
+    if (trustedAppPage(window.webContents.getURL(), origin)) {
+      bridgePageLoaded = true;
+      smoke('desktop_page_loaded');
+    }
+    focusWindow();
+    updateWindowReady();
   });
   window.webContents.on('render-process-gone', offline);
   // A finite readiness deadline leads to the same reconnectable offline page.
   connect();
-  void updateUi.check(false);
 }).catch(() => {
   console.error('DaraOS 无法初始化本机窗口。');
   app.quit();
