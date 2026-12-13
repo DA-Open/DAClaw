@@ -7,6 +7,7 @@ import { loadTablePreview, TablePreviewError, tablePreviewMessage } from "./harn
 import { HarnessProjectOverview } from "./HarnessProjectOverview";
 import { HarnessProjectDeviceManagement } from "./HarnessDeviceManagement";
 import { HarnessLocalFolderTree } from "./HarnessLocalFolderTree";
+import { HarnessLocalFolderDiscovery } from "./HarnessLocalFolderDiscovery";
 
 type ProjectPreview = { source: Source; requestKey: string; value?: unknown; error?: string; taskEnded?: boolean };
 
@@ -97,6 +98,8 @@ export function HarnessProjectFiles({client, project, close, analyze, capabiliti
     {capabilities.local_folder_tree === 1 && capabilities.local_session === 1 && <HarnessLocalFolderTree
       key={project.id + "/" + accessVersion + "/" + localConnection} client={client} projectId={project.id}
       connected={localConnection === true} onVisit={onLocalVisit} />}
+    {capabilities.local_folder_discovery === 1 && <HarnessLocalFolderDiscovery inline
+      key={project.id + "/" + accessVersion} client={client} projectId={project.id} connected={localConnection === true} />}
     {error && <p role="alert">{error}</p>}
     {uploadNotice && <p role="status">{uploadNotice}</p>}
     <div className="dara-harness-row">{upload()}<button type="button" className="dara-secondary" disabled={busy}

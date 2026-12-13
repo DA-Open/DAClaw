@@ -313,7 +313,8 @@ def create_bridge(upstream, owner, folder, origin, web_dist, *, chooser=pick_fol
             finally:
                 await result.aclose()
             return JSONResponse(payload | {"local_session": 1, "local_folder_projects": 1, "local_folder_tree": 1,
-                                           "local_folder_renewal": 1}, headers={"Cache-Control": "no-store"})
+                                           "local_folder_renewal": 1, "local_folder_discovery": 1},
+                                headers={"Cache-Control": "no-store"})
 
         async def stream():
             try:

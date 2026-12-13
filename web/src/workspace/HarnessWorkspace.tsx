@@ -27,6 +27,7 @@ import { WorkspaceComposer, WorkspaceMessageDetails } from "./HarnessWorkspaceEv
 import type { WorkspaceBinding, WorkspaceWaitReceipt } from "./workspaceEvidenceApi";
 import { HarnessMessageRecovery } from "./HarnessMessageRecovery";
 import { HarnessProjectFiles } from "./HarnessProjectFiles";
+import { HarnessLocalFolderDiscovery } from "./HarnessLocalFolderDiscovery";
 import { HarnessRecentMenu } from "./HarnessRecentMenu";
 import { copyConversationTitle, copyPrivateConversationLink, copyRecentConversationText, exportRecentConversationMarkdown } from "./harnessConversationActions";
 import { MessageActions } from "./MessageActions";
@@ -1070,6 +1071,10 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
           {research && <Link to="/" className="dara-back-chat" onClick={event => { event.preventDefault(); go("/"); }}>返回聊天</Link>}
           {localFolderTree && activeProject && !research && !attention && !scheduled && workspaceEntry?.panel !== "projects"
             && <button type="button" className="dara-chip" onClick={() => go("/projects/" + pathId(activeProject))}>项目文件</button>}
+          {capabilities.local_folder_discovery === 1 && activeProject && !research && !attention && !scheduled
+            && workspaceEntry?.panel !== "projects" && <HarnessLocalFolderDiscovery
+              key={activeProject + "/" + accessVersion} client={client} projectId={activeProject}
+              connected={localConnection === true} />}
           <button type="button" className="dara-icon" aria-label={dark ? "切换浅色" : "切换深色"} onClick={setTheme}>{dark ? <Sun /> : <Moon />}</button>
         </div>
       </header>

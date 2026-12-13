@@ -517,18 +517,19 @@ class _PosixTree:
                     raise OSError("outside workspace filesystem")
             yield current
 
-    def read(self, parts, budget, *, max_bytes=None, with_version=False):
+    def read(self, parts, budget, *, max_bytes=None, with_version=False, prefix=False):
         limit = MAX_FILE_BYTES if max_bytes is None else max_bytes
         with self.directory(parts[:-1]) as directory, ExitStack() as handles:
             fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
             handles.callback(os.close, fd)
             before = os.fstat(fd)
             if (not stat.S_ISREG(before.st_mode) or before.st_dev != self.device or before.st_nlink != 1
-                    or before.st_size > limit or self._version(before) != self._current_version(parts)):
+                    or (not prefix and before.st_size > limit) or self._version(before) != self._current_version(parts)):
                 return None
-            data = budget.read(before.st_size, lambda size: os.read(fd, size))
+            size = min(before.st_size, limit)
+            data = budget.read(size, lambda amount: os.read(fd, amount))
             after = os.fstat(fd)
-            if (len(data) != before.st_size or self._version(before) != self._version(after)
+            if (len(data) != size or self._version(before) != self._version(after)
                     or self._version(after) != self._current_version(parts)):
                 return None
             return (data, sha256(repr(self._version(after)).encode()).hexdigest()) if with_version else data
@@ -676,15 +677,16 @@ if os.name == "nt":
                         raise OSError("outside workspace volume")
                 yield _WIN_PATH_PREFIX + str(path)
 
-        def read(self, parts, budget, *, max_bytes=None, with_version=False):
+        def read(self, parts, budget, *, max_bytes=None, with_version=False, prefix=False):
             limit = MAX_FILE_BYTES if max_bytes is None else max_bytes
             path = self.root.joinpath(*parts)
             with self.directory(parts[:-1]), _win_open(path, directory=False, hide=True) as (handle, before):
-                if before.volume != self.volume or before.links != 1 or before.size > limit:
+                if before.volume != self.volume or before.links != 1 or (not prefix and before.size > limit):
                     return None
-                content = budget.read(before.size, lambda amount: _win_read(handle, amount))
+                size = min(before.size, limit)
+                content = budget.read(size, lambda amount: _win_read(handle, amount))
                 after = _win_checked(handle, path, directory=False, hide=True)
-                if len(content) != before.size or before.version != after.version:
+                if len(content) != size or before.version != after.version:
                     return None
                 return (content, sha256(repr(after.version).encode()).hexdigest()) if with_version else content
 

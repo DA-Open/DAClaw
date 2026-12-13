@@ -20,6 +20,7 @@ from harness.device_workspace import (
     workspace_contains_credential,
 )
 from harness.local_devices import DeviceAuthenticationError, _binding_view, _device_view, _digest
+from scripts.harness.local_folder_discovery import install_folder_discovery
 from scripts.harness.local_folder_projects import Choose, _mac
 
 
@@ -317,4 +318,5 @@ def install_folder_tree(app, *, system, owner, session, state_path, available, r
         return JSONResponse(await tree.recent(), headers=_NO_STORE)
 
     app.state.local_folder_tree_available = available
+    install_folder_discovery(app, tree, authorize, available, _relative)
     return tree

@@ -268,6 +268,9 @@ def routes(system):
             tree = getattr(request.app.state, "local_folder_tree_available", None)
             if tree is not None and tree(request):
                 result["local_folder_tree"] = 1
+            discovery = getattr(request.app.state, "local_folder_discovery_available", None)
+            if discovery is not None and discovery(request):
+                result["local_folder_discovery"] = 1
         if workspace_evidence is not None and workspace_evidence.enabled(_actor(request)):
             result["workspace_evidence"] = 1
         if workspace_waits is not None and workspace_waits.enabled(_actor(request)):
