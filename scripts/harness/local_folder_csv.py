@@ -75,7 +75,8 @@ def _device_operation(state, upstream, actor, action, journal):
     env = {key: value for key, value in os.environ.items() if key.lower() in env_keys}
     env["DARA_DEVICE_USER_TOKEN"] = actor
     env["PYTHONIOENCODING"] = "utf-8"
-    args = [sys.executable, "-B", "-m", "scripts.harness.local_folder_csv",
+    env["PYTHONNOUSERSITE"] = "1"
+    args = [sys.executable, "-B", "-s", "-m", "scripts.harness.local_folder_csv",
             str(state), upstream, action, journal.export_id]
     try:
         result = subprocess.run(args, env=env, input=b"", capture_output=True, timeout=38, check=False,
@@ -86,6 +87,7 @@ def _device_operation(state, upstream, actor, action, journal):
                     and value.get("sha256") == journal.sha256):
                 receipt = value.get("receipt")
                 return {"export_id": journal.export_id, "status": value["status"],
+                        "reason": "confirmation_not_started" if value.get("bridge_preflight_refused") is True else None,
                         "sha256": journal.sha256, "path": OUTPUT_DIRECTORY + "/" + journal.filename,
                         "receipt": {name: receipt.get(name) for name in ("outcome", "sha256")} if receipt else None}
     except (subprocess.TimeoutExpired, OSError, ValueError, AttributeError, KeyError):
@@ -176,6 +178,8 @@ def install_local_csv(app, *, tree, writes, authority, available, browser_token)
         result = await writes.operation(project_id, "csv-dir-" + _operation_key(key),
                                         WriteIntent("mkdir", OUTPUT_DIRECTORY))
         if result.status != "applied" and result.reason != "target_exists":
+            if result.reason in {"private_state_requires_same_volume", "private_state_unavailable"}:
+                raise InvalidTransition("此卷无法建立当前用户专有的操作目录。请核对 NTFS 和本机权限。")
             raise InvalidTransition("未能建立导出目录，请核对本机写权限。")
         try:
             await asyncio.to_thread(_directory_identity, local)
@@ -229,7 +233,14 @@ def _device_child():
         if journal.format != "csv" or journal.revision:
             raise ValueError("Invalid private CSV journal.")
         command = SimpleNamespace(export=args.operation, export_command=args.action, confirm=True)
-        result = device_cli._perform_export(args.state, journal_path, device, actor, command, journal)
+        try:
+            result = device_cli._perform_export(args.state, journal_path, device, actor, command, journal)
+        except (device_cli.DeviceError, WorkspaceReadError, OSError, RuntimeError):
+            # Separate an authoritative no-permit state from a possibly
+            # materialized write. Looking up status cannot begin a new export.
+            result = device_cli._export_call(device, actor, "status", journal.intent())
+            if result.get("status") in {"prepared", "approved"}:
+                result["bridge_preflight_refused"] = True
     print(json.dumps(result, ensure_ascii=False))
 
 

@@ -4,7 +4,8 @@ import { HarnessError, key, pathId, type HarnessClient } from "./harnessClient";
 type Access = { enabled: boolean; permission: "read_only" | "writable"; directory_ready: boolean };
 type Review = { export_id: string; status: string; path: string; sha256: string; size_bytes: number;
   preview: string; row_count: number | null };
-type Outcome = { status: string; sha256?: string; path?: string; receipt?: { outcome: string; sha256: string } | null };
+type Outcome = { status: string; sha256?: string; path?: string; reason?: string | null;
+  receipt?: { outcome: string; sha256: string } | null };
 const mayConfirm = (status: string) => status === "prepared" || status === "approved";
 
 export function LocalCsvExport({ client, project, conversation, message, artifact, sha256 }: {
@@ -20,10 +21,10 @@ export function LocalCsvExport({ client, project, conversation, message, artifac
   const [status, setStatus] = useState<Outcome>();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [attempted, setAttempted] = useState(false);
   const active = useRef<AbortController>(undefined);
   const reviewKey = useRef<string>(undefined);
   const directoryKey = useRef<string>(undefined);
-  const attempted = useRef(false);
   useEffect(() => {
     const abort = new AbortController();
     void client.get<Access>(base, abort.signal).then(value => {
@@ -42,8 +43,12 @@ export function LocalCsvExport({ client, project, conversation, message, artifac
     try { await action(signal); }
     catch (problem) {
       if (!controller.signal.aborted) {
-        if (problem instanceof HarnessError && problem.status === 403) {
-          setAccess(current => current && { ...current, permission: "read_only" });
+        if (problem instanceof HarnessError && (problem.status === 403 || problem.status === 409)) {
+          const checked = await client.get<Access>(base, signal).catch(() => undefined);
+          if (checked && !controller.signal.aborted) {
+            setAccess(checked);
+            if (problem.status === 409 && checked.permission === "read_only") setAttempted(false);
+          }
         }
         setError(problem instanceof Error ? problem.message : "未能核验这次 CSV 操作。");
       }
@@ -53,7 +58,8 @@ export function LocalCsvExport({ client, project, conversation, message, artifac
   }
 
   if (!access?.enabled) return null;
-  if (!open) return <button type="button" className="dara-secondary" onClick={() => setOpen(true)}>核对并另存 CSV</button>;
+  if (!open) return <button type="button" className="dara-secondary" onClick={() => setOpen(true)}>
+    {proposal ? "打开原 CSV 另存记录" : "核对并另存 CSV"}</button>;
   const operation = proposal && base + "/" + pathId(proposal.export_id);
   const state = status?.status ?? proposal?.status;
   const written = Boolean(proposal && status?.status === "written" &&
@@ -85,7 +91,7 @@ export function LocalCsvExport({ client, project, conversation, message, artifac
         }, reviewKey.current, signal);
         setProposal(value);
         setStatus(undefined);
-        attempted.current = false;
+        setAttempted(false);
       })}>预览核验 CSV</button>}
     {proposal && <>
       <p>{proposal.path} · {proposal.size_bytes.toLocaleString()} 字节
@@ -93,29 +99,34 @@ export function LocalCsvExport({ client, project, conversation, message, artifac
       <p>写入摘要 <code>{proposal.sha256}</code></p>
       {proposal.preview && <><h4>文件内容节选</h4><pre>{proposal.preview}</pre></>}
     </>}
-    {operation && state && mayConfirm(state) && !attempted.current &&
+    {operation && state && mayConfirm(state) && !attempted &&
       <button type="button" className="dara-primary" disabled={busy || access.permission !== "writable"}
         onClick={() => void run(async signal => {
-          attempted.current = true;
-          setStatus(await client.write<Outcome>(operation + "/apply", "POST", { confirm: true }, undefined, signal));
+          setAttempted(true);
+          const value = await client.write<Outcome>(operation + "/apply", "POST", { confirm: true }, undefined, signal);
+          setStatus(value);
+          setAttempted(!mayConfirm(value.status));
         })}>确认另存 CSV</button>}
     {operation && !written && <button type="button" disabled={busy} onClick={() => void run(async signal => {
       const value = await client.get<Outcome>(operation, signal);
       setStatus(value);
-      attempted.current = !mayConfirm(value.status);
+      setAttempted(!mayConfirm(value.status));
     })}>查询原 CSV 回执</button>}
-    {operation && state && mayConfirm(state) && !attempted.current &&
+    {operation && state && mayConfirm(state) && !attempted &&
       <button type="button" disabled={busy} onClick={() => void run(async signal => {
         const value = await client.write<Outcome>(operation, "DELETE", undefined, undefined, signal);
         setStatus(value);
       })}>取消这次另存</button>}
     {written && <p role="status">已核验写入 {status?.path}。</p>}
     {state === "conflict" && <p role="alert">同名文件已存在，原文件仍在。</p>}
-    {state && state !== "conflict" && !written && (attempted.current || !mayConfirm(state)) &&
-      <p role="status">当前回执 {state}。如结果待确认，请查询原操作。</p>}
+    {status?.reason === "confirmation_not_started" && <p role="alert">尚未发出写入许可。请核对本机文件夹后再确认。</p>}
+    {state && state !== "conflict" && !written && (attempted || !mayConfirm(state)) &&
+      <p role="status">当前回执 {state}。如结果待确认，请查询原操作 <code>{proposal?.export_id}</code>。</p>}
+    {proposal && !written && <button type="button" className="dara-secondary" disabled={busy}
+      onClick={() => setOpen(false)}>关闭并保留原回执</button>}
     {state && ["conflict", "cancelled", "expired", "not_written"].includes(state) &&
       <button type="button" disabled={busy} onClick={() => {
-        reviewKey.current = undefined; attempted.current = false;
+        reviewKey.current = undefined; setAttempted(false);
         setProposal(undefined); setStatus(undefined); setError("");
       }}>更换文件名并重新核对</button>}
     {error && <p role="alert">{error}</p>}

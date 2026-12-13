@@ -492,6 +492,7 @@ function MessageControls(props: Props) {
       {showDevice && <button className="dara-secondary" type="button" onClick={() => setMode("device")}>设备导出与修订</button>}
       {output && <button className="dara-secondary" type="button" onClick={() => setMode("preview")}>打开原发布版本</button>}
       {output && onSelectSource && <button className="dara-secondary" type="button" disabled={selecting} onClick={() => void selectOutput()}>使用派生表继续分析</button>}
+      {output && onSelectSource && <p>需要另存核验 CSV 时，可先使用派生表生成已核验的分析结果。</p>}
       {selectionError && <p role="alert">{selectionError}</p>}
     </div>
     {mode === "recovery" && canRecover && allowed && <Dialog title="进度与依据" className="dara-data-preview dara-operation-dialog" close={close}>

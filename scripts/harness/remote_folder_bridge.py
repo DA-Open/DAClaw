@@ -26,6 +26,7 @@ from harness import device_cli
 from harness.api import errors
 from harness.api.local_devices import _evidence_key
 from harness.api.local_folder_remote import CREDENTIAL_HEADER, PREFIX
+from harness.api.table_sync import VERSIONS as TABLE_SYNC_VERSIONS
 from harness.contracts import Actor, ErrorCode, InvalidTransition, NotFound
 from harness.local_devices import _digest
 from scripts.harness.local_device_session import LOCAL_BRIDGE_PROBE, install_local_session
@@ -92,8 +93,9 @@ class RemoteAuthority:
         if credential is not None:
             headers[CREDENTIAL_HEADER] = credential
         try:
+            timeout = 90 if method == "PUT" and path == TABLE_SYNC_VERSIONS and not prefix else 10
             result = await self.client.request(method, self.upstream.copy_with(path=prefix + path),
-                                               json=data, content=content, params=params, headers=headers, timeout=10)
+                                               json=data, content=content, params=params, headers=headers, timeout=timeout)
         except httpx.HTTPError:
             raise errors.ApiError(503, ErrorCode.INTERNAL, "暂时无法连接常驻服务，请用原操作重试。",
                                   retryable=True) from None

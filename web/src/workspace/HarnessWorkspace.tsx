@@ -735,6 +735,39 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
     finally { setSending(false); }
   }
 
+  async function openEvidenceConversation() {
+    if (!activeProject || id || workspaceBlocked || workspaceBinding) return;
+    setSending(true);
+    setError("");
+    try {
+      let target = draftConversation.current;
+      if (target?.draft !== draftKey) target = { draft: draftKey };
+      if (!target.cid) {
+        const created = await client.write<Conversation>("/conversations", "POST", {
+          title: "本机资料对话", project_id: activeProject,
+        });
+        if (created.project_id !== activeProject) throw new Error("未能核对新对话的项目。");
+        target.cid = created.id;
+      }
+      if (currentDraft.current !== draftKey) return;
+      const next = target.cid;
+      setDrafts(current => {
+        const question = current[draftKey];
+        if (!question) return current;
+        const entries = Object.entries(current).filter(([name]) => name !== draftKey);
+        entries.push(["chat:" + next, question]);
+        return Object.fromEntries(entries.slice(-40));
+      });
+      go("/chat/" + pathId(next));
+      void refreshNavigation().catch(() => {});
+    } catch {
+      setError("未收到新对话的回执。请先在最近对话中核对，再继续。");
+      void refreshNavigation().catch(() => {});
+    } finally {
+      setSending(false);
+    }
+  }
+
   async function selectTextQuote(files: File[]) {
     if (!files.length || sending) return;
     if (files.length !== 1 || quote || quoteBlocked) {
@@ -1330,6 +1363,9 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
                   setTimelineRefresh(value => value + 1);
                   void refreshNavigation().catch(() => {});
                 }} />}
+            {localEvidenceFolder && capabilities.local_workspace_snapshots === 1 && activeProject && !id &&
+              <button type="button" className="dara-secondary" disabled={workspaceBlocked || !!workspaceBinding}
+                onClick={() => void openEvidenceConversation()}>新建项目资料对话</button>}
             {reuseChoice?.draft === draftKey && reuseChoice.question === text.trim() && !selection?.length && !parent &&
               <div role="group" aria-label="选择要重新分析的数据">
                 <p className="dara-harness-source">{reuseChoice.message || "请选择要复用的数据。"}<button type="button"
