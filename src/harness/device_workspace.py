@@ -10,6 +10,8 @@ import re
 import stat
 import time
 
+from .device_labels import DEVICE_CREDENTIAL
+
 
 MAX_ENTRIES = 1000
 MAX_FILES = 48
@@ -143,6 +145,10 @@ def _terms(question):
     exact = [next(value for value in match.groups() if value) for match in _QUOTED.finditer(question)]
     if exact:
         return {word: 12 + len(word) for word in exact[:8] if word.strip()}
+    return _unquoted_terms(question)
+
+
+def _unquoted_terms(question):
     words = _FILE_TERMS.findall(_QUESTION_WORDS.sub(" ", question))
     scores = {}
     for word in (word for word in words if len(word) >= 2 and word not in _STOP_ENGLISH):
@@ -174,7 +180,7 @@ def _snippet(line, folded_position):
     return raw[:MAX_FRAGMENT_BYTES].decode("utf-8", errors="ignore")
 
 
-def _matches(content, name, terms, named, budget):
+def _matches(content, name, terms, named, budget, *, required_terms=()):
     if b"\0" in content:
         return []
     try:
@@ -192,6 +198,8 @@ def _matches(content, name, terms, named, budget):
         if fallback is None:
             fallback = (number, line)
         folded = line.casefold()
+        if required_terms and not any(term in folded for term in required_terms):
+            continue
         matching = [
             (weight, position) for term, weight in terms.items()
             if (position := folded.find(term)) >= 0
@@ -328,6 +336,78 @@ def find_evidence(root: Path, question: str, *, expected_root_identity: str | No
         return []
     cutoff = max(1, hits[0][0] * 3 // 4)
     return [item for score, item in hits[:MAX_FRAGMENTS] if score >= cutoff]
+
+
+def required_workspace_pages(data: bytes, page_size: int) -> int:
+    """Count the same whole-character pages that the workspace reader will return."""
+    from .tools.connectors.files import utf8_page
+
+    if page_size < 4:
+        raise ValueError("a UTF-8 page must fit a whole character")
+    count = offset = 0
+    while offset < len(data):
+        _, offset = utf8_page(data, offset, page_size)
+        count += 1
+    return count
+
+
+def workspace_contains_credential(path: str, content: str, user_token: str) -> bool:
+    return any((user_token and user_token in value) or DEVICE_CREDENTIAL.search(value) for value in (path, content))
+
+
+def find_workspace_sources(root: Path, question: str, *, expected_root: str, user_token: str,
+                           max_source_bytes: int, page_size: int) -> list[dict]:
+    """Rank files independently, with versioned, local-only previews of matched lines."""
+    if not question.strip() or len(question) > 8000:
+        raise WorkspaceReadError("Enter a question between 1 and 8000 characters.")
+    question = question.casefold()
+    budget = _Budget()
+    candidates = []
+    with _tree(root) as tree:
+        if tree.identity != expected_root:
+            raise WorkspaceReadError("The confirmed workspace directory has changed.")
+        paths = []
+        _catalog(tree, (), budget, paths)
+        named = {parts for parts in paths if _file_is_named(parts, question)}
+        for parts in sorted(named):
+            question = question.replace("/".join(parts).casefold(), " ").replace(parts[-1].casefold(), " ")
+            question = question.replace(Path(parts[-1]).stem.casefold(), " ")
+        unquoted = _QUOTED.sub(" ", question)
+        exact = _terms(question) if unquoted != question else {}
+        terms = _unquoted_terms(unquoted) | exact
+        for parts in sorted(paths):
+            budget.check_time()
+            if not terms and parts not in named:
+                continue
+            try:
+                data = tree.read(parts, budget)
+            except OSError:
+                continue
+            if not data or b"\0" in data:
+                continue
+            try:
+                body = data.decode("utf-8", "strict")
+            except UnicodeDecodeError:
+                continue
+            path = "/".join(parts)
+            if workspace_contains_credential(path, body, user_token):
+                continue
+            hits = _matches(data, path, terms, parts in named, budget, required_terms=exact)
+            if not hits:
+                continue
+            score, first = hits[0]
+            eligible = len(data) <= max_source_bytes
+            # Rank by the best match in a file, so repeated lines cannot outvote other files.
+            candidates.append((score, {
+                "relative_path": path, "file_sha256": first["file_sha256"], "total_bytes": len(data),
+                "required_pages": required_workspace_pages(data, page_size) if eligible else None,
+                "preview": [{"line": hit["start_line"], "text": hit["text"]} for _, hit in hits[:2]],
+                "eligible": eligible,
+            }))
+        budget.check_time()
+        tree.verify_root()
+    candidates.sort(key=lambda item: (-item[0], item[1]["relative_path"].casefold(), item[1]["relative_path"]))
+    return [item for _, item in candidates]
 
 
 class _PosixTree:
