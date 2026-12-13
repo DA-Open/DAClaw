@@ -4,6 +4,7 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+$')][string] $Version,
     [Parameter(Mandatory)][string] $PythonRuntime,
     [Parameter(Mandatory)][string] $PostgresRuntime,
+    [Parameter(Mandatory)][string] $VcRuntime,
     [Parameter(Mandatory)][string] $InnoCompiler,
     [Parameter(Mandatory)][string] $Output
 )
@@ -18,6 +19,7 @@ $outputRoot = [IO.Path]::GetFullPath($Output)
 if (Test-Path -LiteralPath $outputRoot) { throw 'Choose a fresh output directory.' }
 $pythonRoot = (Resolve-Path -LiteralPath $PythonRuntime).Path
 $postgresRoot = (Resolve-Path -LiteralPath $PostgresRuntime).Path
+$crtRoot = (Resolve-Path -LiteralPath $VcRuntime).Path
 $compiler = (Resolve-Path -LiteralPath $InnoCompiler).Path
 $snapshot = Join-Path $outputRoot 'source'
 $payload = Join-Path $outputRoot 'payload'
@@ -58,13 +60,26 @@ Copy-Runtime $pythonRoot $privatePython @('/XD','Scripts','__pycache__','test','
     '/XF','*.pyc','*.pdb','*.msi','pyvenv.cfg')
 Copy-Runtime $postgresRoot $privatePostgres @('/XD','pgAdmin 4','StackBuilder','symbols','doc','include',
     '/XF','*.pdb','*.msi','*.key','pgpass.conf')
+$crtManifest = foreach ($name in @('vcruntime140.dll','vcruntime140_1.dll','msvcp140.dll')) {
+    $runtimeFile = Get-Item -LiteralPath (Join-Path $crtRoot $name)
+    $signature = Get-AuthenticodeSignature -LiteralPath $runtimeFile.FullName
+    if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'Microsoft Corporation') {
+        throw "Unverified Microsoft app-local runtime DLL: $name."
+    }
+    foreach ($destination in @($privatePython, (Join-Path $privatePostgres 'bin'))) {
+        Copy-Item -LiteralPath $runtimeFile.FullName -Destination (Join-Path $destination $name) -Force
+    }
+    [pscustomobject]@{ file = $name; version = $runtimeFile.VersionInfo.FileVersion
+        sha256 = (Get-FileHash -LiteralPath $runtimeFile.FullName).Hash.ToLowerInvariant() }
+}
+$crtManifest | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $outputRoot 'microsoft-runtime.json') -Encoding utf8
 foreach ($relative in @('runtime/python/python.exe','runtime/python/python313.dll',
     'runtime/postgresql/bin/postgres.exe','runtime/postgresql/bin/pg_ctl.exe',
     'runtime/postgresql/bin/initdb.exe','runtime/postgresql/share/postgres.bki')) {
     if (!(Test-Path -LiteralPath (Join-Path $payload $relative))) { throw "Missing runtime component $relative." }
 }
 $py = Join-Path $privatePython 'python.exe'
-& $py -I -B -c "import sys; from pathlib import Path; sys.path[:0] = [sys.argv[1], str(Path(sys.argv[1]) / 'src')]; import tkinter, asyncpg, duckdb, pyarrow, cryptography; import harness.api.app; import scripts.harness.remote_folder_bridge; print(sys.version.split()[0], tkinter.Tcl().eval('info patchlevel'))" $application
+& $py -I -B -c "import sys, site; from pathlib import Path; sys.path[:0] = [sys.argv[1], str(Path(sys.argv[1]) / 'src')]; import tkinter, asyncpg, duckdb, pyarrow, cryptography; assert not site.ENABLE_USER_SITE; assert (duckdb.__version__, pyarrow.__version__) == ('1.5.6', '23.0.1'); import harness.api.app; import scripts.harness.remote_folder_bridge; print(sys.version.split()[0], tkinter.Tcl().eval('info patchlevel'), duckdb.__version__, pyarrow.__version__)" $application
 if ($LASTEXITCODE -ne 0) { throw 'Bundled Python runtime failed the isolated application import.' }
 & (Join-Path $privatePostgres 'bin/postgres.exe') --version
 if ($LASTEXITCODE -ne 0) { throw 'Bundled PostgreSQL failed its native smoke check.' }
