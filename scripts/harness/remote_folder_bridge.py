@@ -31,6 +31,7 @@ from harness.local_devices import _digest
 from scripts.harness.local_device_session import LOCAL_BRIDGE_PROBE, install_local_session
 from scripts.harness.local_folder_projects import _mac, install_folder_projects
 from scripts.harness.local_folder_tree import Grant, install_folder_tree
+from scripts.harness.local_folder_write_routes import install_folder_writes
 from scripts.harness.personal_device_bridge import pick_folder
 
 _DEVICE_PREFIX = "/personal-device"
@@ -221,6 +222,7 @@ def create_bridge(upstream, owner, folder, origin, web_dist, *, chooser=pick_fol
                             available=available, chooser=chooser, picker_lock=picker_lock, authority=authority)
     tree = install_folder_tree(api, system=system, owner=owner, session=session, state_path=state_path,
                                available=available, reveal=None, grant=authority.tree_grant)
+    install_folder_writes(api, tree, folder, available)
 
     @app.get(_DEVICE_PREFIX + LOCAL_BRIDGE_PROBE[1])
     async def probe(request: Request):

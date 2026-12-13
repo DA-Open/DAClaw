@@ -5,6 +5,7 @@ export type LocalFolderStatus = {
   status: "available" | "unbound" | "disconnected" | "revoked" | "expired" | "root_unavailable" | "root_changed";
   alias: string | null;
   can_request_renewal?: true;
+  can_request_write?: true;
 };
 
 export type RenewalGenerations = { device_generation: number; binding_generation: number };

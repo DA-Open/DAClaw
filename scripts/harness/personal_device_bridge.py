@@ -16,6 +16,7 @@ from harness.local_devices import DeviceAuthenticationError
 from scripts.harness.local_device_session import install_local_session
 from scripts.harness.local_folder_projects import install_folder_projects
 from scripts.harness.local_folder_tree import install_folder_tree
+from scripts.harness.local_folder_write_routes import install_folder_writes
 
 
 class DirectoryChoice(BaseModel):
@@ -73,8 +74,9 @@ def install(app, system, owner, folder, *, host="127.0.0.1:5187",
     install_folder_projects(app, system=system, owner=owner, session=session, state_path=state_path,
                             available=available, chooser=chooser, picker_lock=mutex)
     if folder_tree:
-        install_folder_tree(app, system=system, owner=owner, session=session, state_path=state_path,
-                            available=available, reveal=reveal)
+        tree = install_folder_tree(app, system=system, owner=owner, session=session, state_path=state_path,
+                                   available=available, reveal=reveal)
+        install_folder_writes(app, tree, folder, available)
 
     async def local_state(request, project_id):
         if not available(request):

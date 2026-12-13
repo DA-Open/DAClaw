@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { File, FileText, Folder } from "lucide-react";
+import { HarnessLocalFolderEditor } from "./HarnessLocalFolderEditor";
 import { HarnessError, key, type HarnessClient } from "./harnessClient";
 import {
   localFolderPage, localFolderPreview, localFolderRenewal, localFolderStatus, renewLocalFolder, revealLocalFolder,
@@ -270,5 +271,14 @@ export function HarnessLocalFolderTree({ client, projectId, connected, onVisit }
         <span>{preview.size_bytes} 字节</span>
       </p><pre>{preview.text}</pre></>}
     </section>}
+    {canRead && view.gate?.can_request_write && <HarnessLocalFolderEditor
+      client={client} projectId={projectId} directory={view.target.directory} preview={preview}
+      selectedFile={view.target.file} checkingPreview={Boolean(view.pending)}
+      onApplied={(intent, receipt) => {
+        const target = destination.current;
+        if ((intent.kind === "replace_text" || intent.kind === "create_text") && receipt.path) {
+          void refresh({ directory: receipt.path.split("/").slice(0, -1).join("/"), file: receipt.path });
+        } else void refresh(target);
+      }} />}
   </section>;
 }

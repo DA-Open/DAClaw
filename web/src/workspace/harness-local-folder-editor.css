@@ -1,0 +1,10 @@
+.dara-local-editor, .dara-local-editor-draft, .dara-local-editor-confirm { display: grid; gap: 8px; min-width: 0; }
+.dara-local-editor { border-top: 1px solid var(--dara-line); padding-top: 9px; }
+.dara-local-editor-actions { flex-wrap: wrap; }
+.dara-local-editor p { margin: 0; overflow-wrap: anywhere; }
+.dara-local-editor-draft, .dara-local-editor-confirm { border: 1px solid var(--dara-line); border-radius: 8px; padding: 9px; }
+.dara-local-editor label { display: grid; gap: 4px; }
+.dara-local-editor textarea { width: 100%; font-family: monospace; }
+.dara-local-editor-diff { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: 8px; }
+.dara-local-editor-diff > div { min-width: 0; }
+.dara-local-editor-diff pre { max-height: 18vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
