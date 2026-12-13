@@ -44,6 +44,7 @@ from scripts.harness.local_folder_write_routes import install_folder_writes
 from scripts.harness.personal_device_bridge import pick_folder
 
 _DEVICE_PREFIX = "/personal-device"
+BRIDGE_PROBE = (LOCAL_BRIDGE_PROBE[0], _DEVICE_PREFIX + LOCAL_BRIDGE_PROBE[1])
 _AUTH = ContextVar("remote_folder_browser_auth", default="")
 _MODIFY = {"POST", "PUT", "PATCH", "DELETE"}
 _REQUEST_HEADERS = {"accept", "authorization", "content-type", "content-length", "idempotency-key", "last-event-id",
@@ -265,7 +266,7 @@ def create_bridge(upstream, owner, folder, origin, web_dist, *, chooser=pick_fol
     csv_enabled = install_local_csv(api, tree=tree, writes=writes, authority=authority, available=available,
                                     browser_token=lambda: _AUTH.get().removeprefix("Bearer "))
 
-    @app.get(_DEVICE_PREFIX + LOCAL_BRIDGE_PROBE[1])
+    @app.get(BRIDGE_PROBE[1])
     async def probe(request: Request):
         return session.probe_response(request)
 

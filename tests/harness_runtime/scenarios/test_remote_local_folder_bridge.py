@@ -15,6 +15,7 @@ import uvicorn
 from harness.api.app import create_app
 from harness.api.auth import TokenAuth, token_digest
 from harness.contracts import utcnow
+from scripts.harness.desktop_local_runtime import _managed_browser
 from scripts.harness.remote_folder_bridge import create_bridge
 
 from ..fakes import ACTOR, Clock
@@ -22,7 +23,7 @@ from ..unit.test_repositories import repos
 from .folder_bridge_fixture import Chooser, Wire, bound_socket, serve
 from .test_h3b_devices import _system
 from .test_local_folder_bridge import OPEN, SELECT, _connect, _open, _selection
-from .test_local_session_bridge import _json_ok
+from .test_local_session_bridge import PING, _json_ok
 
 pytestmark = pytest.mark.asyncio
 AUTHORITY = "/local-folder/v1"
@@ -74,6 +75,46 @@ def build_files(tmp_path):
     folder.mkdir()
     (folder / "测试.md").write_text("local-only-synthetic-text", encoding="utf-8")
     return web, folder
+
+
+async def test_managed_desktop_keeps_the_authenticated_native_folder_bridge(repos, tmp_path):
+    system = _system(tmp_path, repos, Clock(utcnow()))
+    system.config = replace(system.config, remote_local_folders=True)
+    auth, tokens = credentials()
+    web, folder = build_files(tmp_path)
+    picker = Chooser(folder)
+    api = create_app(system, auth)
+    async with system.lifespan():
+        with bound_socket() as server_socket, bound_socket() as bridge_socket:
+            async with listening(api, server_socket) as upstream:
+                origin = f"http://127.0.0.1:{bridge_socket.getsockname()[1]}"
+                bridge = create_bridge(upstream, ACTOR, tmp_path / "paired", origin, web, chooser=picker)
+                managed = _managed_browser(bridge, api, tokens[0], origin, tmp_path / "browser.sqlite")
+                async with listening(managed, bridge_socket), browser(origin, tokens[0]) as desktop, \
+                        httpx.AsyncClient(base_url=origin, trust_env=False, headers={
+                            "Origin": origin, "Sec-Fetch-Site": "same-origin",
+                        }) as paired:
+                    await _connect(desktop)
+                    selection = await _selection(desktop)
+                    opened = await _json_ok(_open(desktop, selection, "managed-folder"))
+                    path = "/projects/" + opened["project"]["id"] + "/local-folder/preview?path=测试.md"
+                    assert (await _json_ok(desktop.get(path)))["text"] == "local-only-synthetic-text"
+                    pairing = "/me/browser-pairing"
+                    code = (await _json_ok(desktop.post(pairing + "/code")))["code"]
+                    granted = await paired.post("/api/harness" + pairing, json={"code": code})
+                    assert granted.status_code == 200
+                    # httpx only emits Secure cookies on HTTPS. Replay this
+                    # fixture's granted cookie on its isolated loopback listener.
+                    paired.headers["Cookie"] = granted.headers["Set-Cookie"].split(";", 1)[0]
+                    assert (await paired.get("/api/harness/projects")).status_code == 200
+                    assert (await paired.get("/api/harness" + path)).status_code == 404
+                    assert (await paired.post("/api/harness" + SELECT, json={})).status_code == 404
+                    assert (await paired.get(PING[1])).status_code == 404
+                    forged = {"X-Dara-Bridge-Nonce": "0" * 48, "X-Dara-Bridge-Proof": "0" * 64}
+                    assert (await paired.get(PING[1], headers=forged)).status_code == 404
+                    assert (await paired.post(PING[1], headers=forged)).status_code == 404
+                    assert (await paired.get("/personal-device/device/v1/status")).status_code == 404
+                    assert picker.count == 1
 
 
 async def test_remote_open_retry_read_renew_and_revoke(repos, tmp_path, monkeypatch):

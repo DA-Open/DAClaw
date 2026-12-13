@@ -32,7 +32,7 @@ from harness.storage.migrate import upgrade
 from scripts.harness.desktop_runtime_state import (
     LocalIdentity, NativePathUnavailable, native_postgres_paths, own_windows_process_tree, private_directory, state_lock,
 )
-from scripts.harness.remote_folder_bridge import create_bridge
+from scripts.harness.remote_folder_bridge import BRIDGE_PROBE, create_bridge
 from scripts.harness.local_personal_session import LoopbackPersonalSession, mint_pairing_code
 
 _HOST = "127.0.0.1"
@@ -214,7 +214,9 @@ def _managed_browser(app, api, token: str, origin: str, browser_db):
             await Response(status_code=404)(scope, receive, send)
             return
         if not path.startswith(_API_PREFIX + "/"):
-            if path == "/personal-device" or path.startswith("/personal-device/"):
+            device_alias = path == "/personal-device" or path.startswith("/personal-device/")
+            # The bridge verifies this in-process challenge with its own secret.
+            if device_alias and (scope["method"], path) != BRIDGE_PROBE:
                 await Response(status_code=404)(scope, receive, send)
             else:
                 await app(scope, receive, send)
