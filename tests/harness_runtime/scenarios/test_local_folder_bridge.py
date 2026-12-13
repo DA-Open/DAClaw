@@ -238,11 +238,11 @@ async def test_confirm_retries_committed_receipt_when_local_mapping_first_fails(
     save_mapping = local_folder_projects._local_mapping
     attempts = []
 
-    def fail_once(path, server, credential, row, selected):
+    def fail_once(path, server, credential, row, selected, *, allow_port_change=False):
         attempts.append(path)
         if len(attempts) == 1:
             raise OSError("synthetic local disk write failure")
-        return save_mapping(path, server, credential, row, selected)
+        return save_mapping(path, server, credential, row, selected, allow_port_change=allow_port_change)
 
     monkeypatch.setattr(local_folder_projects, "_local_mapping", fail_once)
     system = _system(tmp_path, repos, Clock(utcnow()))
