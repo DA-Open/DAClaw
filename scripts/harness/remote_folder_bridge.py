@@ -31,6 +31,7 @@ from harness.local_devices import _digest
 from scripts.harness.local_device_session import LOCAL_BRIDGE_PROBE, install_local_session
 from scripts.harness.local_folder_projects import _mac, install_folder_projects
 from scripts.harness.local_folder_plans import install_local_plans
+from scripts.harness.local_folder_revisions import install_local_revisions
 from scripts.harness.local_folder_tree import Grant, install_folder_tree
 from scripts.harness.local_folder_write_routes import install_folder_writes
 from scripts.harness.personal_device_bridge import pick_folder
@@ -79,7 +80,7 @@ class RemoteAuthority:
         self.owner = owner
         self.state_path = state_path
 
-    async def _request(self, method, path, *, credential=None, data=None, prefix=PREFIX, headers=None):
+    async def _request(self, method, path, *, credential=None, data=None, prefix=PREFIX, headers=None, expected=(200,)):
         headers = {"Authorization": _AUTH.get()} | (headers or {})
         if credential is not None:
             headers[CREDENTIAL_HEADER] = credential
@@ -94,7 +95,7 @@ class RemoteAuthority:
                                   retryable=True)
         try:
             payload = result.json()
-            if result.status_code != 200:
+            if result.status_code not in expected:
                 code = ErrorCode(payload["error_code"])
                 raise errors.ApiError(result.status_code, code, payload["message"])
             return payload
@@ -111,14 +112,17 @@ class RemoteAuthority:
                 return False
             raise
 
-    async def user_api(self, method, path, *, data=None, key=None):
+    async def user_api(self, method, path, *, data=None, key=None, expected=(200,)):
         headers = {"Idempotency-Key": key} if key else None
-        return await self._request(method, path, prefix="", data=data, headers=headers)
+        return await self._request(method, path, prefix="", data=data, headers=headers, expected=expected)
 
-    async def device_api(self, path, credential, data):
-        return await self._request("POST", path, prefix="", data=data, headers={
+    async def device_api(self, path, credential, data, *, key=None, expected=(200,)):
+        headers = {
             "Authorization": "Bearer " + credential, "X-Dara-User-Authorization": _AUTH.get(),
-        })
+        }
+        if key:
+            headers["Idempotency-Key"] = key
+        return await self._request("POST", path, prefix="", data=data, headers=headers, expected=expected)
 
     @staticmethod
     def _dates(view):
@@ -235,7 +239,8 @@ def create_bridge(upstream, owner, folder, origin, web_dist, *, chooser=pick_fol
     tree = install_folder_tree(api, system=system, owner=owner, session=session, state_path=state_path,
                                available=available, reveal=None, grant=authority.tree_grant)
     install_local_plans(api, tree=tree, session=session, authority=authority, available=available)
-    install_folder_writes(api, tree, folder, available)
+    writes = install_folder_writes(api, tree, folder, available)
+    install_local_revisions(api, tree=tree, session=session, authority=authority, available=available, writes=writes)
 
     @app.get(_DEVICE_PREFIX + LOCAL_BRIDGE_PROBE[1])
     async def probe(request: Request):

@@ -232,6 +232,25 @@ class DeviceExports:
         return await self._prepare(actor, authenticated, key, conversation, binding_id, destination_digest,
                                    source, {"proposal": proposal}, source_expires=expires)
 
+    async def revision_preview(self, actor, authenticated, *, conversation_id, message_id, binding_id, base_sha256):
+        conversation, source, _, proposal, expires = await self._revision_source(
+            actor, conversation_id, message_id, binding_id, base_sha256,
+        )
+        scope = {"conversation_id": conversation_id, "project_id": conversation["project_id"], "binding_id": binding_id}
+        async with self.store.transaction() as tx:
+            await tx.lock_scope(actor.scope_id)
+            device, binding = await self._grant(tx, actor, authenticated, scope)
+            await self._stable_turn(tx, actor, source, conversation_id, binding_id=binding_id)
+            deadline = min(expires, device["expires_at"], binding["expires_at"])
+        return {
+            **scope, "message_id": message_id, "directory_id": binding["directory_id"],
+            "binding_generation": binding["generation"], "device_generation": device["generation"],
+            "task_id": source["task_id"], "artifact_id": source["artifact_id"], "snapshot_id": source["snapshot_id"],
+            "source_hash": source["source_hash"], "base_sha256": base_sha256,
+            "suggestion_sha256": source["suggestion_sha256"], "sha256": source["sha256"],
+            "size_bytes": source["size_bytes"], "proposal": proposal, "deadline": deadline,
+        }
+
     async def _prepare(self, actor, authenticated, key, conversation, binding_id,
                        destination_digest, source, preview, *, source_expires=None):
         conversation_id = conversation["id"]

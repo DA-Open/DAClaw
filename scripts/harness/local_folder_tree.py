@@ -88,6 +88,7 @@ class FolderTree:
         self.opener = opener
         self.remote_grant = grant
         self.writes_enabled = False
+        self.revisions_enabled = False
 
     async def _grant(self, project_id):
         if self.remote_grant is not None:
@@ -164,6 +165,8 @@ class FolderTree:
                 view["can_request_renewal"] = True
         if self.writes_enabled and status == "available":
             view["can_request_write"] = True
+        if self.revisions_enabled and status == "available":
+            view["can_request_revision"] = True
         return view
 
     async def _start(self, project_id):

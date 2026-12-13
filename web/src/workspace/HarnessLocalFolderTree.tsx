@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { File, FileText, Folder } from "lucide-react";
 import { LocalFolderPlan } from "./HarnessLocalFolderPlan";
 import { HarnessLocalFolderEditor } from "./HarnessLocalFolderEditor";
+import { LocalFolderRevision } from "./HarnessLocalFolderRevision";
 import { HarnessError, key, type HarnessClient } from "./harnessClient";
 import {
   localFolderPage, localFolderPreview, localFolderRenewal, localFolderStatus, renewLocalFolder, revealLocalFolder,
@@ -283,5 +284,7 @@ export function HarnessLocalFolderTree({ client, projectId, connected, onVisit }
           void refresh({ directory: receipt.path.split("/").slice(0, -1).join("/"), file: receipt.path });
         } else void refresh(target);
       }} />}
+    {canRead && view.gate?.can_request_revision && <LocalFolderRevision client={client} project={projectId} file={preview}
+      onApplied={path => void refresh({ directory: path.split("/").slice(0, -1).join("/"), file: path })} />}
   </section>;
 }

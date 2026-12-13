@@ -116,7 +116,7 @@ class _FolderWrites:
         self.access.pop(project_id, None)
         return self._permission(None)
 
-    async def operation(self, project_id, key, intent=None):
+    async def operation(self, project_id, key, intent=None, *, verify=None):
         grant, epoch, local = await self.tree._start(project_id)
         access = self._matching_access(project_id, grant, epoch, local)
         if intent is not None and access is None:
@@ -126,6 +126,8 @@ class _FolderWrites:
 
         async def current():
             await self.tree._finish(project_id, grant, epoch, local)
+            if verify is not None:
+                await verify()
             return intent is None or self._matching_access(project_id, grant, epoch, local) is access
 
         def authorize():
@@ -172,6 +174,8 @@ def install_folder_writes(app, tree, folder: Path, available, *, enabled=None):
     async def operation(project_id: str, request: Request, key: str | None = Header(None, alias="Idempotency-Key")):
         authorize(request)
         key = _operation_key(key)
+        if key.startswith("revision-"):
+            raise InvalidRequest("请从已核验的原件修改入口提交此操作。")
         submitted = await _confirmed_body(request, _Mutation, _BODY_LIMIT)
         result = await writes.operation(project_id, key, submitted.intent())
         return JSONResponse(asdict(result), headers=_NO_STORE)
@@ -181,3 +185,5 @@ def install_folder_writes(app, tree, folder: Path, available, *, enabled=None):
         authorize(request)
         result = await writes.operation(project_id, _operation_key(key))
         return JSONResponse(asdict(result), headers=_NO_STORE)
+
+    return writes
