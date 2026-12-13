@@ -51,6 +51,14 @@ class ConfirmRenewal(BaseModel):
     binding_generation: int = Field(gt=0, strict=True)
 
 
+class PersonalAssets(StaticFiles):
+    def file_response(self, full_path, stat_result, scope, status_code=200):
+        response = super().file_response(full_path, stat_result, scope, status_code)
+        if Path(full_path).suffix.lower() in {".js", ".mjs"} and response.status_code == 200:
+            response.headers["Content-Type"] = "text/javascript; charset=utf-8"
+        return response
+
+
 def _upstream(value):
     parts = urlsplit(value)
     if (not parts.hostname or parts.username or parts.password or parts.query or parts.fragment
@@ -303,7 +311,7 @@ def create_bridge(upstream, owner, folder, origin, web_dist, *, chooser=pick_fol
                                  headers={k: v for k, v in result.headers.items() if k in _RESPONSE_HEADERS})
 
     app.mount("/api/harness", api)
-    app.mount("/assets", StaticFiles(directory=web_dist / "assets"), name="assets")
+    app.mount("/assets", PersonalAssets(directory=web_dist / "assets"), name="assets")
 
     @app.get("/{path:path}")
     async def web(path: str):

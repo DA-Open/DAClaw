@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import timedelta
 import json
+import mimetypes
 from secrets import token_urlsafe
 
 import httpx
@@ -64,6 +65,7 @@ def browser(origin, token):
 def build_files(tmp_path):
     web = tmp_path / "web"
     (web / "assets").mkdir(parents=True)
+    (web / "assets" / "index.js").write_text("export {};", encoding="utf-8")
     (web / "index.html").write_text("isolated-app-asset", encoding="utf-8")
     folder = tmp_path / "用户合成项目"
     folder.mkdir()
@@ -71,7 +73,11 @@ def build_files(tmp_path):
     return web, folder
 
 
-async def test_remote_open_retry_read_renew_and_revoke(repos, tmp_path):
+async def test_remote_open_retry_read_renew_and_revoke(repos, tmp_path, monkeypatch):
+    types = mimetypes.guess_type
+    monkeypatch.setattr(mimetypes, "guess_type", lambda name, *args, **kwargs: (
+        ("text/plain", None) if name.endswith(".js") else types(name, *args, **kwargs)
+    ))
     now = utcnow()
     server_clock = Clock(now)
     local_clock = Clock(now)
@@ -88,6 +94,9 @@ async def test_remote_open_retry_read_renew_and_revoke(repos, tmp_path):
                 origin = f"http://127.0.0.1:{bridge_socket.getsockname()[1]}"
                 app = create_bridge(upstream, ACTOR, private, origin, web, chooser=picker, clock=local_clock)
                 async with listening(app, bridge_socket), browser(origin, tokens[0]) as api:
+                    asset = await api.get(origin + "/assets/index.js")
+                    assert asset.headers["Content-Type"].startswith("text/javascript")
+                    assert asset.headers["X-Content-Type-Options"] == "nosniff"
                     skills = await _json_ok(api.get("/dialogue/skills"))
                     assert {"local_folder_projects", "local_folder_tree", "local_folder_renewal"} <= skills.keys()
                     for other in tokens[1:]:
