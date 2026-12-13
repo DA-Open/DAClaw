@@ -1,0 +1,27 @@
+# Opt-in TLS for the real ingress; keep the base loopback HTTP listener.
+services:
+  api:
+    environment:
+      FORWARDED_ALLOW_IPS: ${HARNESS_TLS_INGRESS_IP:-10.216.157.14}
+    networks:
+      default: {}
+      device_tls: {}
+  ingress:
+    networks:
+      device_tls:
+        ipv4_address: ${HARNESS_TLS_INGRESS_IP:-10.216.157.14}
+    ports:
+      - target: 8443
+        published: "${HARNESS_TLS_PORT:-8443}"
+        host_ip: "${HARNESS_TLS_BIND_IP:-127.0.0.1}"
+        protocol: tcp
+    volumes:
+      - ./docker/harness/tls-listener.conf:/etc/nginx/harness-tls-enabled/device.conf:ro
+      - ${HARNESS_TLS_CERT_DIR:?Set the TLS certificate directory}:/etc/harness-tls:ro
+
+networks:
+  device_tls:
+    ipam:
+      config:
+        - subnet: ${HARNESS_TLS_SUBNET:-10.216.157.0/28}
+          ip_range: ${HARNESS_TLS_DYNAMIC_RANGE:-10.216.157.0/29}

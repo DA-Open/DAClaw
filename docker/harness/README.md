@@ -32,11 +32,28 @@ docker compose -p daraos-pilot -f docker-compose.harness.yml ps
 
 配对码有效期 5 分钟，仅能兑换一次。服务端只保存配对码和设备令牌的 SHA-256 摘要。设备令牌在兑换成功时返回，CLI 会把令牌原文保存到本机 `--state` 文件，请将该文件和所在目录限制为仅本人可读写。令牌有效期 30 天，无自动续期。轮换时撤销旧设备，使用新的状态文件重新配对，再确认目录授权。
 
-## 设备固定作业试用入口
+## 设备可信 HTTPS 入口
 
-`features.<scope>.device_fixed_jobs` 默认关闭。现有 Compose 网页入口的设备列表和配对管理（`/me/devices`、`/me/devices/pairings`），以及项目工作区和同步管理（`/projects/{id}/workspaces`、`/projects/{id}/table-syncs`）均返回 404。直接 API 提供这些路由。即使在网页入口的 `/dialogue/skills` 返回该能力，完整的远程配对、授权、同步和作业流程仍待部署联调。
+Compose 通过原 `/api/harness` 前缀提供配对管理、设备列表与撤销、项目目录确认与撤回、同步管理、留题查询与取消、导出来源及回执等现有接口。入口只放行相应 method 和路径，实际可用性仍由后端按 scope 功能开关、用户凭据和资源归属判断。默认保留 `http://127.0.0.1:8088/harness.html` 网页入口。Compose 设备凭据请求通过 HTTPS；独立 API 的同机回环 HTTP 试用（例如 `http://127.0.0.1:8090`）仍可用。
 
-本机试用建议将独立 Harness API 绑定到与设备 CLI 同机的回环地址，并直接连接该 API，例如 `http://127.0.0.1:8090`。设备 CLI 仅接受字面回环地址使用 HTTP，非回环地址须提供证书可通过设备验证的 HTTPS。远程开放前，应集中联调设备与项目管理路由、设备侧接口和 HTTPS 入口，在真实部署中走通配对、目录确认、同步与作业。启用开关前还需升级前台 Worker 和解析器，并配置该 scope 的设备与表同步授权。具体命令见 [Harness 设备作业说明](../../src/harness/README.md#paired-device-csv-column-counts)。
+为容器部署启用设备端入口时，使用同一个 Nginx 的可选 TLS 端口。把证书链和私钥分别保存为 `fullchain.pem` 与 `privkey.pem`，放在与代码、数据和配置分开的受限目录。证书 SAN 需覆盖设备使用的 DNS 名或 IP，证书链应由设备 CLI 本身信任。TLS 文件只在运行时以只读方式挂载。
+
+```sh
+export HARNESS_TLS_CERT_DIR=/absolute/path/to/tls
+export HARNESS_TLS_PORT=8443
+docker compose -p daraos-pilot -f docker-compose.harness.yml -f docker-compose.harness-tls.yml up -d --build
+python -m harness.device_cli --state /private/device.json pair --server https://DEVICE_DNS:8443/api/harness
+```
+
+HTTPS 端口默认只发布到宿主机 `127.0.0.1`。API 和 ingress 使用专用 Compose 网络，API 只信任该网络上的 ingress 固定地址，Nginx 按实际连接覆盖转发协议和地址。网段冲突时一并修改 `HARNESS_TLS_SUBNET`、`HARNESS_TLS_DYNAMIC_RANGE` 和 `HARNESS_TLS_INGRESS_IP`，默认依次为 `10.216.157.0/28`、`10.216.157.0/29`、`10.216.157.14`。固定地址应处于专用网段内及动态分配范围外。测试内部 CA 时可在独立客户端容器中配置信任，保持证书链和主机名验证。
+
+正式远程接入可将 `HARNESS_TLS_BIND_IP` 设置为授权设备可达的私网接口，并验证 DNS、端口、证书续期与信任、反向代理拓扑及启用 scope 的完整旅程。基础 HTTP 监听仍绑定回环。固定作业默认关闭。启用 `features.<scope>.device_fixed_jobs` 前，需升级前台 Worker 和解析器，配置该 scope 的设备、表同步及工具权限，再走配对、目录确认、同步、作业和撤销。具体命令见 [Harness 设备作业说明](../../src/harness/README.md#paired-device-csv-column-counts)。
+
+停用 TLS 时，使用原 Compose 文件在同一个 project 上重建 `api` 和 `ingress`，保留数据库和状态卷。
+
+```sh
+docker compose -p daraos-pilot -f docker-compose.harness.yml up -d --force-recreate api ingress
+```
 
 ## 运行和止损
 

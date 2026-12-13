@@ -1,0 +1,88 @@
+"""Check the proxy's route boundary and its only trusted forwarding peer."""
+
+from pathlib import Path
+import re
+
+import httpx
+import pytest
+from starlette.applications import Starlette
+from starlette.responses import Response
+from starlette.routing import Route
+from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+
+from harness.api.device_exports import EXPORT_CALLS
+from harness.api.fixed_jobs import FIXED_JOB_CALLS
+from harness.api.local_devices import (
+    DEVICE_CALLS, EVIDENCE_CALLS, PAIR_CALL, WAIT_CALLS, DeviceTransportError, require_device_transport,
+)
+from harness.api.table_sync import SYNC_CALLS
+from harness.api.workspace_pages import SNAPSHOT_CALLS
+
+
+ROOT = Path(__file__).resolve().parents[3]
+INGRESS = "10.216.157.14"
+
+
+def _deny(method, path):
+    rules = (ROOT / "docker/harness/nginx.conf").read_text(encoding="utf-8").split("map ", 2)[1]
+    return next(
+        value == "1"
+        for match, value in re.findall(r"^\s*~([^\s]+)\s+([01]);", rules, re.M)
+        if re.match(match, f"{method}:/api/harness{path}")
+    )
+
+
+def test_public_rules_cover_only_the_device_routes_and_preserve_existing_dialogue():
+    device_calls = DEVICE_CALLS | EVIDENCE_CALLS | {PAIR_CALL} | WAIT_CALLS | SYNC_CALLS | SNAPSHOT_CALLS
+    device_calls |= EXPORT_CALLS | FIXED_JOB_CALLS
+    for method, path in device_calls:
+        assert not _deny(method, path)
+        assert _deny("PATCH", path)
+        assert _deny(method, path + "/unknown")
+
+    user_calls = {
+        ("GET", "/me/devices"), ("POST", "/me/devices/pairings"), ("DELETE", "/me/devices/dev_1"),
+        ("GET", "/projects/p1/workspaces"), ("POST", "/projects/p1/workspaces/ws_1/confirm"),
+        ("DELETE", "/projects/p1/workspaces/ws_1"), ("GET", "/projects/p1/table-syncs"),
+        ("DELETE", "/projects/p1/table-syncs/sync_1"), ("GET", "/conversations/c1/workspace-waits/m1"),
+        ("DELETE", "/conversations/c1/workspace-waits/m1"), ("GET", "/conversations/c1/device-exports/e1"),
+        ("GET", "/conversations/c1/messages/m1:assistant/device-export-sources"),
+        ("GET", "/conversations/c1/messages/m1:assistant/recovery"),
+        ("POST", "/foreground/conversations/c1/attachments"), ("POST", "/foreground/projects/p1/uploads"),
+        ("PUT", "/foreground/projects/p1/sources/s1/versions"),
+        ("GET", "/conversations/dara"), ("POST", "/conversations/c1/messages"), ("GET", "/me/session"),
+    }
+    for method, path in user_calls:
+        assert not _deny(method, path)
+        assert _deny("PATCH", path)
+    assert _deny("POST", "/projects/p1/workspaces/ws_1/revoke")
+    assert _deny("DELETE", "/me/devices/pairings")
+    assert _deny("DELETE", "/conversations/c1/messages/m1:assistant/recovery")
+    assert _deny("GET", "/device/v2/status")
+    assert _deny("POST", "/foreground/projects/p1/internal")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("peer", "scheme", "forwarded", "expected"),
+    [
+        (INGRESS, "http", {"X-Forwarded-Proto": "https", "X-Forwarded-For": "198.51.100.21"}, 204),
+        (INGRESS, "http", {"X-Forwarded-Proto": "http", "X-Forwarded-For": "198.51.100.21"}, 401),
+        ("10.216.157.3", "http", {"X-Forwarded-Proto": "https", "X-Forwarded-For": "127.0.0.1"}, 401),
+        ("10.216.157.3", "http", {"Forwarded": "proto=https;for=127.0.0.1"}, 401),
+        ("127.0.0.1", "http", {}, 204),
+        ("198.51.100.21", "https", {}, 204),
+    ],
+)
+async def test_only_configured_ingress_can_forward_device_tls(peer, scheme, forwarded, expected):
+    async def device(request):
+        try:
+            require_device_transport(request)
+        except DeviceTransportError:
+            return Response(status_code=401)
+        return Response(status_code=204)
+
+    app = Starlette(routes=[Route("/device/v1/status", device)])
+    transport = httpx.ASGITransport(app=ProxyHeadersMiddleware(app, trusted_hosts=INGRESS), client=(peer, 8080))
+    async with httpx.AsyncClient(transport=transport, base_url=f"{scheme}://test") as client:
+        assert (await client.get("/device/v1/status", headers=forwarded)).status_code == expected

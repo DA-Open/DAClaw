@@ -463,14 +463,12 @@ machine as the device CLI. Pair against a literal loopback URL such as
 `http://127.0.0.1:8090`, confirm the workspace, and bind one CSV with the
 existing table sync commands.
 
-The existing Compose web ingress returns 404 for device listing and pairing
-management (`/me/devices`, `/me/devices/pairings`) and project workspace and
-sync management (`/projects/{id}/workspaces`, `/projects/{id}/table-syncs`).
-Its skills endpoint can still advertise the feature when enabled. Pairing
-through that web ingress and the remote workflow require a deployment
-integration that exposes and tests the management and device API routes
-together. The device CLI requires HTTPS with a valid, trusted certificate
-for any non-loopback server. See the [Compose deployment notes](../../docker/harness/README.md#设备固定作业试用入口).
+The Compose web ingress serves account and project device management under
+`/api/harness`. For the device CLI, enable the optional TLS listener and
+pair against a URL such as `https://device.example:8443/api/harness` with a
+certificate trusted by the CLI. The base Compose listener keeps browser access
+on loopback HTTP. Device-authenticated requests through Compose use HTTPS.
+See the [Compose deployment notes](../../docker/harness/README.md#设备可信-https-入口).
 
 ```bash
 python -m harness.device_cli fixed-job run --conversation CONV --source SOURCE --column Warehouse --idempotency-key inventory-1
