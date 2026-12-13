@@ -16,6 +16,7 @@ from ..workspace_waits import message_receipt
 from ..contracts import FeedbackState, InvalidRequest, InvalidTransition, NotFound, canonical_json
 from ..dialogue import MODES, message_ids
 from ..dialogue_presentation import share_text
+from ..dialogue_recovery import enabled as recovery_enabled, recovery_view
 from ..dialogue_skills import Skill, catalog
 from .inbox_cursor import InboxCursor
 from .proactive import Ack, Preferences, preference_changes
@@ -268,6 +269,8 @@ def routes(system):
         fixed_jobs = getattr(dialogue, "fixed_jobs", None)
         if fixed_jobs is not None and fixed_jobs.enabled(_actor(request)):
             result["device_fixed_jobs"] = 1
+        if recovery_enabled(dialogue, _actor(request)):
+            result["dialogue_recovery"] = 1
         return result
 
     @router.post("/projects", status_code=201)
@@ -582,6 +585,14 @@ def routes(system):
         @router.delete("/conversations/{cid}/workspace-waits/{wait_id}")
         async def cancel_workspace_wait(cid: str, wait_id: str, request: Request):
             return _submission(await workspace_waits.get(_actor(request), cid, wait_id, cancel=True))
+
+    if any(flags.dialogue_recovery for flags in system.policy.features.values()):
+        @router.get("/conversations/{cid}/messages/{message_id}/recovery")
+        async def operation_recovery(cid: str, message_id: str, request: Request, response: Response,
+                                     device_operation_id: str | None = Query(default=None, pattern=r"^export_[a-f0-9]{32}$")):
+            view = await recovery_view(dialogue, _actor(request), cid, message_id, device_operation_id=device_operation_id)
+            response.headers["Cache-Control"] = "no-store"
+            return view
 
     @router.post("/conversations/{cid}/messages/{message_id}/retry", status_code=202)
     async def retry(cid: str, message_id: str, request: Request,

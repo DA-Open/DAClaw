@@ -72,20 +72,35 @@ class WorkspaceWaits:
             "revision": await self.store.advance(tx, conversation, self.clock()),
         })
 
-    async def _refresh(self, tx, actor, conversation, row):
-        if wait_view(row)["status"] != WAITING_LOCAL:
-            return row
+    async def _status(self, tx, actor, conversation, row):
+        status = wait_view(row)["status"]
+        if status != WAITING_LOCAL:
+            return status
         wait = self._match_wait(row, conversation)
         if datetime.fromisoformat(wait["expires_at"]) <= self.clock():
-            return await self._set_status(tx, conversation, row, "expired")
+            return "expired"
         try:
             self._require(actor)
             device, binding = await self._authorization(tx, actor, conversation, wait["binding_id"], lock=False)
             if self._matches(wait, conversation, device, binding) and not await self._later_turn(tx, conversation, row):
-                return row
+                return status
         except NotFound:
             pass
-        return await self._set_status(tx, conversation, row, "revoked")
+        return "revoked"
+
+    async def _refresh(self, tx, actor, conversation, row):
+        status = await self._status(tx, actor, conversation, row)
+        if status == wait_view(row)["status"]:
+            return row
+        return await self._set_status(tx, conversation, row, status)
+
+    async def recovery_status(self, actor, conversation_id, wait_id):
+        async with self.store.transaction() as tx:
+            conversation = await tx.owned("conversations", conversation_id, actor)
+            row = await tx.get("entries", wait_id)
+            wait = self._match_wait(row, conversation)
+            return {"wait_id": wait_id, "status": await self._status(tx, actor, conversation, row),
+                    "expires_at": wait["expires_at"]}
 
     @staticmethod
     async def _later_turn(tx, conversation, row):
