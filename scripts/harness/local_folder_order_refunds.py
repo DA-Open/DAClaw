@@ -65,13 +65,17 @@ def _policy(local, path, expected_version):
 
 def install_order_refunds_bridge(app, *, tree, authority, available):
     async def require(request):
-        if not available(request) or (await authority.user_api("GET", "/dialogue/skills")).get("order_refund_reconciliation") != 1:
+        if not available(request):
             raise NotFound("项目订单和退款核算尚未启用。")
+        capabilities = await authority.user_api("GET", "/dialogue/skills")
+        if capabilities.get("order_refund_reconciliation") != 1:
+            raise NotFound("项目订单和退款核算尚未启用。")
+        return capabilities
 
     @app.post("/projects/{project_id}/local-folder/order-refunds/table")
     async def publish(project_id: str, request: Request, data: ApprovedIn,
                       key: str | None = Header(None, alias="Idempotency-Key")):
-        await require(request)
+        capabilities = await require(request)
         path = _relative(data.path)
         filename = PurePosixPath(path).name
         if not filename.lower().endswith(".csv"):
@@ -81,8 +85,9 @@ def install_order_refunds_bridge(app, *, tree, authority, available):
         raw = await asyncio.to_thread(_csv, local, path, data.version)
         await tree._finish(project_id, grant, epoch, local)
         receipt = await authority.foreground_upload(project_id, filename, raw, key)
-        await asyncio.to_thread(record_local_source, tree.session, grant, path, data.version,
-                                receipt["source_id"], receipt["revision"])
+        if capabilities.get("project_report_updates") == 1:
+            await asyncio.to_thread(record_local_source, tree.session, grant, path, data.version,
+                                    receipt["source_id"], receipt["revision"])
         return receipt
 
     @app.post("/projects/{project_id}/local-folder/order-refunds/policy")

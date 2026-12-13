@@ -292,6 +292,8 @@ def routes(system):
             result["device_fixed_jobs"] = 1
         if recovery_enabled(dialogue, _actor(request)):
             result["dialogue_recovery"] = 1
+            if getattr(system.config, "project_report_updates", False):
+                result["project_report_updates"] = 1
         from ..order_refunds import enabled as order_refunds_enabled
 
         if order_refunds_enabled(dialogue, _actor(request)):
