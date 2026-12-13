@@ -9,7 +9,8 @@ import re
 
 from .contracts import (
     Acceptance, ActionStatus, Actor, AgentRole, CheckSpec, ErrorCode, IdempotencyConflict, InvalidRequest, InvalidTransition,
-    NotFound, RunLane, TaskError, TaskOrigin, TaskOutcome, TaskRequest, TaskStatus, TriggerType, canonical_json,
+    NotFound, RunLane, TaskError, TaskOrigin, TaskOutcome, TaskRequest, TaskStatus, TriggerType, VersionConflict,
+    canonical_json,
 )
 from .personal.analysis_types import VERSION_SOURCE
 from .personal.transform_types import FIXED_JOB_CAPABILITY, FOREGROUND_TRANSFORMS
@@ -50,6 +51,16 @@ def message_ids(entry):
     if entry["kind"] == "notice":
         return (entry["id"],)
     return (entry["id"] + ":user", entry["id"] + ":assistant")
+
+
+def check_expected_revisions(pins, expected):
+    if expected is None:
+        return
+    selected = {pin["id"]: pin["revision"] for pin in pins}
+    if not selected or selected.keys() != expected.keys():
+        raise InvalidRequest("请为每张所选数据表提供预期版本。")
+    if selected != expected:
+        raise VersionConflict("所选数据表的版本已变化，请重新选择当前版本。")
 
 
 class Dialogue:
@@ -189,8 +200,9 @@ class Dialogue:
             if not visible["available"]:
                 raise InvalidTransition("the selected source has an unresolved upstream transformation")
             event = await self.source_version(actor, row["path"], foreground=True)
-            pins.append({"id": source_id, "name": visible["name"], "logical": row["path"], "physical": event.payload["version_path"],
-                         "event": event.id, "revision": event.seq})
+            pins.append({"id": source_id, "name": visible["name"], "logical": row["path"],
+                         "physical": event.payload["version_path"], "event": event.id, "revision": event.seq,
+                         "sha256": event.payload["sha256"]})
         return pins
 
     async def subscription_owner(self, actor, subscription_id):
@@ -603,7 +615,8 @@ class Dialogue:
         return selection
 
     async def submit(self, actor, cid, key, text, mode, source_ids, reply_to, *, skills=None, workflow=None,
-                     attachment_ids=(), auto_report=False, workspace_evidence_id=None, workspace_snapshot_id=None):
+                     attachment_ids=(), auto_report=False, workspace_evidence_id=None, workspace_snapshot_id=None,
+                     expected_revisions=None):
         conversation = await self.store.get("conversations", cid, actor)
         if len(set(attachment_ids)) != len(attachment_ids):
             raise InvalidRequest('choose distinct attachments')
@@ -621,12 +634,16 @@ class Dialogue:
             identity.append({"workflow": workflow})
         if auto_report:
             identity.append("historical-report")
+        if expected_revisions is not None:
+            identity.append({"expected_revisions": expected_revisions})
         request_hash = digest(identity)
         async with self.store.transaction() as tx:
             existing = await tx.message_by_key(cid, key)
         if existing:
             if existing["body"]["request_hash"] != request_hash:
                 raise IdempotencyConflict("message key already used with different input")
+            if expected_revisions is not None:
+                await self.parent(actor, conversation, message_ids(existing)[0])
             if workspace_snapshot_id and not await self.permitted(actor, conversation, existing["body"], task_id=existing["task_id"]):
                 raise NotFound("workspace snapshot is unavailable")
             return existing
@@ -658,7 +675,9 @@ class Dialogue:
             selected = {p["id"] for p in pins}
             extra = [s["id"] for s in bindings if s["path"] in project_tables and s["id"] not in selected]
             pins.extend(await self.source_pins(actor, conversation, extra))
-        pins.extend(uploads.pin(row) for row in attached if row["target"] == "conversations" and row["media"] == "table")
+        pins.extend(uploads.pin(row) | {"sha256": row["digest"]}
+                    for row in attached if row["target"] == "conversations" and row["media"] == "table")
+        check_expected_revisions(pins, expected_revisions)
         if self.max_table_inputs == 1 and len(pins) > 1:
             raise InvalidRequest("当前部署使用本机单表预览，每次处理一张表。跨表分析需要支持多表的部署模型。")
         if len(pins) > self.max_table_inputs:
@@ -694,8 +713,12 @@ class Dialogue:
         if workspace_snapshot_id:
             body["workspace_snapshot_id"] = workspace_snapshot_id
         task = await self.prepare(actor, conversation, "dialogue:" + digest([cid, key]), body)
-        return await self.store.accept(actor, cid, key, body, task, workspace_evidence=self.workspace_evidence,
-                                       workspace_waits=self.workspace_waits, workspace_pages=self.workspace_pages)
+        accepted = await self.store.accept(actor, cid, key, body, task, workspace_evidence=self.workspace_evidence,
+                                           workspace_waits=self.workspace_waits, workspace_pages=self.workspace_pages,
+                                           check_versions=expected_revisions is not None)
+        if expected_revisions is not None and accepted["task_id"] != task.id:
+            await self.parent(actor, conversation, message_ids(accepted)[0])
+        return accepted
 
     async def refresh(self, actor, conversation, *, scheduled_anchor=None):
         rows = await self.store.refresh_rows(actor, conversation["id"])

@@ -3,7 +3,10 @@ from asyncio import sleep
 from contextlib import asynccontextmanager
 from datetime import datetime
 
-from ..contracts import Actor, IdempotencyConflict, InvalidRequest, InvalidTransition, NotFound, TaskStatus, canonical_json, new_id
+from ..contracts import (
+    Actor, IdempotencyConflict, InvalidRequest, InvalidTransition, NotFound, TaskStatus, VersionConflict, canonical_json,
+    new_id,
+)
 from .dialogue_sessions import DeletionBusy
 
 SCHEDULED_NOTICE_PREFIX = "scheduledrun_"
@@ -220,9 +223,11 @@ class DialogueRepository:
             await tx.clear_expired_workspace_evidence(now)
 
     async def accept(self, actor, conversation_id, key, body, task, *, output_binding=None, workspace_evidence=None,
-                     workspace_waits=None, workspace_pages=None, fixed_jobs=None):
+                     workspace_waits=None, workspace_pages=None, fixed_jobs=None, check_versions=False):
         async with self.transaction() as tx:
-            if fixed_jobs is not None:
+            if fixed_jobs is not None or check_versions:
+                # Match the publishers' scope-before-binding order. Hold it
+                # until the checked inputs and the queued task commit together.
                 await tx.lock_scope(actor.scope_id)
             if output_binding and "project_id" in output_binding:
                 # Match the project-deletion lock order before locking its conversation.
@@ -253,6 +258,8 @@ class DialogueRepository:
                 await tx.update("workflows", flow["id"], {"phase": "analyzing", "source_id": pin["id"],
                                 "version_event": pin["event"], "analysis_task_id": task.id})
             await self._check_inputs(tx, conversation, body)
+            if check_versions:
+                await self._check_input_versions(tx, task, body["selected"])
             if fixed_jobs is not None:
                 await fixed_jobs.require_live(tx, actor, conversation, body)
             if evidence_id := body.get("workspace_evidence_id"):
@@ -387,8 +394,19 @@ class DialogueRepository:
             if source["id"] in attachments:
                 continue
             row = await tx.get("sources", source["id"], lock=True)
-            if not row or not row["active"] or row["project_id"] != conversation["project_id"]:
+            if (not row or not row["active"] or row["project_id"] != conversation["project_id"]
+                    or row["path"] != source["logical"]):
                 raise NotFound("project source is unavailable")
+
+    async def _check_input_versions(self, tx, task, pins):
+        frozen = set(task.input_refs)
+        for pin in pins:
+            current = await tx.dataset_version(task.scope_id, pin["logical"])
+            if (current is None or current.id != pin["event"] or current.seq != pin["revision"]
+                    or current.payload["version_path"] != pin["physical"]
+                    or ("sha256" in pin and current.payload["sha256"] != pin["sha256"])
+                    or f"dataset-version:{pin['event']}" not in frozen or f"file:{pin['physical']}" not in frozen):
+                raise VersionConflict("所选数据表的版本已变化，请重新选择当前版本。")
 
     async def run_entry(self, task_id):
         async with self.transaction() as tx:

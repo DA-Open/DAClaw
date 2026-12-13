@@ -7,13 +7,14 @@ from pydantic import BaseModel, ConfigDict, Field
 from ..contracts import InvalidTransition, NotFound
 from ..dialogue_skills import Skill
 from ..project_preview import attachment_pin, message_pin, start_preview
-from .dialogue import _idempotency
+from .dialogue import TableRevisions, _idempotency
 
 
 class ReuseIn(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     text: str = Field(min_length=1, max_length=8000)
     reply_to: str | None = Field(default=None, max_length=160)
+    expected_revisions: TableRevisions | None = None
 
 
 class FlowIn(BaseModel):
@@ -22,6 +23,7 @@ class FlowIn(BaseModel):
     analysis: str = Field(min_length=1, max_length=8000)
     source_ids: list[str] = Field(default_factory=list, max_length=12)
     attachment_ids: list[str] = Field(default_factory=list, max_length=12)
+    expected_revisions: TableRevisions | None = None
     transform_skills: list[Skill] | None = None
     analysis_skills: list[Skill] | None = None
 
@@ -34,7 +36,8 @@ def routes(system):
     @router.post("/conversations/{cid}/data-workflows", status_code=202)
     async def start(cid: str, payload: FlowIn, request: Request, key: str | None = Header(None, alias="Idempotency-Key")):
         return await flows.start(request.state.actor, cid, _idempotency(key), payload.source_ids, payload.transform,
-                                 payload.analysis, payload.transform_skills, payload.analysis_skills, payload.attachment_ids)
+                                 payload.analysis, payload.transform_skills, payload.analysis_skills, payload.attachment_ids,
+                                 expected_revisions=payload.expected_revisions)
 
     @router.post("/conversations/{cid}/data-workflows/reuse", status_code=202)
     async def reuse(cid: str, payload: ReuseIn, request: Request, key: str | None = Header(None, alias="Idempotency-Key")):
@@ -43,7 +46,8 @@ def routes(system):
         if analysis_intent(payload.text) not in {"reuse", "choose"}:
             raise InvalidTransition("请提交明确的重新分析请求。")
         actor = request.state.actor
-        entry = await flows.reuse(actor, cid, _idempotency(key), payload.text, payload.reply_to, explicit=True)
+        entry = await flows.reuse(actor, cid, _idempotency(key), payload.text, payload.reply_to, explicit=True,
+                                  expected_revisions=payload.expected_revisions)
         return await flows.status(actor, cid, entry["task_id"])
 
     @router.get("/conversations/{cid}/data-workflows/{flow_id}")

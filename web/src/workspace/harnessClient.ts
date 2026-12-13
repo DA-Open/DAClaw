@@ -22,6 +22,7 @@ export type ProjectUpload = { file: File; source?: string; request: string; fore
 export type Status = "queued" | "running" | "waiting" | "cancelling" | "cancelled" | "failed" | "succeeded" | "unavailable" | "waiting_local" | "expired" | "revoked";
 export type MessageInput = { id: string; name: string; media: "table" | "image"; revision?: number };
 export type Message = WorkspaceMessageFields & {
+export type UploadedAttachment = { id: string; revision?: number | null };
   fixed_job?: FixedJob;
   inputs?: MessageInput[];
   reused_from_message_id?: string;
@@ -189,10 +190,10 @@ export class HarnessClient {
     return new Blob([bytes], { type: "application/octet-stream" });
   }
 
-  async upload(id: string, file: File, idempotency: string, foreground = false): Promise<{ id: string }> {
+  async upload(id: string, file: File, idempotency: string, foreground = false): Promise<UploadedAttachment> {
     const query = new URLSearchParams({ filename: file.name });
     const headers = { "Content-Type": "application/octet-stream", "Idempotency-Key": idempotency };
-    return this.json<{ id: string }>((foreground ? "/foreground" : "") + convPath(id) + "/attachments?" + query, {
+    return this.json<UploadedAttachment>((foreground ? "/foreground" : "") + convPath(id) + "/attachments?" + query, {
       method: "POST", headers, body: file, signal: AbortSignal.timeout(300000),
     });
   }

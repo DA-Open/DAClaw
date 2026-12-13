@@ -7,7 +7,7 @@ import hmac
 import json
 from pathlib import Path
 import re
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Header, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -25,6 +25,10 @@ from ..personal.dialogue_profile import watches
 
 class _Input(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+
+TableRevisions = Annotated[dict[Annotated[str, Field(min_length=1, max_length=160)],
+                                Annotated[int, Field(strict=True, ge=1, le=2**63 - 1)]], Field(max_length=12)]
 
 
 class ProjectIn(_Input):
@@ -76,6 +80,7 @@ class MessageIn(_Input):
     skills: list[Skill] | None = Field(default=None, max_length=4)
     attachment_ids: list[str] = Field(default_factory=list, max_length=12)
     source_ids: list[str] = Field(default_factory=list, max_length=12)
+    expected_revisions: TableRevisions | None = None
     workspace_evidence_id: str | None = Field(default=None, pattern=r"^evidence_[a-f0-9]{32}$")
     workspace_binding_id: str | None = Field(default=None, pattern=r"^workspace_[a-f0-9]{32}$")
     workspace_snapshot_id: str | None = Field(default=None, pattern=r"^snapshot_[a-f0-9]{32}$")
@@ -99,7 +104,7 @@ class MessageIn(_Input):
         workspace_inputs = (self.workspace_evidence_id, self.workspace_binding_id, self.workspace_snapshot_id)
         if any(workspace_inputs) and (
             self.mode != "text" or self.reply_to or self.source_ids or self.attachment_ids or self.skills is not None
-            or sum(value is not None for value in workspace_inputs) != 1
+            or self.expected_revisions is not None or sum(value is not None for value in workspace_inputs) != 1
         ):
             raise ValueError("workspace evidence requires a standalone project text message")
         return self
@@ -248,6 +253,7 @@ def routes(system):
                   "max_table_inputs": dialogue.max_table_inputs}
         if dialogue.transform.versions is not None:
             result["foreground_tables"] = {"uploads": 1, "versions": 1}
+            result["table_input_revisions"] = 1
         if local_devices is not None and local_devices.enabled(_actor(request)):
             result["workspace_management"] = 1
             bridge = getattr(request.app.state, "local_device_bridge", None)
@@ -526,7 +532,7 @@ def routes(system):
 
     @router.post("/conversations/{cid}/messages", status_code=202)
     async def send(cid: str, payload: MessageIn, request: Request,
-                   key: str | None = Header(None, alias="Idempotency-Key")):
+                   key: str | None = Header(None, alias="Idempotency-Key"), include_input_revisions: bool = False):
         actor = _actor(request)
         key = _idempotency(key)
         if payload.workspace_binding_id:
@@ -550,11 +556,16 @@ def routes(system):
 
             intent = analysis_intent(payload.text)
             if intent == "choose" and target is None:
-                choices = await dialogue.workflows.reuse_candidates(actor, cid)
+                if payload.expected_revisions is not None:
+                    raise InvalidRequest("请先选择要重新分析的历史任务。")
+                choices = await dialogue.workflows.reuse_candidates(actor, cid, include_revisions=include_input_revisions)
                 return {"reuse_candidates": choices, "message": (
                     "请选择要重新分析的历史任务。" if choices else "暂无可复用的分析，请选择当前可读的表格。")}
             if intent == "reuse" or (intent == "choose" and target is not None):
-                reused = await dialogue.workflows.reuse(actor, cid, key, payload.text, target, explicit=intent == "choose")
+                reused = await dialogue.workflows.reuse(
+                    actor, cid, key, payload.text, target, explicit=intent == "choose",
+                    expected_revisions=payload.expected_revisions,
+                )
                 if reused:
                     return _submission(reused) | {"workflow_id": reused["task_id"]}
             if intent == "report" and target is None:
@@ -562,7 +573,8 @@ def routes(system):
                 auto_report = target is not None
         entry = await dialogue.submit(actor, cid, key, payload.text, payload.mode,
                                       payload.source_ids, target, skills=payload.skills,
-                                      attachment_ids=payload.attachment_ids, auto_report=auto_report)
+                                      attachment_ids=payload.attachment_ids, auto_report=auto_report,
+                                      expected_revisions=payload.expected_revisions)
         response = _submission(entry)
         phrase = payload.text.strip().rstrip("。！!").casefold()
         unfollow = next((prefix for prefix in ("不再关注", "取消关注") if phrase.startswith(prefix)), None)

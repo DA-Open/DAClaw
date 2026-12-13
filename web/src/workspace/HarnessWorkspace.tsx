@@ -31,7 +31,7 @@ import { HarnessRecentMenu } from "./HarnessRecentMenu";
 import { copyConversationTitle, copyPrivateConversationLink, copyRecentConversationText, exportRecentConversationMarkdown } from "./harnessConversationActions";
 import { MessageActions } from "./MessageActions";
 import { convPath, HarnessClient, HarnessError, key, pathId, rememberSession, sessionToken } from "./harnessClient";
-import type { Conversation, Flow, Me, Message, Page, Project, Source, Timeline } from "./harnessClient";
+import type { Conversation, Flow, Me, Message, Page, Project, Source, Timeline, UploadedAttachment } from "./harnessClient";
 import { messageAnchor, daraMessagePath, useHistoricalMessage } from "./historyAnchor";
 import "./workspace.css";
 import "./data-expert.css";
@@ -41,10 +41,11 @@ const HarnessAnswerMarkdown = lazy(() => import("./HarnessAnswerMarkdown"));
 
 type Session = { client: HarnessClient; id: string; me: Me };
 type WorkspaceEntry = { panel: "skills" | "settings" | "projects" | "watches" | "scheduled"; projectId?: string };
-type SourceChoice = { file: File; label: string } | { sourceId: string; label: string; revision?: number };
-type SourceSelection = SourceChoice & { id: string; foreground?: boolean; uploaded?: { cid: string; id: string }; error?: string };
+type SourceChoice = { file: File; label: string } |
+  { sourceId: string; label: string; revision?: number; requireLegacyRevisionCheck?: boolean };
+type SourceSelection = SourceChoice & { id: string; foreground?: boolean; uploaded?: UploadedAttachment & { cid: string }; error?: string };
 type Retry = { request: string; reuseReply?: string };
-type DataReuseCandidate = { message_id: string; inputs: { name: string; revision?: number }[] };
+type DataReuseCandidate = { message_id: string; inputs: { name: string; revision?: number }[]; expected_revisions?: Record<string, number> };
 type DataReuseChoice = { draft: string; question: string; items: DataReuseCandidate[]; message?: string };
 type RecentDecision = { action: "rename" | "delete"; conversation: Conversation };
 const statuses: Record<string, string> = {
@@ -369,7 +370,9 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
       canRecover={capabilities.dialogue_recovery === 1} canExport={capabilities.device_export === 1}
       canRevise={capabilities.device_revision === 1} canFixedJobs={capabilities.device_fixed_jobs === 1}
       accessVersion={accessVersion} onSelectSource={allowSource && active.project_id && !waitingOnDevice
-        ? (sourceId, revision) => chooseSources("table", [{sourceId, revision, label: "项目派生表 · 版本 " + revision}], true)
+        ? (sourceId, revision) => chooseSources("table", [{
+          sourceId, revision, requireLegacyRevisionCheck: true, label: "项目派生表 · 版本 " + revision,
+        }], true)
         : undefined} />;
   }
   useEffect(() => {
@@ -640,13 +643,13 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
 
   async function uploadSelection(kind: SourceKind, item: SourceSelection, cid: string) {
     if (!("file" in item)) return;
-    if (item.uploaded?.cid === cid) return item.uploaded.id;
+    if (item.uploaded?.cid === cid) return item.uploaded;
     const update = (change: Partial<Pick<SourceSelection, "error" | "uploaded">>) =>
       setSelections(current => ({ ...current, [kind]: current[kind]?.map(value => value.id === item.id ? { ...value, ...change } : value) }));
     try {
       const result = await client.upload(cid, item.file, item.id, item.foreground);
-      update({ uploaded: { cid, id: result.id }, error: undefined });
-      return result.id;
+      update({ uploaded: { cid, ...result }, error: undefined });
+      return result;
     } catch (error) {
       update({ error: String(error) });
       throw error;
@@ -692,7 +695,9 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
         if (!receipt.workspace_wait) throw new Error("没有收到目录留题的回执，请重试同一操作。");
         refreshAfterWorkspaceWait(receipt);
       } else if (sourceKind && selection?.length) {
-        const exactSources = selection.flatMap(item => "sourceId" in item && item.revision !== undefined ? [item] : []);
+        const checkVersions = sourceKind === "table" && capabilities.table_input_revisions === 1;
+        const exactSources = checkVersions ? [] : selection.flatMap(item =>
+          "sourceId" in item && item.requireLegacyRevisionCheck && item.revision !== undefined ? [item] : []);
         if (exactSources.length) {
           if (!activeProject) throw new Error("请在派生表所属的项目中继续分析。");
           const { items: current } = await client.get<Page<Source>>("/projects/" + pathId(activeProject) + "/sources");
@@ -705,11 +710,13 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
         const sourceIds: string[] = [];
         let uploadFailed = false;
         for (const item of selection) {
-          if ("sourceId" in item) sourceIds.push(item.sourceId);
-          else {
+          if ("sourceId" in item) {
+            sourceIds.push(item.sourceId);
+            recordRevision(item.sourceId, item.revision);
+          } else {
+            let uploaded;
             try {
-              const aid = await uploadSelection(sourceKind, item, cid);
-              if (aid) files.push(aid);
+              uploaded = await uploadSelection(sourceKind, item, cid);
             } catch { uploadFailed = true; }
           }
         }
@@ -717,7 +724,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
         if (skillId === "data_expert") {
           await client.write<Flow>(convPath(cid) + "/data-workflows", "POST", {
             transform: "整理所选表以供后续分析。保留原字段和可读数据，规范空值与类型，保留来源血缘。分析目标：" + question.slice(0, 7600),
-            analysis: question, source_ids: sourceIds, attachment_ids: files,
+            analysis: question, source_ids: sourceIds, attachment_ids: files, ...versions,
           }, operation.request);
         } else {
           const skill = catalog?.find(value => value.id === skillId);
@@ -729,11 +736,20 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
       } else {
         const writingPrompt = "请帮我写一份文稿，要求如下：\n" + question;
         const prompt = skillId === "writing" && !question.startsWith("请帮我写") && writingPrompt.length <= 8000 ? writingPrompt : question;
-        const result = await client.write<{ reuse_candidates?: DataReuseCandidate[]; message?: string }>(messagePath(cid), "POST", {
+        const path = messagePath(cid) + (capabilities.table_input_revisions === 1 ? "?include_input_revisions=true" : "");
+        const result = await client.write<{ reuse_candidates?: DataReuseCandidate[]; message?: string }>(path, "POST", {
           text: prompt, mode: "text", reply_to: reuseReply ?? parent,
           ...(skillId === "web_search" && { skills: ["web_search"] }),
         }, operation.request);
         if (result.reuse_candidates?.length) {
+        const revisions: Record<string, number> = Object.create(null);
+        function recordRevision(id: string, revision?: number | null) {
+          if (!checkVersions) return;
+          if (revision == null || !Number.isSafeInteger(revision) || revision < 1) {
+            throw new Error("所选表缺少可核对的版本，请刷新项目数据或重新上传后再发送。");
+          }
+          revisions[id] = revision;
+        }
           setReuseChoice({draft: draftKey, question, items: result.reuse_candidates, message: result.message});
           return;
         }
@@ -742,9 +758,14 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
       setText("");
       if (currentDraft.current === draftKey) {
         draftConversation.current = undefined;
+            if (uploaded) {
+              files.push(uploaded.id);
+              recordRevision(uploaded.id, uploaded.revision);
+            }
         if (sourceKind) removeSource(sourceKind);
         if (skillId === "web_search") setSkillId(undefined);
         setParent(undefined); setWorkspaceInput(undefined); retry.current = undefined;
+        const versions = checkVersions ? { expected_revisions: revisions } : {};
         follow.current = true;
         if (!currentConversation) go("/chat/" + pathId(cid), true);
         else if (anchor) go(location.pathname, true);
@@ -755,8 +776,15 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   }
 
   async function retryMessage(item: Message) {
+            ...versions,
     if (!active || !item.reply_to) return;
     try {
+      } else if (reuseReply && capabilities.table_input_revisions === 1) {
+        const expected = reuseChoice?.items.find(item => item.message_id === reuseReply)?.expected_revisions;
+        if (!expected || !Object.keys(expected).length) throw new Error("请选择要重新分析的历史任务。");
+        await client.write<Flow>(convPath(cid) + "/data-workflows/reuse", "POST", {
+          text: question, reply_to: reuseReply, expected_revisions: expected,
+        }, operation.request);
       await client.write(messagePath(active.id) + "/" + pathId(item.reply_to) + "/retry", "POST", undefined, key());
     } catch (error) { setError(String(error)); }
   }
@@ -1198,13 +1226,16 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
       capabilities={capabilities} localConnection={localConnection} accessVersion={accessVersion} onLocalVisit={updateLocalVisits}
       onAccessChange={refreshAfterDeviceChange}
       capabilityLoading={!catalog && !catalogError} capabilityError={catalogError} retryCapabilities={() => setCatalogRetry(count => count + 1)} close={() => setFileProject(undefined)} analyze={s => {
-      setProject(fileProject.id); go("/"); chooseSources("table", [{sourceId: s.id, label: s.name || s.path}], true); setFileProject(undefined);
+      setProject(fileProject.id); go("/");
+      chooseSources("table", [{sourceId: s.id, label: s.name || s.path, revision: s.revision}], true);
+      setFileProject(undefined);
     }}/>}
     {projectEntryId && entryProject?.id === projectEntryId && <HarnessProjectFiles key={projectEntryId} project={entryProject} client={client}
       capabilities={capabilities} localConnection={localConnection} accessVersion={accessVersion} onLocalVisit={updateLocalVisits}
       onAccessChange={refreshAfterDeviceChange}
       capabilityLoading={!catalog && !catalogError} capabilityError={catalogError} retryCapabilities={() => setCatalogRetry(count => count + 1)} close={() => navigate("/", { replace: true })} analyze={source => {
-        setProject(entryProject.id); go("/"); chooseSources("table", [{sourceId: source.id, label: source.name || source.path}], true);
+        setProject(entryProject.id); go("/");
+        chooseSources("table", [{sourceId: source.id, label: source.name || source.path, revision: source.revision}], true);
       }} />}
     {workspaceEntry?.panel === "projects" && (!projectEntryId || entryProject?.id !== projectEntryId) && projectName === undefined && !projectEntryOpen &&
       <Dialog title={projectEntryId ? "项目数据" : "项目"} close={() => navigate("/", { replace: true })}>
@@ -1272,11 +1303,12 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
           return <label className="dara-table-choice" key={source.id}><input type="checkbox"
             disabled={added || (!checkedSources.includes(source.id) && full)}
             checked={!!added || checkedSources.includes(source.id)} onChange={event => setCheckedSources(current =>
-              event.target.checked ? [...current, source.id] : current.filter(id => id !== source.id))} /> {source.name || source.path}</label>;
+              event.target.checked ? [...current, source.id] : current.filter(id => id !== source.id))} /> {source.name || source.path}
+            {capabilities.table_input_revisions === 1 && source.revision !== undefined && " · 版本 " + source.revision}</label>;
         })}
         {!!sources?.length && <button type="button" className="dara-primary" disabled={!checkedSources.length}
           onClick={() => chooseSources("table", sources.filter(source => checkedSources.includes(source.id)).map(source =>
-            ({ sourceId: source.id, label: source.name || source.path })))}>添加所选数据表</button>}
+            ({ sourceId: source.id, label: source.name || source.path, revision: source.revision })))}>添加所选数据表</button>}
       </div>
     </Dialog>}
     {projectEntryOpen && canOpenLocalProject && <HarnessLocalFolderProject key={localSession.state?.status ?? "unknown"}

@@ -139,7 +139,13 @@ export function HarnessProjectFiles({client, project, close, analyze, capabiliti
     {table && <section aria-label={(table.source.name || "数据表") + " · 数据预览"}><h3>{table.source.name || "数据表"}</h3>
       {table.error ? <p role="alert">{table.error} <button type="button" className="dara-chip" disabled={busy}
         onClick={() => void preview(table.source, table.taskEnded ? undefined : table.requestKey)}>重试</button></p>
-        : table.value === undefined ? <p role="status">正在读取…</p> : <PreviewTable value={table.value} />}
+        : table.value === undefined ? <p role="status">正在读取…</p> : <>
+          {capabilities.table_input_revisions === 1 && table.source.revision !== undefined && <div className="dara-harness-row">
+            <span>预览版本 {table.source.revision}</span>
+            <button type="button" className="dara-secondary" disabled={busy} onClick={() => analyze(table.source)}>分析预览版本</button>
+          </div>}
+          <PreviewTable value={table.value} />
+        </>}
     </section>}
   </div></Dialog>;
 }
