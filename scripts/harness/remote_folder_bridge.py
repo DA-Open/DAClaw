@@ -30,11 +30,14 @@ from harness.contracts import Actor, ErrorCode, InvalidTransition, NotFound
 from harness.local_devices import _digest
 from scripts.harness.local_device_session import LOCAL_BRIDGE_PROBE, install_local_session
 from scripts.harness.local_folder_projects import _mac, install_folder_projects
+from scripts.harness.local_folder_evidence import install_local_evidence
+from scripts.harness.local_folder_fixed_jobs import install_local_fixed_jobs
 from scripts.harness.local_report_input_updates import install_report_input_check
 from scripts.harness.local_folder_plans import install_local_plans
 from scripts.harness.local_folder_order_refunds import install_order_refunds_bridge
 from scripts.harness.local_folder_revisions import install_local_revisions
 from scripts.harness.local_folder_reports import install_local_reports
+from scripts.harness.local_folder_csv import install_local_csv
 from scripts.harness.local_folder_tree import Grant, install_folder_tree
 from scripts.harness.local_folder_write_routes import install_folder_writes
 from scripts.harness.personal_device_bridge import pick_folder
@@ -248,12 +251,17 @@ def create_bridge(upstream, owner, folder, origin, web_dist, *, chooser=pick_fol
                             available=available, chooser=chooser, picker_lock=picker_lock, authority=authority)
     tree = install_folder_tree(api, system=system, owner=owner, session=session, state_path=state_path,
                                available=available, reveal=None, grant=authority.tree_grant)
+    install_local_evidence(api, tree=tree, authority=authority, available=available,
+                           browser_token=lambda: _AUTH.get().removeprefix("Bearer "))
+    install_local_fixed_jobs(api, tree=tree, authority=authority, available=available)
     install_report_input_check(api, tree=tree, session=session, authority=authority, available=available)
     install_local_plans(api, tree=tree, session=session, authority=authority, available=available)
     install_order_refunds_bridge(api, tree=tree, authority=authority, available=available)
     writes = install_folder_writes(api, tree, folder, available)
     install_local_revisions(api, tree=tree, session=session, authority=authority, available=available, writes=writes)
     install_local_reports(api, tree=tree, writes=writes, authority=authority, available=available)
+    csv_enabled = install_local_csv(api, tree=tree, writes=writes, authority=authority, available=available,
+                                    browser_token=lambda: _AUTH.get().removeprefix("Bearer "))
 
     @app.get(_DEVICE_PREFIX + LOCAL_BRIDGE_PROBE[1])
     async def probe(request: Request):
@@ -332,6 +340,14 @@ def create_bridge(upstream, owner, folder, origin, web_dist, *, chooser=pick_fol
                 await result.aclose()
             if payload.get("order_refund_reconciliation") == 1:
                 payload["local_order_refund_intake"] = 1
+            if payload.get("workspace_pages") == payload.get("workspace_multi_source") == 1:
+                payload["local_workspace_snapshots"] = 1
+            if payload.get("workspace_wait") == 1:
+                payload["local_workspace_wait_resume"] = 1
+            if payload.get("table_sync") == 1:
+                payload["local_folder_table_operations"] = 1
+            if csv_enabled and payload.get("device_export") == 1:
+                payload["local_csv_export"] = 1
             return JSONResponse(payload | {"local_session": 1, "local_folder_projects": 1, "local_folder_tree": 1,
                                            "local_folder_renewal": 1, "local_folder_discovery": 1},
                                 headers={"Cache-Control": "no-store"})

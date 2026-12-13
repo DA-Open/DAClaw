@@ -6,6 +6,7 @@ import { HarnessLocalFolderEditor } from "./HarnessLocalFolderEditor";
 import { LocalFolderRecovery } from "./HarnessLocalFolderRecovery";
 import { LocalFolderMove } from "./HarnessLocalFolderMove";
 import { LocalFolderRevision } from "./HarnessLocalFolderRevision";
+import { HarnessLocalFixedJob } from "./HarnessLocalFixedJob";
 import { HarnessError, key, type HarnessClient } from "./harnessClient";
 import {
   localFolderPage, localFolderPreview, localFolderRenewal, localFolderStatus, renewLocalFolder, revealLocalFolder,
@@ -54,13 +55,17 @@ function entryNote(entry: LocalFolderEntry) {
   return /\.(txt|md)$/i.test(entry.name) && (entry.size_bytes ?? 0) > 64 * 1024 ? "超出预览上限" : "仅展示";
 }
 
-export function HarnessLocalFolderTree({ client, projectId, connected, onVisit }: {
+export function HarnessLocalFolderTree({ client, projectId, connected, onVisit, tableOperations, fixedJobs, onSourcesChanged }: {
   client: HarnessClient;
   projectId: string;
   connected: boolean;
   onVisit: () => void;
+  tableOperations?: boolean;
+  fixedJobs?: boolean;
+  onSourcesChanged?: () => void;
 }) {
   const [view, setView] = useState<View>({ target: root, pending: "refresh" });
+  const [tablePath, setTablePath] = useState<string>();
   const current = useRef<AbortController>(undefined);
   const destination = useRef(root);
   const visited = useRef(false);
@@ -128,6 +133,7 @@ export function HarnessLocalFolderTree({ client, projectId, connected, onVisit }
   }, [refresh]);
 
   async function previewFile(file: string) {
+    setTablePath(undefined);
     const target = { directory: view.target.directory, file };
     const request = begin(target);
     const { gate, page } = view;
@@ -216,7 +222,13 @@ export function HarnessLocalFolderTree({ client, projectId, connected, onVisit }
   const file = view.target.file?.split("/").at(-1);
   const list = canRead ? view.page : undefined;
   const preview = canRead ? view.preview : undefined;
-  const loadPath = (directory: string) => void refresh({ directory });
+  const loadPath = (directory: string) => {
+    setTablePath(undefined);
+    void refresh({ directory });
+  };
+  const canOpenTable = Boolean(tableOperations && view.gate?.remote_project);
+  const selectedTable = canOpenTable && tablePath && list?.entries.some(entry =>
+    entry.kind === "file" && [...parts, entry.name].join("/") === tablePath) ? tablePath : undefined;
 
   return <section aria-label="本机文件夹" className="dara-local-folder-tree">
     <header className="dara-harness-row">
@@ -252,18 +264,23 @@ export function HarnessLocalFolderTree({ client, projectId, connected, onVisit }
           const path = [...parts, entry.name].join("/");
           const Icon = entry.kind === "directory" ? Folder : entry.previewable ? FileText : File;
           const label = <><Icon size={16} aria-hidden="true" /><span>{entry.name}</span></>;
+          const table = canOpenTable && entry.kind === "file" && /\.csv$/i.test(entry.name);
           return <li key={entry.name}>
             {entry.kind === "directory" || entry.previewable ? <button type="button"
               aria-pressed={entry.previewable ? view.target.file === path : undefined}
               onClick={() => entry.kind === "directory" ? loadPath(path) : void previewFile(path)}>{label}</button>
+              : table ? <button type="button" aria-label={"操作本机表 " + entry.name} aria-pressed={tablePath === path}
+                onClick={() => setTablePath(current => current === path ? undefined : path)}>{label}</button>
               : <span className="dara-local-folder-name">{label}</span>}
-            <small>{entryNote(entry)}{entry.size_bytes === null ? "" : " · " + entry.size_bytes + " 字节"}</small>
+            <small>{table ? "可操作 CSV" : entryNote(entry)}{entry.size_bytes === null ? "" : " · " + entry.size_bytes + " 字节"}</small>
           </li>;
         })}
       </ul>
       {list.next_cursor && <button type="button" className="dara-secondary" disabled={Boolean(view.pending)}
         onClick={() => void more()}>下一页</button>}
     </>}
+    {selectedTable && <HarnessLocalFixedJob key={selectedTable} client={client} projectId={projectId}
+      filePath={selectedTable} fixedJobsEnabled={fixedJobs === true} onSourcesChanged={onSourcesChanged} />}
     {canRead && file && <section aria-label="文件预览" className="dara-local-file-preview">
       <header className="dara-harness-row"><h4>{file}</h4><button type="button" className="dara-secondary" onClick={() => {
         const target = { directory: view.target.directory };

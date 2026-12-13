@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { FolderOpen } from "lucide-react";
 import { Dialog } from "./components";
-import { HarnessError } from "./harnessClient";
+import { HarnessError, key, pathId } from "./harnessClient";
 import type { HarnessClient } from "./harnessClient";
 import { loadWorkspaceBindings } from "./harnessDeviceApi";
 import { cancelWorkspaceWait, resumePlannedWorkspaceWait, workspaceWaitStatus } from "./workspaceEvidenceApi";
@@ -17,6 +17,173 @@ function FormatTime({ value }: { value: string }) {
 const bindingLabels = {
   pending: "待确认", active: "已授权", revoked: "已撤权", expired: "已过期",
 };
+
+const localPath = (projectId: string) => "/projects/" + pathId(projectId) + "/local-folder/evidence";
+
+const needsReview = (problem: unknown) => problem instanceof HarnessError && [401, 403, 404, 409].includes(problem.status);
+
+function useLocalEvidenceRequest() {
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState("");
+  const operation = useRef<AbortController | undefined>(undefined);
+  useEffect(() => () => operation.current?.abort(), []);
+  async function run(work: (signal: AbortSignal) => Promise<void>) {
+    if (operation.current) return;
+    const request = new AbortController();
+    operation.current = request;
+    setBusy(true);
+    setFailure("");
+    try {
+      await work(AbortSignal.any([request.signal, AbortSignal.timeout(45000)]));
+    } catch (problem) {
+      if (!request.signal.aborted) setFailure(problem instanceof Error ? problem.message : String(problem));
+    } finally {
+      operation.current = undefined;
+      if (!request.signal.aborted) setBusy(false);
+    }
+  }
+  return { busy, failure, run };
+}
+
+type PreviewSource = {
+  relative_path: string;
+  file_sha256: string;
+  total_bytes: number;
+  required_pages: number | null;
+  preview: { line: number; text: string }[];
+  approval?: string;
+};
+type SourcePreview = { items: PreviewSource[]; max_sources: number; max_bytes_per_source: number; max_total_bytes: number; max_total_pages: number };
+type EvidenceProps = { client: HarnessClient; projectId: string; conversationId: string };
+
+export function LocalEvidenceComposer({ client, projectId, conversationId, question, blocked, onSubmitted }: EvidenceProps & {
+  question: string; blocked: boolean; onSubmitted: () => void;
+}) {
+  const [opened, setOpened] = useState<string>();
+  return <div className="dara-workspace-composer">
+    <button type="button" className="dara-secondary" disabled={blocked || !question.trim() || Array.from(question.trim()).length > 8000}
+      onClick={() => setOpened(question.trim())}>选本机资料提问</button>
+    {opened && <LocalSourcesDialog client={client} projectId={projectId} conversationId={conversationId} question={opened}
+      close={() => setOpened(undefined)} onSubmitted={() => { setOpened(undefined); onSubmitted(); }} />}
+  </div>;
+}
+
+function LocalSourcesDialog({ client, projectId, conversationId, question, close, onSubmitted }: EvidenceProps & {
+  question: string; close: () => void; onSubmitted: () => void;
+}) {
+  const [preview, setPreview] = useState<SourcePreview>();
+  const [selected, setSelected] = useState<string[]>([]);
+  const [attempt, setAttempt] = useState<string>();
+  const [rejected, setRejected] = useState(false);
+  const { busy, failure, run } = useLocalEvidenceRequest();
+  const target = { conversation_id: conversationId, question };
+  const sources = preview?.items.filter(item => selected.includes(item.relative_path)) ?? [];
+  const size = sources.reduce((sum, item) => sum + item.total_bytes, 0);
+  const pages = sources.reduce((sum, item) => sum + (item.required_pages ?? 0), 0);
+  const over = !!preview && (size > preview.max_total_bytes || pages > preview.max_total_pages);
+
+  const search = () => run(async signal => {
+    setPreview(undefined);
+    setSelected([]);
+    setRejected(false);
+    setAttempt(undefined);
+    const result = await client.write<SourcePreview>(localPath(projectId) + "/preview", "POST", target, undefined, signal);
+    if (!signal.aborted) setPreview(result);
+  });
+  const submit = () => run(async signal => {
+    const request = attempt ?? key();
+    setAttempt(request);
+    const approved = sources.map(({ relative_path, file_sha256, approval }) => ({ relative_path, file_sha256, approval }));
+    try {
+      const receipt = await client.write<{ task_id: string; reply_id: string }>(localPath(projectId) + "/submit", "POST",
+        { ...target, sources: approved, confirm: true }, request, signal);
+      if (!receipt.task_id || !receipt.reply_id) throw new Error("未取得可核对的会话回执。");
+      if (!signal.aborted) onSubmitted();
+    } catch (problem) {
+      if (!signal.aborted && needsReview(problem)) {
+        setRejected(true);
+        setPreview(undefined);
+        setSelected([]);
+      }
+      throw problem;
+    }
+  });
+
+  return <Dialog title="选择用于本次提问的本机资料" className="dara-harness-settings" close={() => { if (!busy) close(); }}>
+    <div className="dara-harness-settings-body dara-workspace-evidence">
+      <p className="dara-workspace-question">{question}</p>
+      <p>先在本机授权目录内搜索 TXT 或 Markdown。预览只在本机显示。确认发送后，所选版本的完整文件会交给原会话处理。</p>
+      {!attempt || rejected ? <button type="button" className="dara-secondary" disabled={busy} onClick={() => { void search(); }}>
+        {preview || failure ? "重新搜索本机资料" : "搜索本机资料"}</button> : null}
+      {preview && !preview.items.length && <p role="status">在本机搜索范围内未找到匹配的文本资料。可关闭后补充文件名或关键词。</p>}
+      {preview && preview.items.length > 0 && <fieldset className="dara-workspace-local-files" disabled={busy || !!attempt}>
+        <legend>最多选择 {preview.max_sources} 份，合计不超过 {preview.max_total_bytes} 字节和 {preview.max_total_pages} 页</legend>
+        {preview.items.map(item => <div key={item.relative_path}>
+          <label><input type="checkbox" checked={selected.includes(item.relative_path)}
+            disabled={!item.approval || !selected.includes(item.relative_path) && selected.length >= preview.max_sources}
+            onChange={event => setSelected(previous => event.target.checked ? [...previous, item.relative_path] : previous.filter(path => path !== item.relative_path))} />
+            <strong>{item.relative_path}</strong></label>
+          <p title={item.file_sha256}>版本 {item.file_sha256.slice(0, 12)} · {item.total_bytes} 字节 · {item.approval ? `${item.required_pages} 页` : "超过单份文件上限"}</p>
+          {item.preview.map(line => <pre key={line.line}>第 {line.line} 行 · {line.text}</pre>)}
+        </div>)}
+      </fieldset>}
+      {over && <p role="alert">所选资料超过总字节数或总页数上限，请减少文件。</p>}
+      {failure && <p role="alert">{failure}{attempt && !rejected ? " 接收结果待确认，请用原选择重试或在原会话查询。" : ""}</p>}
+      {sources.length > 0 && !rejected && <button type="button" className="dara-primary" disabled={busy || over}
+        onClick={() => { void submit(); }}>{attempt ? "用原批准版本重试" : "确认发送所选完整文件"}</button>}
+    </div>
+  </Dialog>;
+}
+
+type WaitPreview = {
+  question: string;
+  fragments: { path: string; file_sha256: string; start_line: number; end_line: number; text: string }[];
+  approval: string;
+};
+
+function LocalWaitDialog({ client, projectId, conversationId, waitId, close, onSubmitted }: EvidenceProps & {
+  waitId: string; close: () => void; onSubmitted: (receipt: WorkspaceWaitReceipt) => void;
+}) {
+  const [preview, setPreview] = useState<WaitPreview>();
+  const { busy, failure, run } = useLocalEvidenceRequest();
+  const path = localPath(projectId) + "/waits/" + pathId(waitId);
+  const target = { conversation_id: conversationId };
+  const read = () => run(async signal => {
+    setPreview(undefined);
+    const result = await client.write<WaitPreview | { receipt: WorkspaceWaitReceipt }>(path + "/preview", "POST", target, undefined, signal);
+    if (signal.aborted) return;
+    if ("receipt" in result) onSubmitted(result.receipt);
+    else setPreview(result);
+  });
+  const submit = () => run(async signal => {
+    if (!preview) return;
+    try {
+      const receipt = await client.write<WorkspaceWaitReceipt>(path + "/submit", "POST",
+        { ...target, approval: preview.approval, confirm: true }, undefined, signal);
+      if (!signal.aborted) onSubmitted(receipt);
+    } catch (problem) {
+      if (!signal.aborted && needsReview(problem)) setPreview(undefined);
+      throw problem;
+    }
+  });
+  return <Dialog title="在本机继续原留题" className="dara-harness-settings" close={() => { if (!busy) close(); }}>
+    <div className="dara-harness-settings-body dara-workspace-evidence">
+      <p>按原问题在已授权目录中定位少量文字。请核对摘录，确认后原会话才会继续。</p>
+      <button type="button" className="dara-secondary" disabled={busy} onClick={() => { void read(); }}>
+        {preview || failure ? "重新检查原留题和摘录" : "预览本机摘录"}</button>
+      {preview && <>
+        <p className="dara-workspace-question">{preview.question}</p>
+        <div className="dara-workspace-local-files">{preview.fragments.map((item, index) => <div key={index}>
+          <strong>{item.path}</strong>
+          <p title={item.file_sha256}>版本 {item.file_sha256.slice(0, 12)} · 第 {item.start_line}–{item.end_line} 行</p>
+          <pre>{item.text}</pre>
+        </div>)}</div>
+        <button type="button" className="dara-primary" disabled={busy} onClick={() => { void submit(); }}>确认提交这些摘录</button>
+      </>}
+      {failure && <p role="alert">{failure}</p>}
+    </div>
+  </Dialog>;
+}
 
 export function WorkspaceComposer({ client, projectId, conversationId, capabilities, selection, onSelect, blocked }: {
   client: HarnessClient;
@@ -135,30 +302,33 @@ const waitLabels = {
   cancelled: "已取消留题", expired: "留题已过期", revoked: "目录授权已失效",
 };
 
-export function WorkspaceMessageDetails({ client, conversationId, message, onRefresh }: {
+export function WorkspaceMessageDetails({ client, conversationId, message, localProject, onRefresh }: {
   client: HarnessClient;
   conversationId: string;
   message: WorkspaceMessageFields & { version: number; status?: string };
+  localProject?: string;
   onRefresh: (receipt?: WorkspaceWaitReceipt) => void;
 }) {
   return <>
     {message.workspace_wait && <WorkspaceWaitDetails key={conversationId + ":" + message.workspace_wait.id}
-      client={client} conversationId={conversationId} wait={message.workspace_wait} version={message.version}
+      client={client} conversationId={conversationId} wait={message.workspace_wait} version={message.version} localProject={localProject}
       onRefresh={onRefresh} />}
     {message.status === "succeeded" && <WorkspaceSources snapshot={message.workspace_snapshot} fragments={message.workspace_evidence} />}
   </>;
 }
 
-function WorkspaceWaitDetails({ client, conversationId, wait, version, onRefresh }: {
+function WorkspaceWaitDetails({ client, conversationId, wait, version, localProject, onRefresh }: {
   client: HarnessClient;
   conversationId: string;
   wait: WorkspaceWait;
   version: number;
+  localProject?: string;
   onRefresh: (receipt?: WorkspaceWaitReceipt) => void;
 }) {
   const [checked, setChecked] = useState<{ version: number; wait?: WorkspaceWait }>();
   const [failure, setFailure] = useState("");
   const [busy, setBusy] = useState(false);
+  const [localOpen, setLocalOpen] = useState(false);
   const operation = useRef<AbortController | null>(null);
   useEffect(() => () => { operation.current?.abort(); }, [client, conversationId, wait.id]);
 
@@ -211,11 +381,19 @@ function WorkspaceWaitDetails({ client, conversationId, wait, version, onRefresh
       <p>当前任务尚未创建。请在绑定的设备上确认问题和要提交的摘录。此留题截止 <FormatTime value={latest.expires_at} />。</p>
       {latest.planned ? <button type="button" className="dara-primary" disabled={busy} onClick={() => {
         if (window.confirm("读取同一版本的计划文件，并将内容交给原会话处理？")) void read(false, true);
-      }}>在本机继续计划</button> : <details className="dara-workspace-device-guide">
+      }}>在本机继续计划</button> : <>
+      {localProject && <button type="button" className="dara-primary" disabled={busy} onClick={() => setLocalOpen(true)}>在本机继续留题</button>}
+      {localOpen && localProject && <LocalWaitDialog client={client} projectId={localProject} conversationId={conversationId}
+        waitId={latest.id} close={() => setLocalOpen(false)} onSubmitted={receipt => {
+          setLocalOpen(false);
+          setChecked({ version, wait: receipt.workspace_wait });
+          onRefresh(receipt);
+        }} />}
+      <details className="dara-workspace-device-guide">
         <summary>在原设备继续</summary>
         <p>在已配对的设备终端运行下列命令。若用非默认配对状态文件，请在子命令前指定 <code>--state &lt;状态文件&gt;</code>。</p>
         <code>{"python -m harness.device_cli resume-wait --wait " + latest.id}</code>
-      </details>}
+      </details></>}
     </>}
     {failure && <p role="alert">{failure}</p>}
     {(!latest || latest.status === "waiting_local") && <div className="dara-harness-row">

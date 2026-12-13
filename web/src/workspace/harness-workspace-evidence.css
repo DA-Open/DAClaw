@@ -14,6 +14,25 @@
   overflow-wrap: anywhere;
 }
 .dara-workspace-evidence p, .dara-workspace-wait p, .dara-workspace-sources p { overflow-wrap: anywhere; }
+.dara-workspace-question { white-space: pre-wrap; }
+.dara-workspace-local-files {
+  display: grid;
+  gap: 8px;
+  border: 0;
+  min-width: 0;
+  padding: 0;
+}
+.dara-workspace-local-files > div { padding: 8px 0; border-bottom: 1px solid var(--dara-line); }
+.dara-workspace-local-files label { display: flex; align-items: baseline; gap: 8px; }
+.dara-workspace-local-files input[type="checkbox"] { flex: none; min-width: auto; }
+.dara-workspace-local-files strong { overflow-wrap: anywhere; }
+.dara-workspace-local-files pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 4px 0;
+  font: inherit;
+  color: var(--dara-muted);
+}
 .dara-workspace-binding-options { display: grid; gap: 6px; border: 0; padding: 0; min-width: 0; }
 .dara-workspace-binding-options legend { font-weight: 600; margin-block-end: 5px; }
 .dara-workspace-binding-options label {

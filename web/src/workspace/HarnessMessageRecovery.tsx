@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Dialog } from "./components";
 import { PreviewTable } from "./HarnessArtifacts";
 import { LocalReportExport } from "./HarnessLocalReportExport";
+import { LocalCsvExport } from "./HarnessLocalCsvExport";
 import { ReportInputUpdates } from "./HarnessReportInputUpdates";
 import { convPath, HarnessError, pathId, type HarnessClient, type Message, type Source } from "./harnessClient";
 import "./harness-message-recovery.css";
@@ -26,7 +27,7 @@ type Recovery = Stage & {
   workflow?: { phase: string; previous_message_id: string | null; transform: Stage; analysis: Stage | null };
   workspace?: { kind: string; status?: string; alias?: string }; fixed_job?: FixedJob; device_operation?: DeviceReceipt;
 };
-type ExportSource = { artifact_id: string; format: string; sha256: string; size_bytes: number };
+type ExportSource = { artifact_id: string; format: string; sha256: string; size_bytes: number; row_count?: number };
 type ExportStatus = {
   export_id: string; message_id: string; operation?: string; status: string;
   sha256?: string; base_sha256?: string; suggestion_sha256?: string; original_changed?: boolean;
@@ -38,6 +39,7 @@ type RecoveryMessage = Message & {
 type Props = {
   client: HarnessClient; conversationId: string; message: RecoveryMessage; projectId?: string;
   canRecover: boolean; canExport: boolean; canRevise: boolean; canFixedJobs: boolean;
+  canLocalCsv?: boolean;
   onSelectSource?: (sourceId: string, revision: number) => void; accessVersion?: string | number;
 };
 
@@ -274,8 +276,8 @@ function DeviceStatus({ client, conversationId, messageId, id }: { client: Harne
   </section>;
 }
 
-function DeviceSources({ client, conversationId, messageId, projectId }: {
-  client: HarnessClient; conversationId: string; messageId: string; projectId?: string;
+function DeviceSources({ client, conversationId, messageId, projectId, canLocalCsv }: {
+  client: HarnessClient; conversationId: string; messageId: string; projectId?: string; canLocalCsv?: boolean;
 }) {
   const [refresh, setRefresh] = useState(0);
   const load = useCallback((signal: AbortSignal) => client.get<{ items: ExportSource[] }>(
@@ -286,21 +288,24 @@ function DeviceSources({ client, conversationId, messageId, projectId }: {
     <button className="dara-chip" type="button" onClick={() => setRefresh(n => n + 1)}>刷新来源</button>
     {state.value ? state.value.items.length ? <ul className="dara-recovery-list">{state.value.items.map(item => <li key={item.artifact_id}>
       <strong>{item.format.toUpperCase()} · {item.size_bytes.toLocaleString()} 字节</strong>
+      {item.row_count != null && <span>{item.format === "csv" ? "数据行（不含表头）" : "核验文本行数"} {item.row_count.toLocaleString()}</span>}
       <span>产物 ID <code>{item.artifact_id}</code></span><span>写入表示摘要 <code>{item.sha256}</code></span>
       {projectId && item.format === "txt" && <LocalReportExport client={client} projectId={projectId}
         conversationId={conversationId} messageId={messageId} artifactId={item.artifact_id} />}
+      {projectId && canLocalCsv && item.format === "csv" && <LocalCsvExport client={client} project={projectId}
+        conversation={conversationId} message={messageId} artifact={item.artifact_id} sha256={item.sha256} />}
     </li>)}</ul> : <p>这条答复目前没有可导出的来源。</p> : <ReadNotice error={state.error} />}
   </section>;
 }
 
-function DevicePanel({ client, conversationId, message, projectId, canExport, canRevise, knownId }: Props & { knownId?: string }) {
+function DevicePanel({ client, conversationId, message, projectId, canExport, canRevise, canLocalCsv, knownId }: Props & { knownId?: string }) {
   const [id, setId] = useState(knownId ?? "");
   const [queried, setQueried] = useState(knownId);
   return <div className="dara-recovery-content">
     <p>核对、确认和写入都在原设备完成。</p>
     {canExport && message.status === "succeeded" && <DeviceSources client={client} conversationId={conversationId}
-      messageId={message.id} projectId={projectId} />}
-    {canExport && <p>CSV 或较大结果可在配对设备使用 <code>export init</code> 与 <code>export prepare</code> 核对和另存。</p>}
+      messageId={message.id} projectId={projectId} canLocalCsv={canLocalCsv} />}
+    {canExport && !canLocalCsv && <p>CSV 或较大结果可在配对设备使用 <code>export init</code> 与 <code>export prepare</code> 核对和另存。</p>}
     {canRevise && <p>保存修订版请在设备使用 <code>revision propose</code> 选择原稿并发起建议，用 <code>revision prepare</code> 预览后确认另存。</p>}
     <p>原会话 <code>{conversationId}</code> · 原回复 <code>{message.id}</code></p>
     <ReadOperationForm value={id} onChange={setId} onQuery={() => setQueried(id.trim())} />

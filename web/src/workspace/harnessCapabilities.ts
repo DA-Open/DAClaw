@@ -5,6 +5,7 @@ const featureNames = [
   "table_input_revisions",
   "local_folder_discovery",
   "order_refund_reconciliation", "local_order_refund_intake",
+  "local_workspace_snapshots", "local_workspace_wait_resume", "local_folder_table_operations", "local_csv_export",
 ] as const;
 
 export type HarnessCapabilities = Partial<Record<typeof featureNames[number], 1>> & {

@@ -97,7 +97,9 @@ export function HarnessProjectFiles({client, project, close, analyze, capabiliti
       <button type="button" className="dara-secondary" onClick={retryCapabilities}>重新读取能力</button></div>}
     {capabilities.local_folder_tree === 1 && capabilities.local_session === 1 && <HarnessLocalFolderTree
       key={project.id + "/" + accessVersion + "/" + localConnection} client={client} projectId={project.id}
-      connected={localConnection === true} onVisit={onLocalVisit} />}
+      connected={localConnection === true} onVisit={onLocalVisit}
+      tableOperations={capabilities.local_folder_table_operations === 1} fixedJobs={capabilities.device_fixed_jobs === 1}
+      onSourcesChanged={() => { void refreshSources().catch(problem => setError(String(problem))); }} />}
     {capabilities.local_folder_discovery === 1 && <HarnessLocalFolderDiscovery inline
       key={project.id + "/" + accessVersion} client={client} projectId={project.id} connected={localConnection === true} />}
     {error && <p role="alert">{error}</p>}

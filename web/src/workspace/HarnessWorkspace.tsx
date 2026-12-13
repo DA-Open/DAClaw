@@ -26,7 +26,8 @@ import { HarnessScheduledTasks } from "./HarnessScheduledTasks";
 import { HarnessTaskPanel } from "./HarnessTaskPanel";
 import { readHarnessCapabilities } from "./harnessCapabilities";
 import { hasWorkspaceContext, withoutWorkspaceContent } from "./harnessWorkspaceProjection";
-import { WorkspaceComposer, WorkspaceMessageDetails } from "./HarnessWorkspaceEvidence";
+import { LocalEvidenceComposer, WorkspaceComposer, WorkspaceMessageDetails } from "./HarnessWorkspaceEvidence";
+import { useLocalEvidenceFolder } from "./useLocalEvidenceFolder";
 import type { WorkspaceBinding, WorkspaceWaitReceipt } from "./workspaceEvidenceApi";
 import { HarnessMessageRecovery } from "./HarnessMessageRecovery";
 import { HarnessProjectFiles } from "./HarnessProjectFiles";
@@ -349,6 +350,8 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   const active = anchor ? historical.conversation : conversation?.id === currentConversation ? conversation : undefined;
   const maxPages = currentConversation === historyLimit.id ? historyLimit.pages : 1;
   const activeProject = id ? active?.project_id : project;
+  const localEvidenceFolder = useLocalEvidenceFolder(client, activeProject, localConnection === true &&
+    (capabilities.local_workspace_snapshots === 1 || capabilities.local_workspace_wait_resume === 1), accessVersion);
   const draftKey = id ? "chat:" + id : "new:" + (project ?? "");
   const workspaceBinding = capabilities.workspace_wait === 1 && workspaceInput?.draft === draftKey &&
     workspaceInput.binding.project_id === activeProject ? workspaceInput.binding : undefined;
@@ -420,6 +423,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
     return <HarnessMessageRecovery key={active.id + "/" + message.id} client={client}
       conversationId={active.id} message={message} projectId={active.project_id}
       canRecover={capabilities.dialogue_recovery === 1} canExport={capabilities.device_export === 1}
+      canLocalCsv={capabilities.local_csv_export === 1}
       canRevise={capabilities.device_revision === 1} canFixedJobs={capabilities.device_fixed_jobs === 1}
       accessVersion={accessVersion} onSelectSource={allowSource && active.project_id && !waitingOnDevice
         ? (sourceId, revision) => chooseSources("table", [{
@@ -1266,8 +1270,10 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
                 {answer ? <Suspense fallback={<p>{answer}</p>}><HarnessAnswerMarkdown text={answer} dark={dark} /></Suspense> : !flow && !finished && !(item.workspace_wait && !item.task_id) && <p role="status">
                   {statuses[item.status ?? "queued"] ?? item.status}{item.queue_position ? ` · 排队第 ${item.queue_position} 位` : ""}
                 </p>}
-                {active && <WorkspaceMessageDetails key={active.id + "/" + item.id} client={client} conversationId={active.id}
-                  message={item} onRefresh={refreshAfterWorkspaceWait} />}
+                {active && <WorkspaceMessageDetails key={active.id + "/" + item.id + "/" + accessVersion}
+                  client={client} conversationId={active.id} message={item}
+                  localProject={localEvidenceFolder && capabilities.local_workspace_wait_resume === 1 ? active.project_id : undefined}
+                  onRefresh={refreshAfterWorkspaceWait} />}
                 {!finished && item.progress && <p role="status">
                   {item.progress.status === "running" ? "当前步骤" : "最近步骤"} · {item.progress.label} ·
                   {" "}{statuses[item.progress.status] ?? (item.progress.status === "needs_approval" ? "等待审批" : "等待确认")}
@@ -1316,6 +1322,14 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
                 setWorkspaceInput(binding ? { draft: draftKey, binding } : undefined);
                 retry.current = undefined;
               }} />}
+            {localEvidenceFolder && capabilities.local_workspace_snapshots === 1 && activeProject && active && !anchor &&
+              <LocalEvidenceComposer key={active.id + "/" + accessVersion} client={client} projectId={activeProject}
+                conversationId={active.id} question={text} blocked={workspaceBlocked || !!workspaceBinding}
+                onSubmitted={() => {
+                  setText(""); retry.current = undefined; follow.current = true;
+                  setTimelineRefresh(value => value + 1);
+                  void refreshNavigation().catch(() => {});
+                }} />}
             {reuseChoice?.draft === draftKey && reuseChoice.question === text.trim() && !selection?.length && !parent &&
               <div role="group" aria-label="选择要重新分析的数据">
                 <p className="dara-harness-source">{reuseChoice.message || "请选择要复用的数据。"}<button type="button"
