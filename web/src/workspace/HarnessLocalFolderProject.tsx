@@ -108,6 +108,7 @@ export function HarnessLocalFolderProject({ client, session, onEmpty, onOpened, 
         </button>}
       </footer>
     </form> : <div className="dara-harness-settings-body">
+      <p>关联本地文件夹让项目读取已授权的原件，不会上传整个文件夹。写入原件需要另外批准。</p>
       <div className="dara-harness-row">
         <button type="button" className="dara-secondary" disabled={Boolean(stage)} onClick={onEmpty}>
           <Plus size={16} aria-hidden="true" />新建空项目

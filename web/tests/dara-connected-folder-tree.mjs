@@ -26,10 +26,11 @@ let browser;
 before(async () => { browser = await chromium.launch({ executablePath: process.env.DARA_CHROMIUM }); });
 after(async () => { await browser?.close(); });
 
-async function setup(t, { enabled = true, initial = "/" } = {}) {
+async function setup(t, { enabled = true, initial = "/", writeSupport = false, reveal = true, clock = false } = {}) {
   const context = await browser.newContext({ viewport: { width: 1130, height: 850 } });
   t.after(() => context.close());
   const page = await context.newPage();
+  if (clock) await page.clock.install();
   page.setDefaultTimeout(7000);
   await page.addInitScript(() => {
     if (!sessionStorage.getItem("folder-tree-fixture")) {
@@ -41,7 +42,7 @@ async function setup(t, { enabled = true, initial = "/" } = {}) {
   const state = {
     connected: false, auto: true, online: true, firstGate: "available",
     oldPage: true, conflict: false, document: literal, version: originalVersion, renamed: false, deleted: false, limited: false,
-    delayed: undefined,
+    delayed: undefined, writeExpires: null, rejectWrite: false, clockOffset: 0,
   };
   const session = () => ({
     status: state.connected && state.online ? "connected" : state.online ? "disconnected" : "unavailable",
@@ -95,8 +96,30 @@ async function setup(t, { enabled = true, initial = "/" } = {}) {
     const cursor = url.searchParams.get("cursor");
     const status = gate(project);
     observed.push({ method, project, path: tail, relative, cursor, body: request.postDataJSON() });
-    if (tail === "/local-folder") return json({ status, alias: project === ordinary.id ? null : project === first.id ? "甲目录" : "乙目录" });
+    if (tail === "/local-folder") return json({
+      status, alias: project === ordinary.id ? null : project === first.id ? "甲目录" : "乙目录",
+      ...(status === "available" ? { can_reveal: reveal, can_request_write: writeSupport } : {}),
+    });
     if (status !== "available") return json({ message: "当前无法读取" }, 409);
+    if (tail === "/local-folder/writes") {
+      assert.equal(method, "GET");
+      return json(writePermission());
+    }
+    if (tail === "/local-folder/writes/access") {
+      assert.equal(method, "POST");
+      assert.deepEqual(request.postDataJSON(), { confirm: true });
+      state.writeExpires = new Date(Date.now() + state.clockOffset + 120000).toISOString();
+      return json(writePermission());
+    }
+    if (tail === "/local-folder/writes/operations") {
+      assert.equal(method, "POST");
+      assert.equal(request.postDataJSON().confirm, true);
+      assert.equal(request.postDataJSON().expected_version, originalVersion);
+      const idempotency_key = request.headers()["idempotency-key"];
+      assert.ok(idempotency_key);
+      if (state.rejectWrite) return json({ idempotency_key, status: "conflict", reason: "source_changed" });
+      return json({ idempotency_key, status: "applied", reason: null, path: request.postDataJSON().path });
+    }
     if (tail.endsWith("/reveal")) {
       assert.equal(method, "POST");
       assert.deepEqual(request.postDataJSON(), {});
@@ -145,6 +168,11 @@ async function setup(t, { enabled = true, initial = "/" } = {}) {
   const sidebar = page.getByRole("complementary", { name: "聊天侧栏" });
   await visible(btn(sidebar, "合成目录甲的个人设置"));
   return { page, sidebar, state, observed };
+
+  function writePermission() {
+    const live = state.writeExpires && Date.parse(state.writeExpires) > Date.now() + state.clockOffset;
+    return { enabled: true, permission: live ? "writable" : "read_only", expires_at: live ? state.writeExpires : null };
+  }
 }
 
 const dialogFor = (page, project) => page.getByRole("dialog", { name: project.name + " · 项目数据", exact: true });
@@ -278,6 +306,10 @@ test("clears a stale reply on project and account changes and reloads current av
 test("preserves ordinary project data without F2 or an F1 root", async t => {
   const old = await setup(t, { enabled: false, initial: "/projects/" + ordinary.id });
   await visible(dialogFor(old.page, ordinary).getByText("项目中暂无数据表。"));
+  await visible(dialogFor(old.page, ordinary).getByText(/普通网页可以上传服务器副本/));
+  await visible(dialogFor(old.page, ordinary).getByText("上传数据表", { exact: true }));
+  assert.equal(await btn(old.page, "启用本机编辑").count(), 0);
+  assert.equal(await btn(old.page, "另存到当前项目").count(), 0);
   assert.equal(await treeRegion(old.page).count(), 0);
   assert.equal(old.observed.length, 0);
 
@@ -287,4 +319,86 @@ test("preserves ordinary project data without F2 or an F1 root", async t => {
     name.endsWith("/projects/project_ordinary/local-folder")));
   await hidden(treeRegion(scoped.page));
   assert.equal(scoped.observed.filter(call => call.path?.endsWith("/entries")).length, 0);
+});
+
+test("describes read-only platforms and requires live temporary access plus a separate write confirmation", async t => {
+  const start = "/projects/" + first.id;
+  const readonly = await setup(t, { initial: start, reveal: false });
+  const readonlyTree = treeRegion(readonly.page);
+  await visible(readonlyTree.getByText(/当前不支持写入/));
+  assert.equal(await btn(readonlyTree, "在本机打开文件夹").count(), 0);
+  assert.equal(await btn(readonlyTree, "启用本机编辑").count(), 0);
+  await btn(readonlyTree, "资料").click();
+  await btn(readonlyTree, "日记.md").click();
+  await visible(previewRegion(readonlyTree).getByText(/原始文本/));
+  assert.equal(readonly.observed.some(call => call.path?.startsWith("/local-folder/writes")), false);
+
+  const { page, sidebar, state, observed } = await setup(t, { initial: start, writeSupport: true, clock: true });
+  const tree = treeRegion(page);
+  const writes = suffix => observed.filter(call => call.method === "POST" && call.path === "/local-folder/writes/" + suffix);
+  await visible(tree.getByText("当前为只读。"));
+  assert.equal(await btn(tree, "编辑文本").count(), 0);
+  await btn(tree, "启用本机编辑").click();
+  assert.equal(writes("access").length, 0);
+  await btn(tree, "确认启用").click();
+  await visible(tree.getByText(/本机写权限至/));
+  assert.equal(writes("access").length, 1);
+  await btn(tree, "资料").click();
+  await btn(tree, "日记.md").click();
+  await btn(tree, "编辑文本").click();
+  await tree.getByLabel("草稿内容").fill("更正原件但仍待确认");
+  await btn(tree, "核对保存").click();
+  assert.equal(writes("operations").length, 0);
+  state.clockOffset = 121000;
+  await page.clock.fastForward(state.clockOffset);
+  assert.equal(await btn(tree, "确认执行").isEnabled(), false);
+  assert.equal(writes("operations").length, 0);
+  await btn(tree, "启用本机编辑").click();
+  await btn(tree, "确认启用").click();
+  state.rejectWrite = true;
+  await btn(tree, "确认执行").click();
+  await visible(tree.getByRole("alert").getByText(/变化/));
+  assert.equal(writes("operations").length, 1);
+  assert.equal(await tree.getByText(/已在本机核实/).count(), 0);
+  state.firstGate = "revoked";
+  await focus(page);
+  await visible(tree.getByText(/授权已撤销/));
+  await hidden(previewRegion(tree));
+  await hidden(btn(tree, "启用本机编辑"));
+  await btn(dialogFor(page, first), "关闭弹窗").click();
+  await btn(sidebar, ordinary.name).click();
+  await btn(page, "项目文件").click();
+  await visible(dialogFor(page, ordinary).getByText("项目中暂无数据表。"));
+  await hidden(treeRegion(page));
+  assert.equal(writes("operations").length, 1);
+});
+
+test("keeps a text-file quote local, and offers a new-file copy only in the authorized project", async t => {
+  const quote = { name: "业务注记.md", mimeType: "text/markdown", buffer: Buffer.from("这段文字先在本机预览。") };
+  const noBridge = await setup(t, { enabled: false });
+  await btn(noBridge.sidebar, ordinary.name).click();
+  await noBridge.page.getByLabel("选择引用文本文件").setInputFiles(quote);
+  await visible(noBridge.page.getByText("业务注记.md"));
+  assert.equal(await btn(noBridge.page, "另存到当前项目").count(), 0);
+
+  const { page, sidebar, observed } = await setup(t, { writeSupport: true });
+  await btn(sidebar, first.name).click();
+  await page.getByLabel("选择引用文本文件").setInputFiles(quote);
+  await btn(page, "另存到当前项目").click();
+  const save = page.getByRole("dialog", { name: "将文本另存到当前项目" });
+  await visible(save.getByText(/当前为只读/));
+  assert.equal(await btn(save, "核对新建").isEnabled(), false);
+  await btn(save, "启用本机编辑").click();
+  await btn(save, "确认启用").click();
+  await save.getByLabel("文件名").fill("另存的新文件.md");
+  await btn(save, "核对新建").click();
+  assert.equal(observed.some(call => call.path === "/local-folder/writes/operations"), false);
+  await btn(save, "关闭弹窗").click();
+  await visible(page.getByText("业务注记.md"));
+  await btn(sidebar, ordinary.name).click();
+  await hidden(page.getByText("业务注记.md"));
+  await page.getByLabel("选择引用文本文件").setInputFiles(quote);
+  await visible(page.getByText("业务注记.md"));
+  assert.equal(await btn(page, "另存到当前项目").count(), 0);
+  assert.equal(observed.some(call => call.project === ordinary.id && call.path?.startsWith("/local-folder/writes")), false);
 });

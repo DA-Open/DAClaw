@@ -7,11 +7,12 @@ type Source = { path: string; kind: "file" | "directory"; expected_version: stri
 type Move = { path: string; target: string; expected_version: string };
 const route = (project: string) => "/projects/" + pathId(project) + "/local-folder/writes/move";
 
-export function LocalFolderMove({ client, project, directory, entries, onMoved }: {
+export function LocalFolderMove({ client, project, directory, entries, onMoved, writable }: {
   client: HarnessClient;
   project: string;
   directory: string;
   entries: LocalFolderEntry[];
+  writable: boolean;
   onMoved: (receipt: LocalWriteReceipt) => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -123,7 +124,8 @@ export function LocalFolderMove({ client, project, directory, entries, onMoved }
       {review && <div className="dara-local-editor-confirm">
         <p>{review.path} → {review.target}</p>
         <div className="dara-harness-row dara-local-editor-actions">
-          <button type="button" className="dara-secondary" disabled={busy}
+          {!writable && <p>请先启用本机编辑，再确认移动。</p>}
+          <button type="button" className="dara-secondary" disabled={busy || !writable}
             onClick={() => void run(move)}>确认改名或移动</button>
           <button type="button" className="dara-secondary" disabled={busy} onClick={() => setReview(undefined)}>取消</button>
         </div>
@@ -135,11 +137,11 @@ export function LocalFolderMove({ client, project, directory, entries, onMoved }
         if (!signal.aborted) { setLast({ id: last.id, receipt }); check(receipt); }
       })}>查询移动回执</button>}
     {last?.receipt?.status === "applied" && <div className="dara-harness-row dara-local-editor-actions">
-      {!undo && <button type="button" className="dara-secondary" disabled={busy}
+      {!undo && <button type="button" className="dara-secondary" disabled={busy || !writable}
         onClick={() => setUndo(true)}>撤销改名或移动</button>}
       {undo && (undoKey ? <button type="button" className="dara-secondary" disabled={busy}
         onClick={() => void run(signal => restore(signal, true))}>查询撤销回执</button>
-        : <button type="button" className="dara-secondary" disabled={busy}
+        : <button type="button" className="dara-secondary" disabled={busy || !writable}
           onClick={() => void run(signal => restore(signal))}>确认恢复原路径</button>)}
     </div>}
     {notice && <p role="status">{notice}</p>}

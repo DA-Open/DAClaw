@@ -4,6 +4,7 @@ import type { LocalFolderProject } from "./harnessDeviceApi";
 export type LocalFolderStatus = {
   status: "available" | "unbound" | "disconnected" | "revoked" | "expired" | "root_unavailable" | "root_changed";
   alias: string | null;
+  can_reveal?: boolean;
   can_request_renewal?: true;
   remote_project?: true;
   can_request_write?: true;

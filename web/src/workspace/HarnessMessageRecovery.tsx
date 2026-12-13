@@ -40,6 +40,7 @@ type Props = {
   client: HarnessClient; conversationId: string; message: RecoveryMessage; projectId?: string;
   canRecover: boolean; canExport: boolean; canRevise: boolean; canFixedJobs: boolean;
   canLocalCsv?: boolean;
+  canLocalReport?: boolean;
   onSelectSource?: (sourceId: string, revision: number) => void; accessVersion?: string | number;
 };
 
@@ -276,8 +277,9 @@ function DeviceStatus({ client, conversationId, messageId, id }: { client: Harne
   </section>;
 }
 
-function DeviceSources({ client, conversationId, messageId, projectId, canLocalCsv }: {
-  client: HarnessClient; conversationId: string; messageId: string; projectId?: string; canLocalCsv?: boolean;
+function DeviceSources({ client, conversationId, messageId, projectId, canLocalCsv, canLocalReport }: {
+  client: HarnessClient; conversationId: string; messageId: string; projectId?: string;
+  canLocalCsv?: boolean; canLocalReport?: boolean;
 }) {
   const [refresh, setRefresh] = useState(0);
   const load = useCallback((signal: AbortSignal) => client.get<{ items: ExportSource[] }>(
@@ -290,7 +292,7 @@ function DeviceSources({ client, conversationId, messageId, projectId, canLocalC
       <strong>{item.format.toUpperCase()} · {item.size_bytes.toLocaleString()} 字节</strong>
       {item.row_count != null && <span>{item.format === "csv" ? "数据行（不含表头）" : "核验文本行数"} {item.row_count.toLocaleString()}</span>}
       <span>产物 ID <code>{item.artifact_id}</code></span><span>写入表示摘要 <code>{item.sha256}</code></span>
-      {projectId && item.format === "txt" && <LocalReportExport client={client} projectId={projectId}
+      {projectId && canLocalReport && item.format === "txt" && <LocalReportExport client={client} projectId={projectId}
         conversationId={conversationId} messageId={messageId} artifactId={item.artifact_id} />}
       {projectId && canLocalCsv && item.format === "csv" && <LocalCsvExport client={client} project={projectId}
         conversation={conversationId} message={messageId} artifact={item.artifact_id} sha256={item.sha256} />}
@@ -298,13 +300,13 @@ function DeviceSources({ client, conversationId, messageId, projectId, canLocalC
   </section>;
 }
 
-function DevicePanel({ client, conversationId, message, projectId, canExport, canRevise, canLocalCsv, knownId }: Props & { knownId?: string }) {
+function DevicePanel({ client, conversationId, message, projectId, canExport, canRevise, canLocalCsv, canLocalReport, knownId }: Props & { knownId?: string }) {
   const [id, setId] = useState(knownId ?? "");
   const [queried, setQueried] = useState(knownId);
   return <div className="dara-recovery-content">
     <p>核对、确认和写入都在原设备完成。</p>
     {canExport && message.status === "succeeded" && <DeviceSources client={client} conversationId={conversationId}
-      messageId={message.id} projectId={projectId} canLocalCsv={canLocalCsv} />}
+      messageId={message.id} projectId={projectId} canLocalCsv={canLocalCsv} canLocalReport={canLocalReport} />}
     {canExport && !canLocalCsv && <p>CSV 或较大结果可在配对设备使用 <code>export init</code> 与 <code>export prepare</code> 核对和另存。</p>}
     {canRevise && <p>保存修订版请在设备使用 <code>revision propose</code> 选择原稿并发起建议，用 <code>revision prepare</code> 预览后确认另存。</p>}
     <p>原会话 <code>{conversationId}</code> · 原回复 <code>{message.id}</code></p>

@@ -312,13 +312,21 @@ async def test_local_tree_flag_and_reveal_preserve_f1_and_keep_recent_owner_boun
     folder.mkdir()
     (folder / "note.txt").write_text("reveal-fixture", encoding="utf-8")
     install = personal_device_bridge.install
+    install_tree = personal_device_bridge.install_folder_tree
     enabled = False
     shown = []
+    trees = []
+
+    def capture_tree(*args, **kwargs):
+        tree = install_tree(*args, **kwargs)
+        trees.append(tree)
+        return tree
 
     def install_fixture(*args, **kwargs):
         return install(*args, **kwargs, folder_tree=enabled, reveal=shown.append)
 
     monkeypatch.setattr(personal_device_bridge, "install", install_fixture)
+    monkeypatch.setattr(personal_device_bridge, "install_folder_tree", capture_tree)
     system = _system(tmp_path, repos, Clock(utcnow()))
     async with system.lifespan():
         with bound_socket() as listener:
@@ -339,7 +347,7 @@ async def test_local_tree_flag_and_reveal_preserve_f1_and_keep_recent_owner_boun
             async with serve(system, listener, tmp_path, Chooser(folder)) as (owner, peer, _):
                 await _connect(owner)
                 assert (await _json_ok(owner.get("/dialogue/skills")))["local_folder_tree"] == 1
-                await _status(owner, route, "available")
+                assert (await _status(owner, route, "available"))["can_reveal"] is True
                 listing = await _json_ok(owner.get(route + "/entries"))
                 assert [item["name"] for item in listing["entries"]] == ["note.txt"]
                 response = await owner.get(RECENT)
@@ -366,6 +374,11 @@ async def test_local_tree_flag_and_reveal_preserve_f1_and_keep_recent_owner_boun
                 assert shown == []
                 assert await _json_ok(owner.post(route + "/reveal", json={})) == {"opened": True}
                 assert shown == [folder]
+                trees[-1].opener = None
+                assert (await _status(owner, route, "available"))["can_reveal"] is False
+                assert (await owner.post(route + "/reveal", json={})).status_code == 409
+                assert [item["name"] for item in (await _json_ok(owner.get(route + "/entries")))["entries"]] == ["note.txt"]
+                trees[-1].opener = shown.append
                 pid, bid = project["project"]["id"], project["binding"]["id"]
                 assert (await owner.delete(f"/projects/{pid}/workspaces/{bid}")).status_code == 200
                 await _denied(owner.post(route + "/reveal", json={}), str(folder))

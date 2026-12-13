@@ -71,6 +71,7 @@ export function AttachmentMenu({ singleTable, canAddTable, canAddImage, hasProje
       <h3>添加</h3>
       {canAddTable && <button type="button" className="dara-harness-menu-row" onClick={() => selectFile("table")}><FileSpreadsheet size={17} />选择本机数据表</button>}
       {canAddImage && <button type="button" className="dara-harness-menu-row" onClick={() => selectFile("image")}><Image size={17} />选择本机图片</button>}
+      {(canAddTable || canAddImage) && <p>添加数据表或图片会上传副本，不会关联本机文件夹。</p>}
       <button type="button" className="dara-harness-menu-row" aria-label="引用文本文件" aria-describedby="dara-text-quote-help"
         disabled={Boolean(textUnavailable)} onClick={selectText}>
         <FileText size={17} /><span><strong>引用文本文件</strong><small id="dara-text-quote-help">{textUnavailable || "TXT 或 MD，先预览再确认发送"}</small></span>

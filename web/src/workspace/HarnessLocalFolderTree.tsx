@@ -66,6 +66,7 @@ export function HarnessLocalFolderTree({ client, projectId, connected, onVisit, 
   onSourcesChanged?: () => void;
 }) {
   const [view, setView] = useState<View>({ target: root, pending: "refresh" });
+  const [writable, setWritable] = useState(false);
   const [tablePath, setTablePath] = useState<string>();
   const [planFile, setPlanFile] = useState<PlanFile>();
   const [folderCheck, setFolderCheck] = useState(0);
@@ -240,6 +241,8 @@ export function HarnessLocalFolderTree({ client, projectId, connected, onVisit, 
   if (view.gate?.status === "unbound") return null;
   const status = view.gate?.status;
   const canRead = connected && status === "available";
+  // Older on-device bridges exposed the native opener on Windows without a status flag.
+  const canReveal = canRead && (view.gate?.can_reveal ?? navigator.platform.startsWith("Win"));
   const parts = view.target.directory ? view.target.directory.split("/") : [];
   const file = view.target.file?.split("/").at(-1);
   const list = canRead ? view.page : undefined;
@@ -256,13 +259,16 @@ export function HarnessLocalFolderTree({ client, projectId, connected, onVisit, 
     <header className="dara-harness-row">
       <h3>本机文件夹</h3>
       <button type="button" className="dara-secondary" onClick={() => void refresh(view.target)}>刷新</button>
-      {canRead && <button type="button" className="dara-secondary" disabled={Boolean(view.pending)}
+      {canReveal && <button type="button" className="dara-secondary" disabled={Boolean(view.pending)}
         onClick={() => void reveal()}>在本机打开文件夹</button>}
       {connected && status === "expired" && view.gate?.can_request_renewal &&
         <button type="button" className="dara-secondary" disabled={Boolean(view.pending)}
           onClick={() => void renew()}>续期原文件夹授权</button>}
     </header>
     {status && status !== "available" && <p role="status">{unavailable[status]}</p>}
+    {canRead && <p>{view.gate?.can_request_write
+      ? "可预览已授权的原件。写入需要临时授权，并逐次确认。"
+      : "可预览已授权的原件。当前不支持写入。"}</p>}
     {canRead && <nav aria-label="文件夹路径" className="dara-local-folder-path">
       <button type="button" className="dara-chip" aria-current={parts.length ? undefined : "location"}
         onClick={() => loadPath("")}>{view.gate?.alias || "根目录"}</button>
@@ -320,21 +326,21 @@ export function HarnessLocalFolderTree({ client, projectId, connected, onVisit, 
         client={client} project={projectId} file={planFile} checked={Boolean(preview && !view.pending)} />}
     </section>}
     {canRead && view.gate?.can_request_recycle && <LocalFolderRecycle key={projectId + "/" + view.target.directory}
-      client={client} project={projectId} entries={(list?.entries ?? []).filter(entry => entry.kind === "file")
+      client={client} project={projectId} writable={writable} entries={(list?.entries ?? []).filter(entry => entry.kind === "file")
         .map(entry => [...parts, entry.name].join("/"))} onChanged={() => void refresh(destination.current)} />}
     {canRead && view.gate?.can_request_write && <HarnessLocalFolderEditor
       client={client} projectId={projectId} directory={view.target.directory} preview={preview}
-      selectedFile={view.target.file} checkingPreview={Boolean(view.pending)}
+      selectedFile={view.target.file} checkingPreview={Boolean(view.pending)} onWritableChange={setWritable}
       onApplied={(intent, receipt) => {
         const target = destination.current;
         if ((intent.kind === "replace_text" || intent.kind === "create_text") && receipt.path) {
           void refresh({ directory: receipt.path.split("/").slice(0, -1).join("/"), file: receipt.path });
         } else void refresh(target);
       }} />}
-    {canRead && view.gate?.can_request_revision && <LocalFolderRevision client={client} project={projectId} file={preview}
+    {canRead && view.gate?.can_request_revision && <LocalFolderRevision client={client} project={projectId} file={preview} writable={writable}
       onApplied={path => void refresh({ directory: path.split("/").slice(0, -1).join("/"), file: path })} />}
     {canRead && view.gate?.can_request_move && <LocalFolderMove client={client} project={projectId}
-      directory={view.target.directory} entries={list?.entries ?? []} onMoved={receipt => {
+      directory={view.target.directory} entries={list?.entries ?? []} writable={writable} onMoved={receipt => {
         const current = destination.current;
         if (receipt.path === current.file && receipt.target) {
           void refresh({ directory: receipt.target.split("/").slice(0, -1).join("/"),

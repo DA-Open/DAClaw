@@ -5,6 +5,7 @@ import {
   changeLocalWritePermission, executeLocalWrite, localWritePermission, localWriteReceipt,
   type LocalWriteIntent, type LocalWritePermission, type LocalWriteReceipt,
 } from "./harnessLocalFolderWriteApi";
+import { useLocalWriteLease } from "./useLocalWriteLease";
 import "./harness-local-folder-editor.css";
 
 type Draft = {
@@ -57,7 +58,7 @@ function outcomeText(receipt: LocalWriteReceipt) {
 }
 
 export function HarnessLocalFolderEditor({
-  client, projectId, directory, preview, selectedFile, checkingPreview, onApplied, copyText,
+  client, projectId, directory, preview, selectedFile, checkingPreview, onApplied, copyText, onWritableChange,
 }: {
   client: HarnessClient;
   projectId: string;
@@ -67,8 +68,10 @@ export function HarnessLocalFolderEditor({
   checkingPreview: boolean;
   onApplied?: (intent: LocalWriteIntent, receipt: LocalWriteReceipt) => void;
   copyText?: string;
+  onWritableChange?: (writable: boolean) => void;
 }) {
   const [permission, setPermission] = useState<LocalWritePermission>();
+  const [permissionFailed, setPermissionFailed] = useState(false);
   const [enablePrompt, setEnablePrompt] = useState(false);
   const copying = copyText !== undefined;
   const [draft, setDraft] = useState<Draft | undefined>(() => copying
@@ -86,9 +89,15 @@ export function HarnessLocalFolderEditor({
     permissionRequest.current = request;
     try {
       const result = await localWritePermission(client, projectId, request.signal);
-      if (!request.signal.aborted) setPermission(result);
+      if (!request.signal.aborted) {
+        setPermission(result);
+        setPermissionFailed(false);
+      }
     } catch {
-      if (!request.signal.aborted) setPermission(undefined);
+      if (!request.signal.aborted) {
+        setPermission(undefined);
+        setPermissionFailed(true);
+      }
     }
   }, [client, projectId]);
 
@@ -103,15 +112,11 @@ export function HarnessLocalFolderEditor({
     };
   }, [refreshPermission]);
 
+  const writable = useLocalWriteLease(permission);
   useEffect(() => {
-    if (!permission?.expires_at) return;
-    const timer = window.setTimeout(() => setPermission(previous => previous?.expires_at === permission.expires_at
-      ? { enabled: true, permission: "read_only", expires_at: null } : previous),
-    Math.max(0, Date.parse(permission.expires_at) - Date.now()));
-    return () => window.clearTimeout(timer);
-  }, [permission?.expires_at]);
-
-  const writable = permission?.permission === "writable";
+    onWritableChange?.(writable);
+    return () => onWritableChange?.(false);
+  }, [onWritableChange, writable]);
   const source = draft?.source;
   const selected = source && preview?.path === source.path ? preview : undefined;
   const conflict = source && !checkingPreview && selectedFile === source.path && selected?.version !== source.version;
@@ -225,13 +230,15 @@ export function HarnessLocalFolderEditor({
   return <section className="dara-local-editor" aria-label="本机写入">
     <div className="dara-harness-row dara-local-editor-actions">
       {writable ? <>
-        <span>本机写权限至 {new Date(permission.expires_at!).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })}</span>
+        <span>本机写权限至 {new Date(permission!.expires_at!).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })}</span>
         {!copying && <button className="dara-secondary" type="button" disabled={busy} onClick={() => void changePermission(false)}>关闭写权限</button>}
       </> : <>
-        {copying && <p role="status">{permission
-          ? "请先明确启用本机编辑，再核对新文件名。"
-          : "暂未取得本机写权限。请核对项目文件夹与本机连接。"}</p>}
-        {(!copying || permission) && <button className="dara-secondary" type="button" disabled={busy || enablePrompt}
+        <p role="status">{permission?.enabled
+          ? copying ? "当前为只读。启用本机编辑后可核对新文件名。" : "当前为只读。"
+          : permissionFailed ? "暂时无法核验本机写权限。" : "正在核验本机写权限…"}</p>
+        {permissionFailed && <button type="button" className="dara-secondary" disabled={busy}
+          onClick={() => void refreshPermission()}>重查写权限</button>}
+        {permission?.enabled && <button className="dara-secondary" type="button" disabled={busy || enablePrompt}
           onClick={() => setEnablePrompt(true)}>启用本机编辑</button>}
       </>}
       {writable && !draft && !copying && <>
@@ -242,7 +249,7 @@ export function HarnessLocalFolderEditor({
       </>}
     </div>
     {readOnlyFormat && <p>此文件混用多种换行，当前可预览。</p>}
-    {enablePrompt && <div className="dara-local-editor-confirm">
+    {enablePrompt && permission?.enabled && <div className="dara-local-editor-confirm">
       <p>允许当前项目在接下来的 10 分钟内申请写入此电脑上的已授权文件夹。每次保存、新建和撤销均需确认。</p>
       <div className="dara-harness-row dara-local-editor-actions">
         <button className="dara-secondary" type="button" disabled={busy} onClick={() => void changePermission(true)}>确认启用</button>
@@ -273,7 +280,7 @@ export function HarnessLocalFolderEditor({
         <button className="dara-secondary" type="button"
           disabled={!editing || busy || Boolean(proposal) || Boolean(copying && mayCheck) || Boolean(source && !draft.alternate && (conflict || checkingPreview))}
           onClick={prepare}>{source ? (draft.alternate ? "核对另存" : "核对保存") : "核对新建"}</button>
-        {source && !draft.alternate && <button className="dara-secondary" type="button" disabled={busy || Boolean(proposal)}
+        {source && !draft.alternate && <button className="dara-secondary" type="button" disabled={!writable || busy || Boolean(proposal)}
           onClick={() => setDraft({ ...draft, alternate: true })}>另存为新文件</button>}
         {!copying && <button className="dara-secondary" type="button" disabled={busy || Boolean(proposal)}
           onClick={() => { setDraft(undefined); setError(""); }}>放弃草稿</button>}

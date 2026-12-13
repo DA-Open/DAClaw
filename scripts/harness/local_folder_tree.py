@@ -164,6 +164,8 @@ class FolderTree:
                 elif epoch != self.session.epoch or checked != grant:
                     status = "disconnected"
         view = {"status": status, "alias": grant.alias if grant else None}
+        if status == "available":
+            view["can_reveal"] = self.opener is not None
         if self.remote_grant is not None:
             view["remote_project"] = True
             if status == "expired":

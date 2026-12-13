@@ -68,10 +68,11 @@ function deniedRequest(error: unknown): error is HarnessError {
   return error instanceof HarnessError && [400, 403, 404, 409, 422].includes(error.status);
 }
 
-export function LocalFolderRevision({ client, project, file, onApplied }: {
+export function LocalFolderRevision({ client, project, file, onApplied, writable }: {
   client: HarnessClient;
   project: string;
   file?: LocalFolderPreview;
+  writable: boolean;
   onApplied: (path: string) => void;
 }) {
   const [capable, setCapable] = useState(0);
@@ -280,7 +281,8 @@ export function LocalFolderRevision({ client, project, file, onApplied }: {
       </details>
       <div className="dara-local-editor-diff"><div><pre>{review.diff}</pre></div></div>
       <p>确认有效至 {new Date(review.expires_at * 1000).toLocaleTimeString("zh-CN")}。</p>
-      {!operation && <button type="button" className="dara-secondary" disabled={busy}
+      {!operation && !writable && <p>请先启用本机编辑，再确认写回。</p>}
+      {!operation && <button type="button" className="dara-secondary" disabled={busy || !writable}
         onClick={() => void run(apply)}>确认写回原文件</button>}
     </section>}
     {operation && awaitingWrite && <button type="button" className="dara-secondary"
@@ -295,11 +297,11 @@ export function LocalFolderRevision({ client, project, file, onApplied }: {
         {undoKey
           ? <button type="button" className="dara-secondary" disabled={busy}
             onClick={() => void run(signal => restore(signal, true))}>查询撤销回执</button>
-          : <button type="button" className="dara-secondary" disabled={busy}
+          : <button type="button" className="dara-secondary" disabled={busy || !writable}
             onClick={() => void run(signal => restore(signal))}>确认撤销该建议</button>}
         <button type="button" className="dara-secondary" disabled={busy || Boolean(undoKey)}
           onClick={() => setUndo(false)}>取消撤销</button>
-      </> : <button type="button" className="dara-secondary" disabled={busy} onClick={() => setUndo(true)}>撤销该建议</button>}
+      </> : <button type="button" className="dara-secondary" disabled={busy || !writable} onClick={() => setUndo(true)}>撤销该建议</button>}
     </div>}
     {notice && <p role="status">{notice}</p>}
     {problem && <p role="alert">{problem}</p>}

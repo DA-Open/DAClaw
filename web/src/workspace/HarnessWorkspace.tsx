@@ -28,7 +28,7 @@ import { HarnessTaskPanel } from "./HarnessTaskPanel";
 import { readHarnessCapabilities } from "./harnessCapabilities";
 import { hasWorkspaceContext, withoutWorkspaceContent } from "./harnessWorkspaceProjection";
 import { LocalEvidenceComposer, WorkspaceComposer, WorkspaceMessageDetails } from "./HarnessWorkspaceEvidence";
-import { useLocalEvidenceFolder } from "./useLocalEvidenceFolder";
+import { useProjectLocalFolder } from "./useLocalEvidenceFolder";
 import type { WorkspaceBinding, WorkspaceWaitReceipt } from "./workspaceEvidenceApi";
 import { HarnessMessageRecovery } from "./HarnessMessageRecovery";
 import { HarnessProjectFiles } from "./HarnessProjectFiles";
@@ -358,8 +358,10 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   const handoffDraft = discoveryDraft?.project === activeProject && discoveryDraft?.access === accessVersion &&
     discoveryDraft?.conversation === currentConversation && localConnection === true ? discoveryDraft?.value : undefined;
   const evidencePaths = handoffDraft?.kind === "evidence" ? handoffDraft.paths : undefined;
-  const localEvidenceFolder = useLocalEvidenceFolder(client, activeProject, localConnection === true &&
-    (capabilities.local_workspace_snapshots === 1 || capabilities.local_workspace_wait_resume === 1), accessVersion);
+  const projectFolder = useProjectLocalFolder(client, activeProject, localConnection === true &&
+    (localFolderTree || capabilities.local_workspace_snapshots === 1 || capabilities.local_workspace_wait_resume === 1), accessVersion);
+  const localEvidenceFolder = projectFolder?.status === "available";
+  const canSaveInLocalFolder = localFolderTree && localEvidenceFolder && projectFolder.can_request_write === true;
   const draftKey = id ? "chat:" + id : "new:" + (project ?? "");
   const workspaceBinding = capabilities.workspace_wait === 1 && workspaceInput?.draft === draftKey &&
     workspaceInput.binding.project_id === activeProject ? workspaceInput.binding : undefined;
@@ -432,7 +434,8 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
     return <HarnessMessageRecovery key={active.id + "/" + message.id} client={client}
       conversationId={active.id} message={message} projectId={active.project_id}
       canRecover={capabilities.dialogue_recovery === 1} canExport={capabilities.device_export === 1}
-      canLocalCsv={capabilities.local_csv_export === 1}
+      canLocalReport={canSaveInLocalFolder}
+      canLocalCsv={canSaveInLocalFolder && capabilities.local_csv_export === 1}
       canRevise={capabilities.device_revision === 1} canFixedJobs={capabilities.device_fixed_jobs === 1}
       accessVersion={accessVersion} onSelectSource={allowSource && active.project_id && !waitingOnDevice
         ? (sourceId, revision) => chooseSources("table", [{
@@ -1420,7 +1423,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
             <SelectedAttachments files={selections} active={sourceKind} busy={sending} remove={removeSource} retry={(kind, id) => void retryUpload(kind, id)} />
             {readingQuote === quoteScope && <p role="status">正在本机读取文本…</p>}
             {quote && <TextQuotePreview quote={quote.file} blocked={quoteBlocked} waiting={Boolean(quote.attempt)}
-              canSave={Boolean(activeProject && localFolderTree && localConnection)} busy={sending}
+              canSave={canSaveInLocalFolder} busy={sending}
               remove={() => { setQuoteDraft(undefined); setError(""); }}
               retry={() => void sendTextQuote()} save={() => setQuoteDraft({ ...quote, dialog: "save" })} />}
             {quoteTooLong && <p role="alert">问题、引用和说明合计超过 8000 字。请缩短问题或更换文本文件。</p>}
@@ -1472,7 +1475,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
     </main>
     {quote?.dialog === "send" && <ConfirmTextQuote message={quoteMessage}
       close={() => setQuoteDraft({ ...quote, dialog: undefined })} send={() => void sendTextQuote()} />}
-    {quote?.dialog === "save" && activeProject && localFolderTree && localConnection &&
+    {quote?.dialog === "save" && activeProject && canSaveInLocalFolder &&
       <SaveTextQuote client={client} project={activeProject} quote={quote.file}
         close={() => setQuoteDraft({ ...quote, dialog: undefined })} />}
     {(settings || workspaceEntry?.panel === "settings") && <HarnessSettings feishuLogin={feishuLogin} client={client} dara={dara?.id} me={me} onMe={onMe} close={() => {

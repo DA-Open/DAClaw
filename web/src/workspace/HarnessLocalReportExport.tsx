@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { pathId, type HarnessClient } from "./harnessClient";
+import { useLocalWriteLease } from "./useLocalWriteLease";
 
-type Access = { enabled: boolean; permission: "read_only" | "writable" };
+type Access = { enabled: boolean; permission: "read_only" | "writable"; expires_at?: string | null };
 type Preview = { operation_key: string; path: string; text: string; sha256: string; size_bytes: number };
 type Receipt = { path?: string; version?: string; status: string; reason?: string };
 
@@ -10,6 +11,7 @@ export function LocalReportExport({ client, projectId, conversationId, messageId
 }) {
   const base = "/projects/" + pathId(projectId) + "/local-folder";
   const [access, setAccess] = useState<Access>();
+  const writable = useLocalWriteLease(access);
   const [open, setOpen] = useState(false);
   const [filename, setFilename] = useState("核验报告.md");
   const [preview, setPreview] = useState<Preview>();
@@ -46,12 +48,12 @@ export function LocalReportExport({ client, projectId, conversationId, messageId
     })}>预览核验报告</button>}
     {preview && <><p>{preview.path} · {preview.size_bytes} 字节 · <code title={preview.sha256}>{preview.sha256.slice(0, 12)}</code></p>
       <pre>{preview.text}</pre></>}
-    {preview && !receipt && access.permission !== "writable" && <button type="button" disabled={busy} onClick={() => {
+    {preview && !receipt && !writable && <button type="button" disabled={busy} onClick={() => {
       if (window.confirm("允许在当前本机项目中执行已确认的写入？")) void run(async () => {
         setAccess(await client.write<Access>(base + "/writes/access", "POST", { confirm: true }));
       });
     }}>启用本机写权限</button>}
-    {preview && !receipt && <button type="button" className="dara-primary" disabled={busy || access.permission !== "writable"}
+    {preview && !receipt && <button type="button" className="dara-primary" disabled={busy || !writable}
       onClick={() => void run(async () => {
         const result = await client.write<Receipt>(base + "/reports/apply", "POST", { confirm: true }, preview.operation_key);
         if (result.reason === "authorization_required") setAccess({ enabled: true, permission: "read_only" });

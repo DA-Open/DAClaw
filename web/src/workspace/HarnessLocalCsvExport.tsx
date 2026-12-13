@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { HarnessError, key, pathId, type HarnessClient } from "./harnessClient";
+import { useLocalWriteLease } from "./useLocalWriteLease";
 
-type Access = { enabled: boolean; permission: "read_only" | "writable"; directory_ready: boolean };
+type Access = { enabled: boolean; permission: "read_only" | "writable"; expires_at?: string | null; directory_ready: boolean };
 type Review = { export_id: string; status: string; path: string; sha256: string; size_bytes: number;
   preview: string; row_count: number | null };
 type Outcome = { status: string; sha256?: string; path?: string; reason?: string | null;
@@ -14,6 +15,7 @@ export function LocalCsvExport({ client, project, conversation, message, artifac
   const folder = "/projects/" + pathId(project) + "/local-folder";
   const base = folder + "/csv-export";
   const [access, setAccess] = useState<Access>();
+  const writable = useLocalWriteLease(access);
   const [open, setOpen] = useState(false);
   const [enablePrompt, setEnablePrompt] = useState(false);
   const [filename, setFilename] = useState("核验数据.csv");
@@ -66,7 +68,7 @@ export function LocalCsvExport({ client, project, conversation, message, artifac
     status.receipt?.outcome === "written" && status.receipt.sha256 === proposal.sha256);
   return <section aria-label="本机另存核验 CSV" className="dara-recovery-section">
     <p>将核验过的 CSV 另存到当前项目下的 DaraExports。已有同名文件会保留。</p>
-    {access.permission !== "writable" && (!enablePrompt
+    {!writable && (!enablePrompt
       ? <button type="button" disabled={busy} onClick={() => setEnablePrompt(true)}>启用本机写权限</button>
       : <><p>启用后，另存这个文件仍需要单独确认。</p>
         <button type="button" disabled={busy} onClick={() => void run(async signal => {
@@ -75,7 +77,7 @@ export function LocalCsvExport({ client, project, conversation, message, artifac
           setEnablePrompt(false);
         })}>确认启用本机写权限</button>
         <button type="button" disabled={busy} onClick={() => setEnablePrompt(false)}>取消启用</button></>)}
-    {!access.directory_ready && <button type="button" disabled={busy || access.permission !== "writable"}
+    {!access.directory_ready && <button type="button" disabled={busy || !writable}
       onClick={() => void run(async signal => {
         directoryKey.current ??= key();
         await client.write(base + "/initialize", "POST", { confirm: true }, directoryKey.current, signal);
@@ -100,7 +102,7 @@ export function LocalCsvExport({ client, project, conversation, message, artifac
       {proposal.preview && <><h4>文件内容节选</h4><pre>{proposal.preview}</pre></>}
     </>}
     {operation && state && mayConfirm(state) && !attempted &&
-      <button type="button" className="dara-primary" disabled={busy || access.permission !== "writable"}
+      <button type="button" className="dara-primary" disabled={busy || !writable}
         onClick={() => void run(async signal => {
           setAttempted(true);
           const value = await client.write<Outcome>(operation + "/apply", "POST", { confirm: true }, undefined, signal);

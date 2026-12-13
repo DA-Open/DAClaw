@@ -96,6 +96,8 @@ export function HarnessProjectFiles({client, project, close, analyze, capabiliti
     {capabilityLoading && <p role="status">正在读取上传能力…</p>}
     {capabilityError && <div role="status"><p>暂时无法读取扩展能力，仍可使用已有项目入口。</p>
       <button type="button" className="dara-secondary" onClick={retryCapabilities}>重新读取能力</button></div>}
+    {capabilities.local_folder_tree !== 1 && capabilities.local_session !== 1 && !capabilityLoading &&
+      <p>普通网页可以上传服务器副本。关联本地文件夹和操作原件需要连接本机桥。</p>}
     {capabilities.local_folder_tree === 1 && capabilities.local_session === 1 && <HarnessLocalFolderTree
       key={project.id + "/" + accessVersion + "/" + localConnection} client={client} projectId={project.id}
       connected={localConnection === true} onVisit={onLocalVisit}
@@ -107,6 +109,8 @@ export function HarnessProjectFiles({client, project, close, analyze, capabiliti
       reconciliation={capabilities.order_refund_reconciliation === 1 && capabilities.local_order_refund_intake === 1} />}
     {error && <p role="alert">{error}</p>}
     {uploadNotice && <p role="status">{uploadNotice}</p>}
+    <h3>项目数据副本</h3>
+    <p>上传会在当前项目服务中保存副本，不会关联文件夹或修改本机原件。</p>
     <div className="dara-harness-row">{upload()}<button type="button" className="dara-secondary" disabled={busy}
       onClick={() => { setError(""); void refreshSources().catch(problem => setError(String(problem))); }}>刷新项目数据</button></div>
     {pending && !busy && <div className="dara-harness-row">
