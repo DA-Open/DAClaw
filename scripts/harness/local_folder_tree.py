@@ -78,15 +78,18 @@ def _windows_open_folder(path):
 
 
 class FolderTree:
-    def __init__(self, system, owner, session, state_path, opener):
-        self.store = system.dialogue.store
+    def __init__(self, system, owner, session, state_path, opener, *, grant=None):
+        self.store = system.dialogue.store if grant is None else None
         self.clock = system.clock
         self.owner = owner
         self.session = session
         self.state_path = state_path
         self.opener = opener
+        self.remote_grant = grant
 
     async def _grant(self, project_id):
+        if self.remote_grant is not None:
+            return await self.remote_grant(project_id)
         async with self.store.transaction() as tx:
             project = await tx.owned("projects", project_id, self.owner)
             rows = await tx.rows("local_folder_projects", {"project_id": project_id}, limit=1)
@@ -152,7 +155,10 @@ class FolderTree:
                     status = latest
                 elif epoch != self.session.epoch or checked != grant:
                     status = "disconnected"
-        return {"status": status, "alias": grant.alias if grant else None}
+        view = {"status": status, "alias": grant.alias if grant else None}
+        if self.remote_grant is not None and status == "expired":
+            view["can_request_renewal"] = True
+        return view
 
     async def _start(self, project_id):
         _, grant, status = await self._grant(project_id)
@@ -271,9 +277,9 @@ class FolderTree:
         return {"items": items}
 
 
-def install_folder_tree(app, *, system, owner, session, state_path, available, reveal):
+def install_folder_tree(app, *, system, owner, session, state_path, available, reveal, grant=None):
     opener = reveal if reveal is not None else (_windows_open_folder if os.name == "nt" else None)
-    tree = FolderTree(system, owner, session, state_path, opener)
+    tree = FolderTree(system, owner, session, state_path, opener, grant=grant)
 
     def authorize(request):
         if not available(request):
@@ -306,3 +312,4 @@ def install_folder_tree(app, *, system, owner, session, state_path, available, r
         return JSONResponse(await tree.recent(), headers=_NO_STORE)
 
     app.state.local_folder_tree_available = available
+    return tree

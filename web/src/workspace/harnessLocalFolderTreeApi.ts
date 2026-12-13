@@ -4,7 +4,10 @@ import type { LocalFolderProject } from "./harnessDeviceApi";
 export type LocalFolderStatus = {
   status: "available" | "unbound" | "disconnected" | "revoked" | "expired" | "root_unavailable" | "root_changed";
   alias: string | null;
+  can_request_renewal?: true;
 };
+
+export type RenewalGenerations = { device_generation: number; binding_generation: number };
 
 export type LocalFolderEntry = {
   name: string;
@@ -35,6 +38,18 @@ const treePath = (project: string) => "/projects/" + pathId(project) + "/local-f
 
 export function localFolderStatus(client: HarnessClient, project: string, signal: AbortSignal) {
   return client.get<LocalFolderStatus>(treePath(project), signal);
+}
+
+export function localFolderRenewal(client: HarnessClient, project: string, signal: AbortSignal) {
+  return client.get<RenewalGenerations>(treePath(project) + "/renew", signal);
+}
+
+export function renewLocalFolder(
+  client: HarnessClient, project: string, generations: RenewalGenerations, idempotencyKey: string, signal: AbortSignal,
+) {
+  return client.write<{ status: "available" }>(
+    treePath(project) + "/renew", "POST", { ...generations, confirm: true }, idempotencyKey, signal,
+  );
 }
 
 export function localFolderPage(client: HarnessClient, project: string, path: string, signal: AbortSignal, cursor?: string) {

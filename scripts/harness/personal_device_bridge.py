@@ -42,7 +42,7 @@ if folder:
 """
     result = subprocess.run([sys.executable, "-I", "-c", program], stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=90,
-                            creationflags=subprocess.CREATE_NO_WINDOW, check=True)
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=True)
     return Path(result.stdout.decode("utf-8")) if result.stdout else None
 
 

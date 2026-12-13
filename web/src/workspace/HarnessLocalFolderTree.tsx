@@ -1,14 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { File, FileText, Folder } from "lucide-react";
-import { HarnessError, type HarnessClient } from "./harnessClient";
+import { HarnessError, key, type HarnessClient } from "./harnessClient";
 import {
-  localFolderPage, localFolderPreview, localFolderStatus, revealLocalFolder,
+  localFolderPage, localFolderPreview, localFolderRenewal, localFolderStatus, renewLocalFolder, revealLocalFolder,
   type LocalFolderEntry, type LocalFolderPage, type LocalFolderPreview, type LocalFolderStatus,
+  type RenewalGenerations,
 } from "./harnessLocalFolderTreeApi";
 import "./harness-local-folder-tree.css";
 
 type Destination = { directory: string; file?: string };
-type Pending = "refresh" | "more" | "preview" | "reveal";
+type Pending = "refresh" | "more" | "preview" | "reveal" | "renew";
 type View = {
   target: Destination;
   gate?: LocalFolderStatus;
@@ -57,6 +58,7 @@ export function HarnessLocalFolderTree({ client, projectId, connected, onVisit }
   const current = useRef<AbortController>(undefined);
   const destination = useRef(root);
   const visited = useRef(false);
+  const renewal = useRef<{ key: string; generations: RenewalGenerations }>(undefined);
   const begin = useCallback((target: Destination) => {
     current.current?.abort();
     const request = new AbortController();
@@ -170,6 +172,37 @@ export function HarnessLocalFolderTree({ client, projectId, connected, onVisit }
     }
   }
 
+  async function renew() {
+    const { target, gate } = view;
+    const request = begin(target);
+    setView({ target, gate, pending: "renew" });
+    try {
+      if (!renewal.current) {
+        const generations = await localFolderRenewal(client, projectId, request.signal);
+        if (!active(request)) return;
+        if (!window.confirm("续期后，当前项目可继续读取原文件夹。确认续期？")) {
+          setView({ target, gate });
+          return;
+        }
+        renewal.current = { key: key(), generations };
+      }
+      await renewLocalFolder(client, projectId, renewal.current.generations, renewal.current.key, request.signal);
+      if (active(request)) {
+        renewal.current = undefined;
+        await refresh(target, "已续期原文件夹的读取授权。");
+      }
+    } catch (problem) {
+      if (active(request)) {
+        if (problem instanceof HarnessError && [400, 403, 404, 409].includes(problem.status)) {
+          renewal.current = undefined;
+          await refresh(target, problem.message);
+        } else {
+          setView({ target, gate, error: "暂未收到续期回执。请用原操作重试。" });
+        }
+      }
+    }
+  }
+
   if (view.gate?.status === "unbound") return null;
   const status = view.gate?.status;
   const canRead = connected && status === "available";
@@ -185,6 +218,9 @@ export function HarnessLocalFolderTree({ client, projectId, connected, onVisit }
       <button type="button" className="dara-secondary" onClick={() => void refresh(view.target)}>刷新</button>
       {canRead && <button type="button" className="dara-secondary" disabled={Boolean(view.pending)}
         onClick={() => void reveal()}>在本机打开文件夹</button>}
+      {connected && status === "expired" && view.gate?.can_request_renewal &&
+        <button type="button" className="dara-secondary" disabled={Boolean(view.pending)}
+          onClick={() => void renew()}>续期原文件夹授权</button>}
     </header>
     {status && status !== "available" && <p role="status">{unavailable[status]}</p>}
     {canRead && <nav aria-label="文件夹路径" className="dara-local-folder-path">

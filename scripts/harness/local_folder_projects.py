@@ -17,16 +17,15 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from harness import device_cli
 from harness.api.errors import ApiError
 from harness.api.local_devices import _evidence_key
-from harness.contracts import ErrorCode, IdempotencyConflict, InvalidTransition, NotFound, canonical_json, new_id
+from harness.contracts import ErrorCode, InvalidTransition, NotFound, canonical_json, new_id
 from harness.device_labels import device_label
 from harness.device_workspace import WorkspaceReadError, root_identity
-from harness.local_devices import DeviceAuthenticationError, WORKSPACE_TTL, _binding_view, _digest
+from harness.folder_authority import FolderAuthority
+from harness.local_devices import WORKSPACE_TTL
 
 
 _SELECTION_TTL = timedelta(minutes=5)
 _MAX_SELECTIONS = 32
-_ROOTS = "local_folder_projects"
-_RECEIPTS = "local_folder_open_receipts"
 _NO_STORE = {"Cache-Control": "no-store"}
 
 
@@ -59,6 +58,11 @@ def _mac(key, owner, purpose, value):
     return digest(key, payload, "sha256")
 
 
+def _credential(installation, owner, folder_id):
+    secret = _mac(installation, owner, "device", folder_id)
+    return "dara-device-" + urlsafe_b64encode(secret).rstrip(b"=").decode("ascii")
+
+
 def _identity(path):
     try:
         return root_identity(path)
@@ -88,9 +92,8 @@ def _local_mapping(path, server, credential, row, selected):
 
 
 class FolderProjects:
-    def __init__(self, system, owner, session, state_path):
-        self.devices = system.local_devices
-        self.store = system.dialogue.store
+    def __init__(self, system, owner, session, state_path, *, authority=None):
+        self.authority = authority or FolderAuthority(system.local_devices, system.clock, owner)
         self.owner = owner
         self.session = session
         self.state_path = state_path
@@ -117,13 +120,10 @@ class FolderProjects:
                                 now + _SELECTION_TTL, now + WORKSPACE_TTL)
         existing_project = None
         expires = folder.grant_expiry
-        async with self.store.transaction() as tx:
-            await self._same_locator(tx, folder)
-            if link := await tx.get(_ROOTS, folder_id):
-                project = await tx.owned("projects", link["project_id"], self.owner)
-                existing_project = {field: project[field] for field in ("id", "name")}
-                binding = await tx.owned("workspace_bindings", link["binding_id"], self.owner)
-                expires = binding["expires_at"]
+        prior = await self.authority.lookup(folder_id, locator_id, _credential(key, self.owner, folder_id))
+        if prior:
+            existing_project = prior["project"]
+            expires = prior["binding"]["expires_at"]
         self._expire()
         if len(self.selections) >= _MAX_SELECTIONS:
             raise InvalidTransition("已有过多未完成的目录选择，请稍后重试。")
@@ -133,27 +133,6 @@ class FolderProjects:
                 "expires_at": folder.expiry.isoformat(), "access_expires_at": expires.isoformat(),
                 "existing_project": existing_project}
 
-    async def _same_locator(self, tx, folder):
-        rows = await tx.rows(_ROOTS, {"locator_id": folder.locator_id}, limit=1)
-        if rows and rows[0]["id"] != folder.folder_id:
-            raise InvalidTransition("原位置已换成其他文件夹，请检查原项目后再授权。")
-
-    async def _existing(self, tx, link, credential, now):
-        if (link["scope_id"], link["actor_id"]) != (self.owner.scope_id, self.owner.actor_id):
-            raise NotFound("文件夹项目不可用。")
-        project = await tx.owned("projects", link["project_id"], self.owner)
-        device = await tx.owned("local_devices", link["device_id"], self.owner)
-        binding = await tx.owned("workspace_bindings", link["binding_id"], self.owner)
-        try:
-            await self.devices._check_device(tx, device, now)
-        except DeviceAuthenticationError:
-            raise InvalidTransition("原项目的设备已失效，请检查原项目的设备设置。") from None
-        if (project["id"] != device["project_id"] or project["id"] != binding["project_id"]
-                or device["id"] != binding["device_id"] or _binding_view(binding, now)["status"] != "active"
-                or not compare_digest(device["credential_digest"], _digest(credential, "dara-device-"))):
-            raise InvalidTransition("原项目的目录授权已失效，请检查原项目的设备设置。")
-        return project, binding
-
     async def open(self, data, key, epoch):
         self._expire()
         folder = self.selections.get(data.selection_id)
@@ -162,43 +141,15 @@ class FolderProjects:
         installation = await asyncio.to_thread(self.session.host_state.identity_key)
         if await asyncio.to_thread(_identity, folder.path) != folder.identity:
             raise InvalidTransition("文件夹已变化，请重新选择。")
-        device_secret = _mac(installation, self.owner, "device", folder.folder_id)
-        credential = "dara-device-" + urlsafe_b64encode(device_secret).rstrip(b"=").decode("ascii")
+        credential = _credential(installation, self.owner, folder.folder_id)
         receipt_id = _mac(installation, self.owner, "receipt", key).hex()
         fingerprint = _mac(installation, self.owner, "request", [folder.folder_id, data.name, data.permission]).hex()
-        owner = {"scope_id": self.owner.scope_id, "actor_id": self.owner.actor_id}
-        async with self.store.transaction() as tx:
-            await tx.lock_scope(self.owner.scope_id)
-            self.devices._require_management(self.owner)
-            now = self.clock()
-            if folder.expiry <= now:
-                raise InvalidTransition("目录选择已失效，请重新选择。")
-            await self._same_locator(tx, folder)
-            prior = await tx.get(_RECEIPTS, receipt_id)
-            if prior and (prior["folder_id"] != folder.folder_id or prior["request_fingerprint"] != fingerprint):
-                raise IdempotencyConflict("此操作键已用于另一份确认，请重新确认后提交。")
-            link = await tx.get(_ROOTS, folder.folder_id)
-            if link:
-                project, binding = await self._existing(tx, link, credential, now)
-                if link["locator_id"] != folder.locator_id:
-                    await tx.update(_ROOTS, link["id"], {"locator_id": folder.locator_id})
-            elif prior:
-                raise NotFound("文件夹项目不可用。")
-            else:
-                project = await tx.insert("projects", owner | {
-                    "id": new_id("project"), "name": data.name, "created_at": now, "pinned": False, "deleted_at": None,
-                })
-                device = await self.devices._insert_device(tx, self.owner, project["id"], "我的电脑", credential, now)
-                binding = await self.devices._insert_binding(
-                    tx, device, new_id("dir"), folder.alias, now, confirmed=True, expires_by=folder.grant_expiry,
-                )
-                link = await tx.insert(_ROOTS, owner | {
-                    "id": folder.folder_id, "locator_id": folder.locator_id, "project_id": project["id"],
-                    "device_id": device["id"], "binding_id": binding["id"],
-                })
-            if prior is None:
-                await tx.insert(_RECEIPTS, owner | {"id": receipt_id, "folder_id": folder.folder_id,
-                                                    "request_fingerprint": fingerprint})
+        view = await self.authority.open(
+            folder_id=folder.folder_id, locator_id=folder.locator_id, alias=folder.alias, name=data.name,
+            credential=credential, receipt_id=receipt_id, fingerprint=fingerprint,
+            selection_expiry=folder.expiry, grant_expiry=folder.grant_expiry,
+        )
+        project, binding = view["project"], view["binding"]
         try:
             if await asyncio.to_thread(_identity, folder.path) != folder.identity:
                 raise InvalidTransition("文件夹已变化，请重新选择。")
@@ -212,16 +163,19 @@ class FolderProjects:
                 raise
         except (OSError, device_cli.DeviceError):
             raise ApiError(503, ErrorCode.INTERNAL, "无法保存本机目录记录，请用原操作重试。") from None
-        async with self.store.transaction() as tx:
-            project, binding = await self._existing(tx, link, credential, self.clock())
-        public = {field: binding[field] for field in ("id", "alias", "device_id", "project_id", "generation")}
-        return {"project": {field: project[field] for field in ("id", "name")},
-                "binding": public | {"expires_at": binding["expires_at"].isoformat(), "status": "active",
-                                     "permission": "read"}}
+        view = await self.authority.grant(project["id"], credential)
+        if view is None or view["status"] != "available":
+            raise InvalidTransition("原项目的目录授权已失效，请检查原项目的设备设置。")
+        binding = view["binding"]
+        public = {field: binding[field] for field in ("id", "alias", "device_id", "project_id", "generation",
+                                                     "status", "permission")}
+        public["expires_at"] = binding["expires_at"].isoformat()
+        return {"project": view["project"], "binding": public}
 
 
-def install_folder_projects(app, *, system, owner, session, state_path, available, chooser, picker_lock):
-    folders = FolderProjects(system, owner, session, state_path)
+def install_folder_projects(app, *, system, owner, session, state_path, available, chooser, picker_lock, authority=None):
+    folders = FolderProjects(system, owner, session, state_path, authority=authority)
+
 
     def authorize(request):
         if not available(request):

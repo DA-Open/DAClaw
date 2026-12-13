@@ -135,6 +135,7 @@ class HarnessConfig:
     actor_model_test_endpoint: str | None = field(default=None, repr=False)
     public_web_origin: str | None = None
     model_call_measurement: bool = False
+    remote_local_folders: bool = False
 
     def __post_init__(self) -> None:
         if self.db_pool_size <= 0 or self.db_max_overflow < 0:
@@ -308,6 +309,7 @@ class HarnessConfig:
             habit_suggestions=get_bool("HABIT_SUGGESTIONS", True),
             dialogue_history_prefetch=get_bool("DIALOGUE_HISTORY_PREFETCH", True),
             model_call_measurement=get_bool("MODEL_CALL_MEASUREMENT", False),
+            remote_local_folders=get_bool("REMOTE_LOCAL_FOLDERS", False),
             pilot_clock=pilot_clock,
             feishu_base_url=get("FEISHU_BASE_URL") or cls.feishu_base_url,
             feishu_app_id_env=get("FEISHU_APP_ID_ENV") or cls.feishu_app_id_env,
