@@ -148,6 +148,7 @@ async def test_verified_project_export_is_bound_to_destination_and_single_receip
         assert catalogue.json()["device_export"] == 1
         prepared = await _prepare(api, device, target)
         assert prepared["format"] == "txt"
+        assert prepared["row_count"] == 2
         assert prepared["size_bytes"] == len(original_bytes) and prepared["sha256"] == digest
         assert prepared.get("deadline")
         assert ANSWER not in str(prepared) and device not in str(prepared)
@@ -208,6 +209,52 @@ async def test_verified_project_export_is_bound_to_destination_and_single_receip
         assert (await api.get(resource)).json()["status"] == "written"
         assert await system.tasks.get(ACTOR.scope_id, receipt["task_id"]) == original_task
         assert await system.worker().run_once() is None
+
+
+async def test_prepared_export_from_before_row_counts_remains_replayable(repos, tmp_path, monkeypatch):
+    system = _system(tmp_path, repos, Clock())
+    async with system.lifespan(), clients(system) as (api, _, _other):
+        _, cid, device, binding = await _paired_conversation(api)
+        receipt, artifact = await _original_result(system, api, cid)
+        target = _target(cid, receipt, artifact, binding)
+        exports = system.dialogue.device_exports
+        source = exports._source
+
+        async def legacy_source(*args):
+            conv, metadata, data = await source(*args)
+            metadata.pop("row_count")
+            return conv, metadata, data
+
+        with monkeypatch.context() as patch:
+            patch.setattr(exports, "_source", legacy_source)
+            old = await _prepare(api, device, target)
+        assert "row_count" not in old
+        assert _operation(await _prepare(api, device, target)) == _operation(old)
+        await _approved(api, device, old)
+        assert (await _post(api, device, "content", old)).content == ANSWER.encode()
+
+
+async def test_export_rechecks_download_bytes_against_approved_digest(repos, tmp_path, monkeypatch):
+    system = _system(tmp_path, repos, Clock())
+    async with system.lifespan(), clients(system) as (api, _, _other):
+        _, cid, device, binding = await _paired_conversation(api)
+        receipt, artifact = await _original_result(system, api, cid)
+        target = _target(cid, receipt, artifact, binding)
+        prepared = await _prepare(api, device, target)
+        await _approved(api, device, prepared)
+        exports = system.dialogue.device_exports
+        original = exports._original
+
+        async def altered(actor, row):
+            data = await original(actor, row)
+            return data.replace(b"42", b"43")
+
+        monkeypatch.setattr(exports, "_original", altered)
+        refused = await _post(api, device, "content", prepared)
+        assert refused.status_code == 409
+        assert refused.headers["content-type"].startswith("application/json")
+        monkeypatch.setattr(exports, "_original", original)
+        assert (await _post(api, device, "content", prepared)).content == ANSWER.encode()
 
 
 async def test_export_prepare_requires_real_owner_device_and_verified_reply_link(repos, tmp_path):
@@ -380,6 +427,7 @@ async def test_verified_analysis_offers_only_the_safe_csv_cited_by_report_number
                                      json=_target(cid, receipt, unsafe, binding))
             assert refused.status_code == 404, refused.text
         prepared = await _prepare(api, device, _target(cid, receipt, csv_ref, binding))
+        assert prepared["row_count"] == 1
         await _approved(api, device, prepared)
         downloaded = await _post(api, device, "content", prepared)
         assert downloaded.status_code == 200, downloaded.text
