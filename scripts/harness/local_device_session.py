@@ -36,22 +36,26 @@ class HostState:
     def __init__(self, folder: Path):
         self.path = folder / "folder-bridge.sqlite3"
 
-    def _connect(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    def _connect(self, *, read_only=False):
+        if not read_only:
+            self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         parent = self.path.parent.lstat()
         if (not stat.S_ISDIR(parent.st_mode) or getattr(parent, "st_file_attributes", 0) & 0x400
                 or (os.name == "posix" and parent.st_mode & 0o022)):
             raise InvalidTransition("本机连接记录必须保存在私有目录中。")
-        try:
-            descriptor = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError:
-            pass
-        else:
-            os.close(descriptor)
+        if not read_only:
+            try:
+                descriptor = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                pass
+            else:
+                os.close(descriptor)
         info = self.path.lstat()
         if (not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400
                 or (os.name == "posix" and info.st_mode & 0o077)):
             raise InvalidTransition("本机连接记录必须为当前用户私有。")
+        if read_only:
+            return closing(sqlite3.connect(self.path.absolute().as_uri() + "?mode=ro", uri=True, timeout=3))
         return closing(sqlite3.connect(self.path, timeout=3))
 
     def automatic(self, owner_key):
@@ -74,6 +78,15 @@ class HostState:
             db.execute("CREATE TABLE IF NOT EXISTS installation (id INTEGER PRIMARY KEY CHECK (id = 1), secret BLOB NOT NULL)")
             db.execute("INSERT OR IGNORE INTO installation VALUES (1, ?)", (token_bytes(32),))
             return db.execute("SELECT secret FROM installation WHERE id = 1").fetchone()[0]
+
+    def existing_identity_key(self):
+        if not self.path.exists():
+            return None
+        with self._connect(read_only=True) as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='installation' AND type='table'").fetchone():
+                return None
+            row = db.execute("SELECT secret FROM installation WHERE id = 1").fetchone()
+            return row[0] if row else None
 
 
 class LocalDeviceSession:

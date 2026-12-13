@@ -22,6 +22,7 @@ MAX_SCAN_SECONDS = 5
 MAX_FRAGMENTS = 4
 MAX_FRAGMENT_BYTES = 1024
 MAX_PATH_BYTES = 512
+MAX_DIRECTORY_ENTRIES = 2000
 _CHUNK_BYTES = 64 * 1024
 _SUFFIXES = {".txt", ".md"}
 _IGNORED_NAMES = {"node_modules", "venv", "__pycache__", "vendor", "private", "密钥", "凭据"}
@@ -52,6 +53,10 @@ class WorkspaceReadError(RuntimeError):
 
 class TableReadPending(WorkspaceReadError):
     """The selected name is not currently readable as a stable regular table."""
+
+
+class WorkspaceDirectoryChanged(WorkspaceReadError):
+    """The current directory changed during this bounded observation."""
 
 
 def _safe_component(name: str) -> bool:
@@ -254,11 +259,12 @@ def read_selected_text(root: Path, relative: str, *, expected_root: str, limit: 
     return _read_selected_text(root, relative, expected_root, limit, with_version=False)
 
 
-def read_selected_text_version(root: Path, relative: str, *, expected_root: str, limit: int) -> tuple[bytes, str]:
-    return _read_selected_text(root, relative, expected_root, limit, with_version=True)
+def read_selected_text_version(root: Path, relative: str, *, expected_root: str, limit: int,
+                               allow_empty: bool = False) -> tuple[bytes, str]:
+    return _read_selected_text(root, relative, expected_root, limit, with_version=True, allow_empty=allow_empty)
 
 
-def _read_selected_text(root, relative, expected_root, limit, *, with_version):
+def _read_selected_text(root, relative, expected_root, limit, *, with_version, allow_empty=False):
     parts = tuple(relative.split("/"))
     if (not all(_visible_name(part) for part in parts) or not relative.lower().endswith((".txt", ".md"))
             or len(relative.encode("utf-8")) > MAX_PATH_BYTES):
@@ -267,10 +273,74 @@ def _read_selected_text(root, relative, expected_root, limit, *, with_version):
         if tree.identity != expected_root:
             raise WorkspaceReadError("The confirmed workspace directory has changed.")
         result = tree.read(parts, _Budget(limit), max_bytes=limit, with_version=with_version)
-        if not result or (with_version and not result[0]):
+        if not result or (with_version and not allow_empty and not result[0]):
             raise WorkspaceReadError("The selected text is empty, unsafe, unstable, or exceeds its size limit.")
         tree.verify_root()
         return result
+
+
+def _directory_stat(directory):
+    info = os.fstat(directory) if isinstance(directory, int) else os.stat(directory, follow_symlinks=False)
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
+
+
+def list_workspace_directory(root: Path, relative: str, *, expected_root: str, text_limit: int):
+    """Bounded metadata scan of one authorized directory, with a page revision."""
+    parts = tuple(relative.split("/")) if relative else ()
+    if (not all(_visible_name(part) for part in parts) or DEVICE_CREDENTIAL.search(relative)
+            or len(relative.encode("utf-8")) > MAX_PATH_BYTES):
+        raise WorkspaceReadError("Select a visible directory inside the confirmed workspace.")
+    found = []
+    skipped = 0
+    limited = False
+    deadline = time.monotonic() + MAX_SCAN_SECONDS
+    with _tree(root) as tree:
+        if tree.identity != expected_root:
+            raise WorkspaceReadError("The confirmed workspace directory has changed.")
+        with tree.directory(parts) as directory, os.scandir(directory) as entries:
+            directory_stamp = _directory_stat(directory)
+            for index, entry in enumerate(entries):
+                if index >= MAX_DIRECTORY_ENTRIES or time.monotonic() >= deadline:
+                    limited = True
+                    break
+                name = entry.name
+                if (not _visible_name(name) or DEVICE_CREDENTIAL.search(name)
+                        or len("/".join((*parts, name)).encode("utf-8", "surrogatepass")) > MAX_PATH_BYTES):
+                    skipped += 1
+                    continue
+                try:
+                    # Windows DirEntry.stat can omit st_ino, st_dev and st_nlink.
+                    info = os.stat(entry.path, follow_symlinks=False) if os.name == "nt" else entry.stat(follow_symlinks=False)
+                except OSError:
+                    skipped += 1
+                    continue
+                attributes = getattr(info, "st_file_attributes", 0)
+                is_directory = stat.S_ISDIR(info.st_mode)
+                regular = stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                if (attributes & (_HIDDEN | _REDIRECTED) or info.st_dev != directory_stamp[0]
+                        or not (is_directory or regular)):
+                    skipped += 1
+                    continue
+                metadata = {"name": name, "kind": "directory" if is_directory else "file",
+                            "previewable": regular and info.st_size <= text_limit and Path(name).suffix.casefold() in _SUFFIXES,
+                            "size_bytes": None if is_directory else info.st_size}
+                found.append((metadata, (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)))
+        with tree.directory(parts) as current:
+            if directory_stamp != _directory_stat(current):
+                raise WorkspaceDirectoryChanged("The workspace directory changed while listing.")
+        tree.verify_root()
+    found.sort(key=lambda item: (item[0]["kind"] != "directory", item[0]["name"].casefold(), item[0]["name"]))
+    revision = sha256(repr((directory_stamp, found, skipped, limited)).encode("utf-8")).hexdigest()
+    return [metadata for metadata, _ in found], revision, skipped, limited
+
+
+def reveal_workspace_directory(root: Path, *, expected_root: str, opener) -> None:
+    """Hold the validated root while launching the platform's folder viewer."""
+    with _tree(root) as tree:
+        if tree.identity != expected_root:
+            raise WorkspaceReadError("The confirmed workspace directory has changed.")
+        tree.verify_root()
+        opener(root)
 
 
 def read_selected_table(root: Path, target: Path, *, expected_root: str,

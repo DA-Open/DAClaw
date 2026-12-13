@@ -259,6 +259,9 @@ def routes(system):
             folders = getattr(request.app.state, "local_folder_projects_available", None)
             if folders is not None and folders(request):
                 result["local_folder_projects"] = 1
+            tree = getattr(request.app.state, "local_folder_tree_available", None)
+            if tree is not None and tree(request):
+                result["local_folder_tree"] = 1
         if workspace_evidence is not None and workspace_evidence.enabled(_actor(request)):
             result["workspace_evidence"] = 1
         if workspace_waits is not None and workspace_waits.enabled(_actor(request)):
