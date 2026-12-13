@@ -4,7 +4,7 @@ import { Dialog } from "./components";
 import { HarnessError } from "./harnessClient";
 import type { HarnessClient } from "./harnessClient";
 import { loadWorkspaceBindings } from "./harnessDeviceApi";
-import { cancelWorkspaceWait, workspaceWaitStatus } from "./workspaceEvidenceApi";
+import { cancelWorkspaceWait, resumePlannedWorkspaceWait, workspaceWaitStatus } from "./workspaceEvidenceApi";
 import type { WorkspaceBinding, WorkspaceCapabilities, WorkspaceMessageFields, WorkspaceSnapshot, WorkspaceWait, WorkspaceWaitReceipt } from "./workspaceEvidenceApi";
 import "./harness-workspace-evidence.css";
 
@@ -163,7 +163,7 @@ function WorkspaceWaitDetails({ client, conversationId, wait, version, onRefresh
   useEffect(() => () => { operation.current?.abort(); }, [client, conversationId, wait.id]);
 
   const latest = checked?.version === version ? checked.wait : wait;
-  async function read(cancel = false) {
+  async function read(cancel = false, continuePlan = false) {
     if (operation.current && !operation.current.signal.aborted) return;
     const abort = new AbortController();
     operation.current = abort;
@@ -171,7 +171,9 @@ function WorkspaceWaitDetails({ client, conversationId, wait, version, onRefresh
     setFailure("");
     try {
       let receipt: WorkspaceWaitReceipt;
-      if (cancel) {
+      if (continuePlan && latest?.planned) {
+        receipt = await resumePlannedWorkspaceWait(client, latest, abort.signal);
+      } else if (cancel) {
         try {
           receipt = await cancelWorkspaceWait(client, conversationId, wait.id);
         } catch (problem) {
@@ -192,7 +194,8 @@ function WorkspaceWaitDetails({ client, conversationId, wait, version, onRefresh
         setFailure("暂时无法查看这条留题。请核对会话访问权限或当前部署能力。");
         onRefresh();
       } else {
-        setFailure((cancel ? "取消结果待确认，请查询原留题。 " : "暂时无法刷新留题状态。 ") + String(problem));
+        const message = continuePlan ? "未继续原计划。 " : cancel ? "取消结果待确认，请查询原留题。 " : "暂时无法刷新留题状态。 ";
+        setFailure(message + (problem instanceof Error ? problem.message : String(problem)));
       }
     } finally {
       if (operation.current === abort) {
@@ -206,11 +209,13 @@ function WorkspaceWaitDetails({ client, conversationId, wait, version, onRefresh
     {latest && <p role="status"><strong>{waitLabels[latest.status]}</strong> · {latest.alias}</p>}
     {latest?.status === "waiting_local" && <>
       <p>当前任务尚未创建。请在绑定的设备上确认问题和要提交的摘录。此留题截止 <FormatTime value={latest.expires_at} />。</p>
-      <details className="dara-workspace-device-guide">
+      {latest.planned ? <button type="button" className="dara-primary" disabled={busy} onClick={() => {
+        if (window.confirm("读取同一版本的计划文件，并将内容交给原会话处理？")) void read(false, true);
+      }}>在本机继续计划</button> : <details className="dara-workspace-device-guide">
         <summary>在原设备继续</summary>
         <p>在已配对的设备终端运行下列命令。若用非默认配对状态文件，请在子命令前指定 <code>--state &lt;状态文件&gt;</code>。</p>
         <code>{"python -m harness.device_cli resume-wait --wait " + latest.id}</code>
-      </details>
+      </details>}
     </>}
     {failure && <p role="alert">{failure}</p>}
     {(!latest || latest.status === "waiting_local") && <div className="dara-harness-row">

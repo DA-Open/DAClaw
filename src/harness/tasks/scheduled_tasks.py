@@ -127,6 +127,8 @@ class ScheduledTaskRunner:
                 return {"spec": None, "needs_clarification": clarification.strip()[:250]}
             kind = value["kind"]
             source = value["source"]
+            if kind not in {"web_change", "paper_search", "web_search"}:
+                raise ValueError("planning public source required")
             if kind == "web_change":
                 # A preview may not introduce a guessed URL the actor did not provide.
                 supplied = re.findall(r"https://[^\s<>\"'，。；（）]+", payload.instruction)
@@ -148,7 +150,7 @@ class ScheduledTaskRunner:
                 "delivery": payload.delivery, "model_profile_id": payload.model_profile_id,
                 "use_preferences": payload.use_preferences})
             first_due(spec.schedule, self.clock())
-            return {"spec": spec.model_dump(mode="json"), "needs_clarification": None}
+            return {"spec": spec.record(), "needs_clarification": None}
         except (ValidationError, ValueError, TypeError, KeyError, AttributeError, HarnessError):
             return {"spec": None, "needs_clarification": "请补充明确的网页地址或论文主题，以及可执行的时间和重复方式。"}
 
@@ -162,10 +164,16 @@ class ScheduledTaskRunner:
 
     async def _run(self, claim):
         actor = _actor(claim)
+        spec = TaskSpec.model_validate(claim["spec"])
+        if spec.kind == "local_workspace":
+            if self.account_gate and await self.account_gate(actor):
+                await self.store.defer(claim, self.clock())
+            else:
+                await self.store.complete(claim, self.clock(), status="workspace_due", summary="")
+            return
         if await self.unavailable_reason(actor):
             await self.store.defer(claim, self.clock())
             return
-        spec = TaskSpec.model_validate(claim["spec"])
         try:
             await self.require_model(actor, spec.model_profile_id)
         except (HarnessError, ModelError) as exc:

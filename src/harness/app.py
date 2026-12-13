@@ -483,7 +483,10 @@ def build_system(
         from .personal.scheduled_preferences import scheduled_preferences
         from .storage.scheduled_tasks import ScheduledTasks
         from .tasks.scheduled_tasks import ScheduledTaskRunner
-        scheduled_tasks = ScheduledTasks(dialogue.store, clock=runtime_clock)
+        scheduled_tasks = ScheduledTasks(
+            dialogue.store, clock=runtime_clock,
+            workspace_waits=dialogue.workspace_waits if config.planned_workspace_tasks else None,
+        )
         dialogue.scheduled_tasks = scheduled_tasks
         scheduled_runner = ScheduledTaskRunner(
             scheduled_tasks, read_public_page, search_public, runner.personal_models, repos.events,

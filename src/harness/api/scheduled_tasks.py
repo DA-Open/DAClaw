@@ -1,10 +1,11 @@
 """Account-scoped scheduled-task planning, management and run history."""
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Header, Query, Request
 from pydantic import ValidationError
 
 from ..contracts import ErrorCode, InvalidRequest
 from ..storage.scheduled_tasks import EditIn, PreviewIn, TaskSpec
 from .errors import ApiError
+from .local_devices import _evidence_key
 
 
 def routes(system):
@@ -21,7 +22,10 @@ def routes(system):
     async def list_tasks(request: Request):
         actor = request.state.actor
         reason = await runner.unavailable_reason(actor)
-        return {"items": await tasks.list(actor), "can_schedule": reason is None, "unavailable_reason": reason}
+        result = {"items": await tasks.list(actor), "can_schedule": reason is None, "unavailable_reason": reason}
+        if tasks.workspace_enabled(actor):
+            result["can_schedule_local_workspace"] = True
+        return result
 
     @router.post("/preview")
     async def preview(payload: PreviewIn, request: Request):
@@ -30,8 +34,10 @@ def routes(system):
         return await runner.preview(actor, payload)
 
     @router.post("")
-    async def create(payload: TaskSpec, request: Request):
+    async def create(payload: TaskSpec, request: Request, key: str | None = Header(None, alias="Idempotency-Key")):
         actor = request.state.actor
+        if payload.kind == "local_workspace":
+            return await tasks.create(actor, payload, runner.clock(), key=_evidence_key(key))
         await require_active(actor)
         await runner.require_model(actor, payload.model_profile_id)
         baseline = None
@@ -51,7 +57,7 @@ def routes(system):
             spec = TaskSpec.model_validate(old | changes)
         except ValidationError:
             raise InvalidRequest("请核对任务的来源、运行时间和投递方式。") from None
-        if payload.paused is False or (changes and payload.paused is not True):
+        if spec.kind != "local_workspace" and (payload.paused is False or (changes and payload.paused is not True)):
             await require_active(actor)
             await runner.require_model(actor, spec.model_profile_id)
         baseline = None

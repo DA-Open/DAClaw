@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { File, FileText, Folder } from "lucide-react";
+import { LocalFolderPlan } from "./HarnessLocalFolderPlan";
 import { HarnessLocalFolderEditor } from "./HarnessLocalFolderEditor";
 import { HarnessError, key, type HarnessClient } from "./harnessClient";
 import {
@@ -270,6 +271,8 @@ export function HarnessLocalFolderTree({ client, projectId, connected, onVisit }
         <span>版本 <code title={preview.version} aria-label={"文件版本 " + preview.version}>{preview.version.slice(0, 12)}</code></span>
         <span>{preview.size_bytes} 字节</span>
       </p><pre>{preview.text}</pre></>}
+      {preview && view.gate?.remote_project && <LocalFolderPlan key={preview.version} client={client}
+        project={projectId} file={preview} />}
     </section>}
     {canRead && view.gate?.can_request_write && <HarnessLocalFolderEditor
       client={client} projectId={projectId} directory={view.target.directory} preview={preview}

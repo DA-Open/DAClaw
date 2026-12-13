@@ -12,7 +12,8 @@ import "./harness-scheduled-tasks.css";
 
 const base = "/me/scheduled-tasks";
 const taskPath = (id: string) => base + "/" + pathId(id);
-type Kind = "web_change" | "paper_search" | "web_search";
+type PublicKind = "web_change" | "paper_search" | "web_search";
+type Kind = PublicKind | "local_workspace";
 type Repeat = "once" | "interval" | "daily" | "weekly";
 type Schedule = { kind: Repeat; timezone: string; at?: string; interval_minutes?: number; local_time?: string; weekday?: number };
 type Delivery = { web: boolean; feishu: boolean; send_local_time?: string | null };
@@ -24,19 +25,21 @@ type Listing = { items: Task[]; can_schedule: boolean; unavailable_reason?: stri
 type Preview = { spec: Spec | null; needs_clarification: string | null };
 type Source = { id?: string; title: string; url: string; published?: string };
 type Run = { id: string; scheduled_at: string; created_at: string; status: string; summary: string;
-  sources: Source[]; message_id?: string | null; delivery: { web: string; feishu: string } };
+  sources: Source[]; message_id?: string | null; delivery: { web: string; feishu: string };
+  workspace_wait?: { conversation_id: string; wait_id: string } };
 type Runs = { items: Run[]; next_before?: string | null };
 type Profile = { id: string; name: string };
 type Draft = { instruction: string; repeat: Repeat | "auto"; timezone: string; localDateTime: string; clock: string;
   interval: number; weekday: number; delivery: Delivery; modelId: string; usePreferences: boolean };
-type Editor = { task?: Task; template?: Kind };
-const kinds = { web_search: "网页搜索", web_change: "网页变化", paper_search: "论文推荐" } as const;
+type Editor = { task?: Task; template?: PublicKind };
+const kinds = { web_search: "网页搜索", web_change: "网页变化", paper_search: "论文推荐", local_workspace: "等待本机" } as const;
 const repeats = { once: "仅一次", interval: "按间隔", daily: "每天", weekly: "每周" } as const;
 const groups = { enabled: "已开启", paused: "已暂停", completed: "已完成" } as const;
 const weekdays = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"];
 const outcomes: Record<string, string> = {
   baseline: "已建立对照", unchanged: "没有新内容", changed: "发现变化", recommended: "找到新论文",
   searched: "找到网页来源", no_results: "没有匹配结果", error: "运行失败", skipped: "已跳过", paused: "已暂停",
+  waiting_local: "等待原设备", submitted: "已交给原会话", revoked: "原授权已失效", expired: "本次已过期", cancelled: "已取消",
 };
 const channel: Record<string, string> = {
   sent: "平台已受理", succeeded: "平台已受理", failed: "投递失败", pending: "等待投递",
@@ -235,11 +238,12 @@ function EditorForm({ client, editor, close, onSaved }: {
           <label className="dara-scheduled-control">名称<input required maxLength={120} value={spec.name}
             onChange={event => setSpec({ ...spec, name: event.target.value })} /></label>
           <label className="dara-scheduled-control">任务类型<select aria-label="任务类型" value={spec.kind} onChange={event => {
-            const kind = event.target.value as Kind;
+            const kind = event.target.value as PublicKind;
             setSpec({ ...spec, kind, source: kind === "web_change" ? { url: "" } : {
               query: "", ...(kind === "paper_search" && { lookback_days: 7 }),
             } });
-          }}>{Object.entries(kinds).map(([value, text]) => <option key={value} value={value}>{text}</option>)}</select></label>
+          }}>{Object.entries(kinds).filter(([value]) => value !== "local_workspace")
+            .map(([value, text]) => <option key={value} value={value}>{text}</option>)}</select></label>
           {spec.kind === "web_change" ? <label className="dara-scheduled-control">公开网页地址<input type="url" required
             value={spec.source.url ?? ""} maxLength={2048} placeholder="https://…" onChange={event => setSpec({ ...spec, source: { url: event.target.value } })} /></label> :
             <><label className="dara-scheduled-control">{spec.kind === "paper_search" ? "arXiv 搜索主题" : "公开搜索主题"}<input required value={spec.source.query ?? ""} maxLength={180}
@@ -309,11 +313,12 @@ function TaskDetails({ task, client, revision, edit, pause, remove, back, disabl
   return <section className="dara-scheduled-detail" aria-label={task.name}>
     <header className="dara-scheduled-detail-head">
       <button type="button" className="dara-secondary dara-scheduled-back" onClick={back}><ChevronLeft size={15} />任务列表</button>
-      <div><p className="dara-scheduled-muted">{kinds[task.kind]} · {groups[task.status]}</p><h2>{task.name}</h2></div>
+      <div><p className="dara-scheduled-muted">{kinds[task.kind]} · {task.kind === "local_workspace" && task.status === "completed"
+        ? "已到计划时间" : groups[task.status]}</p><h2>{task.name}</h2></div>
       <div className="dara-scheduled-actions">
         {task.status !== "completed" && <button type="button" disabled={disabled} className="dara-secondary" onClick={pause}>
           {task.status === "paused" ? "恢复" : "暂停"}</button>}
-        <button type="button" disabled={disabled} className="dara-secondary" onClick={edit}>编辑</button>
+        {task.kind !== "local_workspace" && <button type="button" disabled={disabled} className="dara-secondary" onClick={edit}>编辑</button>}
         <button type="button" disabled={disabled} className="dara-secondary" onClick={remove}>删除</button>
       </div>
     </header>
@@ -335,6 +340,8 @@ function TaskDetails({ task, client, revision, edit, pause, remove, back, disabl
         <div className="dara-scheduled-run-top"><strong>{outcomes[run.status] ?? run.status}</strong>
           <time dateTime={run.created_at}>{dateValue(run.created_at, task.schedule.timezone)}</time></div>
         <p>{run.summary}</p>
+        {run.workspace_wait && <Link to={"/chat/" + pathId(run.workspace_wait.conversation_id) +
+          "?message=" + pathId(run.workspace_wait.wait_id + ":assistant")}>打开原会话</Link>}
         {run.sources.length > 0 && <ul>{run.sources.map(source => {
           const url = safeLink(source.url);
           return <li key={source.id || source.url}>{url ? <a href={url} target="_blank" rel="noreferrer">

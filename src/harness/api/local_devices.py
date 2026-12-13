@@ -129,7 +129,7 @@ class WaitTarget(BaseModel):
 
 
 class WaitSubmission(WaitTarget, EvidenceExcerpts):
-    pass
+    observed_version: str | None = Field(default=None, pattern=_SHA256)
 
 
 async def _evidence_body(request, model, limit):
@@ -222,7 +222,8 @@ def routes(devices, evidence=None, waits=None):
             payload = await _evidence_body(request, WaitSubmission, 32768)
             response.headers["Cache-Control"] = "no-store"
             row = await waits.submit(request.state.actor, request.state.local_device, payload.wait_id,
-                                     [fragment.model_dump() for fragment in payload.fragments])
+                                     [fragment.model_dump() for fragment in payload.fragments],
+                                     observed_version=payload.observed_version)
             return message_receipt(row)
 
     return router

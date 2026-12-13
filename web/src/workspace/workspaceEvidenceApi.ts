@@ -9,7 +9,15 @@ export type WorkspaceWait = {
   alias: string;
   status: "waiting_local" | "cancelled" | "expired" | "revoked" | "submitted";
   expires_at: string;
+  planned?: { id: string; project_id: string };
 };
+
+export function resumePlannedWorkspaceWait(client: HarnessClient, wait: WorkspaceWait, signal: AbortSignal) {
+  return client.write<WorkspaceWaitReceipt>(
+    "/projects/" + pathId(wait.planned!.project_id) + "/local-folder/plans/" + pathId(wait.id) + "/resume",
+    "POST", { confirm: true }, undefined, signal,
+  );
+}
 
 export type WorkspaceWaitReceipt = {
   message_id: string;

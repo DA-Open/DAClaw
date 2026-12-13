@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
-from ..contracts import InvalidRequest, InvalidTransition, NotFound, new_id, utcnow
+from ..contracts import Actor, IdempotencyConflict, InvalidRequest, InvalidTransition, NotFound, canonical_json, new_id, utcnow
 from ..personal.public_search import query_terms
 from ..personal.web_page import normalize_public_url
 from ..personal.web_search import web_query
@@ -18,7 +18,7 @@ MAX_RULES = 32
 SUMMARY_LIMIT = 1800
 SEEN_LIMIT = 256
 VISIBLE = {"changed", "recommended", "searched"}
-TaskKind = Literal["web_change", "paper_search", "web_search"]
+TaskKind = Literal["web_change", "paper_search", "web_search", "local_workspace"]
 
 _HM = r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"
 _RULE_PUBLIC = ("id", "status", "created_at", "next_run_at", "last_run_at", "last_status")
@@ -64,10 +64,20 @@ class Delivery(_Input):
         return self
 
 
+class WorkspacePlan(_Input):
+    conversation_id: str = Field(min_length=1, max_length=100)
+    binding_id: str = Field(pattern=r"^workspace_[a-f0-9]{32}$")
+    binding_generation: int = Field(gt=0, strict=True)
+    device_generation: int = Field(gt=0, strict=True)
+    version: str = Field(pattern=r"^[a-f0-9]{64}$")
+    sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
 class Source(_Input):
     url: str | None = Field(default=None, min_length=1, max_length=2048)
     query: str | None = Field(default=None, min_length=1, max_length=180)
     lookback_days: int | None = Field(default=None, strict=True, ge=1, le=90)
+    workspace: WorkspacePlan | None = None
 
 
 class TaskSpec(_Input):
@@ -84,7 +94,13 @@ class TaskSpec(_Input):
     def check(self):
         if not self.name.isprintable():
             raise ValueError("请填写有效的任务名称。")
-        if self.kind == "web_change":
+        if (self.kind == "local_workspace") != (self.source.workspace is not None):
+            raise ValueError("需为本机计划确认原项目和文件版本。")
+        if self.kind == "local_workspace":
+            if (self.source.url or self.source.query or self.source.lookback_days or self.delivery.feishu
+                    or self.delivery.send_local_time or self.model_profile_id or self.use_preferences):
+                raise ValueError("本机待续接计划只接原会话与已确认的本机输入。")
+        elif self.kind == "web_change":
             if self.source.url is None or self.source.query is not None or self.source.lookback_days is not None:
                 raise ValueError("网页变化任务需要一个公开 HTTPS 地址。")
             self.source.url = normalize_public_url(self.source.url)
@@ -100,6 +116,12 @@ class TaskSpec(_Input):
         if self.delivery.send_local_time and self.schedule.kind != "interval":
             raise ValueError("请仅在按间隔检查时设置独立的每日汇总时间。")
         return self
+
+    def record(self):
+        data = self.model_dump(mode="json")
+        if self.kind != "local_workspace":
+            data["source"].pop("workspace")
+        return data
 
 
 class PreviewIn(_Input):
@@ -185,8 +207,22 @@ def _source_merge(first, second):
 
 
 class ScheduledTasks:
-    def __init__(self, dialogue_store, *, clock=utcnow):
+    def __init__(self, dialogue_store, *, clock=utcnow, workspace_waits=None):
         self.store, self.clock = dialogue_store, clock
+        self.workspace_waits = workspace_waits
+
+    def workspace_enabled(self, actor):
+        return self.workspace_waits is not None and self.workspace_waits.enabled(actor)
+
+    async def _workspace_authorization(self, tx, actor, spec):
+        if not self.workspace_enabled(actor):
+            raise NotFound("本机计划未开启。")
+        pin = spec.source.workspace
+        conversation = await tx.owned("conversations", pin.conversation_id, actor, lock=True)
+        device, binding = await self.workspace_waits._authorization(tx, actor, conversation, pin.binding_id, lock=True)
+        if (device["generation"], binding["generation"]) != (pin.device_generation, pin.binding_generation):
+            raise InvalidTransition("原目录授权已变化，请重新确认后另存计划。")
+        return conversation, device, binding
 
     async def list(self, actor):
         async with self.store.transaction() as tx:
@@ -198,24 +234,41 @@ class ScheduledTasks:
         async with self.store.transaction() as tx:
             return _rule_view(await tx.owned("scheduled_rules", task_id, actor))
 
-    async def create(self, actor, spec, now, *, baseline=None):
-        next_run = first_due(spec.schedule, now)
-        values = {"id": new_id("scheduled"), **_owner(actor), "spec": spec.model_dump(mode="json"),
+    async def create(self, actor, spec, now, *, baseline=None, key=None):
+        identity = "scheduled_" + uuid5(
+            NAMESPACE_URL, canonical_json(["daraos:folder-plan", actor.scope_id, actor.actor_id, key]),
+        ).hex if key is not None else new_id("scheduled")
+        values = {"id": identity, **_owner(actor), "spec": spec.record(),
                   "status": "enabled", "created_at": now, "updated_at": now, "deleted_at": None,
-                  "next_run_at": next_run, "last_run_at": None, "last_status": None, "lease_until": MINIMUM_LEASE,
+                  "last_run_at": None, "last_status": None, "lease_until": MINIMUM_LEASE,
                   "claim_token": None, "ordinal": 0, "digest": None, "sample": None, "seen": []} | (baseline or {})
         async with self.store.transaction() as tx:
             await tx.lock_scope(actor.scope_id)
+            if spec.kind == "local_workspace":
+                await self._workspace_authorization(tx, actor, spec)
+                existing = await tx.get("scheduled_rules", identity)
+                if existing is not None:
+                    if (existing["spec"] != values["spec"] or existing["deleted_at"] is not None
+                            or (existing["scope_id"], existing["actor_id"]) != (actor.scope_id, actor.actor_id)):
+                        raise IdempotencyConflict("原操作已用于另一份计划或计划已删除。")
+                    return _rule_view(existing)
             if len(await tx.rows("scheduled_rules", {**_owner(actor), "deleted_at": None}, limit=MAX_RULES)) >= MAX_RULES:
                 raise InvalidRequest("每个账号最多保留 32 个定时任务。")
-            return _rule_view(await tx.insert("scheduled_rules", values))
+            return _rule_view(await tx.insert("scheduled_rules", values | {"next_run_at": first_due(spec.schedule, now)}))
 
     async def edit(self, actor, task_id, spec, paused, now, *, expected, baseline=None):
         async with self.store.transaction() as tx:
+            if spec.kind == "local_workspace" or expected["kind"] == "local_workspace":
+                await tx.lock_scope(actor.scope_id)
             current = await tx.owned("scheduled_rules", task_id, actor, lock=True)
             if _rule_view(current) != expected:
                 raise InvalidTransition("定时任务已更新，请重新读取后再修改。")
             old = TaskSpec.model_validate(current["spec"])
+            if "local_workspace" in {old.kind, spec.kind}:
+                if old.kind != spec.kind or spec.source != old.source:
+                    raise InvalidTransition("请新建计划以确认不同的本机文件或授权。")
+                if paused is not True:
+                    await self._workspace_authorization(tx, actor, spec)
             state = current["status"]
             changed_schedule = spec.schedule != old.schedule
             changed_source = (spec.kind, spec.source) != (old.kind, old.source)
@@ -237,7 +290,7 @@ class ScheduledTasks:
                 next_run = None
             if not changed_definition and next_state == state:
                 return _rule_view(current)
-            changes = {"spec": spec.model_dump(mode="json"), "updated_at": now, "status": next_state,
+            changes = {"spec": spec.record(), "updated_at": now, "status": next_state,
                        "next_run_at": next_run, "claim_token": None, "lease_until": MINIMUM_LEASE}
             if changed_source:
                 changes.update(digest=None, sample=None, seen=[])
@@ -250,6 +303,9 @@ class ScheduledTasks:
 
     async def delete(self, actor, task_id, now):
         async with self.store.transaction() as tx:
+            hint = await tx.owned("scheduled_rules", task_id, actor)
+            if hint["spec"]["kind"] == "local_workspace":
+                await tx.lock_scope(actor.scope_id)
             await tx.owned("scheduled_rules", task_id, actor, lock=True)
             await self._suppress_future(tx, task_id, now)
             await tx.update("scheduled_rules", task_id, {"deleted_at": now, "updated_at": now, "status": "deleted",
@@ -301,11 +357,15 @@ class ScheduledTasks:
 
     async def complete(self, claim, now, *, status, summary, sources=(), observed=None):
         async with self.store.transaction() as tx:
+            if claim["spec"]["kind"] == "local_workspace":
+                await tx.lock_scope(claim["scope_id"])
             owner = await self._claimed_rule(tx, claim, now)
             if owner is None:
                 return False
             spec = TaskSpec.model_validate(owner["spec"])
             scheduled = owner["next_run_at"]
+            if status == "workspace_due":
+                status, summary, sources = await self._schedule_workspace(tx, owner, spec, now, scheduled)
             following = next_due(spec.schedule, now, scheduled)
             ordinal = owner["ordinal"] + 1
             run_id = _new_run_id(owner, ordinal)
@@ -326,6 +386,32 @@ class ScheduledTasks:
                  "next_run_at": following, "ordinal": ordinal, "claim_token": None,
                  "lease_until": MINIMUM_LEASE, **(observed or {})})
             return True
+
+    async def _schedule_workspace(self, tx, rule, spec, now, due):
+        from ..workspace_evidence import text_digest
+        from ..workspace_waits import WAIT_TTL
+
+        if now >= due + WAIT_TTL:
+            return "expired", "本机计划已超过本次续接时限。可以重新安排。", []
+        actor = Actor(scope_id=rule["scope_id"], actor_id=rule["actor_id"])
+        waits = self.workspace_waits
+        try:
+            conversation, device, binding = await self._workspace_authorization(tx, actor, spec)
+        except (InvalidTransition, NotFound):
+            return "revoked", "原会话或目录授权已变化，请重新核对计划。", []
+        try:
+            await waits.ensure_no_wait(tx, actor, conversation)
+        except InvalidTransition:
+            return "skipped", "原会话已有一道待续作的问题。本次已跳过。", []
+        key = "scheduled-local:" + text_digest(rule["id"] + ":" + due.isoformat())
+        pin = spec.source.workspace
+        planned = {"rule_id": rule["id"], "due": due.isoformat(), "rule_revision": rule["updated_at"].isoformat(),
+                   "version": pin.version, "sha256": pin.sha256}
+        wait = await waits.insert_wait(tx, conversation, key, spec.instruction, text_digest(spec.instruction),
+                                       device, binding, planned=planned)
+        return "waiting_local", "等待原设备确认同一版本的文件。", [
+            {"conversation_id": conversation["id"], "wait_id": wait["id"]},
+        ]
 
     async def _prepare_notice(self, tx, rule, spec, run, now):
         send_time = spec.delivery.send_local_time
@@ -368,9 +454,24 @@ class ScheduledTasks:
         if row["notice_id"] and row["notice_id"] != row["id"]:
             notice = await tx.get("scheduled_runs", row["notice_id"])
         published = notice["web_notice"] and notice["notice_at"] <= self.clock()
-        return {**{key: row[key] for key in _RUN_PUBLIC}, "message_id": notice["id"] if published else None,
-                "delivery": {"web": "recorded" if published else notice["web_status"],
-                             "feishu": notice["feishu_status"]}}
+        result = {**{key: row[key] for key in _RUN_PUBLIC}, "message_id": notice["id"] if published else None,
+                  "delivery": {"web": "recorded" if published else notice["web_status"],
+                               "feishu": notice["feishu_status"]}}
+        if row["kind"] == "local_workspace" and row["sources"]:
+            target = row["sources"][0]
+            actor = Actor(scope_id=row["scope_id"], actor_id=row["actor_id"])
+            result["workspace_wait"] = target
+            result["sources"] = []
+            try:
+                conversation = await tx.owned("conversations", target["conversation_id"], actor)
+                wait = await tx.get("entries", target["wait_id"])
+                if not self.workspace_enabled(actor):
+                    raise NotFound("本机计划已关闭。")
+                self.workspace_waits._match_wait(wait, conversation)
+                result["status"] = await self.workspace_waits._status(tx, actor, conversation, wait)
+            except NotFound:
+                result["status"] = "revoked"
+        return result
 
     async def notices(self, actor, *, since=None, limit=100):
         now = self.clock()
