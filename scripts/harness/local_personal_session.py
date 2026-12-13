@@ -17,6 +17,7 @@ from harness.api.fixed_jobs import FIXED_JOB_CALLS
 from harness.api.local_devices import DEVICE_CALLS, EVIDENCE_CALLS, PAIR_CALL, WAIT_CALLS
 from harness.api.table_sync import SYNC_CALLS
 from harness.api.workspace_pages import SNAPSHOT_CALLS
+from .local_device_session import LOCAL_BRIDGE_PROBE
 
 
 _PAIRING_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
@@ -24,6 +25,7 @@ _PAIRING_PATTERN = re.compile(r"[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{8}")
 _PERSONAL_DEVICE_PREFIX = "/personal-device"
 _PERSONAL_DEVICE_CALLS = (
     {PAIR_CALL} | DEVICE_CALLS | EVIDENCE_CALLS | WAIT_CALLS | SYNC_CALLS | SNAPSHOT_CALLS | EXPORT_CALLS | FIXED_JOB_CALLS
+    | {LOCAL_BRIDGE_PROBE}
 )
 
 

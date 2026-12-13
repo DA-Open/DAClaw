@@ -13,6 +13,7 @@ from harness.api.errors import ApiError
 from harness.contracts import ErrorCode, InvalidTransition, NotFound
 from harness.device_labels import device_label
 from harness.local_devices import DeviceAuthenticationError
+from scripts.harness.local_device_session import install_local_session
 
 
 class DirectoryChoice(BaseModel):
@@ -59,6 +60,9 @@ def install(app, system, owner, folder, *, host="127.0.0.1:5187",
                 and devices.enabled(owner))
 
     app.state.local_device_bridge = available
+    owner_key = sha256("\0".join((owner.scope_id, owner.actor_id)).encode()).hexdigest()
+    session = install_local_session(app, owner_key=owner_key, folder=folder, server=server,
+                                    clock=system.clock, available=available)
 
     async def local_state(request, project_id):
         if not available(request):
@@ -103,6 +107,8 @@ def install(app, system, owner, folder, *, host="127.0.0.1:5187",
         if mutex.locked():
             raise InvalidTransition("请先完成当前目录选择。")
         async with mutex:
+            async with session.lock:
+                epoch = await session.legacy_selection_epoch()
             path, state, device = await local_state(request, project_id)
             if data.device_id and (not device or device["id"] != data.device_id):
                 raise InvalidTransition("设备已变更，请刷新后重新连接。")
@@ -110,13 +116,16 @@ def install(app, system, owner, folder, *, host="127.0.0.1:5187",
                 selected = await asyncio.to_thread(chooser)
                 if not selected or await request.is_disconnected():
                     return {"binding": None}
-                if state is None:
-                    state = await connect(project_id, path)
-                # Registration is a pending request. The web user must still
-                # confirm the exact binding before any directory can be read.
-                row = await asyncio.to_thread(device_cli._register, path, state, selected, data.alias, new_selection=False)
-                if row["status"] in ("expired", "revoked"):
-                    row = await asyncio.to_thread(device_cli._register, path, state, selected, data.alias, new_selection=True)
+                async with session.lock:
+                    if epoch != await session.legacy_selection_epoch():
+                        raise InvalidTransition("本机连接已变化，请重新选择。")
+                    if state is None:
+                        state = await connect(project_id, path)
+                    # Registration is a pending request. The web user must still
+                    # confirm the exact binding before any directory can be read.
+                    row = await asyncio.to_thread(device_cli._register, path, state, selected, data.alias, new_selection=False)
+                    if row["status"] in ("expired", "revoked"):
+                        row = await asyncio.to_thread(device_cli._register, path, state, selected, data.alias, new_selection=True)
                 return {"binding": row}
             except subprocess.TimeoutExpired:
                 raise ApiError(408, ErrorCode.INVALID_REQUEST, "选择文件夹已超时，请重新选择。") from None

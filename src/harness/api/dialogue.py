@@ -253,6 +253,9 @@ def routes(system):
             bridge = getattr(request.app.state, "local_device_bridge", None)
             if bridge is not None and bridge(request):
                 result["local_device_bridge"] = 1
+            session = getattr(request.app.state, "local_session_available", None)
+            if session is not None and session(request):
+                result["local_session"] = 1
         if workspace_evidence is not None and workspace_evidence.enabled(_actor(request)):
             result["workspace_evidence"] = 1
         if workspace_waits is not None and workspace_waits.enabled(_actor(request)):
