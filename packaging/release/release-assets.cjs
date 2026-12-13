@@ -124,6 +124,37 @@ function webProxy(source, output) {
     assert.equal(config.split(expected).length, 2, 'The legacy ingress layout changed. Review the independent Web ingress.');
     config = config.replace(expected, replacement);
   }
+  // The personal UI owns these additional routes. Its native-file endpoints
+  // belong to the local device bridge and must never be forwarded by this site.
+  const personalRoutes = [
+    'GET:/api/harness/auth/feishu/(session|start|callback)',
+    'POST:/api/harness/auth/feishu/logout',
+    '(GET|POST):/api/harness/me/feishu/bots',
+    'DELETE:/api/harness/me/feishu/bots/[a-zA-Z0-9_-]+',
+    'POST:/api/harness/me/feishu/bots/[a-zA-Z0-9_-]+/(verify|select|check|resend|disconnect|inbound)',
+    '(GET|POST):/api/harness/conversations/[^/]+/feishu-sends',
+    'POST:/api/harness/conversations/[^/]+/feishu-sends/[^/]+/(confirm|cancel)',
+    'POST:/api/harness/conversations/[^/]+/messages/[^/]+/inputs/[^/]+/preview',
+    'GET:/api/harness/conversations/[^/]+/messages/[^/]+/inputs/[^/]+/lineage',
+    'GET:/api/harness/runtime/status',
+    'GET:/api/harness/tasks/[^/]+(/trace)?',
+    'POST:/api/harness/tasks/[^/]+/(cancel|resume|approvals/[^/]+|actions/[^/]+/resolve)',
+    'GET:/api/harness/artifacts/[^/]+',
+    '(GET|POST):/api/harness/memories',
+    'GET:/api/harness/memories/[^/]+',
+    'POST:/api/harness/memories/[^/]+/(confirm|reject|forget|revise)',
+    'GET:/api/harness/subscriptions/watch-candidates',
+    'POST:/api/harness/subscriptions',
+    'GET:/api/harness/subscriptions/[^/]+/(decisions|silent-digest)',
+    'POST:/api/harness/subscriptions/[^/]+/(check|decisions/[^/]+/label)',
+    'GET:/api/harness/suggestions',
+    'POST:/api/harness/suggestions/[^/]+/(accept|dismiss)',
+    'GET:/api/harness/research/leaderboard',
+    'POST:/api/harness/research/export',
+  ];
+  const dialogueMap = 'map "$request_method:$uri" $dialogue_denied {\n    default 0;\n';
+  replace(dialogueMap, dialogueMap.replace('default 0;', 'default 1;')
+    + personalRoutes.map(route => '    ~^' + route + '$ 0;\n').join(''));
   replace('\nserver {',
     '\nmap "$scheme:$remote_addr" $personal_requires_tls {\n' +
     '    default 0;\n' +
@@ -132,9 +163,13 @@ function webProxy(source, output) {
     '    ~^http: 1;\n' +
     '}\n\nserver {');
   replace('    location = / { return 302 /harness.html; }\n    location = /harness.html { try_files $uri =404; }\n',
+    '    location = /index.html {\n' +
+    '        add_header Cache-Control "no-store" always;\n' +
+    '        try_files $uri =404;\n' +
+    '    }\n' +
     '    location = /assets/dara-release.json {\n' +
     '        default_type application/json;\n' +
-    '        add_header Cache-Control "no-store";\n' +
+    '        add_header Cache-Control "no-store" always;\n' +
     '        try_files $uri =404;\n' +
     '    }\n' +
     '    location /fonts/ { try_files $uri =404; }\n');

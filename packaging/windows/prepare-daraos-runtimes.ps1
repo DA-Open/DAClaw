@@ -36,7 +36,7 @@ $pythonInstaller = Get-VendorFile 'python-3.13.13-amd64.exe' 'https://www.python
 $postgresArchive = Get-VendorFile 'pg16.zip' 'https://get.enterprisedb.com/postgresql/postgresql-16.16-4-windows-x64-binaries.zip' '0e826c1a89861d42ebd2cbbb39a98a6ee500e5a4777851b28649351813a9dd96'
 $wix = Get-VendorFile 'wix314.zip' 'https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip' '6ac824e1642d6f7277d0ed7ea09411a508f6116ba6fae0aa5f2c7daa2ff43d31'
 $inno = Get-VendorFile 'innosetup-6.7.4.exe' 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe' 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c' 'Pyrsys B.V.'
-$language = Get-VendorFile 'ChineseSimplified.raw.isl' 'https://raw.githubusercontent.com/jrsoftware/issrc/refs/heads/main/Files/Languages/ChineseSimplified.isl' 'e0b0b350e2245f3c5e65586dfe43d574f6e7f06f2261149aba284954b3fc9a8d'
+$language = Get-VendorFile 'ChineseSimplified-Inno-6.7.4.raw.isl' 'https://raw.githubusercontent.com/jrsoftware/issrc/c2913c993858a781fcb455bac8b8949c1c366cb8/Files/Languages/Unofficial/ChineseSimplified.isl' '7d544b9bb1d142cfa11f2e5d3cc8abe2e55f8e066c5124e3772675aa236e1278'
 
 $wixRoot = Join-Path $runtimeRoot 'wix'
 $installerParts = Join-Path $runtimeRoot 'python-parts'

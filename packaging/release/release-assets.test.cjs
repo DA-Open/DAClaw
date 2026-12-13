@@ -68,12 +68,24 @@ test('separate personal Web proxy keeps device routing restrictions and works wi
   webProxy(source, config);
   const output = fs.readFileSync(config, 'utf8');
   const baseline = fs.readFileSync(path.join(source, 'docker/harness/nginx.conf'), 'utf8').replace(/\r\n/g, '\n');
-  assert(output.startsWith(baseline.split('\nserver {')[0]));
+  const preamble = baseline.split('\nserver {')[0];
+  for (const unchanged of preamble.split('\n').filter(line => line.trim() !== 'default 0;')) {
+    assert(output.split('\n').includes(unchanged));
+  }
+  assert(output.includes('$dialogue_denied {\n    default 1;'));
+  assert(output.includes('$device_requires_tls {\n    default 0;'));
   assert(output.includes('location / { try_files $uri /index.html; }'));
   assert(output.includes('location /api/ { return 404; }'));
   assert(output.includes('proxy_pass http://127.0.0.1:8090/;'));
   assert(output.includes('if ($personal_requires_tls) { return 403; }'));
   assert(output.includes('location = /assets/dara-release.json'));
+  assert.match(output, /location = \/index\.html \{\n\s+add_header Cache-Control "no-store" always;/);
+  assert.match(output, /location = \/assets\/dara-release\.json \{\n\s+default_type application\/json;\n\s+add_header Cache-Control "no-store" always;/);
+  assert(output.includes('~^(GET|POST):/api/harness/conversations/[^/]+/feishu-sends$ 0;'));
+  assert(output.includes('~^POST:/api/harness/conversations/[^/]+/messages/[^/]+/inputs/[^/]+/preview$ 0;'));
+  assert(output.includes('~^GET:/api/harness/conversations/[^/]+/messages/[^/]+/inputs/[^/]+/lineage$ 0;'));
+  assert(!output.includes('/feishu/webhook'));
+  assert(!output.includes('/local-folder/discovery'));
   assert(!output.includes('location = /api/harness/version'));
   assert(output.includes('if ($dialogue_denied) { return 404; }'));
   assert(output.includes('if ($device_requires_tls) { return 401; }'));

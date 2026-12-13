@@ -12,6 +12,8 @@ The API target defaults to `http://127.0.0.1:8090/`. For an Nginx container, loo
 
 Check the configuration, switch the Web root to the new version, and reload the selected server. Verify the root, a SPA deep link, `/assets/dara-release.json`, and actual login to the configured API. A browser cannot acquire local desktop privileges from this package. If the API is unavailable, check the static page separately from the connection error.
 
+The personal Web site forwards only the listed HTTP methods and paths. The original desktop bridge handles native device and local-file operations. For a standalone loopback Nginx site, the TLS include glob may have zero matches. For TLS on a managed site, place the site's listener and certificate settings in that include directory.
+
 ## Local login before deployment
 
 With an isolated Harness API running on loopback, a build machine can also preview the extracted production assets through the source's existing Vite proxy. Run this from `build-work/source/web/` in the build output, or from `web/` in the corresponding checkout after `npm ci`. Enter a token issued by that API and check that an authorized test project appears.
