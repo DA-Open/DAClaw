@@ -120,8 +120,10 @@ class DeviceExports:
             data = analysis_text(data.decode("utf-8")).encode("utf-8")
         if not 0 < len(data) <= MAX_EXPORT_BYTES or b"\0" in data:
             raise NotFound("exportable result not found")
+        # CSV rows come from the verified table, excluding its header and embedded newlines.
+        row_count = len(table.rows) if form == "csv" else len(data.decode("utf-8").splitlines())
         await dialogue.check_task(actor, task)
-        return {"task_id": task.id, "artifact_id": artifact.id, "source_hash": artifact.content_hash,
+        return {"task_id": task.id, "artifact_id": artifact.id, "row_count": row_count, "source_hash": artifact.content_hash,
                 "format": form, "media_type": content_type, "sha256": sha256(data).hexdigest(), "size_bytes": len(data)}, data
 
     async def choices(self, actor, cid, mid):
@@ -241,10 +243,12 @@ class DeviceExports:
             device, binding = await self._grant(tx, actor, authenticated, scope)
             source["directory_id"] = binding["directory_id"]
             await self._stable_turn(tx, actor, source, conversation_id, binding_id=binding_id)
+            # Preserve existing export and revision request hashes.
+            identity = {k: v for k, v in source.items() if k != "row_count"}
             key_digest = text_digest(key)
             request_hash = text_digest(canonical_json([
                 source.get("operation", "create-one-file"), actor.scope_id, actor.actor_id, scope, device["id"], device["generation"],
-                binding["generation"], source, destination_digest,
+                binding["generation"], identity, destination_digest,
             ]))
             rows = await tx.rows(EXPORTS, {"device_id": device["id"], "conversation_id": conversation_id,
                                           "key_digest": key_digest}, limit=1)
@@ -299,6 +303,8 @@ class DeviceExports:
             )
         else:
             _, current, data = await self._source(actor, row["conversation_id"], source["message_id"], source["artifact_id"])
+        if "row_count" not in source:
+            current.pop("row_count", None)
         if current != {k: v for k, v in row["source"].items() if k != "directory_id"}:
             raise InvalidTransition("the original export representation changed")
         return data
@@ -341,11 +347,17 @@ class DeviceExports:
             if before["status"] != "approved":
                 raise InvalidTransition("the device has not approved a download for this export")
         data = await self._original(actor, before)
+        # Check the exact bytes for delivery outside the scope lock.
+        digest = sha256(data).hexdigest()
+        if digest != before["source"]["sha256"] or len(data) != before["source"]["size_bytes"]:
+            raise InvalidTransition("the downloaded bytes differ from the approved export")
         async with self.store.transaction() as tx:
             await tx.lock_scope(actor.scope_id)
             row = await self._device_row(tx, actor, authenticated, export_id, request_hash, lock=True)
             await self._grant(tx, actor, authenticated, row)
             await self._stable_turn(tx, actor, row["source"], row["conversation_id"], binding_id=row["binding_id"])
+            if row["source"]["sha256"] != digest or row["source"]["size_bytes"] != len(data):
+                raise InvalidTransition("the approved export changed during the download")
             if row["status"] != "approved" or row["deadline"] <= self.clock():
                 raise InvalidTransition("the download authorization has ended")
         return data, row["source"]
