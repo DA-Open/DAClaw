@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { File, FileText, Folder } from "lucide-react";
 import { LocalFolderPlan } from "./HarnessLocalFolderPlan";
+import { LocalFolderRecycle } from "./HarnessLocalFolderRecycle";
 import { HarnessLocalFolderEditor } from "./HarnessLocalFolderEditor";
 import { LocalFolderRevision } from "./HarnessLocalFolderRevision";
 import { HarnessError, key, type HarnessClient } from "./harnessClient";
@@ -275,6 +276,9 @@ export function HarnessLocalFolderTree({ client, projectId, connected, onVisit }
       {preview && view.gate?.remote_project && <LocalFolderPlan key={preview.version} client={client}
         project={projectId} file={preview} />}
     </section>}
+    {canRead && view.gate?.can_request_recycle && <LocalFolderRecycle key={projectId + "/" + view.target.directory}
+      client={client} project={projectId} entries={(list?.entries ?? []).filter(entry => entry.kind === "file")
+        .map(entry => [...parts, entry.name].join("/"))} onChanged={() => void refresh(destination.current)} />}
     {canRead && view.gate?.can_request_write && <HarnessLocalFolderEditor
       client={client} projectId={projectId} directory={view.target.directory} preview={preview}
       selectedFile={view.target.file} checkingPreview={Boolean(view.pending)}

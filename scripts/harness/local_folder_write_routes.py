@@ -186,4 +186,7 @@ def install_folder_writes(app, tree, folder: Path, available, *, enabled=None):
         result = await writes.operation(project_id, _operation_key(key))
         return JSONResponse(asdict(result), headers=_NO_STORE)
 
+    from scripts.harness.local_folder_recycle import install_folder_recycle
+
+    install_folder_recycle(app, tree, writes, authorize)
     return writes
