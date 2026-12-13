@@ -623,6 +623,11 @@ def routes(system):
                                      device_operation_id: str | None = Query(default=None, pattern=r"^export_[a-f0-9]{32}$")):
             view = await recovery_view(dialogue, _actor(request), cid, message_id, device_operation_id=device_operation_id)
             response.headers["Cache-Control"] = "no-store"
+            stage = view["workflow"]["transform"] if view.get("workflow") else view
+            if (getattr(system.config, "project_report_updates", False) and view["output"]["verified"]
+                    and view["output"]["available"]
+                    and any(item["source_id"] and not item["source_id"].startswith("att_") for item in stage["inputs"])):
+                view["report_updates_available"] = True
             return view
 
     @router.post("/conversations/{cid}/messages/{message_id}/retry", status_code=202)

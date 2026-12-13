@@ -30,6 +30,7 @@ from harness.contracts import Actor, ErrorCode, InvalidTransition, NotFound
 from harness.local_devices import _digest
 from scripts.harness.local_device_session import LOCAL_BRIDGE_PROBE, install_local_session
 from scripts.harness.local_folder_projects import _mac, install_folder_projects
+from scripts.harness.local_report_input_updates import install_report_input_check
 from scripts.harness.local_folder_plans import install_local_plans
 from scripts.harness.local_folder_order_refunds import install_order_refunds_bridge
 from scripts.harness.local_folder_revisions import install_local_revisions
@@ -247,6 +248,7 @@ def create_bridge(upstream, owner, folder, origin, web_dist, *, chooser=pick_fol
                             available=available, chooser=chooser, picker_lock=picker_lock, authority=authority)
     tree = install_folder_tree(api, system=system, owner=owner, session=session, state_path=state_path,
                                available=available, reveal=None, grant=authority.tree_grant)
+    install_report_input_check(api, tree=tree, session=session, authority=authority, available=available)
     install_local_plans(api, tree=tree, session=session, authority=authority, available=available)
     install_order_refunds_bridge(api, tree=tree, authority=authority, available=available)
     writes = install_folder_writes(api, tree, folder, available)

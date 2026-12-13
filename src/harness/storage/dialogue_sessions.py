@@ -29,10 +29,11 @@ _TABLES.update(workspace_snapshots=schema.workspace_snapshots, workspace_sealed_
 _TABLES["device_exports"] = schema.device_exports
 _TABLES.update(local_folder_projects=schema.local_folder_projects,
                local_folder_open_receipts=schema.local_folder_open_receipts, project_methods=schema.dialogue_project_methods)
+_TABLES["report_input_updates"] = schema.dialogue_report_input_updates
 _NAMES = (*_NAMES, "web_rules", "web_changes", "scheduled_rules", "scheduled_runs", "research_runs", "research_run_exports",
           "version_receipts", "local_devices", "device_pairings", "workspace_bindings", "workspace_evidence", "device_table_syncs",
           "workspace_snapshots", "workspace_sealed_artifacts", "device_exports", "local_folder_projects",
-          "local_folder_open_receipts", "project_methods")
+          "local_folder_open_receipts", "project_methods", "report_input_updates")
 _KEY = {name: "task_id" if name == "runs" else "id" for name in _NAMES}
 _TERMINAL = ("succeeded", "failed", "cancelled")
 _RESOURCE_FIELDS = ("sources", "selected", "attachments", "images", "notices", "personal_refs", "workspace_evidence_id",

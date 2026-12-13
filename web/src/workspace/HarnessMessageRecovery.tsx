@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Dialog } from "./components";
 import { PreviewTable } from "./HarnessArtifacts";
 import { LocalReportExport } from "./HarnessLocalReportExport";
+import { ReportInputUpdates } from "./HarnessReportInputUpdates";
 import { convPath, HarnessError, pathId, type HarnessClient, type Message, type Source } from "./harnessClient";
 import "./harness-message-recovery.css";
 
@@ -21,7 +22,7 @@ type DeviceReceipt = {
   deadline?: string; local_file_current: null;
 };
 type Recovery = Stage & {
-  message_id: string; reply_id: string; status: string; next_action: string;
+  message_id: string; reply_id: string; status: string; next_action: string; report_updates_available?: true;
   workflow?: { phase: string; previous_message_id: string | null; transform: Stage; analysis: Stage | null };
   workspace?: { kind: string; status?: string; alias?: string }; fixed_job?: FixedJob; device_operation?: DeviceReceipt;
 };
@@ -207,7 +208,7 @@ function RecoveryReceipt({ client, path, id }: { client: HarnessClient; path: st
   </section>;
 }
 
-function RecoveryPanel({ client, conversationId, message, projectId, canExport, canRevise, knownId }: Props & { knownId?: string }) {
+function RecoveryPanel({ client, conversationId, message, projectId, canExport, canRevise, knownId, onSelectSource }: Props & { knownId?: string }) {
   const path = convPath(conversationId) + "/messages/" + pathId(message.id) + "/recovery";
   const [refresh, setRefresh] = useState(0);
   const [id, setId] = useState(knownId ?? "");
@@ -231,6 +232,12 @@ function RecoveryPanel({ client, conversationId, message, projectId, canExport, 
         {value.workflow.previous_message_id && <p><a href={"/chat/" + pathId(conversationId) + "?message=" + pathId(value.workflow.previous_message_id)}>查看上一次流程的消息</a></p>}
       </>}
       <section className="dara-recovery-section" aria-label="结果可用性"><h4>结果可用性</h4><VerdictDetails output={value.output} /></section>
+      {value.report_updates_available && <ReportInputUpdates
+        client={client} conversation={conversationId} reply={value.reply_id} project={projectId}
+        select={projectId && onSelectSource ? async (source, rev, signal) => {
+          await currentOutput(client, projectId, source, rev, signal);
+          if (!signal.aborted) onSelectSource(source, rev);
+        } : undefined} />}
       {value.workspace && <p>{value.workspace.alias ? value.workspace.alias + " · " : ""}
         {value.workspace.status ? stateLabel(value.workspace.status) : "此次资料引用目前可读"}。资料明细见原答复。</p>}
       {value.fixed_job && <FixedSummary job={value.fixed_job} />}
@@ -483,7 +490,11 @@ function MessageControls(props: Props) {
       {selectionError && <p role="alert">{selectionError}</p>}
     </div>
     {mode === "recovery" && canRecover && allowed && <Dialog title="进度与依据" className="dara-data-preview dara-operation-dialog" close={close}>
-      <RecoveryPanel key={stamp} {...props} conversationId={conversationId} knownId={knownId} />
+      <RecoveryPanel key={stamp} {...props} conversationId={conversationId} knownId={knownId}
+        onSelectSource={onSelectSource ? (source, revision) => {
+          close();
+          onSelectSource(source, revision);
+        } : undefined} />
     </Dialog>}
     {mode === "device" && showDevice && <Dialog title="设备导出与修订" className="dara-data-preview dara-operation-dialog" close={close}>
       <DevicePanel key={stamp} {...props} canExport={canExportReply} canRevise={canReviseReply} knownId={knownId} />

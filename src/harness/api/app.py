@@ -563,6 +563,10 @@ def create_app(
         from .dialogue import routes as dialogue_routes
         app.include_router(account_routes(system))
         app.include_router(dialogue_routes(system))
+        if getattr(system.config, "project_report_updates", False):
+            from .report_input_updates import routes as update_routes
+
+            app.include_router(update_routes(system))
         if getattr(system.config, "project_methods", False):
             from .project_methods import routes as method_routes
             app.include_router(method_routes(system))

@@ -15,6 +15,7 @@ from harness.device_workspace import _Budget, _tree, read_selected_text_version,
 from harness.order_refunds_recipe import Confirmation, GOAL, MAX_INPUT_BYTES
 from harness.workspace_pages import MAX_SNAPSHOT
 from scripts.harness.local_folder_tree import _relative
+from scripts.harness.local_report_input_updates import record_local_source
 
 
 class ApprovedIn(BaseModel):
@@ -79,7 +80,10 @@ def install_order_refunds_bridge(app, *, tree, authority, available):
         grant, epoch, local = await tree._start(project_id)
         raw = await asyncio.to_thread(_csv, local, path, data.version)
         await tree._finish(project_id, grant, epoch, local)
-        return await authority.foreground_upload(project_id, filename, raw, key)
+        receipt = await authority.foreground_upload(project_id, filename, raw, key)
+        await asyncio.to_thread(record_local_source, tree.session, grant, path, data.version,
+                                receipt["source_id"], receipt["revision"])
+        return receipt
 
     @app.post("/projects/{project_id}/local-folder/order-refunds/policy")
     async def policy(project_id: str, request: Request, data: PolicyIn,
