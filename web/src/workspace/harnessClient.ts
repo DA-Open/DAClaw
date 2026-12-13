@@ -32,6 +32,7 @@ export type Message = WorkspaceMessageFields & {
   id: string; position: number; version: number; kind: "user" | "assistant" | "reminder";
   status?: Status; text?: string; task_id?: string; reply_to?: string; result_ref?: string; workflow_id?: string;
   mode?: "text" | "transform" | "analysis";
+  channel?: "feishu";
   notice?: { kind?: string; summary?: string; title?: string; topic?: string; status?: string; delivery?: { channel: string; status: string } };
   full_text_url?: string; preview_truncated?: boolean;
   progress?: { label: string; status: "running" | "succeeded" | "failed" | "unknown" | "needs_approval" };

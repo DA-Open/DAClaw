@@ -132,6 +132,7 @@ class HarnessConfig:
     feishu_timeout_sec: float = 10.0
     feishu_auto_dispatch: bool = False
     feishu_personal_schedules: bool = False
+    feishu_private_inbound: bool = False
     actor_model_key: str | None = field(default=None, repr=False)
     actor_model_test_endpoint: str | None = field(default=None, repr=False)
     public_web_origin: str | None = None
@@ -327,4 +328,5 @@ class HarnessConfig:
             feishu_timeout_sec=float(get("FEISHU_TIMEOUT_SEC") or cls.feishu_timeout_sec),
             feishu_auto_dispatch=get_bool("FEISHU_AUTO_DISPATCH", False),
             feishu_personal_schedules=get_bool("FEISHU_PERSONAL_SCHEDULES", False),
+            feishu_private_inbound=get_bool("FEISHU_PRIVATE_INBOUND", False),
         )

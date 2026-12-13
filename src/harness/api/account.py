@@ -13,7 +13,7 @@ from typing import Literal
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
 
-from pydantic import AliasChoices, Field, SecretStr
+from pydantic import AliasChoices, Field, SecretStr, StrictBool
 
 from ..contracts import Actor, ErrorCode, InvalidRequest, InvalidTransition, NotFound, utcnow
 from ..runtime.models.base import ModelError
@@ -86,6 +86,10 @@ class BotIn(_Input):
 
 class BotCode(_Input):
     code: str = Field(pattern=r"^[0-9]{6}$")
+
+
+class BotInbound(_Input):
+    enabled: StrictBool
 
 
 def _scheduler_feishu(root):
@@ -279,8 +283,10 @@ def routes(system):
                 scheduled = "ready"
             else:
                 scheduled = "waiting_scheduler"
+        inbound = getattr(getattr(system, "dialogue", None), "feishu_inbound", None)
         return result | {"delivery_available": delivery, "unavailable_reason": reason,
-                         "scheduled_delivery_status": scheduled, "private_chat_status": "not_enabled",
+                         "scheduled_delivery_status": scheduled, "private_chat_available": inbound is not None,
+                         "private_chat_status": await inbound.status(actor) if inbound is not None else "not_enabled",
                          "local_personal_entry": not registry.manages(actor) and
                          os.getenv("DARAOS_ENABLE_MANAGED_PERSONAL") == "1"}
 
@@ -299,6 +305,14 @@ def routes(system):
     async def verify_bot(bot_id: str, payload: BotCode, request: Request):
         actor = request.state.actor
         await bot_manager().verify(actor, bot_id, payload.code)
+        return await bot_view(actor)
+
+    @router.post("/me/feishu/bots/{bot_id}/inbound")
+    async def update_bot_inbound(bot_id: str, payload: BotInbound, request: Request):
+        if getattr(getattr(system, "dialogue", None), "feishu_inbound", None) is None:
+            raise InvalidTransition("此运行实例尚未启用飞书私聊问答。")
+        actor = request.state.actor
+        await bot_manager().set_inbound(actor, bot_id, payload.enabled)
         return await bot_view(actor)
 
     @router.post("/me/feishu/bots/{bot_id}/{action}")

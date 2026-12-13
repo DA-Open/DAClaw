@@ -464,6 +464,12 @@ def build_system(
                                                if entry.get("personal_feishu") is True})
     dispatcher.feishu_bots = feishu_bots
     gateway.feishu_bots = feishu_bots
+    feishu_inbound = None
+    if dialogue is not None and config.feishu_private_inbound:
+        from .feishu_socket import FeishuSocket
+        from .personal.feishu_inbound import FeishuInbound
+        feishu_inbound = FeishuInbound(dialogue, feishu_bots, feishu, runtime_clock, FeishuSocket())
+        dialogue.feishu_inbound = feishu_inbound
 
     web_watches = web_watch_runner = scheduled_tasks = scheduled_runner = research_archive = None
     if dialogue is not None:
@@ -535,6 +541,7 @@ def build_system(
         scheduler=Scheduler(repos, proactive, recovery, MockCalendarSource(), habits=habits, clock=clock,
                             data_workflows=dialogue.workflows if dialogue is not None else None,
                             web_watches=web_watch_runner, scheduled_tasks=scheduled_runner, research_archive=research_archive,
+                            feishu_inbound=feishu_inbound,
                             heartbeat_root=config.artifact_root, system_clock=runtime_clock,
                             dispatch_pending=dispatcher.dispatch_pending if config.feishu_auto_dispatch else None,
                             dispatch_configuration=feishu_dispatch_configuration),

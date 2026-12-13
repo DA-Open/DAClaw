@@ -313,6 +313,7 @@ from .local_folder_schema import local_folder_tables
 from .project_method_schema import project_method_table
 from .report_input_update_schema import report_input_update_table
 from .feishu_chat_schema import feishu_chat_table
+from .feishu_inbound_schema import feishu_inbound_tables
 
 web_watch_rules, web_watch_changes = web_watch_tables(metadata)
 scheduled_task_rules, scheduled_task_runs = scheduled_task_tables(metadata)
@@ -327,3 +328,4 @@ local_folder_projects, local_folder_open_receipts = local_folder_tables(metadata
 dialogue_project_methods = project_method_table(metadata)
 dialogue_report_input_updates = report_input_update_table(metadata)
 dialogue_feishu_sends = feishu_chat_table(metadata)
+dialogue_feishu_inbound, dialogue_feishu_sockets = feishu_inbound_tables(metadata)

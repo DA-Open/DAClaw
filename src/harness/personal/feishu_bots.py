@@ -85,6 +85,10 @@ class FeishuBots:
 
     def _select(self, state, bot_id):
         if state["selected"] != bot_id:
+            previous = state["bots"].get(state["selected"])
+            if previous is not None:
+                previous.pop("inbound_generation", None)
+                previous.pop("inbound_since", None)
             state["selected_since"] = datetime.fromtimestamp(self.clock(), tz=timezone.utc).isoformat()
             state["selection_generation"] = str(uuid4())
             state["selected"] = bot_id
@@ -103,7 +107,23 @@ class FeishuBots:
         if not bot or not bot["verified"]:
             return None
         return {k: bot[k] for k in ("id", "app_id", "app_secret", "recipient", "name")} | {
-            "selected_since": state.get("selected_since"), "selection_generation": state.get("selection_generation")}
+            "selected_since": state.get("selected_since"), "selection_generation": state.get("selection_generation"),
+            "inbound_generation": bot.get("inbound_generation"), "inbound_since": bot.get("inbound_since")}
+
+    async def set_inbound(self, actor, bot_id, enabled):
+        async with self._edit(actor) as state:
+            bot = self._item(state, actor, bot_id)
+            if enabled:
+                if bot_id == DEPLOYMENT or state["selected"] != bot_id or not bot["verified"]:
+                    raise InvalidTransition("请先验证并选中自己的飞书机器人。")
+                if not bot["recipient"].startswith("open_id:"):
+                    raise InvalidTransition("接收私聊需要用此应用内的个人 Open ID 重新完成验证码验证。")
+                if not bot.get("inbound_generation"):
+                    bot["inbound_generation"] = str(uuid4())
+                    bot["inbound_since"] = self.clock()
+            else:
+                bot.pop("inbound_generation", None)
+                bot.pop("inbound_since", None)
 
     async def view(self, actor, heartbeat, healthy):
         state = await self._read(actor)
@@ -125,6 +145,9 @@ class FeishuBots:
                 status = "unknown"
             items.append({k: bot[k] for k in ("id", "app_id", "name", "verified")} |
                          {"selected": state["selected"] == bot["id"], "status": status,
+                          "inbound_enabled": state["selected"] == bot["id"] and bool(bot.get("inbound_generation")),
+                          "inbound_can_enable": bot["verified"] and state["selected"] == bot["id"]
+                          and bot.get("recipient", "").startswith("open_id:"),
                           "checked_at": datetime.fromtimestamp(checked, tz=timezone.utc).isoformat() if checked else None})
         return {"enabled": self.manages(actor) and self.vault is not None, "items": items,
                 "selected_id": next((row["id"] for row in items if row["selected"]), None)}

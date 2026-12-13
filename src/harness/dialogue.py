@@ -78,6 +78,7 @@ class Dialogue:
         self.workspace_evidence = None
         self.workspace_pages = None
         self.workspace_waits = None
+        self.feishu_inbound = None
 
     async def dara(self, actor):
         return await self.store.create("conversations", actor, {"kind": "dara", "title": "你的 Dara", "project_id": None}, self.clock())
@@ -550,6 +551,9 @@ class Dialogue:
         if not row or row["task_id"] != task.id:
             raise NotFound("dialogue result is unavailable")
         conversation = await self.store.get("conversations", row["conversation_id"], actor)
+        inbound_id = row["body"].get("feishu_inbound_id")
+        if current and inbound_id and (self.feishu_inbound is None or not await self.feishu_inbound.permitted(actor, inbound_id)):
+            raise NotFound("Feishu private chat authorization changed")
         if row["position"] <= conversation["cleared"] or not await self.permitted(
             actor, conversation, row["body"], current=current, task_id=task.id,
         ):
@@ -622,12 +626,17 @@ class Dialogue:
 
     async def submit(self, actor, cid, key, text, mode, source_ids, reply_to, *, skills=None, workflow=None,
                      attachment_ids=(), auto_report=False, workspace_evidence_id=None, workspace_snapshot_id=None,
-                     expected_revisions=None):
+                     expected_revisions=None, feishu_inbound_id=None):
         conversation = await self.store.get("conversations", cid, actor)
         if len(set(attachment_ids)) != len(attachment_ids):
             raise InvalidRequest('choose distinct attachments')
         selection = skill_selection(skills, mode)
         identity = [text, mode, source_ids, reply_to]
+        if feishu_inbound_id:
+            if (conversation["kind"] != "dara" or self.feishu_inbound is None
+                    or not await self.feishu_inbound.permitted(actor, feishu_inbound_id)):
+                raise NotFound("Feishu private chat authorization changed")
+            identity.append({"feishu_inbound_id": feishu_inbound_id})
         if workspace_evidence_id:
             identity.append({"workspace_evidence_id": workspace_evidence_id})
         if workspace_snapshot_id:
@@ -702,6 +711,8 @@ class Dialogue:
             raise InvalidRequest("too many dependencies in this reply chain")
         body = {"text": text, "mode": mode, "reply_to": reply_to, "sources": list(source_map.values()),
                 "notices": notices, "selected": pins, "request_hash": request_hash}
+        if feishu_inbound_id:
+            body["feishu_inbound_id"] = feishu_inbound_id
         for field in ("personal_refs", "memory_evidence"):
             if inherited.get(field):
                 body[field] = inherited[field]
@@ -930,6 +941,8 @@ class Dialogue:
         text = body.get("reuse_text") or body.get("workflow", {}).get("goal", body["text"])
         user = base | {"skills": body.get("skills"), "id": ids[0], "kind": "user", "text": text, "reply_to": body["reply_to"], "mode": body["mode"]}
         assistant = base | {"id": ids[1], "kind": "assistant", "reply_to": ids[0], "status": UNAVAILABLE}
+        if body.get("feishu_inbound_id"):
+            user["channel"] = "feishu"
         if wait := body.get("workspace_wait"):
             user["created_at"] = wait["created_at"]
             assistant["workspace_wait"] = wait_view(row)

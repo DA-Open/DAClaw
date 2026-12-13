@@ -262,6 +262,7 @@ async def _running(dsn, postgres, folder, web_dist, identity, token, nonce, stop
         database_dsn=dsn, artifact_root=folder / "artifacts", data_version_root=folder / "versions",
         actor_model_key=identity.model_key, remote_local_folders=True, planned_workspace_tasks=True,
         project_methods=True, project_report_updates=True, feishu_auto_dispatch=False, feishu_personal_schedules=True,
+        feishu_private_inbound=True,
     )
     spec = _spec(owner, token, config.data_version_root)
     system = build_system(config, _PersonalOnly(), policy_spec=spec)

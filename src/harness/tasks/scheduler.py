@@ -31,6 +31,7 @@ def next_scheduled_check(sub, now):
 class Scheduler:
     def __init__(self, repos, controller, recovery: Recovery, calendar: MockCalendarSource, *,
                  habits=None, data_workflows=None, web_watches=None, scheduled_tasks=None, research_archive=None,
+                 feishu_inbound=None,
                  clock=utcnow, heartbeat_root: Path | None = None,
                  system_clock: Callable[[], datetime] | None = None,
                  dispatch_pending: Callable[[], Awaitable[None]] | None = None,
@@ -43,6 +44,7 @@ class Scheduler:
         self.web_watches = web_watches
         self.scheduled_tasks = scheduled_tasks
         self.research_archive = research_archive
+        self.feishu_inbound = feishu_inbound
         self.heartbeat_root = heartbeat_root
         self.dispatch_pending = dispatch_pending
         self.dispatch_configuration = dispatch_configuration
@@ -55,6 +57,8 @@ class Scheduler:
             await self.scheduled_tasks.tick()
         if self.research_archive is not None:
             await self.research_archive.tick()
+        if self.feishu_inbound is not None:
+            await self.feishu_inbound.tick()
         return recovered
 
     async def _core_tick(self):
@@ -249,14 +253,20 @@ class Scheduler:
                      "since": since.isoformat(), "until": due.isoformat()}, occurred_at=due, received_at=now))
 
     async def run_forever(self, *, stop, interval=5):
-        async with asyncio.TaskGroup() as group:
-            if self.web_watches is not None:
-                group.create_task(self._loop(self.web_watches.tick, stop, interval, heartbeat=False))
-            if self.scheduled_tasks is not None:
-                group.create_task(self._loop(self.scheduled_tasks.tick, stop, interval, heartbeat=False))
-            if self.research_archive is not None:
-                group.create_task(self._loop(self.research_archive.tick, stop, interval, heartbeat=False))
-            await self._loop(self._core_tick, stop, interval, heartbeat=True)
+        try:
+            async with asyncio.TaskGroup() as group:
+                if self.web_watches is not None:
+                    group.create_task(self._loop(self.web_watches.tick, stop, interval, heartbeat=False))
+                if self.scheduled_tasks is not None:
+                    group.create_task(self._loop(self.scheduled_tasks.tick, stop, interval, heartbeat=False))
+                if self.research_archive is not None:
+                    group.create_task(self._loop(self.research_archive.tick, stop, interval, heartbeat=False))
+                if self.feishu_inbound is not None:
+                    group.create_task(self._loop(self.feishu_inbound.tick, stop, interval, heartbeat=False))
+                await self._loop(self._core_tick, stop, interval, heartbeat=True)
+        finally:
+            if self.feishu_inbound is not None:
+                await self.feishu_inbound.close()
 
     async def _loop(self, tick, stop, interval, *, heartbeat):
         while not stop.is_set():

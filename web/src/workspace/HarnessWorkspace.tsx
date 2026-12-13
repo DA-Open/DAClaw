@@ -1396,6 +1396,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
               if (item.mode === "analysis" && item.workflow_id && workflowInputs.has(item.workflow_id)) return null;
               return <section className={turnClass} key={item.id} {...anchorProps}><div className="dara-user-message">
                 {item.quote && !item.workflow_id && <blockquote className="dara-reply-quote">{item.quote.text}</blockquote>}
+                {item.channel === "feishu" && <small>来自飞书私聊</small>}
                 <p>{flow?.analysis_goal || item.text}</p>
                 {item.reused_from_message_id && <small>复用历史分析的数据</small>}
                 {active && !!item.inputs?.length && <HarnessMessageInputs client={client} cid={active.id} mid={item.id}
