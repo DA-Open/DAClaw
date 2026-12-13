@@ -310,6 +310,7 @@ from .version_receipt_schema import version_receipt_table
 from .local_device_schema import (device_export_table, local_device_tables, table_sync_table, workspace_evidence_table,
                                   workspace_snapshot_tables)
 from .local_folder_schema import local_folder_tables
+from .project_method_schema import project_method_table
 
 web_watch_rules, web_watch_changes = web_watch_tables(metadata)
 scheduled_task_rules, scheduled_task_runs = scheduled_task_tables(metadata)
@@ -321,3 +322,4 @@ device_table_syncs = table_sync_table(metadata)
 workspace_snapshots, workspace_sealed_artifacts = workspace_snapshot_tables(metadata)
 device_exports = device_export_table(metadata)
 local_folder_projects, local_folder_open_receipts = local_folder_tables(metadata)
+dialogue_project_methods = project_method_table(metadata)

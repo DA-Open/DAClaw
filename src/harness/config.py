@@ -137,6 +137,7 @@ class HarnessConfig:
     model_call_measurement: bool = False
     remote_local_folders: bool = False
     planned_workspace_tasks: bool = False
+    project_methods: bool = False
 
     def __post_init__(self) -> None:
         if self.db_pool_size <= 0 or self.db_max_overflow < 0:
@@ -312,6 +313,7 @@ class HarnessConfig:
             model_call_measurement=get_bool("MODEL_CALL_MEASUREMENT", False),
             remote_local_folders=get_bool("REMOTE_LOCAL_FOLDERS", False),
             planned_workspace_tasks=get_bool("PLANNED_WORKSPACE_TASKS", False),
+            project_methods=get_bool("PROJECT_METHODS", False),
             pilot_clock=pilot_clock,
             feishu_base_url=get("FEISHU_BASE_URL") or cls.feishu_base_url,
             feishu_app_id_env=get("FEISHU_APP_ID_ENV") or cls.feishu_app_id_env,

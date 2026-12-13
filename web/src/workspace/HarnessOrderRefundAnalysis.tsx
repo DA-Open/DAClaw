@@ -2,10 +2,10 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Dialog } from "./components";
 import { convPath, key, pathId, type Flow, type HarnessClient, type Page, type Source } from "./harnessClient";
 import { localFolderPreview, localFolderStatus, type LocalFolderPreview } from "./harnessLocalFolderTreeApi";
+import { ChooseProjectMethod, SaveProjectMethod, type ProjectMethod } from "./HarnessProjectMethods";
 
-type FieldNames = { key: string; date: string; amount: string };
-type Columns = { orders: FieldNames; refunds: FieldNames };
-type Output = "summary" | "table";
+type Columns = ProjectMethod["spec"]["columns"];
+type Output = ProjectMethod["spec"]["output"];
 type Role = keyof Columns;
 type LocalTable = { path: string; local_version?: string; headers: string[]; size_bytes: number; format: string };
 type Pending = { fingerprint: string; key: string; snapshot?: string };
@@ -56,6 +56,7 @@ function ReconciliationForm({client, projectId, conversationId}: {
   const [months, setMonths] = useState(["", ""]);
   const [choices, setChoices] = useState<Array<Source | undefined>>(Array.from({ length: 4 }));
   const [columns, setColumns] = useState<Columns>(defaultColumns);
+  const [method, setMethod] = useState<string>();
   const [output, setOutput] = useState<Output>("summary");
   const [tablePath, setTablePath] = useState("");
   const [table, setTable] = useState<{ data: LocalTable; key: string }>();
@@ -139,6 +140,14 @@ function ReconciliationForm({client, projectId, conversationId}: {
       setPolicy(preview);
     });
   }
+  function selectMethod(item?: ProjectMethod) {
+    setMethod(item?.id);
+    setConfirm(false);
+    if (item) {
+      setColumns(item.spec.columns);
+      setOutput(item.spec.output);
+    }
+  }
   const ready = !busy && !flow && confirm && policy && months.every(Boolean) && months[0] !== months[1]
     && choices.every(item => item?.revision != null && Number.isSafeInteger(item.revision) && item.revision > 0)
     && new Set(choices.map(item => item?.id)).size === 4
@@ -150,7 +159,7 @@ function ReconciliationForm({client, projectId, conversationId}: {
       const inputs = choices.map((item, index) => ({
         source_id: item!.id, revision: item!.revision, role: roles[index % 2], month: months[Math.floor(index / 2)],
       }));
-      const body = { months, inputs, columns, output, confirm: true };
+      const body = { months, inputs, columns, output, method_id: method, confirm: true };
       const fingerprint = JSON.stringify([body, policy.path, policy.version]);
       let operation = pending.current;
       if (!operation || operation.fingerprint !== fingerprint) pending.current = operation = { fingerprint, key: key() };
@@ -176,6 +185,8 @@ function ReconciliationForm({client, projectId, conversationId}: {
         : ["failed", "cancelled"].includes(flow.phase) ? <p role="alert">
           {flow.analysis_error?.message || flow.transform_error?.message || flow.error || "核算未完成。"}
         </p> : <p role="status">核算正在原会话运行。</p>}
+      {flow.transform_status === "succeeded" && <SaveProjectMethod client={client}
+        projectId={projectId} conversationId={conversationId} flowId={flow.id} />}
       {proof && <details>
         <summary>核对所用表、字段及口径版本</summary>
         <ul>{proof.inputs.map(item => <li key={item.source_id}>
@@ -201,6 +212,7 @@ function ReconciliationForm({client, projectId, conversationId}: {
         {table && <p>{table.data.path} · {table.data.headers.join("、")}{" "}
           <button type="button" className="dara-chip" disabled={busy} onClick={publish}>确认将此版本发布为项目源</button></p>}
       </details>
+      <ChooseProjectMethod client={client} projectId={projectId} onSelect={selectMethod} />
       <form className="dara-dialog-form" onSubmit={submit}>
         <fieldset disabled={busy} onChange={() => setConfirm(false)}>
           <legend>月份和项目表</legend>
@@ -222,7 +234,7 @@ function ReconciliationForm({client, projectId, conversationId}: {
             })}
           </section>)}
         </fieldset>
-        <fieldset disabled={busy}>
+        <fieldset disabled={busy || Boolean(method)}>
           <legend>确认字段映射</legend>
           {roles.map(role => fields.map(field => <label key={role + field}>{roleName[role]}{fieldName[field]}{" "}
             <input value={columns[role][field]} maxLength={96} onChange={event => {

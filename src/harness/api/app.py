@@ -563,6 +563,9 @@ def create_app(
         from .dialogue import routes as dialogue_routes
         app.include_router(account_routes(system))
         app.include_router(dialogue_routes(system))
+        if getattr(system.config, "project_methods", False):
+            from .project_methods import routes as method_routes
+            app.include_router(method_routes(system))
         from .web_watches import routes as web_watch_routes
         app.include_router(web_watch_routes(system))
         if system.scheduled_tasks is not None:
