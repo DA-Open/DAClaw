@@ -51,6 +51,7 @@ function outcomeText(receipt: LocalWriteReceipt) {
   if (receipt.reason === "private_state_requires_same_volume") return "原件写入要求项目文件夹与本机私有操作目录位于同一磁盘卷。当前文件仍可预览。";
   if (receipt.reason === "private_state_unavailable") return "此卷无法保留私有的操作记录。请核对本机 NTFS 磁盘权限。当前文件仍可预览。";
   if (receipt.reason === "unsupported_volume") return "原件写入需要本机 NTFS 磁盘。";
+  if (receipt.reason === "unsupported_file_metadata") return "无法安全保留此文件的 Windows 属性、权限或附加数据。原件保持只读，可另存为新的文本文件。";
   if (receipt.reason === "authorization_required") return "本机写权限已变化，请重新核对授权。";
   return "操作未完成。请检查本机文件状态。";
 }

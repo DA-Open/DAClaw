@@ -1,6 +1,7 @@
 from dataclasses import replace
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 
@@ -308,7 +309,10 @@ def test_root_replacement_and_linked_or_streamed_files_fail_closed(local):
     alias.unlink()
     expected = _fresh(store, scope, target.name)
     Path(str(target) + ":metadata").write_bytes(b"stream")
-    assert _replace(store, scope, "streams", target.name, current=expected).status == "rejected"
+    receipt = _replace(store, scope, "streams", target.name, current=expected)
+    assert receipt.status == "rejected"
+    assert receipt.reason == "unsupported_file_metadata"
+    assert _read_other(target) == OLD
     assert _read_other(Path(str(target) + ":metadata")) == b"stream"
     moved = root.with_name("旧根")
     root.rename(moved)
@@ -316,6 +320,21 @@ def test_root_replacement_and_linked_or_streamed_files_fail_closed(local):
     target.write_bytes(EXTERNAL)
     assert _replace(store, scope, "new-root", target.name, current=expected).reason == "root_changed"
     assert _read_other(target) == EXTERNAL and _read_other(moved / target.name) == OLD
+
+
+def test_readonly_original_still_previews_and_refuses_replacement(local):
+    root, _, store, scope = local
+    target = root / "readonly.txt"
+    target.write_bytes(OLD)
+    target.chmod(stat.S_IREAD)
+    try:
+        preview = read_preview(root, target.name, expected_root=scope.root_identity)
+        assert "交付前" in preview["text"]
+        receipt = _replace(store, scope, "readonly", target.name, current=preview["version"])
+        assert (receipt.status, receipt.reason) == ("rejected", "unsupported_file_metadata")
+        assert _read_other(target) == OLD
+    finally:
+        target.chmod(stat.S_IREAD | stat.S_IWRITE)
 
 
 def test_disabled_writer_uses_current_history_and_recovers_only_interrupted_preimages(local):

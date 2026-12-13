@@ -292,6 +292,10 @@ def _security_parts(descriptor):
             bool(control & _DACL_PROTECTED))
 
 
+class UnsupportedFileMetadata(WorkspaceReadError):
+    """A requested mutation cannot safely preserve the original metadata."""
+
+
 def preserve_permissions(original, staged):
     descriptor = _security(original)
     expected = _security_parts(descriptor)
@@ -299,17 +303,17 @@ def preserve_permissions(original, staged):
     if expected == current:
         return
     if expected[:2] != current[:2]:
-        raise WorkspaceReadError("Replacement cannot preserve the workspace file owner and group.")
+        raise UnsupportedFileMetadata("Replacement cannot preserve the workspace file owner and group.")
     protection = _SET_PROTECTED_DACL if expected[3] else _SET_UNPROTECTED_DACL
     if (not _set_security(staged, _DACL | protection, descriptor)
             or _security_parts(_security(staged)) != expected):
-        raise WorkspaceReadError("Replacement cannot preserve the workspace file permissions.")
+        raise UnsupportedFileMetadata("Replacement cannot preserve the workspace file permissions.")
 
 
 def require_plain_text_file(handle, path):
     info = _win_checked(handle, path, directory=False, hide=True)
     if info.attributes & (0x1 | 0x200 | 0x800 | 0x4000):  # Read-only, sparse, compressed, encrypted.
-        raise WorkspaceReadError("Replacement cannot preserve this workspace file's attributes.")
+        raise UnsupportedFileMetadata("Replacement cannot preserve this workspace file's attributes.")
 
 
 def require_single_stream(handle):
@@ -318,4 +322,4 @@ def require_single_stream(handle):
         raise ctypes.WinError(ctypes.get_last_error())
     next_entry, size = struct.unpack_from("<II", streams)
     if next_entry or streams.raw[24:24 + size] != "::$DATA".encode("utf-16-le"):
-        raise WorkspaceReadError("Replacement cannot preserve this workspace file's additional streams.")
+        raise UnsupportedFileMetadata("Replacement cannot preserve this workspace file's additional streams.")

@@ -68,7 +68,13 @@ def install_folder_moves(app, tree, writes, authorize):
         scope = WriteScope(local.path, local.identity, grant.binding_id, grant.binding_generation)
         try:
             observed: EntryVersion = await asyncio.to_thread(writes.writer.inspect, scope, path)
-        except (OSError, WorkspaceReadError):
+        except WorkspaceReadError as exc:
+            if str(exc) == "unsupported_file_metadata":
+                raise InvalidTransition("此文件有无法安全保留的 Windows 文件属性或数据流，仅可预览。") from None
+            if str(exc) in {"unsupported_volume", "private_state_unavailable", "private_state_requires_same_volume"}:
+                raise InvalidTransition("此卷无法建立安全的本机写入记录，文件仍可预览。") from None
+            raise InvalidTransition("无法核对文件，可能已被外部移动、占用或超出限制。") from None
+        except OSError:
             raise InvalidTransition("无法核对文件，可能已被外部移动、占用或超出限制。") from None
         hint = await asyncio.to_thread(_recorded_table, tree.state_path(project_id), local, grant, path)
         await tree._finish(project_id, grant, epoch, local)

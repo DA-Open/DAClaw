@@ -157,6 +157,8 @@ def _scope_range(scope):
 
 
 def _error(exc):
+    if os.name == "nt" and isinstance(exc, _win.UnsupportedFileMetadata):
+        return "unsupported_file_metadata"
     code = getattr(exc, "winerror", None)
     if code in {32, 33}:
         return "file_in_use"
@@ -278,7 +280,18 @@ class WorkspaceWrites:
         state = self._state_dir
         if root.is_relative_to(state) or state.is_relative_to(root):
             raise _Stopped("rejected", "private_state_overlaps_project")
-        with _tree(root) as workspace, _win.private_tree(state.parent) as state_parent, ExitStack() as stack:
+        with ExitStack() as stack:
+            try:
+                workspace = stack.enter_context(_tree(root))
+            except WorkspaceReadError:
+                if not create and root.drive.casefold() == state.drive.casefold():
+                    try:
+                        root.lstat()
+                    except FileNotFoundError:
+                        if not self._journal_exists(state / "workspace-writes.sqlite3"):
+                            raise _Stopped("rejected", "operation_missing") from None
+                raise
+            state_parent = stack.enter_context(_win.private_tree(state.parent))
             if workspace.identity != scope.root_identity:
                 raise _Stopped("conflict", "root_changed")
             try:
@@ -321,11 +334,6 @@ class WorkspaceWrites:
         if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400 or info.st_nlink != 1:
             raise WorkspaceReadError("The workspace write journal must be a private file.")
         return True
-
-    def _may_have_journal(self, scope):
-        if os.path.normcase(scope.root.drive) != os.path.normcase(self._state_dir.drive):
-            return True
-        return self._journal_exists(self._state_dir / "workspace-writes.sqlite3")
 
     def _db(self, disk, *, create=True, read_only=False):
         path = disk.private.root / "workspace-writes.sqlite3"
@@ -370,6 +378,8 @@ class WorkspaceWrites:
                 return EntryVersion(path.split("/")[-1], seen["kind"], seen["version"], seen["size"])
         except _Stopped as exc:
             raise WorkspaceReadError(exc.reason) from None
+        except _win.UnsupportedFileMetadata as exc:
+            raise WorkspaceReadError(_error(exc)) from None
         except OSError:
             raise WorkspaceReadError("unsafe_or_unavailable") from None
 
@@ -566,8 +576,6 @@ class WorkspaceWrites:
         owner = _scope_key(scope)
         fingerprint = _fingerprint(intent)
         create = intent.kind != "recover"
-        if not create and not self._may_have_journal(scope):
-            raise _Stopped("rejected", "operation_missing")
         with self._workspace(scope, create=create) as disk, closing(self._db(disk, create=create)) as db:
             inserted = db.execute("INSERT OR IGNORE INTO writes (scope, operation, fingerprint) VALUES (?, ?, ?)",
                                   (owner, key, fingerprint)).rowcount
@@ -614,8 +622,6 @@ class WorkspaceWrites:
             self._supported(write=False)
             _key(key)
             _authorize(authorize)
-            if not self._may_have_journal(scope):
-                return WriteReceipt(key, "rejected", reason="operation_missing")
             with self._workspace(scope, create=False) as disk, closing(self._db(disk, create=False)) as db:
                 owner = _scope_key(scope)
                 row = self._lookup(db, owner, key) if generation is None or generation == scope.generation else None
@@ -651,8 +657,7 @@ class WorkspaceWrites:
         try:
             self._supported(write=False)
             _authorize(authorize)
-            if not self._may_have_journal(scope):
-                return []
+            # The held volume, not the drive letter spelling, locates history.
             with self._workspace(scope, create=False) as disk, closing(self._db(disk, create=False, read_only=True)) as db:
                 lower, upper = _scope_range(scope)
                 rows = db.execute(
