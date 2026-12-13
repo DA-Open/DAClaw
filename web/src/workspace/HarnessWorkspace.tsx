@@ -17,6 +17,8 @@ import type { ComposerSkill, ComposerSkillId, HarnessSkill, SourceKind } from ".
 import { HarnessAccountAvatar } from "./HarnessAccountAvatar";
 import { HarnessReminder } from "./HarnessReminder";
 import { HarnessSettings } from "./HarnessSettings";
+import { FeishuSendDialog, FeishuSendHistory } from "./HarnessFeishuSend";
+import { createFeishuPreview, explicitFeishuText, useFeishuHistory, type FeishuDraft } from "./feishuChatSendApi";
 import { HarnessLocalFolderProject } from "./HarnessLocalFolderProject";
 import type { LocalFolderProject } from "./harnessDeviceApi";
 import { useHarnessLocalSession } from "./useHarnessLocalSession";
@@ -281,6 +283,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   const [catalogRetry, setCatalogRetry] = useState(0);
   const [catalog, setCatalog] = useState<HarnessSkill[]>();
   const [capabilities, setCapabilities] = useState(readHarnessCapabilities);
+  const [feishuChatEnabled, setFeishuChatEnabled] = useState(false);
   const localSession = useHarnessLocalSession(client, capabilities.local_session === 1);
   const localConnection = capabilities.local_session === 1 ? localSession.state?.status === "connected" : undefined;
   const canOpenLocalProject = capabilities.local_folder_projects === 1 && capabilities.local_session === 1;
@@ -294,11 +297,13 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   useEffect(() => {
     const abort = new AbortController();
     setCatalog(undefined); setCatalogError("");
-    void client.get<Page<HarnessSkill> & { max_table_inputs?: number } & NonNullable<Parameters<typeof readHarnessCapabilities>[0]>>("/dialogue/skills", abort.signal).then(value => {
+    void client.get<Page<HarnessSkill> & { max_table_inputs?: number; feishu_chat_sends?: number }
+      & NonNullable<Parameters<typeof readHarnessCapabilities>[0]>>("/dialogue/skills", abort.signal).then(value => {
       if (abort.signal.aborted) return;
       setTableLimit(value.max_table_inputs ?? 12);
       setCatalog(value.items);
       setCapabilities(readHarnessCapabilities(value));
+      setFeishuChatEnabled(value.feishu_chat_sends === 1);
     })
       .catch(error => { if (!abort.signal.aborted) setCatalogError(String(error)); });
     return () => abort.abort();
@@ -336,6 +341,11 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   const imageInput = useRef<HTMLInputElement>(null);
   const textInput = useRef<HTMLInputElement>(null);
   const [quoteDraft, setQuoteDraft] = useState<QuoteDraft>();
+  const [feishuDraft, setFeishuDraft] = useState<FeishuDraft & { scope: string }>();
+  const [feishuRefresh, setFeishuRefresh] = useState(0);
+  const refreshFeishu = useCallback(() => setFeishuRefresh(current => current + 1), []);
+  const feishuRequest = useRef<AbortController>(undefined);
+  const feishuRetry = useRef<{ scope: string; text: string; key: string }>(undefined);
   const [readingQuote, setReadingQuote] = useState<string>();
   const quoteRead = useRef(0);
   const quoteScopeRef = useRef<string>(undefined);
@@ -363,6 +373,9 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   const localEvidenceFolder = projectFolder?.status === "available";
   const canSaveInLocalFolder = localFolderTree && localEvidenceFolder && projectFolder.can_request_write === true;
   const draftKey = id ? "chat:" + id : "new:" + (project ?? "");
+  const canOpenFeishu = feishuChatEnabled && !anchor && (!id || !!active);
+  const visibleFeishuDraft = canOpenFeishu && feishuDraft?.scope === draftKey ? feishuDraft : undefined;
+  const feishuHistory = useFeishuHistory(client, canOpenFeishu ? active?.id : undefined, feishuRefresh);
   const workspaceBinding = capabilities.workspace_wait === 1 && workspaceInput?.draft === draftKey &&
     workspaceInput.binding.project_id === activeProject ? workspaceInput.binding : undefined;
   const text = drafts[draftKey] ?? "";
@@ -400,6 +413,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   const replyTarget = parent && active ? byId.get(parent) : undefined;
 
   useEffect(() => { currentDraft.current = draftKey; }, [draftKey]);
+  useLayoutEffect(() => () => feishuRequest.current?.abort(), [draftKey, anchor]);
   useLayoutEffect(() => {
     quoteScopeRef.current = quoteScope;
     return () => {
@@ -626,6 +640,8 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
     if (to !== location.pathname + location.search) { setConversation(undefined); setTimeline({ items: [] }); setFlows({}); }
     setParent(undefined); setWorkspaceInput(undefined); setPickerProject(undefined); closeComposerMenu(); setReminder(undefined);
     setDiscoveryDraft(undefined);
+    feishuRequest.current?.abort();
+    setFeishuDraft(undefined);
     quoteRead.current += 1;
     quoteSend.current?.abort();
     setQuoteDraft(undefined);
@@ -881,6 +897,19 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
       if (!reuseReply) setQuoteDraft({ ...quote, dialog: "send" });
       return;
     }
+    const sendToFeishu = !anchor && !conflictingInputs && !workspaceBinding && !handoffDraft && !reuseReply
+      ? explicitFeishuText(text) : undefined;
+    if (sendToFeishu !== undefined) {
+      if (!catalog) {
+        setError(catalogError ? "暂时无法核对飞书发送能力。请重新读取能力后重试。" : "正在核对飞书发送能力，请稍后重试。");
+        return;
+      }
+      if (feishuChatEnabled) {
+        if (canOpenFeishu) await submitFeishuPreview(sendToFeishu, text);
+        else setError("正在核对原会话，请稍后再试。");
+        return;
+      }
+    }
     const question = text.trim();
     setSending(true); setError("");
     const pending = retry.current;
@@ -992,6 +1021,65 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
       void refreshNavigation().catch(() => {});
     } catch (error) { setError(String(error)); }
     finally { setSending(false); }
+  }
+
+  function closeFeishu() {
+    feishuRequest.current?.abort();
+    setFeishuDraft(undefined);
+    refreshFeishu();
+  }
+
+  async function submitFeishuPreview(value: string, original?: string) {
+    if (!canOpenFeishu || !value.trim() || (feishuRequest.current && !feishuRequest.current.signal.aborted)) return;
+    const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]);
+    feishuRequest.current = controller;
+    setFeishuDraft({ scope: draftKey, text: value, original, busy: true });
+    const retry = feishuRetry.current;
+    const request = retry?.scope === draftKey && retry.text === value ? retry.key : key();
+    feishuRetry.current = { scope: draftKey, text: value, key: request };
+    try {
+      let cid = currentConversation;
+      if (!cid) {
+        if (draftConversation.current?.draft !== draftKey) draftConversation.current = { draft: draftKey };
+        const draft = draftConversation.current;
+        if (!draft.cid) {
+          const created = await client.write<Conversation>("/conversations", "POST", {
+            title: "飞书发送", project_id: project,
+          }, undefined, signal);
+          draft.cid = created.id;
+        }
+        if (controller.signal.aborted) return;
+        cid = draft.cid;
+      }
+      const record = await createFeishuPreview(client, cid, value, request, signal);
+      if (controller.signal.aborted) return;
+      if (record.conversation_id !== cid || record.text !== value) throw new Error("Unexpected Feishu send preview");
+      feishuRetry.current = undefined;
+      const scope = currentConversation ? draftKey : "chat:" + cid;
+      setDrafts(current => {
+        const kept = original !== undefined && current[draftKey] === original ? undefined : current[draftKey];
+        if (scope === draftKey && kept === current[draftKey]) return current;
+        const entries = Object.entries(current).filter(([name]) => name !== draftKey && name !== scope);
+        if (kept) entries.push([scope, kept]);
+        return Object.fromEntries(entries.slice(-40));
+      });
+      if (!currentConversation) {
+        draftConversation.current = undefined;
+        go("/chat/" + pathId(cid), true);
+        void refreshNavigation().catch(() => {});
+      }
+      setFeishuDraft({ scope, text: value, record });
+      refreshFeishu();
+    } catch (problem) {
+      if (!controller.signal.aborted) {
+        setFeishuDraft({ scope: draftKey, text: value, original, error: problem instanceof HarnessError
+          ? problem.message : "未取得发送预览，可以重试这段原文。" });
+        if (!currentConversation) void refreshNavigation().catch(() => {});
+      }
+    } finally {
+      if (feishuRequest.current === controller) feishuRequest.current = undefined;
+    }
   }
 
   async function retryMessage(item: Message) {
@@ -1283,7 +1371,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
           {historical.retryable && <button type="button" className="dara-secondary" onClick={historical.retry}>重新定位</button>}
           <button type="button" className="dara-secondary" onClick={() => go(location.pathname, true)}>返回最新消息</button>
         </div>}
-        {id && (id !== "dara" || items.length > 0) && <div className="dara-log" ref={log} onScroll={event => {
+        {id && (id !== "dara" || items.length > 0 || feishuHistory.items.length > 0) && <div className="dara-log" ref={log} onScroll={event => {
           const node = event.currentTarget; follow.current = node.scrollHeight - node.scrollTop - node.clientHeight < 100;
         }}><div className="dara-thread" aria-label="对话消息">
           {active && shownTimeline?.before && <button type="button" className="dara-secondary" disabled={historical.loadingMore} onClick={() => {
@@ -1372,6 +1460,8 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
                 } : undefined} />}
             </div></section>;
           })}
+          {canOpenFeishu && <FeishuSendHistory history={feishuHistory}
+            inspect={record => setFeishuDraft({ scope: draftKey, text: record.text, record })} />}
         </div></div>}
         <div className={id ? "dara-thread-composer" : "dara-home"}><div className={id ? "" : "dara-home-inner"}>
           {!id && <h1>{project ? projects.items.find(value => value.id === project)?.name ?? "项目对话" : "今天想聊些什么？"}</h1>}
@@ -1456,6 +1546,8 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
                 aria-expanded={composerMenu === "skills"} aria-controls={composerMenu === "skills" ? "dara-composer-skills" : undefined}
                 data-composer-trigger="skills" disabled={sending || !!workspaceBinding}
                 onClick={() => setComposerMenu(menu => menu === "skills" ? undefined : "skills")}><Puzzle size={16} /><span>更多技能</span></button>
+              {canOpenFeishu && <button type="button" className="dara-chip" disabled={sending}
+                onClick={() => { closeComposerMenu(); setFeishuDraft({ scope: draftKey, text: "" }); }}>发到飞书</button>}
               <button type="submit" aria-label="发送" className="dara-send"
                 disabled={!canSend}><ArrowUp size={20} /></button>
             </div>
@@ -1473,6 +1565,10 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
         </div></div>
       </>}
     </main>
+    {visibleFeishuDraft && <FeishuSendDialog key={visibleFeishuDraft.scope + "/" + (visibleFeishuDraft.record?.id ?? "preview")}
+      client={client} draft={visibleFeishuDraft} close={closeFeishu} onChange={refreshFeishu}
+      onPreview={value => void submitFeishuPreview(value, visibleFeishuDraft.original)}
+      openSettings={() => { closeFeishu(); openSettings(); }} />}
     {quote?.dialog === "send" && <ConfirmTextQuote message={quoteMessage}
       close={() => setQuoteDraft({ ...quote, dialog: undefined })} send={() => void sendTextQuote()} />}
     {quote?.dialog === "save" && activeProject && canSaveInLocalFolder &&

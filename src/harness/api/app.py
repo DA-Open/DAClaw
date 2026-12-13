@@ -561,8 +561,10 @@ def create_app(
     if dialogue:
         from .account import routes as account_routes
         from .dialogue import routes as dialogue_routes
+        from .feishu_chat import routes as feishu_chat_routes
         app.include_router(account_routes(system))
         app.include_router(dialogue_routes(system))
+        app.include_router(feishu_chat_routes(system))
         if getattr(system.config, "project_report_updates", False):
             from .report_input_updates import routes as update_routes
 

@@ -251,6 +251,8 @@ def routes(system):
     async def skills_catalog(request: Request):
         result = {"items": catalog(system.policy, _actor(request), MODES, vision_available=dialogue.vision_enabled),
                   "max_table_inputs": dialogue.max_table_inputs}
+        if getattr(system, "feishu_bots", None) is not None and getattr(system, "dispatcher", None) is not None:
+            result["feishu_chat_sends"] = 1
         desktop_browser = request.scope.get("dara.desktop_browser", False)
         if dialogue.transform.versions is not None:
             result["foreground_tables"] = {"uploads": 1, "versions": 1}

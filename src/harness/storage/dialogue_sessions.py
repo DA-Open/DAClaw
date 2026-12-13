@@ -30,10 +30,11 @@ _TABLES["device_exports"] = schema.device_exports
 _TABLES.update(local_folder_projects=schema.local_folder_projects,
                local_folder_open_receipts=schema.local_folder_open_receipts, project_methods=schema.dialogue_project_methods)
 _TABLES["report_input_updates"] = schema.dialogue_report_input_updates
+_TABLES["feishu_chat_sends"] = schema.dialogue_feishu_sends
 _NAMES = (*_NAMES, "web_rules", "web_changes", "scheduled_rules", "scheduled_runs", "research_runs", "research_run_exports",
           "version_receipts", "local_devices", "device_pairings", "workspace_bindings", "workspace_evidence", "device_table_syncs",
           "workspace_snapshots", "workspace_sealed_artifacts", "device_exports", "local_folder_projects",
-          "local_folder_open_receipts", "project_methods", "report_input_updates")
+          "local_folder_open_receipts", "project_methods", "report_input_updates", "feishu_chat_sends")
 _KEY = {name: "task_id" if name == "runs" else "id" for name in _NAMES}
 _TERMINAL = ("succeeded", "failed", "cancelled")
 _RESOURCE_FIELDS = ("sources", "selected", "attachments", "images", "notices", "personal_refs", "workspace_evidence_id",
@@ -363,8 +364,10 @@ class _Pg(_Owned):
         ))).mappings().first()
         return _event(row) if row else None
 
-    async def append_dataset_version(self, event):
+    async def append_event(self, event):
         return await self.tasks._db.append_event(self.conn, event)
+
+    append_dataset_version = append_event
 
     async def linked_subscriptions(self, actor, conversations):
         runs, entries, table = _TABLES["runs"], _TABLES["entries"], schema.subscriptions
@@ -458,8 +461,10 @@ class _Memory(_Owned):
         return deepcopy(next((event for event in self.engine.store.events
                               if event.scope_id == scope and event.id == event_id), None))
 
-    async def append_dataset_version(self, event):
+    async def append_event(self, event):
         return deepcopy(self.engine.store.append_event(event))
+
+    append_dataset_version = append_event
 
     async def remove_research_exports(self, run_id):
         for row in await self.rows("research_run_exports", {"run_id": run_id}):

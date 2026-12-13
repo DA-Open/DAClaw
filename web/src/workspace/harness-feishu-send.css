@@ -1,0 +1,36 @@
+.dara-feishu-chat-history {
+  margin: 12px 0;
+  padding: 12px;
+  border: 1px solid var(--dara-line);
+  border-radius: 12px;
+  background: var(--dara-card);
+}
+.dara-feishu-chat-history h3 { margin: 0 0 8px; font-size: 14px; }
+.dara-feishu-chat-history ul { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.dara-feishu-chat-history li { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.dara-feishu-chat-history li button { flex-shrink: 0; }
+.dara-feishu-chat-summary { min-width: 0; display: flex; align-items: baseline; gap: 8px; }
+.dara-feishu-chat-summary strong { flex-shrink: 0; font-size: 12px; }
+.dara-feishu-chat-summary span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dara-feishu-chat-body {
+  max-height: min(42vh, 24rem);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  font: inherit;
+  padding: 10px 12px;
+  border: 1px solid var(--dara-line);
+  border-radius: 8px;
+}
+.dara-feishu-chat-form { display: grid; gap: 8px; justify-items: start; }
+.dara-feishu-chat-form textarea {
+  width: 100%;
+  padding: 8px;
+  border: 1px solid var(--dara-line);
+  border-radius: 8px;
+  background: var(--dara-card);
+  color: inherit;
+  resize: vertical;
+}
+.dara-feishu-chat-target dt { font-weight: 600; }
+.dara-feishu-chat-target dd { margin: 2px 0 0; overflow-wrap: anywhere; }
