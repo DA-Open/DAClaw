@@ -43,6 +43,47 @@ export const projectLocalDevice = (projectId: string) => "/projects/" + pathId(p
 export const projectWorkspaces = (projectId: string) => "/projects/" + pathId(projectId) + "/workspaces";
 export const projectTableSyncs = (projectId: string) => "/projects/" + pathId(projectId) + "/table-syncs";
 
+export type LocalSession = {
+  status: "connected" | "disconnected" | "unavailable";
+  auto_connect: boolean;
+  verified_at: string | null;
+};
+
+export type LocalFolderProject = { id: string; name: string };
+export type LocalFolderSelection = {
+  selection_id: string;
+  alias: string;
+  expires_at: string;
+  permission: "read";
+  access_expires_at: string;
+  existing_project: LocalFolderProject | null;
+};
+
+const localSessionPath = "/me/local-session";
+
+export function getLocalSession(client: HarnessClient, signal: AbortSignal) {
+  return client.get<LocalSession>(localSessionPath, signal);
+}
+
+export function connectLocalSession(client: HarnessClient, explicit: boolean, signal: AbortSignal) {
+  return client.write<LocalSession>(localSessionPath + "/connect", "POST", { explicit }, undefined, signal);
+}
+
+export function disconnectLocalSession(client: HarnessClient, signal: AbortSignal, logout = false) {
+  return client.write<LocalSession>(localSessionPath + (logout ? "?reason=logout" : ""), "DELETE", undefined, undefined, signal);
+}
+
+export function selectLocalFolder(client: HarnessClient, signal: AbortSignal) {
+  return client.write<{ selection: LocalFolderSelection | null }>("/me/local-folder-selections", "POST", {},
+    undefined, AbortSignal.any([signal, AbortSignal.timeout(105000)]));
+}
+
+export function openLocalFolder(client: HarnessClient, selection: LocalFolderSelection, name: string, request: string, signal: AbortSignal) {
+  return client.write<{ project: LocalFolderProject }>("/projects/open-local-folder", "POST",
+    { selection_id: selection.selection_id, name, permission: selection.permission }, request,
+    AbortSignal.any([signal, AbortSignal.timeout(30000)]));
+}
+
 // Windows may wait up to 90 seconds for a directory. Leave time for the response.
 export function chooseLocalDirectory(client: HarnessClient, path: string, alias: string, deviceId: string | undefined, signal: AbortSignal) {
   return client.write<{ binding: WorkspaceBinding | null }>(path + "/directory", "POST",

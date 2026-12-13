@@ -14,6 +14,9 @@ import type { ComposerSkill, ComposerSkillId, HarnessSkill, SourceKind } from ".
 import { HarnessAccountAvatar } from "./HarnessAccountAvatar";
 import { HarnessReminder } from "./HarnessReminder";
 import { HarnessSettings } from "./HarnessSettings";
+import { HarnessLocalFolderProject } from "./HarnessLocalFolderProject";
+import type { LocalFolderProject } from "./harnessDeviceApi";
+import { useHarnessLocalSession } from "./useHarnessLocalSession";
 import { HarnessAttentionPage } from "./HarnessAttentionPage";
 import { HarnessScheduledTasks } from "./HarnessScheduledTasks";
 import { HarnessTaskPanel } from "./HarnessTaskPanel";
@@ -201,6 +204,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   const [drawer, setDrawer] = useState(false);
   const [peek, setPeek] = useState<"home">();
   const [settings, setSettings] = useState(false);
+  const [showDevicesFirst, setShowDevicesFirst] = useState(false);
   const [taskId, setTaskId] = useState<string>();
   const [navItem, setNavItem] = useState<Project>();
   const [recentMenu, setRecentMenu] = useState<string>();
@@ -219,6 +223,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   const [projects, setProjects] = useState<Page<Project>>({ items: [] });
   const [project, setProject] = useState<string>();
   const [projectName, setProjectName] = useState<string>();
+  const [projectEntryOpen, setProjectEntryOpen] = useState(false);
   const [conversation, setConversation] = useState<Conversation>();
   const [timeline, setTimeline] = useState<Timeline>({ items: [] });
   const [historyLimit, setHistoryLimit] = useState({ id: "", pages: 1 });
@@ -243,6 +248,9 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   const [catalogRetry, setCatalogRetry] = useState(0);
   const [catalog, setCatalog] = useState<HarnessSkill[]>();
   const [capabilities, setCapabilities] = useState(readHarnessCapabilities);
+  const localSession = useHarnessLocalSession(client, capabilities.local_session === 1);
+  const localConnection = capabilities.local_session === 1 ? localSession.state?.status === "connected" : undefined;
+  const canOpenLocalProject = capabilities.local_folder_projects === 1 && capabilities.local_session === 1;
   const [accessVersion, setAccessVersion] = useState(0);
   const [tableLimit, setTableLimit] = useState(12);
   const [catalogError, setCatalogError] = useState("");
@@ -814,7 +822,25 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   };
   const skillEntry = <button type="button" className="dara-project-row" onClick={openSkills}><Puzzle size={16} />技能列表</button>;
   const openSettings = () => { setSettings(true); setPeek(undefined); setDrawer(false); };
-  const openProjectForm = () => { setRecentMenu(undefined); setDrawer(false); setPeek(undefined); setProjectName(""); };
+  const openProjectForm = () => {
+    setRecentMenu(undefined); setDrawer(false); setPeek(undefined); setProjectEntryOpen(false); setProjectName("");
+  };
+  function addProject() {
+    if (!canOpenLocalProject) { openProjectForm(); return; }
+    setDrawer(false); setPeek(undefined); setProjectEntryOpen(true);
+  }
+  function enterLocalProject(value: LocalFolderProject) {
+    setProjectEntryOpen(false);
+    setProjects(page => ({ ...page, items: page.items.some(project => project.id === value.id)
+      ? page.items : [{ ...value, pinned: false }, ...page.items] }));
+    setProject(value.id);
+    go("/");
+  }
+  function openLocalDeviceSettings() {
+    setProjectEntryOpen(false);
+    setShowDevicesFirst(true);
+    setSettings(true);
+  }
   function openRecentDecision(action: RecentDecision["action"], value: Conversation) {
     setRecentMenu(undefined);
     setRecentDecision({ action, conversation: value });
@@ -899,7 +925,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
           {skillEntry}
           <section className="dara-project-section" aria-labelledby="dara-project-heading">
             <div className="dara-project-header"><h2 id="dara-project-heading">项目</h2>
-              <button type="button" className="dara-icon" aria-label="新建项目" onClick={openProjectForm}><Plus size={17} /></button></div>
+              <button type="button" className="dara-icon" aria-label="新建项目" onClick={addProject}><Plus size={17} /></button></div>
             {projects.items.map(value => <div className="dara-nav-item-actions" key={value.id}><button type="button" className="dara-project-row"
               aria-pressed={project === value.id} onClick={() => { setProject(project === value.id ? undefined : value.id); go("/"); }}><Folder size={15} />{value.name}{value.pinned && " · 置顶"}</button>
               <button type="button" className="dara-icon" aria-label={value.name + " 项目操作"} onClick={() => setNavItem(value)}><Ellipsis size={16}/></button></div>)}
@@ -1078,7 +1104,11 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
         </div></div>}
         <div className={id ? "dara-thread-composer" : "dara-home"}><div className={id ? "" : "dara-home-inner"}>
           {!id && <h1>{project ? projects.items.find(value => value.id === project)?.name ?? "项目对话" : "今天想聊些什么？"}</h1>}
-          <ComposerForm onFiles={sending || workspaceBinding ? undefined : dropFiles} onSubmit={event => { void send(event); }}>
+          <ComposerForm onFiles={sending || workspaceBinding ? undefined : dropFiles} onSubmit={event => { void send(event); }}
+            onDirectoryDrop={() => {
+              closeComposerMenu();
+              setError(canOpenLocalProject ? "请从侧栏的项目入口添加文件夹。聊天附件只能添加文件。" : "聊天附件只能添加文件，请选择单个文件。");
+            }}>
             {waitingOnDevice && <p className="dara-harness-source">这条会话正在等待本机设备。可在原消息查看或取消，也可切换到其他会话。</p>}
             {activeProject && <WorkspaceComposer key={draftKey + "/" + activeProject + "/" + accessVersion}
               client={client} projectId={activeProject} conversationId={currentConversation} capabilities={capabilities}
@@ -1142,27 +1172,29 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
     </main>
     {(settings || workspaceEntry?.panel === "settings") && <HarnessSettings feishuLogin={feishuLogin} client={client} dara={dara?.id} me={me} onMe={onMe} close={() => {
       setSettings(false);
+      setShowDevicesFirst(false);
       if (workspaceEntry?.panel === "settings") navigate("/", { replace: true });
-    }} signOut={signOut} onRestore={refreshNavigation} devices={capabilities.workspace_management === 1}
+    }} signOut={() => localSession.release(signOut)} onRestore={refreshNavigation} devices={capabilities.workspace_management === 1}
+      localSession={capabilities.local_session === 1 ? localSession : undefined} showDevicesFirst={showDevicesFirst}
       localDeviceBridge={capabilities.local_device_bridge === 1} projects={projects.items} onAccessChange={refreshAfterDeviceChange} />}
     {taskId && <HarnessTaskPanel key={taskId} id={taskId} client={client} close={() => setTaskId(undefined)} />}
     {fileProject && <HarnessProjectFiles key={fileProject.id} project={fileProject} client={client}
-      capabilities={capabilities} onAccessChange={refreshAfterDeviceChange}
+      capabilities={capabilities} localConnection={localConnection} onAccessChange={refreshAfterDeviceChange}
       capabilityLoading={!catalog && !catalogError} capabilityError={catalogError} retryCapabilities={() => setCatalogRetry(count => count + 1)} close={() => setFileProject(undefined)} analyze={s => {
       setProject(fileProject.id); go("/"); chooseSources("table", [{sourceId: s.id, label: s.name || s.path}], true); setFileProject(undefined);
     }}/>}
     {projectEntryId && entryProject?.id === projectEntryId && <HarnessProjectFiles key={projectEntryId} project={entryProject} client={client}
-      capabilities={capabilities} onAccessChange={refreshAfterDeviceChange}
+      capabilities={capabilities} localConnection={localConnection} onAccessChange={refreshAfterDeviceChange}
       capabilityLoading={!catalog && !catalogError} capabilityError={catalogError} retryCapabilities={() => setCatalogRetry(count => count + 1)} close={() => navigate("/", { replace: true })} analyze={source => {
         setProject(entryProject.id); go("/"); chooseSources("table", [{sourceId: source.id, label: source.name || source.path}], true);
       }} />}
-    {workspaceEntry?.panel === "projects" && (!projectEntryId || entryProject?.id !== projectEntryId) && projectName === undefined &&
+    {workspaceEntry?.panel === "projects" && (!projectEntryId || entryProject?.id !== projectEntryId) && projectName === undefined && !projectEntryOpen &&
       <Dialog title={projectEntryId ? "项目数据" : "项目"} close={() => navigate("/", { replace: true })}>
         <div className="dara-harness-settings-body">
           {projectEntryId ? (entryProjectError?.id === projectEntryId ? <p role="alert">{entryProjectError.message}</p>
             : <p role="status">正在读取项目…</p>) : <>
             {!projects.items.length && <p>暂无项目。</p>}
-            <button type="button" className="dara-secondary" onClick={() => setProjectName("")}>新建项目</button>
+            <button type="button" className="dara-secondary" onClick={addProject}>新建项目</button>
             {projects.items.map(value => <Link key={value.id} className="dara-secondary" to={"/projects/" + pathId(value.id)}>{value.name}</Link>)}
           </>}
         </div>
@@ -1229,6 +1261,9 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
             ({ sourceId: source.id, label: source.name || source.path })))}>添加所选数据表</button>}
       </div>
     </Dialog>}
+    {projectEntryOpen && canOpenLocalProject && <HarnessLocalFolderProject key={localSession.state?.status ?? "unknown"}
+      client={client} session={localSession} onEmpty={openProjectForm} onOpened={enterLocalProject}
+      openSettings={openLocalDeviceSettings} close={() => setProjectEntryOpen(false)} />}
     {projectName !== undefined && <Dialog title="新建项目" close={() => setProjectName(undefined)}>
       <form className="dara-dialog-form" onSubmit={event => {
         event.preventDefault();

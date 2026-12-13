@@ -10,6 +10,7 @@ import { HarnessModelSettings } from "./HarnessModelSettings";
 import { HarnessWatchSettings } from "./HarnessWatchSettings";
 import { SettingsGroup, SettingsRow } from "./HarnessSettingsLayout";
 import type { BrowserSession, HarnessClient, Me, Page, Project, Watch } from "./harnessClient";
+import type { LocalSessionControls } from "./useHarnessLocalSession";
 
 const sections = {
   个人信息: { icon: CircleUser, description: "设置在对话中显示的昵称和头像。" },
@@ -37,13 +38,15 @@ const runtimeLabels: Record<string, string> = {
   result_ready: "已有提醒", silent: "上次检查未产生提醒", revoked: "关注已取消",
 };
 
-export function HarnessSettings({ feishuLogin, client, dara, me, onMe, close, signOut, onRestore, devices, localDeviceBridge,
+export function HarnessSettings({ feishuLogin, client, dara, me, onMe, close, signOut, onRestore, devices, localDeviceBridge, localSession,
+  showDevicesFirst,
   projects, onAccessChange }: {
   client: HarnessClient; dara?: string; me: Me; onMe: (value: Me) => void; close: () => void; signOut: () => Promise<void>;
   onRestore: () => Promise<void>; feishuLogin: boolean;
   devices: boolean; localDeviceBridge: boolean; projects: Project[]; onAccessChange: () => void;
+  localSession?: LocalSessionControls; showDevicesFirst?: boolean;
 }) {
-  const [section, setSection] = useState<Section>("个人信息");
+  const [section, setSection] = useState<Section>(showDevicesFirst ? "设备" : "个人信息");
   const [filter, setFilter] = useState("");
   const [nickname, setNickname] = useState(me.nickname);
   const [avatar, setAvatar] = useState(me.avatar ?? null);
@@ -118,7 +121,7 @@ export function HarnessSettings({ feishuLogin, client, dara, me, onMe, close, si
 
   return <Dialog title="设置" close={close} className="dara-account-settings">
     <aside className="dara-settings-side"><label className="dara-settings-search"><Search size={16}/><input aria-label="搜索设置" placeholder="搜索设置" value={filter} onChange={e => setFilter(e.target.value)} /></label>
-    <nav aria-label="设置分类">{sectionNames.filter(name => name !== "设备" || devices).filter(name => name.includes(filter.trim())).map(name => {
+    <nav aria-label="设置分类">{sectionNames.filter(name => name !== "设备" || devices || localSession).filter(name => name.includes(filter.trim())).map(name => {
       const Icon = sections[name].icon;
       return <button type="button" key={name} disabled={busy} aria-pressed={section === name}
         onClick={() => {
@@ -128,8 +131,11 @@ export function HarnessSettings({ feishuLogin, client, dara, me, onMe, close, si
     })}{!sectionNames.some(name => name.includes(filter.trim())) && <p>没有匹配的设置</p>}</nav></aside>
     <section className="dara-harness-settings-body dara-settings-pane" aria-label={section} key={section}>
       <div className="dara-settings-page-title"><h2>{section}</h2><p>{sections[section].description}</p></div>
-      {section === "设备" && devices && <HarnessAccountDeviceManagement client={client} management={devices} localDeviceBridge={localDeviceBridge}
-        projects={projects} onChange={onAccessChange} />}
+      {section === "设备" && <>
+        {localSession && <LocalSessionSettings session={localSession} />}
+        {devices && <HarnessAccountDeviceManagement client={client} management={devices} localDeviceBridge={localDeviceBridge} appLocalSession={!!localSession}
+          projects={projects} onChange={onAccessChange} />}
+      </>}
       {section === "已归档对话" && <HarnessArchivedSettings client={client} onRestore={onRestore} />}
       {section === "个人信息" && <form onSubmit={event => {
         event.preventDefault();
@@ -237,4 +243,23 @@ export function HarnessSettings({ feishuLogin, client, dara, me, onMe, close, si
       {status && <p role="status">{status}</p>}
     </section>
   </Dialog>;
+}
+
+function LocalSessionSettings({ session }: { session: LocalSessionControls }) {
+  const { state, busy, failed, refresh, connect, disconnect } = session;
+  useEffect(refresh, [refresh]);
+  const connected = state?.status === "connected";
+  const unavailable = failed || state?.status === "unavailable";
+  const status = connected ? "已连接" : unavailable ? "本机暂不可用" : busy ? "正在核验本机连接…" : "已断开";
+  return <SettingsGroup title="本机连接">
+    <SettingsRow title={<span role="status">{status}</span>} description={connected && state.verified_at
+      ? "最近核验：" + new Date(state.verified_at).toLocaleString()
+      : state?.status === "disconnected" && !state.auto_connect ? "已关闭自动连接，可在这里手动重新连接。" : undefined}
+      controls={connected ? <>
+        <button type="button" className="dara-secondary" disabled={busy} onClick={refresh}>重新核验</button>
+        <button type="button" className="dara-secondary" disabled={busy} onClick={disconnect}>断开本机</button>
+      </> : <button type="button" className="dara-secondary" disabled={busy} onClick={connect}>
+        {unavailable ? "重试连接" : "连接本机"}
+      </button>} />
+  </SettingsGroup>;
 }

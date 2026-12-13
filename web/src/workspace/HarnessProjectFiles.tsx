@@ -9,9 +9,10 @@ import { HarnessProjectDeviceManagement } from "./HarnessDeviceManagement";
 
 type ProjectPreview = { source: Source; requestKey: string; value?: unknown; error?: string; taskEnded?: boolean };
 
-export function HarnessProjectFiles({client, project, close, analyze, capabilities, onAccessChange, capabilityLoading, capabilityError, retryCapabilities}: {
+export function HarnessProjectFiles({client, project, close, analyze, capabilities, localConnection, onAccessChange, capabilityLoading, capabilityError, retryCapabilities}: {
   client: HarnessClient; project: Project; close: () => void; analyze: (s: Source) => void; capabilities: HarnessCapabilities;
   onAccessChange: () => void; capabilityLoading: boolean; capabilityError?: string; retryCapabilities: () => void;
+  localConnection?: boolean;
 }) {
   const path = "/projects/" + pathId(project.id);
   const [sources, setSources] = useState<Source[]>([]);
@@ -127,7 +128,7 @@ export function HarnessProjectFiles({client, project, close, analyze, capabiliti
         onClose={() => setOverview(undefined)} />}</article>)}
     {(capabilities.workspace_management === 1 || capabilities.table_sync === 1) && <HarnessProjectDeviceManagement
       client={client} projectId={project.id} projectName={project.name} sources={sources}
-      management={capabilities.workspace_management === 1} bridge={capabilities.local_device_bridge === 1}
+      management={capabilities.workspace_management === 1} bridge={capabilities.local_device_bridge === 1} localConnection={localConnection}
       sync={capabilities.table_sync === 1} onChange={onAccessChange} />}
     {!sources.length && <p>项目中暂无数据表。</p>}{details && <pre>{details}</pre>}
     {table && <section aria-label={(table.source.name || "数据表") + " · 数据预览"}><h3>{table.source.name || "数据表"}</h3>
