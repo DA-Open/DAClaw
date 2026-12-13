@@ -1201,7 +1201,7 @@ class Dialogue:
             actor, conversation, entry, rows, base.remaining_budget.total_tokens,
             prefetch=(is_chat and self.history_prefetch and not entry["body"].get("reply_to")
                       and any(tool.name == "dialogue.read_history" for tool in tools)),
-            personal=is_chat,
+            personal=is_chat or project_chat,
         )
         messages.extend(continuity.context_messages(preferences, summary, candidates, recent, references,
                                                     manifest=is_chat or bool(preferences)))

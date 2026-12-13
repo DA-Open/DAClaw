@@ -252,7 +252,7 @@ async def prompt_preferences(dialogue, actor, goal, *, project=False):
     display, topical, global_rules, fallback = [], [], [], []
     for index, record in enumerate(records):
         report = any(tag.startswith("display.") for tag in record.tags)
-        if (report and index >= _RECENT_PREFERENCES) or not await authorized_preference(dialogue, record, actor):
+        if (report and (project or index >= _RECENT_PREFERENCES)) or not await authorized_preference(dialogue, record, actor):
             continue
         if report:
             display.append(record)

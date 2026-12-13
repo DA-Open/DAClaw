@@ -173,3 +173,78 @@ async def test_prefs_keep_tool_scope_and_resume_only_authorized_versions(repos, 
         final_context = model.calls[-1]
         assert final_context.messages[:len(first_context.messages)] == first_context.messages
         assert _refs(final_context) == [_ref(record)] and "白天班次" not in str(final_context.messages)
+
+
+async def test_project_chat_keeps_authorized_topic_history_without_crossing_projects(repos, tmp_path):
+    model = ScriptedModelAdapter()
+    system = setup(tmp_path, repos, model, clock=Clock())
+    async with system.lifespan(), clients(system) as (api, peer, _):
+        first_project, second_project = [
+            (await response_json(api.post("/projects", json={"name": name})))["id"]
+            for name in ("合成项目甲", "合成项目乙")
+        ]
+        thread = await _chat(api, project_id=first_project)
+        separate = await _chat(api, project_id=second_project)
+        topic = await _preference(api, "钨粉验收", "钨粉验收给出物料号和保管组。", pinned=True)
+        display = await _preference(api, "报告详略", "brief", tags=["display.detail"])
+        sent_marker = "首轮合成独有标记 TX-81"
+
+        async def turn(cid, text, key, reply):
+            model._script.append(result_step(reply))
+            receipt = await response_json(send(api, cid, text, key))
+            assert (await system.worker().run_once()).status is TaskStatus.SUCCEEDED
+            return receipt, model.calls[-1]
+
+        first, initial = await turn(thread, "钨粉验收需要记录哪些内容？", "project-pref-first", sent_marker)
+        assert _refs(initial) == [_ref(topic)]
+        assert _ref(display) not in initial.memory_refs
+        repeat, recalled = await turn(thread, "上一轮的合成标记是什么？", "project-pref-next", "已核对上轮问答。")
+        assert any(row["assistant"] == sent_marker for row in context_part(recalled)["recent_turns"])
+        assert _ref(topic) in recalled.memory_refs and _ref(display) not in recalled.memory_refs
+        assert not any(tool.name.startswith(("dialogue.", "memory.")) for tool in recalled.tool_specs)
+
+        _, isolated = await turn(separate, "上一轮的合成标记是什么？", "project-pref-separate", "此项目没有上轮标记。")
+        assert sent_marker not in str(isolated.messages)
+        assert (await peer.get(f"/conversations/{thread}/messages")).status_code == 404
+        move = await api.put(f"/conversations/{thread}/project", json={"project_id": second_project})
+        assert move.status_code == 409
+
+        await response_json(api.patch("/me", json={"use_memory": False}))
+        _, disabled = await turn(thread, "还记得上一轮吗？", "project-pref-off", "记忆停用。")
+        assert sent_marker not in str(disabled.messages) and _ref(topic) not in disabled.memory_refs
+        await response_json(api.patch("/me", json={"use_memory": True}))
+        _, reenabled = await turn(thread, "上一轮的合成标记是什么？", "project-pref-on", "重新核对。")
+        assert any(row["assistant"] == sent_marker for row in context_part(reenabled)["recent_turns"])
+        await response_json(api.post(f"/memories/{topic['id']}/forget"))
+        _, revoked = await turn(thread, "说一下早先的合成标记。", "project-pref-forgotten", "原资料已撤回。")
+        assert sent_marker not in str(revoked.messages) and _ref(topic) not in revoked.memory_refs
+        messages = {row["id"]: row for row in (await page(api, thread))["items"]}
+        for receipt in (first, repeat):
+            assert messages[receipt["reply_id"]]["status"] == "unavailable"
+
+
+async def test_unrelated_project_chat_is_not_bound_to_report_preferences(repos, tmp_path, monkeypatch):
+    model = ScriptedModelAdapter()
+    system = setup(tmp_path, repos, model, clock=Clock())
+    async with system.lifespan(), clients(system) as (api, _, _):
+        project = (await response_json(api.post("/projects", json={"name": "合成一号项目"})))["id"]
+        target = (await response_json(api.post("/projects", json={"name": "合成二号项目"})))["id"]
+        cid = await _chat(api, project_id=project)
+        display = await _preference(api, "报告详略", "brief", tags=["display.detail"])
+        result = await response_json(send(api, cid, "你好，今天过得怎样？", "project-small-talk"))
+        message = "你好，这是一条无关报告的合成闲聊。"
+        model._script.append(result_step(message))
+        advance = model.next_step
+
+        async def forget_display_during_model(context, **kwargs):
+            assert _ref(display) not in context.memory_refs
+            assert "reports_only" not in str(context.messages)
+            candidate = await advance(context, **kwargs)
+            await response_json(api.post(f"/memories/{display['id']}/forget"))
+            return candidate
+
+        monkeypatch.setattr(model, "next_step", forget_display_during_model)
+        assert (await system.worker().run_once()).status is TaskStatus.SUCCEEDED
+        assert any(row["id"] == result["reply_id"] and row.get("text") == message for row in (await page(api, cid))["items"])
+        moved = await response_json(api.put(f"/conversations/{cid}/project", json={"project_id": target}))
+        assert moved["project_id"] == target
