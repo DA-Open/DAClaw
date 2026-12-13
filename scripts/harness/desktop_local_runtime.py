@@ -325,6 +325,7 @@ def main():
     # In managed mode these routes remain subject to explicit project and per-operation approval.
     for suffix in ("WRITES", "MOVES", "RECYCLE", "REVISIONS", "REPORT_EXPORTS"):
         os.environ["DARA_ENABLE_LOCAL_FOLDER_" + suffix] = "1"
+    os.environ["DARAOS_HARNESS_ORDER_REFUNDS"] = "1"
     try:
         own_windows_process_tree()
         asyncio.run(_run(args, nonce, token))
