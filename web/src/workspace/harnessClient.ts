@@ -22,10 +22,10 @@ export type TableVersionReceipt = {
   source_id: string; outcome: "created" | "no_change"; replayed: boolean; revision: number; event_id: string; sha256: string;
 };
 export type ProjectUpload = { file: File; source?: string; request: string; foreground: boolean; revision?: number };
+export type UploadedAttachment = { id: string; revision?: number | null };
 export type Status = "queued" | "running" | "waiting" | "cancelling" | "cancelled" | "failed" | "succeeded" | "unavailable" | "waiting_local" | "expired" | "revoked";
 export type MessageInput = { id: string; name: string; media: "table" | "image"; revision?: number };
 export type Message = WorkspaceMessageFields & {
-export type UploadedAttachment = { id: string; revision?: number | null };
   fixed_job?: FixedJob;
   inputs?: MessageInput[];
   reused_from_message_id?: string;

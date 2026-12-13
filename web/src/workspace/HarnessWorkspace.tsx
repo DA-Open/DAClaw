@@ -739,6 +739,14 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
         }
         const files: string[] = [];
         const sourceIds: string[] = [];
+        const revisions: Record<string, number> = Object.create(null);
+        function recordRevision(id: string, revision?: number | null) {
+          if (!checkVersions) return;
+          if (revision == null || !Number.isSafeInteger(revision) || revision < 1) {
+            throw new Error("所选表缺少可核对的版本，请刷新项目数据或重新上传后再发送。");
+          }
+          revisions[id] = revision;
+        }
         let uploadFailed = false;
         for (const item of selection) {
           if ("sourceId" in item) {
@@ -749,9 +757,14 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
             try {
               uploaded = await uploadSelection(sourceKind, item, cid);
             } catch { uploadFailed = true; }
+            if (uploaded) {
+              files.push(uploaded.id);
+              recordRevision(uploaded.id, uploaded.revision);
+            }
           }
         }
         if (uploadFailed) throw new Error("有附件上传失败。请重试或移除对应文件后发送。");
+        const versions = checkVersions ? { expected_revisions: revisions } : {};
         if (skillId === "data_expert") {
           await client.write<Flow>(convPath(cid) + "/data-workflows", "POST", {
             transform: "整理所选表以供后续分析。保留原字段和可读数据，规范空值与类型，保留来源血缘。分析目标：" + question.slice(0, 7600),
@@ -762,8 +775,15 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
           if (!skill?.enabled) throw new Error("所选技能当前不可用。");
           await client.write(messagePath(cid), "POST", {
             text: question, mode: skill.mode, skills: [skill.id], attachment_ids: files, source_ids: sourceIds, reply_to: parent,
+            ...versions,
           }, operation.request);
         }
+      } else if (reuseReply && capabilities.table_input_revisions === 1) {
+        const expected = reuseChoice?.items.find(item => item.message_id === reuseReply)?.expected_revisions;
+        if (!expected || !Object.keys(expected).length) throw new Error("请选择要重新分析的历史任务。");
+        await client.write<Flow>(convPath(cid) + "/data-workflows/reuse", "POST", {
+          text: question, reply_to: reuseReply, expected_revisions: expected,
+        }, operation.request);
       } else {
         const writingPrompt = "请帮我写一份文稿，要求如下：\n" + question;
         const prompt = skillId === "writing" && !question.startsWith("请帮我写") && writingPrompt.length <= 8000 ? writingPrompt : question;
@@ -773,14 +793,6 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
           ...(skillId === "web_search" && { skills: ["web_search"] }),
         }, operation.request);
         if (result.reuse_candidates?.length) {
-        const revisions: Record<string, number> = Object.create(null);
-        function recordRevision(id: string, revision?: number | null) {
-          if (!checkVersions) return;
-          if (revision == null || !Number.isSafeInteger(revision) || revision < 1) {
-            throw new Error("所选表缺少可核对的版本，请刷新项目数据或重新上传后再发送。");
-          }
-          revisions[id] = revision;
-        }
           setReuseChoice({draft: draftKey, question, items: result.reuse_candidates, message: result.message});
           return;
         }
@@ -789,14 +801,9 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
       setText("");
       if (currentDraft.current === draftKey) {
         draftConversation.current = undefined;
-            if (uploaded) {
-              files.push(uploaded.id);
-              recordRevision(uploaded.id, uploaded.revision);
-            }
         if (sourceKind) removeSource(sourceKind);
         if (skillId === "web_search") setSkillId(undefined);
         setParent(undefined); setWorkspaceInput(undefined); retry.current = undefined;
-        const versions = checkVersions ? { expected_revisions: revisions } : {};
         follow.current = true;
         if (!currentConversation) go("/chat/" + pathId(cid), true);
         else if (anchor) go(location.pathname, true);
@@ -807,15 +814,8 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   }
 
   async function retryMessage(item: Message) {
-            ...versions,
     if (!active || !item.reply_to) return;
     try {
-      } else if (reuseReply && capabilities.table_input_revisions === 1) {
-        const expected = reuseChoice?.items.find(item => item.message_id === reuseReply)?.expected_revisions;
-        if (!expected || !Object.keys(expected).length) throw new Error("请选择要重新分析的历史任务。");
-        await client.write<Flow>(convPath(cid) + "/data-workflows/reuse", "POST", {
-          text: question, reply_to: reuseReply, expected_revisions: expected,
-        }, operation.request);
       await client.write(messagePath(active.id) + "/" + pathId(item.reply_to) + "/retry", "POST", undefined, key());
     } catch (error) { setError(String(error)); }
   }
