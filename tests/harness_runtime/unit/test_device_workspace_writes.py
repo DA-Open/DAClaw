@@ -64,6 +64,7 @@ def _read_other(path):
                                     str(path)])
 
 
+@pytest.mark.windows_ntfs
 def test_save_readback_bom_crlf_replay_and_undo(local):
     root, state, store, scope = local
     path = root / "周报.md"
@@ -80,6 +81,7 @@ def test_save_readback_bom_crlf_replay_and_undo(local):
     assert not list(root.glob(".dara-write-*.tmp"))
 
 
+@pytest.mark.windows_ntfs
 def test_external_edit_invalidates_preview_and_undo(local):
     root, _, store, scope = local
     path = root / "note.txt"
@@ -94,6 +96,7 @@ def test_external_edit_invalidates_preview_and_undo(local):
     assert _read_other(path) == EXTERNAL
 
 
+@pytest.mark.windows_ntfs
 def test_no_space_during_native_stage_keeps_original(local, monkeypatch):
     from ctypes import WinError
 
@@ -113,6 +116,7 @@ def test_no_space_during_native_stage_keeps_original(local, monkeypatch):
     assert not list(state.glob("*.saved"))
 
 
+@pytest.mark.windows_ntfs
 def test_premature_publication_failure_restores_original(local, monkeypatch):
     from ctypes import WinError
 
@@ -137,6 +141,7 @@ def test_premature_publication_failure_restores_original(local, monkeypatch):
 
 
 @pytest.mark.parametrize("gap", [False, True])
+@pytest.mark.windows_ntfs
 def test_revoke_before_mutation_and_during_publication(local, gap):
     root, state, store, scope = local
     path = root / "note.txt"
@@ -155,6 +160,7 @@ def test_revoke_before_mutation_and_during_publication(local, gap):
     assert store.status(scope, "save", authorize=lambda: False).reason == "authorization_required"
 
 
+@pytest.mark.windows_ntfs
 def test_occupied_by_separate_process(local):
     root, _, store, scope = local
     path = root / "note.txt"
@@ -205,6 +211,7 @@ def _crash(store, scope, state, path, point):
 
 
 @pytest.mark.parametrize("conflict", ["none", "occupied", "parent", "generation"])
+@pytest.mark.windows_ntfs
 def test_explicit_recovery_after_process_exit_between_renames(local, conflict):
     root, state, store, scope = local
     folder = root / "文档"
@@ -239,6 +246,7 @@ def test_explicit_recovery_after_process_exit_between_renames(local, conflict):
         assert [_read_other(item) for item in state.glob("*.saved")] == [OLD]
 
 
+@pytest.mark.windows_ntfs
 def test_lost_receipt_after_publication_is_reconciled_without_second_write(local):
     root, state, store, scope = local
     path = root / "note.txt"
@@ -255,6 +263,7 @@ def test_lost_receipt_after_publication_is_reconciled_without_second_write(local
     assert [_read_other(item) for item in state.glob("*.saved")] == [OLD]
 
 
+@pytest.mark.windows_ntfs
 def test_external_editor_in_publication_gap_wins_without_overwrite(local, monkeypatch):
     root, state, store, scope = local
     path = root / "note.txt"
@@ -275,6 +284,7 @@ def test_external_editor_in_publication_gap_wins_without_overwrite(local, monkey
     assert [_read_other(item) for item in state.glob("*.saved")] == [OLD]
 
 
+@pytest.mark.windows_ntfs
 def test_ordinary_file_name_move_recycle_and_undo(local):
     root, _, store, scope = local
     assert _run(store, scope, "mkdir", "mkdir", "目录").status == "applied"
@@ -297,6 +307,7 @@ def test_ordinary_file_name_move_recycle_and_undo(local):
                 target="不安全").reason == "directory_move_not_supported"
 
 
+@pytest.mark.windows_ntfs
 def test_root_replacement_and_linked_or_streamed_files_fail_closed(local):
     root, _, store, scope = local
     target = root / "note.txt"
@@ -322,6 +333,7 @@ def test_root_replacement_and_linked_or_streamed_files_fail_closed(local):
     assert _read_other(target) == EXTERNAL and _read_other(moved / target.name) == OLD
 
 
+@pytest.mark.windows_ntfs
 def test_readonly_original_still_previews_and_refuses_replacement(local):
     root, _, store, scope = local
     target = root / "readonly.txt"
@@ -337,6 +349,7 @@ def test_readonly_original_still_previews_and_refuses_replacement(local):
         target.chmod(stat.S_IREAD | stat.S_IWRITE)
 
 
+@pytest.mark.windows_ntfs
 def test_disabled_writer_uses_current_history_and_recovers_only_interrupted_preimages(local):
     root, state, store, scope = local
     path = root / "原件.md"

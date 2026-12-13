@@ -75,6 +75,7 @@ async def test_old_web_route_remains_read_only_by_default(repos, tmp_path, monke
         assert not (tmp_path / "paired" / "original-file-operations").exists()
 
 
+@pytest.mark.windows_ntfs
 @pytest.mark.skipif(os.name != "nt", reason="requires native NTFS writes")
 async def test_project_write_workflow_lease_peer_expiry_and_lost_receipt(repos, tmp_path, monkeypatch):
     monkeypatch.setenv("DARA_ENABLE_LOCAL_FOLDER_WRITES", "1")
@@ -144,6 +145,7 @@ async def test_project_write_workflow_lease_peer_expiry_and_lost_receipt(repos, 
         assert _read_other(path) == ORIGINAL
 
 
+@pytest.mark.windows_ntfs
 @pytest.mark.skipif(os.name != "nt", reason="requires native NTFS writes")
 async def test_remote_authority_never_receives_local_write_body(repos, tmp_path, monkeypatch):
     monkeypatch.setenv("DARA_ENABLE_LOCAL_FOLDER_WRITES", "1")

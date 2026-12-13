@@ -23,6 +23,7 @@ from .test_remote_local_folder_bridge import browser, build_files, credentials, 
 
 pytestmark = [
     pytest.mark.asyncio,
+    pytest.mark.windows_ntfs,
     pytest.mark.skipif(os.name != "nt", reason="original revision writes require Windows NTFS"),
 ]
 

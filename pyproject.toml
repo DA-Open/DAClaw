@@ -182,6 +182,8 @@ testpaths = ["tests"]
 # Lets tests import `harness` from src/ without reinstalling the package.
 pythonpath = ["src"]
 markers = [
+    "windows_ntfs: requires native Windows filesystem semantics",
+    "browser_bundle: requires production Web assets and Chromium",
     "integration: marks tests requiring external services (API keys, Modal, etc.)",
 ]
 addopts = "-m 'not integration' -n auto"

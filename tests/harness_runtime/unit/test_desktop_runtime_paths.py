@@ -7,7 +7,10 @@ import pytest
 from scripts.harness import desktop_runtime_state as runtime
 
 
-pytestmark = pytest.mark.skipif(os.name != "nt", reason="requires native Windows directory junctions")
+pytestmark = [
+    pytest.mark.windows_ntfs,
+    pytest.mark.skipif(os.name != "nt", reason="requires native Windows directory junctions"),
+]
 
 
 @pytest.fixture

@@ -20,6 +20,7 @@ from .test_local_session_bridge import _json_ok
 
 pytestmark = [
     pytest.mark.asyncio,
+    pytest.mark.windows_ntfs,
     pytest.mark.skipif(os.name != "nt", reason="protected preimage recovery requires Windows NTFS"),
 ]
 
