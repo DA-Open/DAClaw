@@ -27,6 +27,7 @@ MAX_TEXT = 8000
 _CHILD_ACK_SECONDS = 2.0
 _ID = re.compile(r"[A-Za-z0-9_.:-]{1,160}")
 _OPTIONAL_ID = re.compile(r"[A-Za-z0-9_.:-]{0,160}")
+_MESSAGE_EVENT = "im.message.receive_v1"
 # December 31, 9999 23:59:59.999 UTC. Validate shape, not delivery time.
 _MAX_CREATED_MS = 253402300799999
 _UNAVAILABLE = 3
@@ -34,6 +35,10 @@ _UNAVAILABLE = 3
 
 class _ProtocolError(ValueError):
     pass
+
+
+class _ConnectionRejected(Exception):
+    """The provider rejected the configured connection without a retryable result."""
 
 
 @dataclass(frozen=True)
@@ -75,7 +80,7 @@ def _sdk_message(data, app_id: str) -> SocketMessage | None:
     sender = getattr(event, "sender", None)
     sender_id = getattr(sender, "sender_id", None)
     if (getattr(header, "app_id", None) != app_id
-            or getattr(header, "event_type", None) != "im.message.receive_v1"
+            or getattr(header, "event_type", None) != _MESSAGE_EVENT
             or getattr(message, "message_type", None) != "text"):
         return None
     content = getattr(message, "content", None)
@@ -156,10 +161,11 @@ class FeishuSocket:
         startup_timeout: float = 18.0,
         event_timeout: float = 1.4,
         retry_delays: tuple[float, ...] = (2.0, 5.0, 15.0),
+        stable_after: float = 30.0,
     ) -> None:
         if not 1 <= max_apps <= 16 or not 0 < startup_timeout <= 60:
             raise ValueError("invalid Feishu connection limits")
-        if not 0 < event_timeout < _CHILD_ACK_SECONDS or len(retry_delays) > 5:
+        if not 0 < event_timeout < _CHILD_ACK_SECONDS or len(retry_delays) > 5 or not stable_after > 0:
             raise ValueError("invalid Feishu timeout or reconnect budget")
         if any(not 0 <= delay <= 300 for delay in retry_delays):
             raise ValueError("invalid Feishu reconnect delay")
@@ -168,6 +174,7 @@ class FeishuSocket:
         self._startup_timeout = startup_timeout
         self._event_timeout = event_timeout
         self._retry_delays = retry_delays
+        self._stable_after = stable_after
         self._running: set[str] = set()
 
     async def run(
@@ -189,21 +196,25 @@ class FeishuSocket:
             return
         self._running.add(app_id)
         try:
-            state("connecting")
-            for delay in (*self._retry_delays, None):
-                if not await self._serve(app_id, app_secret, on_event, state) or delay is None:
+            retry = 0
+            while True:
+                state("connecting")
+                retryable, connected_for = await self._serve(app_id, app_secret, on_event, state)
+                if connected_for >= self._stable_after:
+                    retry = 0
+                if not retryable or retry >= len(self._retry_delays):
                     state("unavailable")
                     return
                 state("retrying")
-                await asyncio.sleep(delay)
-                state("connecting")
+                await asyncio.sleep(self._retry_delays[retry])
+                retry += 1
         except asyncio.CancelledError:
             state("stopped")
             raise
         finally:
             self._running.remove(app_id)
 
-    async def _serve(self, app_id, app_secret, on_event, state) -> bool:
+    async def _serve(self, app_id, app_secret, on_event, state) -> tuple[bool, float]:
         try:
             process = await asyncio.create_subprocess_exec(
                 *self._command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
@@ -211,18 +222,20 @@ class FeishuSocket:
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
         except NotImplementedError:
-            return False
+            return False, 0.0
         except (OSError, ValueError):
-            return True
+            return True, 0.0
         active = None
+        connected_at = None
         try:
             async with asyncio.timeout(self._startup_timeout):
                 await self._send(process, {"op": "start", "app_id": app_id, "app_secret": app_secret})
                 initial = await self._receive(process)
             if initial == {"op": "unavailable"}:
-                return False
+                return False, 0.0
             if initial != {"op": "online"}:
                 raise _ProtocolError("expected connection state")
+            connected_at = monotonic()
             state("connected")
             previous = 0
             while True:
@@ -248,7 +261,7 @@ class FeishuSocket:
                 async with asyncio.timeout(.2):
                     await self._send(process, {"op": "ack", "sequence": sequence, "ok": accepted})
         except (EOFError, OSError, TimeoutError, ValueError, TypeError):
-            return True
+            return True, monotonic() - connected_at if connected_at is not None else 0.0
         finally:
             if active is not None and not active.done():
                 active.cancel()
@@ -318,10 +331,40 @@ def _direct_post(*args, **kwargs):
         return session.post(*args, **kwargs, timeout=(5, 5), allow_redirects=False)
 
 
-def _direct_connect(endpoint):
+async def _direct_connect(endpoint):
     import websockets
-    return websockets.connect(endpoint, proxy=None, open_timeout=8, close_timeout=1,
-                              max_queue=8, max_size=256 * 1024)
+    from websockets.exceptions import InvalidStatus
+    from websockets.legacy.exceptions import InvalidStatusCode
+
+    try:
+        return await websockets.connect(endpoint, proxy=None, open_timeout=8, close_timeout=1,
+                                        max_queue=8, max_size=256 * 1024)
+    except InvalidStatus as exc:
+        response = exc.response
+        if response.status_code == 403 and "handshake-status" not in response.headers:
+            raise _ConnectionRejected("Feishu refused the connection") from None
+        # lark-oapi 1.5.3 classifies Feishu handshake headers from the
+        # old websockets exception shape. Preserve that classification.
+        raise InvalidStatusCode(response.status_code, response.headers) from None
+
+
+def _dispatch_message_events(dispatcher, payload):
+    try:
+        envelope = json.loads(payload)
+    except (ValueError, UnicodeError, RecursionError):
+        raise _ProtocolError("invalid event envelope") from None
+    if isinstance(envelope, dict):
+        header = envelope.get("header")
+        if envelope.get("schema") and isinstance(header, dict):
+            event_type = header.get("event_type")
+            if event_type == _MESSAGE_EVENT:
+                return dispatcher.do_without_validation(payload)
+            if isinstance(event_type, str) and event_type:
+                return None
+        event = envelope.get("event")
+        if envelope.get("uuid") and isinstance(event, dict) and isinstance(event.get("type"), str) and event["type"]:
+            return None  # This bridge handles no schema v1 events.
+    raise _ProtocolError("missing event identity")
 
 
 def _sdk_client(app_id, app_secret, on_message):
@@ -329,7 +372,7 @@ def _sdk_client(app_id, app_secret, on_message):
         raise PackageNotFoundError("locked Feishu SDK not installed")
     import lark_oapi as lark
     from lark_oapi.ws import client as ws_client
-    from websockets.exceptions import InvalidStatusCode
+    from websockets.legacy.exceptions import InvalidStatusCode
 
     # SDK 1.5.3 owns a module-global loop and has no public stop or ready
     # callback. The overrides observe its actual connect/receive lifecycle.
@@ -347,7 +390,10 @@ def _sdk_client(app_id, app_secret, on_message):
             return endpoint
 
         async def _connect(self):
-            await super()._connect()
+            try:
+                await super()._connect()
+            except ws_client.ClientException:
+                raise _ConnectionRejected("Feishu refused the connection") from None
             _child_write({"op": "online"})
 
         async def _receive_message_loop(self):
@@ -358,7 +404,8 @@ def _sdk_client(app_id, app_secret, on_message):
                 os._exit(2)
 
     dispatcher = lark.EventDispatcherHandler.builder("", "").register_p2_im_message_receive_v1(on_message).build()
-    return ObservedClient(app_id, app_secret, event_handler=dispatcher, auto_reconnect=False)
+    filtered = SimpleNamespace(do_without_validation=lambda payload: _dispatch_message_events(dispatcher, payload))
+    return ObservedClient(app_id, app_secret, event_handler=filtered, auto_reconnect=False)
 
 
 def _child() -> int:
@@ -397,7 +444,11 @@ def _child() -> int:
     except (ImportError, PackageNotFoundError):
         _child_write({"op": "unavailable"})
         return _UNAVAILABLE
-    client.start()
+    try:
+        client.start()
+    except _ConnectionRejected:
+        _child_write({"op": "unavailable"})
+        return _UNAVAILABLE
     return 2
 
 

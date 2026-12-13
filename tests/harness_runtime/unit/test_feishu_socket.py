@@ -64,6 +64,15 @@ if mode == "no-sdk":
 if mode == "no-connect":
     time.sleep(30)
     sys.exit(2)
+if mode == "stable-reconnect":
+    count = int(result.read_text()) if result.exists() else 0
+    if count == 5:
+        send({"op": "unavailable"})
+        sys.exit(3)
+    result.write_text(str(count + 1))
+    send({"op": "online"})
+    time.sleep(.20)
+    sys.exit(2)
 send({"op": "online"})
 if mode == "too-large":
     print("X" * 160_000, flush=True)
@@ -153,6 +162,21 @@ async def test_invalid_child_or_connection_exhausts_one_bounded_reconnect(tmp_pa
     assert states == expected
 
 
+@pytest.mark.asyncio
+async def test_five_stable_disconnections_each_restore_the_short_retry_budget(tmp_path):
+    socket, result = fake_socket(tmp_path, "stable-reconnect", stable_after=.06,
+                                 retry_delays=(.01, .2, .4))
+    states = []
+
+    async def receive(message):
+        raise AssertionError("synthetic connection sends no messages")
+
+    async with asyncio.timeout(8):
+        await socket.run("cli_fixture", "synthetic-in-stdin-only", receive, on_state=states.append)
+    assert int(result.read_text()) == 5
+    assert states == ["connecting", "connected", "retrying"] * 5 + ["connecting", "unavailable"]
+
+
 def _sdk_installed():
     try:
         return version("lark-oapi") == "1.5.3"
@@ -161,7 +185,7 @@ def _sdk_installed():
 
 
 @pytest.mark.skipif(not _sdk_installed(), reason="requires the locked Feishu extra")
-def test_real_sdk_hook_decodes_p2_message_and_returns_non_success_on_callback_error(monkeypatch):
+def test_real_sdk_decodes_p2_message_acks_other_events_and_retries_callback_error(monkeypatch):
     from lark_oapi.ws import client as sdk
     from lark_oapi.ws.pb.pbbp2_pb2 import Frame
 
@@ -194,12 +218,16 @@ def test_real_sdk_hook_decodes_p2_message_and_returns_non_success_on_callback_er
                         "message_type": "text", "content": '{"text":"春江测试"}', "create_time": "1797200000123"},
         },
     }
-    frame_data = json.dumps(message, ensure_ascii=False).encode()
+    other = {"schema": "2.0", "header": {"event_type": "im.message.message_read_v1"},
+             "event": {"message_id": "om_unsubscribed"}}
+    v1 = {"uuid": "fixture", "event": {"type": "leave_chat"}}
+    frames = [json.dumps(event, ensure_ascii=False).encode() for event in (message, other, v1, message)]
+    frames.append(b"not a valid event")
 
     async def check():
         client = feishu_socket._sdk_client("cli_fixture", "synthetic-in-stdin-only", callback)
         monkeypatch.setattr(client, "_write_message", write)
-        for _ in range(2):
+        for frame_data in frames:
             frame = Frame(SeqID=1, LogID=1, service=1, method=1, payload=frame_data)
             for key, value in {"type": "event", "message_id": "proto", "sum": "1", "seq": "0", "trace_id": "trace"}.items():
                 header = frame.headers.add()
@@ -209,7 +237,7 @@ def test_real_sdk_hook_decodes_p2_message_and_returns_non_success_on_callback_er
     asyncio.run(check())
     assert [value.text for value in observed] == ["春江测试", "春江测试"]
     assert all(value.created_ms == 1797200000123 for value in observed)
-    assert replied == [200, 500]
+    assert replied == [200, 200, 200, 500, 500]
 
 
 _SDK_PROCESS = r"""
@@ -220,7 +248,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 
-source, dependencies, result = sys.argv[1:]
+source, dependencies, result, refusal = sys.argv[1:]
 sys.path[:0] = [source, dependencies]
 from harness import feishu_socket
 
@@ -264,7 +292,23 @@ def client(app, secret, handler):
     from lark_oapi.ws import client as sdk
     from lark_oapi.ws.pb.pbbp2_pb2 import Frame
     sdk.requests = SimpleNamespace(post=endpoint)
-    sdk.websockets.connect = connect
+    if refusal != "none":
+        import websockets
+        from websockets.datastructures import Headers
+        from websockets.exceptions import InvalidStatus
+        from websockets.http11 import Response
+        async def rejected(*args, **kwargs):
+            if refusal == "forbidden":
+                headers = Headers({"handshake-status": "403", "handshake-msg": "fixture forbidden"})
+                status = 403
+            else:
+                headers = Headers({"handshake-status": "514", "handshake-autherrcode": "1000040350",
+                                   "handshake-msg": "fixture limit"})
+                status = 514
+            raise InvalidStatus(Response(status, "Rejected fixture", headers))
+        websockets.connect = rejected
+    else:
+        sdk.websockets.connect = connect
     for index in range(2):
         data = {
             "schema": "2.0",
@@ -289,7 +333,8 @@ os._exit(feishu_socket._child())
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(not _sdk_installed(), reason="requires the locked Feishu extra")
-async def test_official_sdk_child_process_runs_connection_dispatch_and_ack_without_network(tmp_path):
+@pytest.mark.parametrize("refusal", ["none", "forbidden", "connection-limit"])
+async def test_official_sdk_child_process_runs_connection_dispatch_and_ack_without_network(tmp_path, refusal):
     import lark_oapi
 
     script = tmp_path / "sdk_harness_process.py"
@@ -297,8 +342,8 @@ async def test_official_sdk_child_process_runs_connection_dispatch_and_ack_witho
     source = Path(feishu_socket.__file__).resolve().parents[1]
     dependencies = Path(lark_oapi.__file__).resolve().parents[1]
     result = tmp_path / "official_acks.json"
-    command = (sys.executable, "-I", "-B", str(script), str(source), str(dependencies), str(result))
-    socket = feishu_socket.FeishuSocket(command=command, retry_delays=())
+    command = (sys.executable, "-I", "-B", str(script), str(source), str(dependencies), str(result), refusal)
+    socket = feishu_socket.FeishuSocket(command=command, retry_delays=(.01,) if refusal != "none" else ())
     states, received = [], []
 
     async def durable_receipt(message):
@@ -307,6 +352,10 @@ async def test_official_sdk_child_process_runs_connection_dispatch_and_ack_witho
 
     async with asyncio.timeout(25):
         await socket.run("cli_fixture", "synthetic-in-stdin-only", durable_receipt, on_state=states.append)
+    if refusal != "none":
+        assert not received and not result.exists()
+        assert states == ["connecting", "unavailable"]
+        return
     assert json.loads(result.read_text(encoding="utf-8")) == [200, 500]
     assert [event.message_id for event in received] == ["om_fixture_0", "om_fixture_1"]
     assert all(event.created_ms == 1797200000123 for event in received)
