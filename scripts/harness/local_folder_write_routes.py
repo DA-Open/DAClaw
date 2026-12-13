@@ -154,6 +154,10 @@ def install_folder_writes(app, tree, folder: Path, available, *, enabled=None):
         if not available(request):
             raise NotFound("本机写入仅限本人版网页。")
 
+    from scripts.harness.local_folder_moves import install_folder_moves
+
+    install_folder_moves(app, tree, writes, authorize)
+
     @app.get(base)
     async def permission(project_id: str, request: Request):
         authorize(request)

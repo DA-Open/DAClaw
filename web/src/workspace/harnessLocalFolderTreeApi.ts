@@ -7,6 +7,7 @@ export type LocalFolderStatus = {
   can_request_renewal?: true;
   remote_project?: true;
   can_request_write?: true;
+  can_request_move?: true;
   can_request_recycle?: true;
   can_request_revision?: true;
 };
