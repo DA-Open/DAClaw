@@ -36,9 +36,9 @@ def test_public_rules_cover_only_the_device_routes_and_preserve_existing_dialogu
     device_calls = DEVICE_CALLS | EVIDENCE_CALLS | {PAIR_CALL} | WAIT_CALLS | SYNC_CALLS | SNAPSHOT_CALLS
     device_calls |= EXPORT_CALLS | FIXED_JOB_CALLS
     for method, path in device_calls:
-        assert not _deny(method, path)
-        assert _deny("PATCH", path)
-        assert _deny(method, path + "/unknown")
+        assert not _deny(method, path), (method, path)
+        assert _deny("PATCH", path), path
+        assert _deny(method, path + "/unknown"), (method, path)
 
     user_calls = {
         ("GET", "/me/devices"), ("POST", "/me/devices/pairings"), ("DELETE", "/me/devices/dev_1"),
@@ -48,17 +48,32 @@ def test_public_rules_cover_only_the_device_routes_and_preserve_existing_dialogu
         ("DELETE", "/conversations/c1/workspace-waits/m1"), ("GET", "/conversations/c1/device-exports/e1"),
         ("GET", "/conversations/c1/messages/m1:assistant/device-export-sources"),
         ("GET", "/conversations/c1/messages/m1:assistant/recovery"),
+        ("GET", "/local-folder/v1/capabilities"), ("POST", "/local-folder/v1/lookup"),
+        ("POST", "/local-folder/v1/open"), ("GET", "/local-folder/v1/projects/p1/grant"),
+        ("POST", "/local-folder/v1/projects/p1/renew"), ("POST", "/me/scheduled-tasks/local-receipt"),
+        ("POST", "/conversations/c1/data-workflows/order-refunds"),
+        ("GET", "/conversations/c1/data-workflows/task_1/method"),
+        ("GET", "/projects/p1/methods"), ("POST", "/projects/p1/methods"),
+        ("DELETE", "/projects/p1/methods/method_1"),
         ("POST", "/foreground/conversations/c1/attachments"), ("POST", "/foreground/projects/p1/uploads"),
         ("PUT", "/foreground/projects/p1/sources/s1/versions"),
         ("GET", "/conversations/dara"), ("POST", "/conversations/c1/messages"), ("GET", "/me/session"),
     }
     for method, path in user_calls:
-        assert not _deny(method, path)
-        assert _deny("PATCH", path)
+        assert not _deny(method, path), (method, path)
+        assert _deny("PATCH", path), path
+        assert _deny(method, path + "/unknown"), (method, path)
+    updates = "/conversations/c1/messages/m1:assistant/report-updates"
+    assert not _deny("GET", updates)
+    assert not _deny("PATCH", updates)
+    assert _deny("POST", updates)
+    assert _deny("PATCH", updates + "/unknown")
     assert _deny("POST", "/projects/p1/workspaces/ws_1/revoke")
     assert _deny("DELETE", "/me/devices/pairings")
     assert _deny("DELETE", "/conversations/c1/messages/m1:assistant/recovery")
     assert _deny("GET", "/device/v2/status")
+    assert _deny("GET", "/local-folder/v2/capabilities")
+    assert _deny("DELETE", "/me/scheduled-tasks/local-receipt")
     assert _deny("POST", "/foreground/projects/p1/internal")
 
 
