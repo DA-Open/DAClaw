@@ -928,6 +928,14 @@ def _init_export(path, state, actor, args):
     return {"directory": OUTPUT_DIRECTORY, "created": initialize_export_directory(root, identity)}
 
 
+def _export_range(view):
+    count = view.get("row_count")
+    if type(count) is not int or count < 0:
+        return ""
+    unit = "data rows (excluding header)" if view["format"] == "csv" else "lines"
+    return f"{count} {unit}, "
+
+
 def _prepare_export(path, state, actor, args):
     from .device_export_workspace import OUTPUT_DIRECTORY, export_directory, valid_export_name
 
@@ -963,7 +971,7 @@ def _prepare_export(path, state, actor, args):
                     destination_digest=destination, format=reply["format"], sha256=reply["sha256"], size_bytes=reply["size_bytes"],
                 ))
         print(f"Selected {_display_line(str(root / OUTPUT_DIRECTORY / args.name))} "
-              f"({reply['format']}, {reply['size_bytes']} bytes, SHA-256 {reply['sha256']}).", file=sys.stderr)
+              f"({reply['format']}, {_export_range(reply)}{reply['size_bytes']} bytes, SHA-256 {reply['sha256']}).", file=sys.stderr)
         preview = reply.pop("preview", "")
         if preview and actor not in preview and not DEVICE_CREDENTIAL.search(preview):
             print("Result preview: " + _display_line(preview), file=sys.stderr)
@@ -1052,7 +1060,7 @@ def _perform_export(path, file, state, actor, args):
         if not args.confirm and not _interactive_stdin():
             raise DeviceError("Confirm this single-file export in a terminal, or use --confirm to preapprove it.")
         print(f"Export {_display_line(str(root / OUTPUT_DIRECTORY / journal.filename))} "
-              f"({journal.format}, {journal.size_bytes} bytes, SHA-256 {journal.sha256}).", file=sys.stderr)
+              f"({journal.format}, {_export_range(view)}{journal.size_bytes} bytes, SHA-256 {journal.sha256}).", file=sys.stderr)
         try:
             _confirmed("Create this file without replacing an existing file?", args.confirm, declined="Export cancelled.")
         except DeviceError:
