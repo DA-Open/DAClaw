@@ -170,37 +170,30 @@ test("project device pairing, generation confirmation, sync conflicts and revoca
   assert.ok(observed.some(([method, path]) => method === "DELETE" && path === bases[0] + "/device_lab"));
 });
 
-test("the local browser bridge connects, handles picker cancellation and confirmations, and can reconnect after revocation", async t => {
+test("the local browser bridge connects only after an explicit folder pick and still requires directory confirmation", async t => {
   const localPath = "/projects/" + project.id + "/local-device";
   let local = null;
   let prior = null;
   let binding = null;
-  let pickerCalls = 0;
+  const pickerRequests = [];
   let releasePicker;
   const pickerGate = new Promise(resolve => { releasePicker = resolve; });
   t.after(() => releasePicker());
   let localReads = 0;
   let directoryReads = 0;
-  let pairCalls = 0;
+  let connections = 0;
   const requests = [];
   const page = await browserFixture(t, async ({ path, request }) => {
     requests.push(path);
     if (path === "/dialogue/skills") return { json: { ...managed, local_device_bridge: 1 } };
     if (path === localPath) { localReads++; return { json: { device: local } }; }
-    if (path === localPath + "/pair") {
-      assert.equal(request.method(), "POST");
-      const body = request.postDataJSON();
-      assert.deepEqual(body, { device_name: pairCalls === 0 ? "客厅电脑" : "我的电脑" });
-      pairCalls++;
-      local = { ...device, id: "device_local_" + pairCalls, name: body.device_name };
-      return { json: { device: local } };
-    }
     if (path === localPath + "/directory") {
       assert.equal(request.method(), "POST");
-      assert.deepEqual(request.postDataJSON(), { device_id: local.id, alias: "研究资料" });
-      pickerCalls++;
-      if (pickerCalls === 1) return { json: { binding: null } };
+      pickerRequests.push(request.postDataJSON());
+      if (pickerRequests.length === 1 || pickerRequests.length === 3) return { json: { binding: null } };
       await pickerGate;
+      connections++;
+      local = { ...device, id: "device_local_" + connections, name: "合成本机" };
       binding = { id: "workspace_selected", directory_id: "dir_selected", alias: "研究资料", device_id: local.id,
         project_id: project.id, generation: 4, status: "pending", expires_at: expiry };
       return { json: { binding } };
@@ -235,12 +228,11 @@ test("the local browser bridge connects, handles picker cancellation and confirm
   const management = page.getByRole("region", { name: "设备与目录授权" });
   const projectDevices = management.getByRole("region", { name: "项目设备" });
   const directories = management.getByRole("region", { name: "项目目录" });
-  const name = management.getByRole("textbox", { name: "设备名称" });
-  await name.waitFor();
-  assert.equal(await name.inputValue(), "我的电脑");
-  await name.fill("客厅电脑");
-  await button(management, "连接本机").click();
-  await management.getByText(/已连接本机：/).waitFor();
+  const identified = management.getByText("已识别本机 · 首次选择文件夹时自动连接", { exact: true });
+  await identified.waitFor();
+  assert.equal(pickerRequests.length, 0);
+  assert.equal(await management.getByRole("textbox", { name: "设备名称" }).count(), 0);
+  assert.equal(await button(management, "连接本机").count(), 0);
   const alias = management.getByRole("textbox", { name: "目录别名" });
   assert.equal(await alias.inputValue(), "项目资料");
   await alias.fill("研究资料");
@@ -248,6 +240,9 @@ test("the local browser bridge connects, handles picker cancellation and confirm
   await button(management, "选择文件夹").click();
   await management.getByText("未选择文件夹。").waitFor();
   await directories.getByText("此项目还没有目录授权。").waitFor();
+  await projectDevices.getByText("此项目还没有已配对设备。").waitFor();
+  await identified.waitFor();
+  assert.equal(connections, 0);
 
   await button(management, "选择文件夹").click();
   await page.waitForFunction(() => window.directoryTimeouts.filter(value => value > 90000).length === 2);
@@ -255,6 +250,9 @@ test("the local browser bridge connects, handles picker cancellation and confirm
   const beforeRefresh = directoryReads;
   releasePicker();
   await management.getByText("已选择文件夹，请在项目目录中确认授权。").waitFor();
+  await management.getByText(/已连接本机 · 合成本机/).waitFor();
+  await projectDevices.getByText("合成本机", { exact: true }).waitFor();
+  assert.equal(await projectDevices.getByText("设备在线状态未知").count(), 0);
   const confirmation = button(directories, "确认目录授权");
   await confirmation.waitFor();
   assert.match(await confirmation.getAttribute("class"), /dara-primary/);
@@ -266,17 +264,41 @@ test("the local browser bridge connects, handles picker cancellation and confirm
   const beforeReopen = localReads;
   await page.goto(origin + "/projects/" + project.id);
   await expansion.click();
-  await management.getByText(/已连接本机：/).waitFor();
+  await management.getByText(/已连接本机 · 合成本机/).waitFor();
   await directories.getByText(/授权有效/).waitFor();
   assert.ok(localReads > beforeReopen);
+  await alias.fill("研究资料");
+  await button(management, "选择文件夹").click();
+  await management.getByText("未选择文件夹。").waitFor();
+  assert.deepEqual(pickerRequests[2], { alias: "研究资料", device_id: "device_local_1" });
 
   await button(projectDevices, "撤销设备授权").click();
   await directories.getByText(/已撤销/).waitFor();
-  await button(management, "连接本机").click();
-  await management.getByText(/已连接本机：/).waitFor();
-  assert.equal(pairCalls, 2);
+  await identified.waitFor();
+  await page.goto(origin + "/projects/" + project.id);
+  await expansion.click();
+  await identified.waitFor();
+  assert.equal(connections, 1);
+  assert.equal(pickerRequests.length, 3);
+  await alias.fill("研究资料");
+  await button(management, "选择文件夹").click();
+  await management.getByText(/已连接本机 · 合成本机/).waitFor();
+  await button(directories, "确认目录授权").waitFor();
+  assert.equal(connections, 2);
+  assert.deepEqual(pickerRequests, [
+    { alias: "研究资料" }, { alias: "研究资料" },
+    { alias: "研究资料", device_id: "device_local_1" }, { alias: "研究资料" },
+  ]);
   assert.equal(await button(management, "申请配对").count(), 0);
+  assert.ok(!requests.includes(localPath + "/pair"));
   assert.ok(!requests.includes(bases[0] + "/pairings"));
+
+  await page.goto(origin + "/settings");
+  const settings = page.getByRole("dialog", { name: "设置" });
+  await button(settings, "设备").click();
+  const list = settings.getByRole("region", { name: "已配对设备" });
+  await list.getByText("在项目数据页选择文件夹时自动连接本机。").waitFor();
+  await button(list, "撤销设备授权").waitFor();
 });
 
 test("account settings show empty and error separately and switch identity without retaining earlier devices", async t => {

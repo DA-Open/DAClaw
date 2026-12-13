@@ -37,10 +37,11 @@ const runtimeLabels: Record<string, string> = {
   result_ready: "已有提醒", silent: "上次检查未产生提醒", revoked: "关注已取消",
 };
 
-export function HarnessSettings({ feishuLogin, client, dara, me, onMe, close, signOut, onRestore, devices, projects, onAccessChange }: {
+export function HarnessSettings({ feishuLogin, client, dara, me, onMe, close, signOut, onRestore, devices, localDeviceBridge,
+  projects, onAccessChange }: {
   client: HarnessClient; dara?: string; me: Me; onMe: (value: Me) => void; close: () => void; signOut: () => Promise<void>;
   onRestore: () => Promise<void>; feishuLogin: boolean;
-  devices: boolean; projects: Project[]; onAccessChange: () => void;
+  devices: boolean; localDeviceBridge: boolean; projects: Project[]; onAccessChange: () => void;
 }) {
   const [section, setSection] = useState<Section>("个人信息");
   const [filter, setFilter] = useState("");
@@ -127,7 +128,7 @@ export function HarnessSettings({ feishuLogin, client, dara, me, onMe, close, si
     })}{!sectionNames.some(name => name.includes(filter.trim())) && <p>没有匹配的设置</p>}</nav></aside>
     <section className="dara-harness-settings-body dara-settings-pane" aria-label={section} key={section}>
       <div className="dara-settings-page-title"><h2>{section}</h2><p>{sections[section].description}</p></div>
-      {section === "设备" && devices && <HarnessAccountDeviceManagement client={client} management={devices}
+      {section === "设备" && devices && <HarnessAccountDeviceManagement client={client} management={devices} localDeviceBridge={localDeviceBridge}
         projects={projects} onChange={onAccessChange} />}
       {section === "已归档对话" && <HarnessArchivedSettings client={client} onRestore={onRestore} />}
       {section === "个人信息" && <form onSubmit={event => {

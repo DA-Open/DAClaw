@@ -1144,7 +1144,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
       setSettings(false);
       if (workspaceEntry?.panel === "settings") navigate("/", { replace: true });
     }} signOut={signOut} onRestore={refreshNavigation} devices={capabilities.workspace_management === 1}
-      projects={projects.items} onAccessChange={refreshAfterDeviceChange} />}
+      localDeviceBridge={capabilities.local_device_bridge === 1} projects={projects.items} onAccessChange={refreshAfterDeviceChange} />}
     {taskId && <HarnessTaskPanel key={taskId} id={taskId} client={client} close={() => setTaskId(undefined)} />}
     {fileProject && <HarnessProjectFiles key={fileProject.id} project={fileProject} client={client}
       capabilities={capabilities} onAccessChange={refreshAfterDeviceChange}

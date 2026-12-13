@@ -100,35 +100,38 @@ function ListNotice({ loading, failure, count, empty }: {
   return count === 0 ? <p>{empty}</p> : null;
 }
 
-function DeviceRow({device, projectName, disabled, revoke}: {
-  device: Device; projectName: string; disabled: boolean; revoke: () => void;
+function DeviceRow({device, projectName, identifiedHere, disabled, revoke}: {
+  device: Device; projectName: string; identifiedHere: boolean; disabled: boolean; revoke: () => void;
 }) {
   return <SettingsRow title={device.name}
     description={<>所属项目：{projectName} · {deviceStatus[device.status] ?? "状态未知"} · 凭据到期：{expiry(device.expires_at)}</>}
     controls={device.status === "active" && <button className="dara-secondary" type="button"
       disabled={disabled} onClick={revoke}>撤销设备授权</button>}>
-    {device.status === "active" && <span>设备在线状态未知</span>}
+    {device.status === "active" && !identifiedHere && <span>设备在线状态未知</span>}
   </SettingsRow>;
 }
 
-function DeviceRows({ items, projectName, disabled, revoke }: {
-  items?: Device[]; projectName: (id: string) => string; disabled: boolean; revoke: (device: Device) => void;
+function DeviceRows({ items, projectName, localDeviceId, disabled, revoke }: {
+  items?: Device[]; projectName: (id: string) => string; localDeviceId?: string;
+  disabled: boolean; revoke: (device: Device) => void;
 }) {
   return items?.map(device => <DeviceRow key={device.id} device={device} projectName={projectName(device.project_id)} disabled={disabled}
+    identifiedHere={device.id === localDeviceId}
     revoke={() => {
       if (window.confirm("撤销「" + device.name + "」的设备授权？该设备的项目目录授权也会失效。")) revoke(device);
     }} />);
 }
 
-export function HarnessAccountDeviceManagement({ client, management, projects = [], onChange }: {
-  client: HarnessClient; management: boolean; projects?: Project[]; onChange?: () => void;
+export function HarnessAccountDeviceManagement({ client, management, localDeviceBridge, projects = [], onChange }: {
+  client: HarnessClient; management: boolean; localDeviceBridge: boolean; projects?: Project[]; onChange?: () => void;
 }) {
   const list = useDeviceList<Device>(client, management ? devicesPath : undefined);
   const action = useDeviceAction(client);
   if (!management) return <p>当前账号未开放设备管理。</p>;
 
   return <SettingsGroup title="已配对设备">
-    <div className="dara-device-tools"><p>从所属项目的数据页申请配对。</p><Controls refresh={list.refresh} loading={list.loading} /></div>
+    <div className="dara-device-tools"><p>{localDeviceBridge ? "在项目数据页选择文件夹时自动连接本机。"
+      : "从所属项目的数据页申请配对。"}</p><Controls refresh={list.refresh} loading={list.loading} /></div>
     <ListNotice {...list} count={list.items?.length} empty="此账号还没有已配对设备。" />
     <DeviceRows items={list.items} projectName={id => projects.find(project => project.id === id)?.name ?? id}
       disabled={action.busy || list.loading || !!list.failure}
@@ -205,12 +208,11 @@ function ProjectDevicePanel({ client, projectId, projectName, sources = [], mana
   const localPath = management && bridge ? projectLocalDevice(projectId) : undefined;
   const [localView, setLocalView] = useState<LocalDeviceView>();
   const [localRead, setLocalRead] = useState(0);
-  const [deviceName, setDeviceName] = useState("我的电脑");
   const [directoryAlias, setDirectoryAlias] = useState("项目资料");
   const [localNotice, setLocalNotice] = useState("");
   const [pendingDirectory, setPendingDirectory] = useState<string>();
   const local = localView?.client === client && localView.path === localPath ? localView : undefined;
-  const connecting = !!localPath && local?.read !== localRead;
+  const readingLocal = !!localPath && local?.read !== localRead;
   const localDevice = local?.device?.status === "active" ? local.device : undefined;
 
   useEffect(() => {
@@ -231,6 +233,7 @@ function ProjectDevicePanel({ client, projectId, projectName, sources = [], mana
   const bindings = useDeviceList<WorkspaceBinding>(client, management ? bindingsPath : undefined);
   const syncs = useDeviceList<TableSync>(client, sync ? syncPath : undefined);
   const action = useDeviceAction(client, projectId);
+  const pickerDisabled = action.busy || readingLocal || !!local?.failure || !directoryAlias.trim();
   const projectDevices = devices.items?.filter(device => device.project_id === projectId);
   const bindingName = (id: string) => bindings.items?.find(binding => binding.id === id)?.alias ?? id;
 
@@ -257,51 +260,39 @@ function ProjectDevicePanel({ client, projectId, projectName, sources = [], mana
   return <div className="dara-device-management">
     {management && <SettingsGroup title="设备与目录授权">
       <div className="dara-device-tools">
-        <p>{localPath ? "连接本机后，可在网页中选择文件夹。"
+        <p>{localPath ? (readingLocal ? "正在识别本机…"
+          : localDevice ? <>已连接本机 · <strong>{localDevice.name}</strong></>
+          : local?.failure ? "暂时无法核对本机。"
+          : "已识别本机 · 首次选择文件夹时自动连接")
           : "设备配对后，在本机选择目录发起授权。设备在线状态由本机确认。"}</p>
-        <Controls refresh={refresh} loading={action.busy || connecting || devices.loading || bindings.loading || syncs.loading} />
+        <Controls refresh={refresh} loading={action.busy || readingLocal || devices.loading || bindings.loading || syncs.loading} />
       </div>
       {localPath ? <>
-        {connecting && <p role="status">正在核对本机连接…</p>}
         {local?.failure && <p role="alert">{local.failure}</p>}
-        {localDevice ? <>
-          <p>已连接本机：<strong>{localDevice.name}</strong></p>
-          <form className="dara-device-pairing" onSubmit={event => {
-            event.preventDefault();
-            if (!directoryAlias.trim() || connecting || action.busy) return;
-            setLocalNotice("");
-            void action.run(
-              signal => chooseLocalDirectory(client, localPath, localDevice.id, directoryAlias.trim(), signal),
-              ({binding}) => {
-                if (!binding) { setLocalNotice("未选择文件夹。"); return; }
-                setPendingDirectory(binding.status === "pending" ? binding.id : undefined);
-                setLocalNotice(binding.status === "pending" ? "已选择文件夹，请在项目目录中确认授权。" : "已选择文件夹。");
-                refresh(); onChange?.();
-              },
-            );
-          }}>
-            <label>目录别名<input required maxLength={80} value={directoryAlias} onChange={event => setDirectoryAlias(event.target.value)} /></label>
-            <button type="submit" className="dara-secondary" disabled={action.busy || connecting || !directoryAlias.trim()}>选择文件夹</button>
-          </form>
-          <p>点击后会弹出 Windows 文件夹选择框。</p>
-        </> : local && !local.failure && <form className="dara-device-pairing" onSubmit={event => {
+        <form className="dara-device-pairing" onSubmit={event => {
           event.preventDefault();
-          if (!deviceName.trim() || connecting || action.busy) return;
+          if (pickerDisabled) return;
           setLocalNotice("");
           void action.run(
-            signal => client.write<{ device: Device }>(localPath + "/pair", "POST", { device_name: deviceName.trim() }, undefined, signal),
-            ({device}) => { setLocalView({path: localPath, client, read: localRead, device}); refresh(); onChange?.(); },
+            signal => chooseLocalDirectory(client, localPath, directoryAlias.trim(), localDevice?.id, signal),
+            ({binding}) => {
+              if (!binding) { setLocalNotice("未选择文件夹。"); return; }
+              setPendingDirectory(binding.status === "pending" ? binding.id : undefined);
+              setLocalNotice(binding.status === "pending" ? "已选择文件夹，请在项目目录中确认授权。" : "已选择文件夹。");
+              refresh(); onChange?.();
+            },
           );
         }}>
-          <label>设备名称<input required maxLength={80} value={deviceName} onChange={event => setDeviceName(event.target.value)} /></label>
-          <button type="submit" className="dara-secondary" disabled={action.busy || connecting || !deviceName.trim()}>连接本机</button>
-        </form>}
+          <label>目录别名<input required maxLength={80} value={directoryAlias} onChange={event => setDirectoryAlias(event.target.value)} /></label>
+          <button type="submit" className="dara-secondary" disabled={pickerDisabled}>选择文件夹</button>
+        </form>
+        <p>点击后会弹出 Windows 文件夹选择框。</p>
         {localNotice && <p role="status">{localNotice}</p>}
       </> : <DevicePairingForm key={projectId} client={client} projectId={projectId} disabled={!!devices.failure || !!bindings.failure} />}
       <section aria-label="项目设备" className="dara-device-subgroup">
         <h4>项目设备</h4>
         <ListNotice {...devices} count={projectDevices?.length} empty="此项目还没有已配对设备。" />
-        <DeviceRows items={projectDevices} projectName={() => projectName ?? projectId}
+        <DeviceRows items={projectDevices} projectName={() => projectName ?? projectId} localDeviceId={localDevice?.id}
           disabled={action.busy || devices.loading || !!devices.failure}
           revoke={device => void action.run(() => client.write<Device>(devicesPath + "/" + pathId(device.id), "DELETE"),
             updated => {
@@ -309,7 +300,7 @@ function ProjectDevicePanel({ client, projectId, projectName, sources = [], mana
               if (localPath && localDevice?.id === device.id) {
                 setLocalView({path: localPath, client, read: localRead, device: null});
                 setPendingDirectory(undefined);
-                setLocalNotice("已撤销本机设备。可以再次连接。");
+                setLocalNotice("已撤销本机设备。");
               }
               refresh(); onChange?.();
             })} />
