@@ -162,21 +162,23 @@ def _run_order_refunds(request, spec, inputs):
     if plan["recipe"] != ORDER_REFUND_RECIPE or set(inputs) != expected or spec.output_model != ORDER_REFUND_OUTPUT:
         raise ValueError("the admitted order and refund plan is unavailable")
     results = summarize(plan, inputs)
-    schema = pyarrow.schema([
-        ("month", pyarrow.string()), ("order_rows", pyarrow.int64()), ("refund_rows", pyarrow.int64()),
-        ("gross_amount", pyarrow.decimal128(26, 2)), ("refund_amount", pyarrow.decimal128(26, 2)),
-        ("net_amount", pyarrow.decimal128(26, 2)), ("matched_orders", pyarrow.int64()), ("max_refunds", pyarrow.int64()),
-    ])
     output = Path(request["output_path"])
-    table = pyarrow.Table.from_pylist(results, schema=schema)
-    with output.open("xb") as file, LimitingWriter(file) as bounded:
-        with ParquetWriter(bounded, schema, compression="snappy") as writer:
-            writer.write_table(table)
+    # Reuse the single-threaded Parquet path from fixed jobs instead of
+    # converting Python Decimal rows directly through Arrow in this child.
+    with _restricted_connection([], threads=1) as con:
+        con.execute("""CREATE TEMP TABLE _refund_totals (
+            month VARCHAR, order_rows BIGINT, refund_rows BIGINT,
+            gross_amount DECIMAL(26,2), refund_amount DECIMAL(26,2), net_amount DECIMAL(26,2),
+            matched_orders BIGINT, max_refunds BIGINT)""")
+        columns = [row[0] for row in con.execute("DESCRIBE _refund_totals").fetchall()]
+        rows = [[row[name] for name in columns] for row in results]
+        con.executemany("INSERT INTO _refund_totals VALUES (?, ?, ?, ?, ?, ?, ?, ?)", rows)
+        _write_parquet(con, "SELECT * FROM _refund_totals ORDER BY month", output)
     if any(file_digest(Path(item["path"])) != item["sha256"] for item in inputs.values()):
         raise ValueError("a confirmed source changed during reconciliation")
-    sample = {"columns": [{"name": field.name, "type": str(field.type)} for field in schema],
-              "rows": [[str(row[field.name]) for field in schema] for row in results], "column_count": len(schema)}
-    model = {"name": ORDER_REFUND_OUTPUT, "status": "ok", "row_count": table.num_rows, "warnings": [],
+    sample = {"columns": [{"name": name} for name in columns],
+              "rows": [[str(value) for value in row] for row in rows], "column_count": len(columns)}
+    model = {"name": ORDER_REFUND_OUTPUT, "status": "ok", "row_count": len(rows), "warnings": [],
              "upstream": [f"source:{name}" for name in sorted(inputs)], "sample": sample}
     return {"pipeline_version": plan["pipeline_version"], "models": [model], "source_samples": {},
             "sha256": file_digest(output), "size_bytes": output.stat().st_size}
