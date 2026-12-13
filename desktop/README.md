@@ -54,6 +54,22 @@ npm --prefix desktop run pack:win -- 'C:\DaraTrial\shell-new'
 & 'C:\DaraTrial\shell-new\DaraOS.exe' --config 'C:\DaraTrial\desktop.json'
 ```
 
-试包是可解压运行的 Electron 壳和 Windows 运行时，Python 环境、同版桥接代码和 React 构建按配置路径提供。Electron 版本由 lockfile 固定。更新时在新目录生成试包，退出旧窗口后用新目录启动。保留旧目录、上一版 Python 桥与对应 React 构建可一并回退。也可直接从浏览器访问独立启动的既有回环页面。Windows 安装签名、开始菜单登记和自动更新应在正式分发时配置。
+试包是可解压运行的 Electron 壳和 Windows 运行时，Python 环境、同版桥接代码和 React 构建按配置路径提供。Electron 版本由 lockfile 固定。未配置更新源时，可在新目录生成试包，退出旧窗口后用新目录启动。保留旧目录、上一版 Python 桥与对应 React 构建可一并回退。也可直接从浏览器访问独立启动的既有回环页面。
+
+安装版从「DaraOS → 检查更新…」或「Ctrl+Shift+U」查看版本和状态。安装时嵌入有效公钥与更新源的版本会在启动时检查清单。确认「安装并退出」后才下载，应用核验安装包、正常退出本机服务，再打开 Windows 安装界面。安装程序继续使用原数据目录。检查失败时原应用继续工作，可以从菜单重试。未配置源的版本不会发出更新请求。
+
+### 更新通道配置
+
+打包器可接收一个构建用 JSON 文件。配置接受下表中的字段。
+
+| 字段 | 约束 |
+| --- | --- |
+| feed_url | 受信 HTTPS 静态目录，用斜杠结尾，不含账号、密码、查询或片段。 |
+| public_key | Ed25519 SPKI PEM 公钥。签名私钥需在打包器之外保管。 |
+| allow_loopback_http | 仅隔离测试可设为 true，允许字面地址 127.0.0.1 的 HTTP 源。 |
+
+目录提供 release-manifest.json、release-manifest.sig 和实际安装包。清单以 UTF-8 编码并按原始文件字节签名，分离签名文件为 Ed25519 的标准 Base64。清单包含 version、commit、architecture、api_compat、pg_schema、issued_at、expires_at、asset，可选 notes。asset 包含 name、bytes 和 sha256。安装包名须为 DaraOS-Setup.exe 或 DaraOS-Setup-<版本标识>.exe。时间使用 UTC，并限制有效期最多 30 天。只有结构、架构、API 兼容级别、PG 迁移标识和当前客户端版本校验通过后才提示。检查拒绝比本机当前版本或可信通道历史最高版本更低的更新，也拒绝已观察版本重新绑定不同安装包。首版仅允许同 API 兼容级别、同 PG 迁移标识的更新。
+
+更新通道的 Ed25519 签名验证的是清单和其中的安装包摘要。Windows 发布者和系统信任提示由 Authenticode 决定。测试公钥和回环配置仅用于临时验证。
 
 Electron 的相关要求见[桌面应用安全](https://www.electronjs.org/docs/latest/tutorial/security)、[Windows 通知](https://www.electronjs.org/docs/latest/tutorial/notifications#platform-considerations)和[本机凭据加密](https://www.electronjs.org/docs/latest/api/safe-storage)。

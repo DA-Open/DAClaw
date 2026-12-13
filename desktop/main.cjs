@@ -1,11 +1,14 @@
 'use strict';
 
 const path = require('node:path');
-const { app, BrowserWindow, ipcMain, Menu, Notification, safeStorage, session } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, Menu, Notification, safeStorage, session } = require('electron');
 const { startBridge } = require('./bridge.cjs');
 const { credentialStore, rememberBinding } = require('./credentials.cjs');
 const { chatRoute, localOriginFor, parseChatRoute, trustedAppPage } = require('./contract.cjs');
 const { desktopLaunch, localRequestHeaders } = require('./local-runtime.cjs');
+const { createUpdater, loadUpdateSettings, releasePin, UpdateError } = require('./updates.cjs');
+const { createUpdateUi, updateStateLabel } = require('./update-ui.cjs');
+const { makeUpdateStage, prepareInstaller } = require('./update-windows.cjs');
 
 const retryUrl = 'dara-desktop-action://retry/';
 const startupFailure = {
@@ -55,12 +58,36 @@ let window;
 let origin;
 let localSession;
 let quitting = false;
+let permitQuit = false;
 let queuedRoute = invocation.route;
 let pageGeneration = 0;
 const notices = new Map();
 const remembered = new Set();
 const credentials = credentialStore(config, safeStorage);
 const isolation = process.platform === 'win32' && Boolean(rememberBinding(config));
+const updateSettings = loadUpdateSettings(__dirname, app.getVersion(), app.isPackaged);
+const updatePin = updateSettings.trust ? releasePin(config.userData, updateSettings.trust) : undefined;
+let updateState = updateSettings.status;
+const updateUi = createUpdateUi({
+  updater: createUpdater(updateSettings, { makeStage: () => makeUpdateStage(config.userData), pin: updatePin }),
+  confirm: async (options) => {
+    if (quitting || !window || window.isDestroyed()) return 0;
+    try {
+      const result = await dialog.showMessageBox(window, {
+        ...options, defaultId: 0, cancelId: 0, noLink: true,
+      });
+      return result.response;
+    } catch {
+      return 0;
+    }
+  },
+  startInstaller: quitForInstaller,
+  onState: (state, offered) => {
+    updateState = state;
+    if (window && !window.isDestroyed()) setDesktopMenu();
+    smoke('desktop_update_state', { state, current: updateSettings.currentVersion, offered });
+  },
+});
 const webPreferences = {
   contextIsolation: true,
   sandbox: true,
@@ -81,6 +108,47 @@ function focusWindow() {
   if (window.isMinimized()) window.restore();
   window.show();
   window.focus();
+}
+
+function setDesktopMenu() {
+  const updateBusy = ['checking', 'downloading', 'installing'].includes(updateState);
+  Menu.setApplicationMenu(Menu.buildFromTemplate([{ label: 'DaraOS', submenu: [
+    { label: '重新连接', accelerator: 'CmdOrCtrl+R', click: () => {
+      if (origin) {
+        if (window.webContents.getURL() === diagnosticUrl) activateRoute('/');
+        else window.webContents.reload();
+      } else connect();
+    } },
+    { type: 'separator' },
+    { label: updateStateLabel(updateState, updateSettings.currentVersion), enabled: false },
+    { label: '检查更新…', accelerator: 'CmdOrCtrl+Shift+U', enabled: !updateBusy, click: () => { void updateUi.check(true); } },
+    { type: 'separator' },
+    { role: 'quit', label: '退出' },
+  ] }]));
+}
+
+async function quitForInstaller(download) {
+  if (quitting) throw new UpdateError('handoff');
+  const installer = await prepareInstaller(download);
+  if (quitting) {
+    installer.abort();
+    throw new UpdateError('handoff');
+  }
+  quitting = true;
+  for (const notice of notices.values()) notice.close();
+  notices.clear();
+  try {
+    const runningBridge = bridge;
+    if (runningBridge && !await runningBridge.stop()) throw new UpdateError('handoff');
+    await installer.arm();
+  } catch (problem) {
+    installer.abort();
+    quitting = false;
+    connect();
+    throw problem;
+  }
+  permitQuit = true;
+  app.quit();
 }
 
 function activateRoute(route) {
@@ -253,19 +321,14 @@ app.whenReady().then(() => {
     }
   }
   window = new BrowserWindow({
-    title: 'DaraOS', width: 1280, height: 860, show: false, autoHideMenuBar: true,
+    title: 'DaraOS', width: 1280, height: 860, show: false,
     icon: config.icon, webPreferences,
   });
-  Menu.setApplicationMenu(Menu.buildFromTemplate([{ label: 'DaraOS', submenu: [
-    { label: '重新连接', accelerator: 'CmdOrCtrl+R', click: () => {
-      if (origin) {
-        if (window.webContents.getURL() === diagnosticUrl) activateRoute('/');
-        else window.webContents.reload();
-      } else connect();
-    } },
-    { role: 'quit', label: '退出' },
-  ] }]));
+  setDesktopMenu();
   protect(window.webContents);
+  window.on('close', (event) => {
+    if (quitting && !permitQuit) event.preventDefault();
+  });
   window.on('closed', () => app.quit());
   window.webContents.on('did-finish-load', () => {
     if (localOriginFor(window.webContents.getURL(), origin)) smoke('desktop_page_loaded');
@@ -274,15 +337,20 @@ app.whenReady().then(() => {
   window.webContents.on('render-process-gone', offline);
   // A finite readiness deadline leads to the same reconnectable offline page.
   connect();
+  void updateUi.check(false);
 }).catch(() => {
   console.error('DaraOS 无法初始化本机窗口。');
   app.quit();
 });
 
 app.on('before-quit', (event) => {
-  if (quitting || !bridge) return;
-  quitting = true;
+  if (permitQuit || (!quitting && !bridge)) return;
   event.preventDefault();
+  if (quitting) return;
+  quitting = true;
   for (const notice of notices.values()) notice.close();
-  void bridge.stop().then(() => app.quit());
+  void bridge.stop().then(() => {
+    permitQuit = true;
+    app.quit();
+  });
 });

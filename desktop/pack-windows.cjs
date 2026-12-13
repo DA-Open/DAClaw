@@ -2,13 +2,26 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { updateTrustFile } = require('./updates.cjs');
 
 const target = process.argv[2];
 const releaseVersion = process.argv[3];
+const updateConfig = process.argv[4];
 if (process.platform !== 'win32' || !target || !path.isAbsolute(target)
-    || (releaseVersion !== undefined && !/^\d+\.\d+\.\d+$/.test(releaseVersion))) {
-  console.error('Usage on Windows: npm run pack:win -- <absolute-empty-destination> [x.y.z]');
+    || (releaseVersion !== undefined && !/^\d+\.\d+\.\d+$/.test(releaseVersion))
+    || (updateConfig !== undefined && (!releaseVersion || !path.isAbsolute(updateConfig)))
+    || process.argv.length > 5) {
+  console.error('Usage on Windows: npm run pack:win -- <absolute-empty-destination> [x.y.z] [absolute-update-config]');
   process.exit(2);
+}
+let trust;
+if (updateConfig !== undefined) {
+  try {
+    trust = updateTrustFile(updateConfig);
+  } catch {
+    console.error('Invalid desktop update source or Ed25519 public key.');
+    process.exit(2);
+  }
 }
 
 const binary = require('electron');
@@ -32,7 +45,9 @@ fs.mkdirSync(application);
 const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
 if (releaseVersion !== undefined) manifest.version = releaseVersion;
 fs.writeFileSync(path.join(application, 'package.json'), JSON.stringify(manifest, null, 2) + '\n');
-for (const file of ['main.cjs', 'contract.cjs', 'bridge.cjs', 'credentials.cjs', 'preload.cjs', 'local-runtime.cjs']) {
+for (const file of ['main.cjs', 'contract.cjs', 'bridge.cjs', 'credentials.cjs', 'preload.cjs', 'local-runtime.cjs',
+  'updates.cjs', 'update-ui.cjs', 'update-windows.cjs', 'update-handoff.ps1']) {
   fs.copyFileSync(path.join(__dirname, file), path.join(application, file));
 }
+if (trust) fs.writeFileSync(path.join(application, 'update-config.json'), JSON.stringify(trust, null, 2) + '\n');
 console.log('Created the Windows Electron shell directory.');

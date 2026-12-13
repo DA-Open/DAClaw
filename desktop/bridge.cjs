@@ -50,11 +50,11 @@ function startBridge(config, { onReady, onClose }) {
 
   child.stdin.on('error', () => {});
   child.on('error', stop);
-  child.on('close', () => {
+  child.on('close', (code) => {
     stopped = true;
     clearTimeout(readyTimer);
     clearTimeout(stopTimer);
-    enableStop();
+    enableStop(code === 0);
     onClose(config.managedLocal ? phase : undefined);
   });
   child.stdout.on('data', (chunk) => {

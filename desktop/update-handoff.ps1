@@ -1,0 +1,87 @@
+$ErrorActionPreference = 'Stop'
+
+function Same-Path($left, $right) {
+    [StringComparer]::OrdinalIgnoreCase.Equals([IO.Path]::GetFullPath($left), [IO.Path]::GetFullPath($right))
+}
+
+function Assert-PrivateStage($directory) {
+    if ([IO.Path]::GetFileName($directory) -notmatch '^dara-update-[0-9a-f-]{36}$' -or
+        ([IO.File]::GetAttributes($directory) -band [IO.FileAttributes]::ReparsePoint)) { throw 'stage' }
+    $acl = [IO.Directory]::GetAccessControl($directory)
+    $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+    if (!$acl.AreAccessRulesProtected -or $rules.Count -ne 2 -or
+        $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $script:owner.Value) { throw 'owner' }
+    $allowed = @($script:owner.Value, 'S-1-5-18')
+    foreach ($rule in $rules) {
+        if ($rule.IdentityReference.Value -notin $allowed -or $rule.IsInherited -or
+            $rule.AccessControlType -ne 'Allow' -or $rule.FileSystemRights -ne 'FullControl') { throw 'acl' }
+        $allowed = @($allowed | Where-Object { $_ -ne $rule.IdentityReference.Value })
+    }
+    if ($allowed.Count -ne 0) { throw 'acl' }
+}
+
+try {
+    $script:owner = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $directory = $env:DARA_UPDATE_STAGE
+    if ($env:DARA_UPDATE_OPERATION -eq 'stage') {
+        if ([IO.Directory]::Exists($directory) -or [IO.File]::Exists($directory)) { throw 'exists' }
+        $permissions = [Security.AccessControl.DirectorySecurity]::new()
+        $permissions.SetOwner($script:owner)
+        $permissions.SetAccessRuleProtection($true, $false)
+        $system = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+        $inherit = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+        foreach ($sid in @($script:owner, $system)) {
+            $permissions.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+                $sid, 'FullControl', $inherit, 'None', 'Allow'))
+        }
+        [void][IO.Directory]::CreateDirectory($directory, $permissions)
+        Assert-PrivateStage $directory
+        [Console]::WriteLine('READY')
+        exit 0
+    }
+    if ($env:DARA_UPDATE_OPERATION -ne 'handoff') { throw 'operation' }
+    $appPath = $env:DARA_UPDATE_APP
+    $file = $env:DARA_UPDATE_FILE
+    $size = [Int64]::Parse($env:DARA_UPDATE_BYTES)
+    $expires = [Int64]::Parse($env:DARA_UPDATE_EXPIRES)
+    $digest = $env:DARA_UPDATE_SHA256
+    if (!(Same-Path ([IO.Path]::GetDirectoryName($file)) $directory) -or
+        [IO.Path]::GetFileName($file) -notmatch '^DaraOS-Setup(?:-[A-Za-z0-9][A-Za-z0-9.-]{0,80})?\.exe$' -or
+        $digest -cnotmatch '^[a-f0-9]{64}$') { throw 'file' }
+    Assert-PrivateStage $directory
+    if ([IO.File]::GetAttributes($file) -band [IO.FileAttributes]::ReparsePoint) { throw 'file' }
+    $oldApp = [Diagnostics.Process]::GetProcessById([Int32]::Parse($env:DARA_UPDATE_PID))
+    $null = $oldApp.Handle  # Hold the specific live image, even if its PID is later reused.
+    if ($oldApp.HasExited -or !(Same-Path $oldApp.MainModule.FileName $appPath)) { throw 'process' }
+
+    # Hold a read-only Windows handle without write/delete sharing until the
+    # verified executable is loaded. The installer may still open its image.
+    $stream = [IO.File]::Open($file, 'Open', 'Read', 'Read')
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        if ($stream.Length -ne $size -or $expires -le [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -or
+            ([BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '').ToLowerInvariant()) -cne $digest) {
+            throw 'verify'
+        }
+        [Console]::WriteLine('READY')
+        if ([Console]::ReadLine() -cne 'GO') { exit 1 }
+        [Console]::WriteLine('ARMED')
+        if (!$oldApp.WaitForExit(90000) -or $expires -le [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) { throw 'process' }
+        $stream.Position = 0
+        if (([BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '').ToLowerInvariant()) -cne $digest) {
+            throw 'verify'
+        }
+        $installer = Start-Process -FilePath $file -WorkingDirectory $directory -PassThru
+    } finally {
+        $stream.Dispose()
+        $sha.Dispose()
+        $oldApp.Dispose()
+    }
+    $installer.WaitForExit()
+    if ($installer.ExitCode -eq 0) {
+        [IO.File]::Delete($file)
+        [IO.Directory]::Delete($directory)
+    }
+} catch {
+    exit 1
+}
