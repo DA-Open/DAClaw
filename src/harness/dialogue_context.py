@@ -30,6 +30,10 @@ CONTEXT_POLICY = (
     "question and use the earlier version for an explicit historical question. Search if the candidates do not "
     "support the requested detail."
 )
+PROJECT_PREFERENCE_POLICY = (
+    CONTEXT_POLICY + " If a relevant preference requires_original and there is no preference reader in this "
+    "project, ask the user to restate the constraint before relying on it."
+)
 
 RECENT_ROWS = 8
 RECENT_BYTES = 9_000

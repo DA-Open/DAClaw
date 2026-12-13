@@ -1072,6 +1072,8 @@ class Dialogue:
             actor, entry["conversation_id"], before=entry["position"], limit=continuity.RECENT_ROWS)
         preferences = {}
         is_chat = task.capability_ref in CHAT_CAPABILITIES and conversation["kind"] in {"ordinary", "dara"}
+        project_chat = (task.capability_ref in CHAT_CAPABILITIES and conversation["kind"] == "project"
+                        and continuity.plain_history_row(entry))
         archive_ref = await self.tasks._main_memories.dialogue_archive_ref(task) if task.capability_ref == ANALYSIS else None
         tools = [tool for tool in base.tool_specs if (tool.name not in _PRIVATE_TOOLS or
                  (archive_ref and tool.name == "memory.read"))
@@ -1087,9 +1089,13 @@ class Dialogue:
                     if rest:
                         rest = [rest[0], *continuity.context_messages({}, [], [], []), *rest[1:]]
                 return base.model_copy(update={"messages": [system, *rest], "tool_specs": tools})
+            if project_chat and any(message.get("kind") == continuity.MANIFEST_KIND for message in base.messages):
+                system, *rest = base.messages
+                system = system | {"content": system["content"] + "\n\n" + continuity.PROJECT_PREFERENCE_POLICY}
+                return base.model_copy(update={"messages": [system, *rest], "tool_specs": tools})
             return base.model_copy(update={"tool_specs": tools})
-        if is_chat:
-            preferences = await prompt_preferences(self, actor)
+        if is_chat or project_chat:
+            preferences = await prompt_preferences(self, actor, entry["body"]["text"], project=project_chat)
         brief = base.messages[1].copy()
         references = []
         parent = await self.parent(actor, conversation, entry["body"]["reply_to"])
@@ -1130,6 +1136,8 @@ class Dialogue:
         system = base.messages[0]
         if is_chat:
             system = system | {"content": system["content"] + "\n\n" + continuity.CONTEXT_POLICY}
+        elif project_chat and preferences:
+            system = system | {"content": system["content"] + "\n\n" + continuity.PROJECT_PREFERENCE_POLICY}
         if task.capability_ref == ANALYSIS:
             system = system | {"content": system["content"] + "\nOnly a verified archive explicitly quoted in this turn "
                       "may supply old numbers. If the archive is unavailable, ask for the earlier verified analysis. "
@@ -1169,7 +1177,8 @@ class Dialogue:
                       and any(tool.name == "dialogue.read_history" for tool in tools)),
             personal=is_chat,
         )
-        messages.extend(continuity.context_messages(preferences, summary, candidates, recent, references, manifest=is_chat))
+        messages.extend(continuity.context_messages(preferences, summary, candidates, recent, references,
+                                                    manifest=is_chat or bool(preferences)))
         used_refs = {item["ref"] for item in preferences.values()}
         used_refs.update(ref for turn in [*summary, *recent] for ref in dependencies[turn["position"]])
         if used_refs:
