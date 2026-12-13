@@ -53,7 +53,7 @@ jobs:
         run: |
           uv venv .venv --python 3.11
           source .venv/bin/activate
-          uv pip install -e ".[harness,dev]"
+          uv pip install -e ".[harness,dev]" "lark-oapi==1.5.3" "websockets==15.0.1"
           # Legacy SQLite and Excel reads use these packages from the data extra.
           uv pip install "pandas>=1.5.0,<3" "openpyxl>=3.1.0,<4"
           python -c 'from importlib.metadata import version; print("openai=" + version("openai"))'
@@ -162,7 +162,7 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           uv venv .venv --python 3.11
-          uv pip install -e ".[harness,harness-windows,dev]"
+          uv pip install -e ".[harness,harness-windows,dev]" "lark-oapi==1.5.3" "websockets==15.0.1"
           npm.cmd --prefix web ci --no-audit --no-fund
           npm.cmd --prefix web run build -- --outDir "$env:RUNNER_TEMP/web-dist"
           npm.cmd install --prefix "$env:RUNNER_TEMP/browser" --no-audit --no-fund --ignore-scripts playwright-core@1.59.1
