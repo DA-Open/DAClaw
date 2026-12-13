@@ -29,6 +29,27 @@ class FlowIn(BaseModel):
     analysis_skills: list[Skill] | None = None
 
 
+async def _reconciliation_lineage(dialogue, actor, task, event, manifest):
+    from ..order_refunds import verified_method
+
+    if (manifest["lineage"] != event.payload["lineage"]
+            or manifest["output"]["sha256"] != event.payload["sha256"]):
+        raise NotFound("核算血缘与已发布版本不一致。")
+    method = await verified_method(dialogue, actor, task.conversation_id, task.id)
+    sources = [
+        {"id": f"source:{item['source_id']}", "kind": "source", "name": item["name"], "upstream": [],
+         "source_id": item["source_id"], "version_event": item["event"], "revision": item["revision"],
+         "sha256": item["sha256"], "role": item["role"], "month": item["month"]}
+        for item in method["inputs"]
+    ]
+    output, = manifest["output"]["models"]
+    result = {"id": "model:" + output["name"], "name": "订单与退款核算", "kind": "fct",
+              "row_count": output["row_count"], "sample": output.get("sample"),
+              "upstream": [source["id"] for source in sources], "output": True}
+    recipe = {"id": method["recipe"], "columns": method["columns"], "rule": method["policy"]["rule"]}
+    return {"recipe": recipe, "nodes": [*sources, result]}
+
+
 def routes(system):
     router = APIRouter()
     dialogue = system.dialogue
@@ -109,6 +130,12 @@ def routes(system):
             selected, = await dialogue.source_pins(actor, {"project_id": pid}, [sid])
             return selected
 
+        async def check_visible():
+            await dialogue.check_task(actor, task)
+            fresh = await source_pin()
+            if fresh["event"] != pin["event"]:
+                raise InvalidTransition("source changed while reading lineage")
+
         pin = await source_pin()
         event = await dialogue.repos.subscriptions.event(actor.scope_id, pin["event"])
         result = {"source_id": sid, "version_event": event.id, "revision": event.seq, "nodes": []}
@@ -123,6 +150,10 @@ def routes(system):
         if not task.result_ref:
             raise NotFound("transformation manifest not found")
         manifest = await dialogue.transform._json(actor.scope_id, actor.actor_id, task.result_ref)
+        if manifest.get("order_refunds") is not None:
+            result.update(await _reconciliation_lineage(dialogue, actor, task, event, manifest))
+            await check_visible()
+            return result
         if pid:
             known_inputs = {b["path"]: f"/projects/{pid}/sources/{b['id']}/preview"
                             for b in await dialogue.store.sources(actor, pid)}
@@ -159,10 +190,7 @@ def routes(system):
                                     "sql": model["sql"], "row_count": node["row_count"], "sample": node.get("sample"),
                                     "upstream": node.get("upstream"), "output": model["name"] == manifest["pipeline"]["output_model"]})
         # Both the derived table and its upstream inputs must still be visible.
-        await dialogue.check_task(actor, task)
-        fresh = await source_pin()
-        if fresh["event"] != pin["event"]:
-            raise InvalidTransition("source changed while reading lineage")
+        await check_visible()
         return result
 
     return router

@@ -131,8 +131,31 @@ async def test_original_workflow_exact_money_and_verified_method(repos, tmp_path
         answer, = [item for item in messages if item.get("task_id") == analyzed.task_id and item["kind"] == "assistant"]
         assert all(text in answer["text"] for text in ("净额 210.00", "净额 140.00", "无法确认变化原因"))
         assert not model.calls
+        lineage_url = f"/projects/{project}/sources/{flow['source_id']}/lineage"
+        lineage = await response_json(api.get(lineage_url))
+        assert lineage["version_event"] == event.id and lineage["revision"] == event.seq
+        assert lineage["recipe"] == {"id": RECIPE, "columns": payload["columns"], "rule": "refund_posting_month"}
+        *nodes, output = lineage["nodes"]
+        assert {node["id"] for node in nodes} == set(output["upstream"])
+        assert output["output"] and output["kind"] == "fct" and output["row_count"] == 2
+        assert "sql" not in output and "pipeline" not in lineage
+        assert [{k: node[k] for k in ("source_id", "name", "revision", "role", "month", "sha256")} for node in nodes] == [
+            {k: item[k] for k in ("source_id", "name", "revision", "role", "month", "sha256")} for item in method["inputs"]
+        ]
+        assert [node["version_event"] for node in nodes] == [item["event"] for item in method["inputs"]]
+        assert (await peer.get(lineage_url)).status_code == 404
+
+        source = method["inputs"][0]
+        replaced = await response_json(api.put(f"/foreground/projects/{project}/sources/{source['source_id']}/versions",
+            headers={"Idempotency-Key": "refresh-source", "Expected-Revision": str(source["revision"])},
+            content="编号,日期,金额\n007,2026-01-01,4.00\n".encode("utf-8")))
+        assert replaced["revision"] > source["revision"]
+        assert await response_json(api.get(lineage_url)) == lineage
         await response_json(api.delete(f"/projects/{project}/workspaces/{binding['id']}"))
         assert (await api.get(base + f"/{task_id}/method")).status_code == 404
+        denied = await api.get(lineage_url)
+        assert denied.status_code == 409, denied.text
+        assert "unresolved upstream transformation" in denied.json()["message"] and "nodes" not in denied.json()
 
 
 @pytest.mark.parametrize("case", ["duplicate", "wrong_month", "missing", "conflict", "stale"])
