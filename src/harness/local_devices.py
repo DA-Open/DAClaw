@@ -63,6 +63,25 @@ class LocalDevices:
         if not self.enabled(actor):
             raise NotFound("local device management is unavailable")
 
+    @staticmethod
+    async def _insert_device(tx, actor, project_id, name, token, now):
+        return await tx.insert("local_devices", {
+            "id": new_id("device"), "scope_id": actor.scope_id, "actor_id": actor.actor_id,
+            "project_id": project_id, "name": name,
+            "credential_digest": _digest(token, "dara-device-"), "generation": 1,
+            "created_at": now, "expires_at": now + DEVICE_TTL, "revoked_at": None,
+        })
+
+    @staticmethod
+    async def _insert_binding(tx, device, directory_id, alias, now, *, confirmed=False):
+        expiry = WORKSPACE_TTL if confirmed else PENDING_TTL
+        return await tx.insert("workspace_bindings", {
+            "id": new_id("workspace"), "scope_id": device["scope_id"], "actor_id": device["actor_id"],
+            "project_id": device["project_id"], "device_id": device["id"], "directory_id": directory_id,
+            "alias": alias, "status": "active" if confirmed else "pending", "generation": 2 if confirmed else 1,
+            "expires_at": min(now + expiry, device["expires_at"]),
+        })
+
     async def start_pairing(self, actor, project_id, name):
         code = _token("dara-pair-")
         async with self.store.transaction() as tx:
@@ -96,12 +115,7 @@ class LocalDevices:
                 raise DeviceAuthenticationError("invalid or expired device pairing") from None
             if pairing["device_id"] is not None:
                 raise IdempotencyConflict("device pairing has already been used")
-            device = await tx.insert("local_devices", {
-                "id": new_id("device"), "scope_id": actor.scope_id, "actor_id": actor.actor_id,
-                "project_id": pairing["project_id"], "name": pairing["name"],
-                "credential_digest": _digest(token, "dara-device-"), "generation": 1,
-                "created_at": now, "expires_at": now + DEVICE_TTL, "revoked_at": None,
-            })
+            device = await self._insert_device(tx, actor, pairing["project_id"], pairing["name"], token, now)
             await tx.update("device_pairings", pairing["id"], {"device_id": device["id"]})
         return {"device": _device_view(device, now), "device_token": token}
 
@@ -141,12 +155,7 @@ class LocalDevices:
                 if row["alias"] != alias:
                     raise IdempotencyConflict("directory identifier already has a different alias")
             else:
-                row = await tx.insert("workspace_bindings", {
-                    "id": new_id("workspace"), "scope_id": device["scope_id"], "actor_id": device["actor_id"],
-                    "project_id": device["project_id"], "device_id": device["id"], "directory_id": directory_id,
-                    "alias": alias, "status": "pending", "generation": 1,
-                    "expires_at": min(now + PENDING_TTL, device["expires_at"]),
-                })
+                row = await self._insert_binding(tx, device, directory_id, alias, now)
         return _binding_view(row, now)
 
     async def devices(self, actor):

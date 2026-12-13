@@ -14,6 +14,7 @@ from harness.contracts import ErrorCode, InvalidTransition, NotFound
 from harness.device_labels import device_label
 from harness.local_devices import DeviceAuthenticationError
 from scripts.harness.local_device_session import install_local_session
+from scripts.harness.local_folder_projects import install_folder_projects
 
 
 class DirectoryChoice(BaseModel):
@@ -64,12 +65,18 @@ def install(app, system, owner, folder, *, host="127.0.0.1:5187",
     session = install_local_session(app, owner_key=owner_key, folder=folder, server=server,
                                     clock=system.clock, available=available)
 
+    def state_path(project_id):
+        slot = sha256("\0".join((owner.scope_id, owner.actor_id, project_id)).encode()).hexdigest()
+        return folder / (slot + ".json")
+
+    install_folder_projects(app, system=system, owner=owner, session=session, state_path=state_path,
+                            available=available, chooser=chooser, picker_lock=mutex)
+
     async def local_state(request, project_id):
         if not available(request):
             raise NotFound("此入口仅限本人版网页。")
         await system.dialogue.store.get("projects", project_id, owner)
-        slot = sha256("\0".join((owner.scope_id, owner.actor_id, project_id)).encode()).hexdigest()
-        path = folder / (slot + ".json")
+        path = state_path(project_id)
         if not path.exists():
             return path, None, None
         try:

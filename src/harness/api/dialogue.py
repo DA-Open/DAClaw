@@ -256,6 +256,9 @@ def routes(system):
             session = getattr(request.app.state, "local_session_available", None)
             if session is not None and session(request):
                 result["local_session"] = 1
+            folders = getattr(request.app.state, "local_folder_projects_available", None)
+            if folders is not None and folders(request):
+                result["local_folder_projects"] = 1
         if workspace_evidence is not None and workspace_evidence.enabled(_actor(request)):
             result["workspace_evidence"] = 1
         if workspace_waits is not None and workspace_waits.enabled(_actor(request)):
