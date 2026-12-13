@@ -79,14 +79,14 @@ def _check_model(con, table, name):
             "sample": _sample(con, table, columns)}
 
 
-def _bind_sources(con, inputs):
+def _bind_sources(con, inputs, worksheets):
+    workbooks = {}
     for index, (name, source) in enumerate(sorted(inputs.items())):
         path = Path(source["path"])
         kind = _SUFFIXES.get(path.suffix.lower())
         view = _quoted(f"_de_src_{name}")
         if kind == "xlsx":
-            from .workbook import excel_table
-            con.register(f"_de_src_{name}", excel_table(path))
+            workbooks.setdefault(path, {})[name] = worksheets.get(name)
             continue
         elif kind == "duckdb":
             database = _quoted(f"_de_db_{index}")
@@ -105,6 +105,20 @@ def _bind_sources(con, inputs):
         else:
             raise ValueError(f"unsupported registered source type: {kind}")
         con.execute(f"CREATE TEMP VIEW {view} AS SELECT * FROM {relation}")
+    if workbooks:
+        from .workbook import excel_table, excel_tables
+
+        for path, aliases in workbooks.items():
+            titles = list(aliases.values())
+            if titles == [None]:
+                alias, = aliases
+                con.register(f"_de_src_{alias}", excel_table(path))
+                continue
+            if None in titles or len(set(titles)) != len(titles):
+                raise ValueError("a repeated workbook input must name a different explicit worksheet for each alias")
+            tables, _ = excel_tables(path, titles)
+            for alias, title in aliases.items():
+                con.register(f"_de_src_{alias}", tables[title])
 
 
 def _write_parquet(con, query, output):
@@ -193,12 +207,19 @@ def run_transform(request):
         return _run_fixed_job(request, spec, inputs)
     if request.get("order_refunds") is not None:
         return _run_order_refunds(request, spec, inputs)
-    paths = [Path(item["path"]) for item in inputs.values()]
-    if any(file_digest(Path(item["path"])) != item["sha256"] for item in inputs.values()):
+    expected = {}
+    for alias, item in inputs.items():
+        path = Path(item["path"])
+        digest = item["sha256"]
+        if expected.setdefault(path, digest) != digest:
+            raise ValueError("worksheet bindings for one source must have the same admitted version")
+        if alias in spec.worksheets and path.suffix.lower() != ".xlsx":
+            raise ValueError("worksheet selection requires a registered XLSX input")
+    if any(file_digest(path) != digest for path, digest in expected.items()):
         raise ValueError("a source differs from its admitted version")
-    with _restricted_connection(paths, threads=1) as con:
+    with _restricted_connection(list(expected), threads=1) as con:
         compiled = compile_pipeline(con, spec)
-        _bind_sources(con, inputs)
+        _bind_sources(con, inputs, spec.worksheets)
         source_samples = {}
         for alias in inputs:
             view = _quoted(f"_de_src_{alias}")
@@ -218,7 +239,7 @@ def run_transform(request):
         output = Path(request["output_path"])
         table = _quoted(f"_de_model_{spec.output_model}")
         _write_parquet(con, f"SELECT * FROM {table} ORDER BY ALL", output)
-    if any(file_digest(Path(item["path"])) != item["sha256"] for item in inputs.values()):
+    if any(file_digest(path) != digest for path, digest in expected.items()):
         raise ValueError("a source changed during its transformation")
     return {"pipeline_version": compiled.version, "models": models, "source_samples": source_samples,
             "sha256": file_digest(output), "size_bytes": output.stat().st_size}

@@ -33,6 +33,8 @@ TOOL = ToolSpec(
     description=(
         "Run a read-only SQL DAG over registered task datasets and prepare a derived Parquet. "
         "sources maps aliases to files, models gives name, layer (stg/int/fct), SQL and optional named parameters. "
+        "For XLSX, worksheets optionally maps source aliases to the exact visible titles listed by data.profile. "
+        "Use different aliases for different worksheets from the same authorized file. "
         "Use source('alias') and ref('model') in SQL. Submit the returned transform_manifest artifact."
     ),
     input_schema=TransformArguments.model_json_schema(),
@@ -219,15 +221,23 @@ class TransformService:
             pins = version_vector(known)
         aliases = {}
         binding = {}
+        sheets_by_source = {}
         for alias, supplied in spec.sources.items():
             path = normalized_path(supplied)
             logical = path if path in pins else next((name for name, pin in pins.items() if pin["path"] == path), None)
             if logical is None:
                 raise PermissionError("pipeline sources must match the task's registered inputs")
+            worksheet = spec.worksheets.get(alias)
+            if worksheet is not None and Path(pins[logical]["path"]).suffix.lower() != ".xlsx":
+                raise ValueError("worksheet selection requires a registered XLSX input")
+            seen = sheets_by_source.setdefault(logical, set())
+            if seen and (worksheet is None or None in seen or worksheet in seen):
+                raise ValueError("a repeated workbook input must name a different explicit worksheet for each alias")
+            seen.add(worksheet)
             aliases[alias] = logical
             binding[alias] = pins[logical]
-        if len(aliases) != len(pins) or set(aliases.values()) != set(pins):
-            raise ValueError("the pipeline must name every task input exactly once")
+        if set(aliases.values()) != set(pins):
+            raise ValueError("the pipeline must name every task input")
         spec = spec.model_copy(update={"sources": aliases})
         pipeline = spec.model_dump(mode="json")
         source_dir = await self._output_directory(aliases)

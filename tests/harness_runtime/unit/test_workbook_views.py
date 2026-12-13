@@ -1,12 +1,16 @@
 """XLSX table names are stable, visible-only, and bounded."""
 from datetime import date
+from hashlib import sha256
 
 import duckdb
 import pytest
 from openpyxl import Workbook
+from pyarrow.parquet import read_table
 
+from harness.personal.transform_types import ENGINE, key
 from harness.tools import workbook
 from harness.tools.connectors.data import ReadonlySource, _connected, open_readonly, register_source, run_readonly
+from harness.tools.transform_executor import run_transform
 
 
 def _workbook(tmp_path):
@@ -107,3 +111,28 @@ def test_new_single_title_map_and_legacy_alias_are_distinct_on_replay(tmp_path):
     book.save(p)
     with pytest.raises(ValueError, match="previously connected worksheet is unavailable"):
         open_readonly([ReadonlySource(p, "xlsx", "sales", modern["tables"])])
+
+
+def test_legacy_transform_manifest_replay_keeps_first_visible_sheet_and_pipeline_identity(tmp_path):
+    book = Workbook()
+    book.active.title = "LegacyMain"
+    book.active.append(("amount",))
+    book.active.append((33,))
+    extra = book.create_sheet("Other")
+    extra.append(("amount",))
+    extra.append((98,))
+    path = tmp_path / "sales.xlsx"
+    book.save(path)
+    pipeline = {"sources": {"sales": str(path)}, "output_model": "output",
+                "models": [{"name": "output", "layer": "fct", "sql": "SELECT amount FROM source('legacy', 'sales')",
+                            "parameters": {}}]}
+    inputs = {"sales": {"path": str(path), "sha256": sha256(path.read_bytes()).hexdigest(), "revision": 1}}
+    output = tmp_path / "out.parquet"
+    original = run_transform({"pipeline": pipeline, "inputs": inputs, "output_path": str(output)})
+    assert original["pipeline_version"] == key([ENGINE, pipeline])
+    assert read_table(output).to_pylist() == [{"amount": 33}]
+    explicit = pipeline | {"worksheets": {"sales": "Other"}}
+    other = tmp_path / "other.parquet"
+    revised = run_transform({"pipeline": explicit, "inputs": inputs, "output_path": str(other)})
+    assert revised["pipeline_version"] == key([ENGINE, explicit]) != original["pipeline_version"]
+    assert read_table(other).to_pylist() == [{"amount": 98}]

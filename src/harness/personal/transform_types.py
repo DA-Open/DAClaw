@@ -7,7 +7,7 @@ from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ..contracts import Event, EventType, canonical_json
 from .analysis_types import VERSION_SOURCE
@@ -33,6 +33,14 @@ class TransformArguments(BaseModel):
     sources: dict[str, str] = Field(min_length=1, max_length=12)
     models: list[TransformModel] = Field(min_length=1, max_length=16)
     output_model: str = Field(pattern=NAME)
+    worksheets: dict[str, str] = Field(default_factory=dict, max_length=12, exclude_if=lambda value: not value)
+
+    @model_validator(mode="after")
+    def validate_worksheets(self):
+        if any(alias not in self.sources or not title or len(title) > 128
+               for alias, title in self.worksheets.items()):
+            raise ValueError("worksheets must map declared source aliases to exact nonempty worksheet titles")
+        return self
 
 
 class TransformModel(BaseModel):

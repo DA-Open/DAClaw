@@ -51,18 +51,24 @@ def _visible_sheets(path: Path):
     from openpyxl.utils.exceptions import InvalidFileException
 
     try:
-        with ZipFile(path) as archive:
-            if len(archive.infolist()) > 2048 or sum(i.file_size for i in archive.infolist()) > _MAX_EXPANDED_BYTES:
-                raise ValueError("workbook exceeds the expanded size limit")
-        workbook = load_workbook(path, read_only=True, data_only=True, keep_links=False)
-        try:
-            sheets = [s for s in workbook.worksheets if s.sheet_state == "visible"]
-            if not sheets:
-                raise ValueError("workbook has no visible worksheet")
-            yield sheets
-        finally:
-            workbook.close()
-    except (BadZipFile, InvalidFileException, ParseError, KeyError) as exc:
+        with path.open("rb") as stream:
+            with ZipFile(stream) as archive:
+                if len(archive.infolist()) > 2048 or sum(i.file_size for i in archive.infolist()) > _MAX_EXPANDED_BYTES:
+                    raise ValueError("workbook exceeds the expanded size limit")
+            # Load the checked bytes even if an OOXML file has a legacy suffix.
+            workbook = load_workbook(stream, read_only=True, data_only=True, keep_links=False)
+            try:
+                sheets = [s for s in workbook.worksheets if s.sheet_state == "visible"]
+                if not sheets:
+                    raise ValueError("workbook has no visible worksheet")
+                yield sheets
+            finally:
+                workbook.close()
+    except BadZipFile as exc:
+        if path.suffix.lower() == ".xls":
+            raise ValueError("save the legacy .xls workbook as .xlsx to profile its visible worksheets") from exc
+        raise ValueError("invalid Excel workbook") from exc
+    except (InvalidFileException, ParseError, KeyError) as exc:
         raise ValueError("invalid Excel workbook") from exc
 
 
@@ -114,7 +120,8 @@ def excel_table(path: Path) -> pa.Table:
         return _sheet_table(sheets[0], _Budget(), primary=True)
 
 
-def excel_tables(path: Path, titles: Sequence[str] | None = None) -> tuple[dict[str, pa.Table | str], bool]:
+def excel_tables(path: Path, titles: Sequence[str] | None = None, *,
+                 allow_unavailable_primary: bool = False) -> tuple[dict[str, pa.Table | str], bool]:
     """Discover visible views, or load precisely the previously admitted titles."""
     with _visible_sheets(path) as visible:
         if titles is None:
@@ -129,21 +136,22 @@ def excel_tables(path: Path, titles: Sequence[str] | None = None) -> tuple[dict[
         budget = _Budget()
         result = {}
         for index, sheet in enumerate(sheets):
+            required = titles is not None or (index == 0 and not allow_unavailable_primary)
             # Excel limits titles to 31 characters. Reject oversized identities
             # before they can inflate the registration or appear in model input.
             if len(sheet.title) > 128:
-                if index == 0 or titles is not None:
+                if required:
                     raise ValueError("worksheet title exceeds the supported length")
                 limited = True
                 continue
             try:
                 result[sheet.title] = _sheet_table(sheet, budget, primary=index == 0)
             except _WorksheetIssue as exc:
-                if index == 0 or titles is not None:
+                if required:
                     raise
                 result[sheet.title] = str(exc)
             except (BadZipFile, ParseError, KeyError, IndexError, ValueError) as exc:
-                if index == 0 or titles is not None:
+                if required:
                     raise ValueError("invalid worksheet") from exc
                 result[sheet.title] = "invalid worksheet"
         return result, limited

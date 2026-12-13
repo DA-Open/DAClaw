@@ -133,12 +133,15 @@ def routes(system):
         recipe = manifest.get("recipe")
         sources = ({"csv": next(iter(manifest["lineage"]["input_versions"]))}
                    if recipe else manifest["pipeline"]["sources"])
+        worksheets = manifest.get("pipeline", {}).get("worksheets", {})
         for alias, path in sources.items():
             version = manifest["lineage"]["input_versions"][path]
             source = {"id": "source:" + alias, "kind": "source", "name": Path(path).name,
                       "revision": version["revision"], "upstream": [],
                       "sample": manifest["output"].get("source_samples", {}).get(alias)}
-            if path in known_inputs:
+            if worksheet := worksheets.get(alias):
+                source.update(name=f"{source['name']} / {worksheet}", worksheet=worksheet)
+            elif path in known_inputs:
                 latest = await dialogue.source_version(actor, path, foreground=True)
                 if latest.seq == version["revision"]:
                     source["preview_url"] = known_inputs[path]

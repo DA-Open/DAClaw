@@ -282,7 +282,10 @@ def _bind_recorded_workbook(con: duckdb.DuckDBPyConnection, source: ReadonlySour
 def _discover_workbook(con: duckdb.DuckDBPyConnection, path: Path, name: str, used: set[str]) -> dict:
     from ..workbook import excel_tables
 
-    sheets, limited = excel_tables(path)
+    try:
+        sheets, limited = excel_tables(path)
+    except ValueError as exc:
+        raise ValueError(f"{exc}; data.profile lists the available worksheet titles without replacing the first sheet") from exc
     tables = {}
     worksheets = []
     for title, table in sheets.items():
