@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 
@@ -13,7 +14,9 @@ from .analysis_types import VERSION_SOURCE
 
 TRANSFORM_CAPABILITY = "data_transform@1"
 RERUN_CAPABILITY = "data_transform_rerun@1"
-TRANSFORM_CAPABILITIES = frozenset((TRANSFORM_CAPABILITY, RERUN_CAPABILITY))
+FIXED_JOB_CAPABILITY = "device_column_counts@1"
+TRANSFORM_CAPABILITIES = frozenset((TRANSFORM_CAPABILITY, RERUN_CAPABILITY, FIXED_JOB_CAPABILITY))
+FOREGROUND_TRANSFORMS = frozenset((TRANSFORM_CAPABILITY, FIXED_JOB_CAPABILITY))
 TRANSFORM_TOOL = "de.run_pipeline"
 FAILURE_SOURCE = "harness:transform-failure"
 PREPARE_SOURCE = "harness:transform-prepare"
@@ -116,6 +119,8 @@ def watch_covered(versions):
 class TransformCommit:
     event: Event
     allowed: bool
+    project_source: dict | None = None
+    authorization_deadline: datetime | None = None
 
 
 @dataclass(frozen=True)

@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
+from time import monotonic
 from typing import Any, TypeVar
 
 from pydantic import BaseModel
@@ -464,7 +465,11 @@ class InMemoryTaskRepository:
 
     async def commit(self, lease: AttemptLease, outcome: TaskOutcome, now: datetime, *, inbox=None,
                      transform=None, watch=None) -> Task:
+        fixed_publication = transform is not None and transform.project_source is not None
+        started = monotonic() if fixed_publication else 0
         async with self._s.lock:
+            if fixed_publication:
+                now += timedelta(seconds=monotonic() - started)
             task, attempt = self._s.check_lease(lease, now)
             # Cancellation and completion race for this same lock. A cancel
             # already accepted must finish the attempt, not reject its outcome
@@ -550,6 +555,9 @@ class InMemoryTaskRepository:
                     if not current_versions(self._s, task.scope_id, {event.subject_ref}):
                         event = event.model_copy(update={"payload": event.payload | {"initial": True}})
                 self._s.append_event(event)
+                if transform.project_source is not None:
+                    source = transform.project_source
+                    self._s.dialogue.rows["sources"][source["id"]] = source.copy()
             if inbox is not None and updated.status == TaskStatus.SUCCEEDED:
                 from .memory_delivery import publish
                 publish(self._s, inbox, now)

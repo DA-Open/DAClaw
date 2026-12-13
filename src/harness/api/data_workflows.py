@@ -110,7 +110,10 @@ def routes(system):
             entry = await dialogue.store.run_entry(task.id)
             known_inputs = {b["logical"]: f"/conversations/{cid}/attachments/{b['id']}/preview"
                             for b in entry["body"]["selected"] if b["id"].startswith("att_")} if entry else {}
-        for alias, path in manifest["pipeline"]["sources"].items():
+        recipe = manifest.get("recipe")
+        sources = ({"csv": next(iter(manifest["lineage"]["input_versions"]))}
+                   if recipe else manifest["pipeline"]["sources"])
+        for alias, path in sources.items():
             version = manifest["lineage"]["input_versions"][path]
             source = {"id": "source:" + alias, "kind": "source", "name": Path(path).name,
                       "revision": version["revision"], "upstream": [],
@@ -121,7 +124,13 @@ def routes(system):
                     source["preview_url"] = known_inputs[path]
             result["nodes"].append(source)
         stats = {node["name"]: node for node in manifest["output"]["models"]}
-        for model in manifest["pipeline"]["models"]:
+        if recipe:
+            node, = stats.values()
+            result["recipe"] = recipe
+            result["nodes"].append({"id": "model:column_counts", "name": "列频数", "kind": "fct",
+                                    "row_count": node["row_count"], "sample": node.get("sample"),
+                                    "upstream": ["source:csv"], "output": True})
+        for model in (() if recipe else manifest["pipeline"]["models"]):
             node = stats[model["name"]]
             result["nodes"].append({"id": "model:" + model["name"], "name": model["name"], "kind": model["layer"],
                                     "sql": model["sql"], "row_count": node["row_count"], "sample": node.get("sample"),

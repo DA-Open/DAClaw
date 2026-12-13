@@ -709,6 +709,23 @@ class MemoryDialogue:
             return False
         entry = self.rows["entries"][run["entry_id"]]
         conv = self.rows["conversations"][entry["conversation_id"]]
+        from ..personal.transform_types import FIXED_JOB_CAPABILITY
+
+        if task.capability_ref == FIXED_JOB_CAPABILITY:
+            from .memory_proactive import current_versions
+            from ..fixed_jobs import grant_matches
+
+            job = entry["body"].get("fixed_job")
+            if not job:
+                return False
+            pin, = entry["body"]["selected"]
+            current = current_versions(self.store, task.scope_id, {pin["logical"]}).get(pin["logical"])
+            source = self.rows["sources"].get(job["source_id"])
+            if (not source or source["project_id"] != conv["project_id"] or source["path"] != pin["logical"]
+                    or not grant_matches(conv, job, self.rows["device_table_syncs"].get(job["sync_id"]),
+                                         self.rows["local_devices"].get(job["device_id"]),
+                                         self.rows["workspace_bindings"].get(job["binding_id"]), current, now)):
+                return False
         if evidence_id := entry["body"].get("workspace_evidence_id"):
             evidence = self.rows["workspace_evidence"].get(evidence_id)
             if not evidence or not consumed_evidence_matches(
@@ -744,7 +761,7 @@ class MemoryDialogue:
                    for row in self.rows["entries"].values())
 
 
-async def pg_publishable(conn, task, now):
+async def pg_publishable(conn, task, now, *, task_repository=None):
     runs, entries, conv, sources = (_TABLES[name] for name in ("runs", "entries", "conversations", "sources"))
     query = sa.select(entries.c.body, entries.c.position, conv.c.cleared, conv.c.deleted_at).select_from(
         runs.join(entries, runs.c.entry_id == entries.c.id).join(conv, entries.c.conversation_id == conv.c.id)
@@ -752,6 +769,25 @@ async def pg_publishable(conn, task, now):
     row = (await conn.execute(query)).one_or_none()
     if row is None or row.deleted_at is not None or row.position <= row.cleared:
         return False
+    from ..personal.transform_types import FIXED_JOB_CAPABILITY
+
+    if task.capability_ref == FIXED_JOB_CAPABILITY:
+        from ..fixed_jobs import job_live
+
+        tx = _Pg(conn, task_repository)
+        conversation = await tx.get("conversations", task.conversation_id)
+        job = row.body.get("fixed_job")
+        if not job or not conversation:
+            return False
+        # The output binding has a project foreign key. Take that business
+        # lock before the final lease/deadline check in the commit caller.
+        project = await tx.get("projects", conversation["project_id"], lock=True)
+        if (not project or project["deleted_at"] is not None
+                or (project["scope_id"], project["actor_id"]) != (task.scope_id, task.actor_id)):
+            return False
+        pin, = row.body["selected"]
+        if not await job_live(tx, conversation, job, pin["logical"], now):
+            return False
     if evidence_id := row.body.get("workspace_evidence_id"):
         from ..contracts import Actor
 

@@ -12,6 +12,7 @@ from .contracts import (
     NotFound, RunLane, TaskError, TaskOrigin, TaskOutcome, TaskRequest, TaskStatus, TriggerType, canonical_json,
 )
 from .personal.analysis_types import VERSION_SOURCE
+from .personal.transform_types import FIXED_JOB_CAPABILITY, FOREGROUND_TRANSFORMS
 from .personal.dialogue_memory import observations_available
 from .personal.dialogue_profile import PreferenceCompactor, authorized_preference, current_fact, current_preference, prompt_preferences
 from .results.checkers.analysis_time import allowed_time_intents
@@ -717,7 +718,7 @@ class Dialogue:
                 task = await self.tasks.get(actor.scope_id, row["task_id"])
                 projection = (task.status.value if await self.permitted(actor, conversation, row["body"], task_id=task.id)
                               else UNAVAILABLE)
-                if (projection != UNAVAILABLE and task.capability_ref in {ANALYSIS, TRANSFORM}
+                if (projection != UNAVAILABLE and task.capability_ref in FOREGROUND_TRANSFORMS | {ANALYSIS}
                         and not task.status.terminal and task.status != TaskStatus.QUEUED):
                     # Keep the timeline revision sensitive to visible tool changes within one running phase.
                     projection = canonical_json({"status": task.status.value, "progress": await self.display_progress(task)})
@@ -729,8 +730,10 @@ class Dialogue:
         if task.status != TaskStatus.SUCCEEDED or not ref:
             return None
         artifact = await self.repos.artifacts.get(task.scope_id, ref)
-        if task.capability_ref == TRANSFORM:
+        if task.capability_ref in FOREGROUND_TRANSFORMS:
             content = await self.delivery.artifacts.read(ref, Actor(scope_id=task.scope_id, actor_id=task.actor_id))
+            if task.capability_ref == FIXED_JOB_CAPABILITY:
+                return "已核验本机列频数，并发布结果数据集。"
             return f"已生成 {Path(json.loads(content.content)['logical_path']).name}。"
         if artifact.media_type.split(";")[0] not in {"text/plain", "text/markdown"}:
             return None
@@ -739,18 +742,18 @@ class Dialogue:
         return getincrementaldecoder("utf-8")().decode(content.content, final=not truncated)
 
     async def preview_fields(self, task, cid, mid):
-        if task.result_ref and task.capability_ref != TRANSFORM:
+        if task.result_ref and task.capability_ref not in FOREGROUND_TRANSFORMS:
             artifact = await self.repos.artifacts.get(task.scope_id, task.result_ref)
             return {"preview_truncated": artifact.size_bytes > 16384,
                     "full_text_url": self.artifact_view_url(cid, mid, task.result_ref)}
         return {"preview_truncated": False}
 
     async def display_answer(self, actor, conversation, mid, task):
-        if task.capability_ref not in {ANALYSIS, TRANSFORM}:
+        if task.capability_ref not in FOREGROUND_TRANSFORMS | {ANALYSIS}:
             return await self.answer(task), await self.preview_fields(task, conversation["id"], mid)
         if task.status != TaskStatus.SUCCEEDED or not task.result_ref:
             return None, {"preview_truncated": False}
-        if task.capability_ref == TRANSFORM:
+        if task.capability_ref in FOREGROUND_TRANSFORMS:
             text = await self.answer(task)
             return redact_text(text) if text else None, {"preview_truncated": False}
         artifact = await self.repos.artifacts.get(actor.scope_id, task.result_ref)
@@ -786,7 +789,7 @@ class Dialogue:
             raise NotFound("published result not found")
         task = await self.tasks.get(actor.scope_id, row["task_id"])
         await self.check_task(actor, task)
-        if task.capability_ref == TRANSFORM:
+        if task.capability_ref in FOREGROUND_TRANSFORMS:
             return {"items": []}
         verified = await verified_result(self.repos, task, task.result_ref)
         if verified is None:
@@ -931,7 +934,7 @@ class Dialogue:
             user["inputs"] = inputs
         assistant |= {"status": task.status.value, "task_id": task.id, "text": content,
                       "created_at": task.updated_at} | preview
-        if task.capability_ref in {ANALYSIS, TRANSFORM}:
+        if task.capability_ref in FOREGROUND_TRANSFORMS | {ANALYSIS}:
             if not task.status.terminal and row["projection"].startswith("{"):
                 progress = json.loads(row["projection"]).get("progress")
                 if progress:
@@ -944,6 +947,13 @@ class Dialogue:
             assistant["workspace_evidence"] = evidence_sources
         if snapshot_source is not None:
             assistant["workspace_snapshot"] = snapshot_source
+        jobs = getattr(self, "fixed_jobs", None)
+        if task.capability_ref == FIXED_JOB_CAPABILITY and jobs is not None and jobs.enabled(actor):
+            fixed = await jobs._view(actor, row)
+            assistant["fixed_job"] = {field: fixed[field] for field in (
+                "recipe", "column", "source_id", "revision", "sha256", "verified", "published", "available",
+                "output_source_id", "output_revision", "total_rows", "group_count",
+            )}
         quote = await self.quoted_message(actor, conversation, body["reply_to"])
         if quote:
             user["quote"] = quote

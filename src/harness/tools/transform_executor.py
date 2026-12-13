@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from hashlib import sha256
 import io
 from pathlib import Path
 import sys
@@ -10,6 +11,7 @@ import duckdb
 import pyarrow
 from pyarrow.parquet import ParquetWriter
 
+from ..fixed_job_recipe import FixedJobPlan, MAX_GROUPS, MAX_INPUT_BYTES, OUTPUT_MODEL, csv_column, frequency_result
 from ..personal.transform_types import DUCKDB_VERSION, PYARROW_VERSION, TransformArguments
 from .connectors.data import MAX_SOURCE_BYTES, _literal, _quoted, _restricted_connection, _SUFFIXES, file_digest
 from .connectors.data_sql import disable_network, limit_address_space, REPLY
@@ -104,6 +106,55 @@ def _bind_sources(con, inputs):
         con.execute(f"CREATE TEMP VIEW {view} AS SELECT * FROM {relation}")
 
 
+def _write_parquet(con, query, output):
+    with con.execute(query).to_arrow_reader(_OUTPUT_ROWS_PER_BATCH) as batches:
+        with output.open("xb") as file, LimitingWriter(file) as bounded:
+            with ParquetWriter(bounded, batches.schema, compression="snappy") as writer:
+                for batch in batches:
+                    writer.write_batch(batch)
+
+
+def _fixed_csv(path, expected_sha256):
+    with path.open("rb") as handle:
+        data = handle.read(MAX_INPUT_BYTES + 1)
+    if len(data) > MAX_INPUT_BYTES or sha256(data).hexdigest() != expected_sha256:
+        raise ValueError("the CSV differs from its admitted version or exceeds the fixed job size limit")
+    return data
+
+
+def _run_fixed_job(request, spec, inputs):
+    plan = FixedJobPlan.model_validate(request["fixed_job"])
+    if (len(inputs) != 1 or spec.output_model != OUTPUT_MODEL
+            or [model.name for model in spec.models] != [OUTPUT_MODEL]):
+        raise ValueError("a fixed column frequency job requires one CSV input and one frequency output")
+    source = next(iter(inputs.values()))
+    path = Path(source["path"])
+    if path.suffix.lower() != ".csv":
+        raise ValueError("a fixed column frequency job requires a CSV input")
+    values = csv_column(_fixed_csv(path, source["sha256"]), plan.column)
+    output = Path(request["output_path"])
+    with _restricted_connection([], threads=1) as con:
+        # Keep input binding in DuckDB. The Arrow scan can reserve more
+        # virtual address space than the parser permits for this small job.
+        con.execute('CREATE TEMP TABLE _fixed_counts AS SELECT v AS "value", count(*) AS "count" '
+                    'FROM UNNEST(?::VARCHAR[]) AS src(v) GROUP BY v', [values])
+        rows = con.execute(f'SELECT "value", "count" FROM _fixed_counts LIMIT {MAX_GROUPS + 1}').fetchall()
+        result = frequency_result(rows, len(values))
+        if result != plan.result:
+            raise ValueError("device result does not match the admitted CSV's full column frequencies")
+        # The validated table is also the sole source of the published rows.
+        con.execute("""CREATE TEMP VIEW _fixed_output AS
+            SELECT CASE WHEN "value" IS NULL THEN 'empty' ELSE 'value' END AS kind,
+                   coalesce("value", '') AS "value", "count"
+            FROM _fixed_counts""")
+        model = {"name": OUTPUT_MODEL, "status": "ok", "row_count": len(rows), "warnings": [], "upstream": [],
+                 "sample": _sample(con, "_fixed_output", con.execute("DESCRIBE _fixed_output").fetchall())}
+        _write_parquet(con, 'SELECT * FROM _fixed_output ORDER BY kind, "value"', output)
+    _fixed_csv(path, source["sha256"])
+    return {"pipeline_version": plan.pipeline_version, "models": [model], "source_samples": {},
+            "sha256": file_digest(output), "size_bytes": output.stat().st_size}
+
+
 def run_transform(request):
     spec = TransformArguments.model_validate(request["pipeline"])
     inputs = request["inputs"]
@@ -111,6 +162,8 @@ def run_transform(request):
         raise ValueError("the admitted input binding does not match the source map")
     if (duckdb.__version__, pyarrow.__version__) != (DUCKDB_VERSION, PYARROW_VERSION):
         raise ValueError(f"transformations require DuckDB {DUCKDB_VERSION} and PyArrow {PYARROW_VERSION}")
+    if request.get("fixed_job") is not None:
+        return _run_fixed_job(request, spec, inputs)
     paths = [Path(item["path"]) for item in inputs.values()]
     if any(file_digest(Path(item["path"])) != item["sha256"] for item in inputs.values()):
         raise ValueError("a source differs from its admitted version")
@@ -135,11 +188,7 @@ def run_transform(request):
                 raise ValueError(f"SQL error in model {name}: {exc}") from exc
         output = Path(request["output_path"])
         table = _quoted(f"_de_model_{spec.output_model}")
-        with con.execute(f"SELECT * FROM {table} ORDER BY ALL").to_arrow_reader(_OUTPUT_ROWS_PER_BATCH) as batches:
-            with output.open("xb") as file, LimitingWriter(file) as bounded:
-                with ParquetWriter(bounded, batches.schema, compression="snappy") as writer:
-                    for batch in batches:
-                        writer.write_batch(batch)
+        _write_parquet(con, f"SELECT * FROM {table} ORDER BY ALL", output)
     if any(file_digest(Path(item["path"])) != item["sha256"] for item in inputs.values()):
         raise ValueError("a source changed during its transformation")
     return {"pipeline_version": compiled.version, "models": models, "source_samples": source_samples,

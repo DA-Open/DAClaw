@@ -420,6 +420,9 @@ def build_system(
     if local_devices is not None and any(flags.local_devices and flags.table_sync for flags in features.values()):
         from .device_table_sync import DeviceTableSync
         dialogue.table_syncs = DeviceTableSync(dialogue, local_devices)
+        if any(flags.local_devices and flags.table_sync and flags.device_fixed_jobs for flags in features.values()):
+            from .fixed_jobs import FixedJobs
+            dialogue.fixed_jobs = FixedJobs(dialogue)
     if local_devices is not None and any(flags.local_devices and flags.device_export for flags in features.values()):
         from .device_exports import DeviceExports
         dialogue.device_exports = DeviceExports(dialogue, local_devices, runtime_clock)

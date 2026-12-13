@@ -446,8 +446,9 @@ def test_main_profile_registry():
     }
     tools_by_pack = CapabilityRegistry.builtin().tool_map()
     assert {ref for ref, tools in tools_by_pack.items() if "de.run_pipeline" in tools} == {
-        "data_transform@1", "data_transform_rerun@1",
+        "data_transform@1", "data_transform_rerun@1", "device_column_counts@1",
     }
+    assert tools_by_pack["device_column_counts@1"] == {"de.run_pipeline"}
 
 
 @pytest.mark.asyncio

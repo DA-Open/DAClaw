@@ -49,7 +49,7 @@ from ..contracts import (
 )
 from ..interfaces import AgentRunner, ContextBuilder
 from ..tools.local_process import LocalTaskCancelled
-from ..personal.transform_types import RERUN_CAPABILITY
+from ..personal.transform_types import FIXED_JOB_CAPABILITY, RERUN_CAPABILITY
 from .service import TaskService
 
 log = logging.getLogger(__name__)
@@ -212,6 +212,10 @@ class Worker:
             grant_refs=self._grant_refs(task),
         )
         try:
+            if task.capability_ref == FIXED_JOB_CAPABILITY:
+                if self.transform is None:
+                    return _infra_failure("device fixed jobs are unavailable")
+                return await self.transform.execute_fixed_job(task, execution)
             if self.transform is not None and task.capability_ref == RERUN_CAPABILITY:
                 dialogue = getattr(self.tasks, "dialogue", None)
                 if dialogue is not None:
