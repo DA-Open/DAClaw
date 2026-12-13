@@ -17,6 +17,7 @@ import { HarnessSettings } from "./HarnessSettings";
 import { HarnessLocalFolderProject } from "./HarnessLocalFolderProject";
 import type { LocalFolderProject } from "./harnessDeviceApi";
 import { useHarnessLocalSession } from "./useHarnessLocalSession";
+import { useRecentLocalFolders } from "./useRecentLocalFolders";
 import { HarnessAttentionPage } from "./HarnessAttentionPage";
 import { HarnessScheduledTasks } from "./HarnessScheduledTasks";
 import { HarnessTaskPanel } from "./HarnessTaskPanel";
@@ -251,6 +252,10 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   const localSession = useHarnessLocalSession(client, capabilities.local_session === 1);
   const localConnection = capabilities.local_session === 1 ? localSession.state?.status === "connected" : undefined;
   const canOpenLocalProject = capabilities.local_folder_projects === 1 && capabilities.local_session === 1;
+  const localFolderTree = capabilities.local_folder_tree === 1 && capabilities.local_session === 1;
+  const [localVisits, setLocalVisits] = useState(0);
+  const updateLocalVisits = useCallback(() => setLocalVisits(count => count + 1), []);
+  const recentLocalProjects = useRecentLocalFolders(client, localFolderTree, localVisits);
   const [accessVersion, setAccessVersion] = useState(0);
   const [tableLimit, setTableLimit] = useState(12);
   const [catalogError, setCatalogError] = useState("");
@@ -536,7 +541,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   }, [locatedAnchor]);
 
   function go(to: string, keep = false) {
-    setDrawer(false); setPeek(undefined); setError("");
+    setDrawer(false); setPeek(undefined); setError(""); setFileProject(undefined);
     setConnectionIssue("");
     if (to !== location.pathname + location.search) { setConversation(undefined); setTimeline({ items: [] }); setFlows({}); }
     setParent(undefined); setWorkspaceInput(undefined); setPickerProject(undefined); closeComposerMenu(); setReminder(undefined);
@@ -831,6 +836,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   }
   function enterLocalProject(value: LocalFolderProject) {
     setProjectEntryOpen(false);
+    updateLocalVisits();
     setProjects(page => ({ ...page, items: page.items.some(project => project.id === value.id)
       ? page.items : [{ ...value, pinned: false }, ...page.items] }));
     setProject(value.id);
@@ -926,6 +932,14 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
           <section className="dara-project-section" aria-labelledby="dara-project-heading">
             <div className="dara-project-header"><h2 id="dara-project-heading">项目</h2>
               <button type="button" className="dara-icon" aria-label="新建项目" onClick={addProject}><Plus size={17} /></button></div>
+            {recentLocalProjects.length > 0 && <nav aria-label="最近打开" className="dara-local-recent-projects">
+              <h3>最近打开</h3>
+              {recentLocalProjects.map(value => {
+                const href = "/projects/" + pathId(value.id);
+                return <Link key={value.id} to={href} className="dara-project-row"
+                  onClick={event => { event.preventDefault(); setProject(value.id); go(href); }}><Folder size={15} />{value.name}</Link>;
+              })}
+            </nav>}
             {projects.items.map(value => <div className="dara-nav-item-actions" key={value.id}><button type="button" className="dara-project-row"
               aria-pressed={project === value.id} onClick={() => { setProject(project === value.id ? undefined : value.id); go("/"); }}><Folder size={15} />{value.name}{value.pinned && " · 置顶"}</button>
               <button type="button" className="dara-icon" aria-label={value.name + " 项目操作"} onClick={() => setNavItem(value)}><Ellipsis size={16}/></button></div>)}
@@ -995,6 +1009,8 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
         </div>
         <div className="dara-topbar-group">
           {research && <Link to="/" className="dara-back-chat" onClick={event => { event.preventDefault(); go("/"); }}>返回聊天</Link>}
+          {localFolderTree && activeProject && !research && !attention && !scheduled && workspaceEntry?.panel !== "projects"
+            && <button type="button" className="dara-chip" onClick={() => go("/projects/" + pathId(activeProject))}>项目文件</button>}
           <button type="button" className="dara-icon" aria-label={dark ? "切换浅色" : "切换深色"} onClick={setTheme}>{dark ? <Sun /> : <Moon />}</button>
         </div>
       </header>
@@ -1179,12 +1195,14 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
       localDeviceBridge={capabilities.local_device_bridge === 1} projects={projects.items} onAccessChange={refreshAfterDeviceChange} />}
     {taskId && <HarnessTaskPanel key={taskId} id={taskId} client={client} close={() => setTaskId(undefined)} />}
     {fileProject && <HarnessProjectFiles key={fileProject.id} project={fileProject} client={client}
-      capabilities={capabilities} localConnection={localConnection} onAccessChange={refreshAfterDeviceChange}
+      capabilities={capabilities} localConnection={localConnection} accessVersion={accessVersion} onLocalVisit={updateLocalVisits}
+      onAccessChange={refreshAfterDeviceChange}
       capabilityLoading={!catalog && !catalogError} capabilityError={catalogError} retryCapabilities={() => setCatalogRetry(count => count + 1)} close={() => setFileProject(undefined)} analyze={s => {
       setProject(fileProject.id); go("/"); chooseSources("table", [{sourceId: s.id, label: s.name || s.path}], true); setFileProject(undefined);
     }}/>}
     {projectEntryId && entryProject?.id === projectEntryId && <HarnessProjectFiles key={projectEntryId} project={entryProject} client={client}
-      capabilities={capabilities} localConnection={localConnection} onAccessChange={refreshAfterDeviceChange}
+      capabilities={capabilities} localConnection={localConnection} accessVersion={accessVersion} onLocalVisit={updateLocalVisits}
+      onAccessChange={refreshAfterDeviceChange}
       capabilityLoading={!catalog && !catalogError} capabilityError={catalogError} retryCapabilities={() => setCatalogRetry(count => count + 1)} close={() => navigate("/", { replace: true })} analyze={source => {
         setProject(entryProject.id); go("/"); chooseSources("table", [{sourceId: source.id, label: source.name || source.path}], true);
       }} />}

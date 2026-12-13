@@ -1,0 +1,238 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { File, FileText, Folder } from "lucide-react";
+import { HarnessError, type HarnessClient } from "./harnessClient";
+import {
+  localFolderPage, localFolderPreview, localFolderStatus, revealLocalFolder,
+  type LocalFolderEntry, type LocalFolderPage, type LocalFolderPreview, type LocalFolderStatus,
+} from "./harnessLocalFolderTreeApi";
+import "./harness-local-folder-tree.css";
+
+type Destination = { directory: string; file?: string };
+type Pending = "refresh" | "more" | "preview" | "reveal";
+type View = {
+  target: Destination;
+  gate?: LocalFolderStatus;
+  page?: LocalFolderPage;
+  preview?: LocalFolderPreview;
+  pending?: Pending;
+  message?: string;
+  error?: string;
+};
+
+const root: Destination = { directory: "" };
+const unavailable: Record<Exclude<LocalFolderStatus["status"], "available" | "unbound">, string> = {
+  disconnected: "本机未连接。请在设置的设备页重新连接后刷新。",
+  revoked: "此项目的本机目录授权已撤销。请在设备与目录授权中查看。",
+  expired: "此项目的本机目录授权已过期。",
+  root_unavailable: "暂时无法读取原文件夹。请确认目录仍在原位置、磁盘已连接后刷新。",
+  root_changed: "原文件夹已变化。请核对原目录和项目授权。",
+};
+
+function previewError(problem: unknown) {
+  if (problem instanceof HarnessError && problem.status === 413) return "该文件超过 64 KiB 预览上限。";
+  return "暂时无法预览该文件。请检查它是否已移动、改变，或能否按 UTF-8 文本读取。";
+}
+
+function availableGate(gate: LocalFolderStatus, connected: boolean): LocalFolderStatus {
+  return !connected && gate.status === "available" ? { ...gate, status: "disconnected" } : gate;
+}
+
+function assertPath(expected: string, actual: string) {
+  if (expected !== actual) throw new Error("Unexpected local folder response");
+}
+
+function entryNote(entry: LocalFolderEntry) {
+  if (entry.kind === "directory") return "文件夹";
+  if (entry.previewable) return "可预览文本";
+  return /\.(txt|md)$/i.test(entry.name) && (entry.size_bytes ?? 0) > 64 * 1024 ? "超出预览上限" : "仅展示";
+}
+
+export function HarnessLocalFolderTree({ client, projectId, connected, onVisit }: {
+  client: HarnessClient;
+  projectId: string;
+  connected: boolean;
+  onVisit: () => void;
+}) {
+  const [view, setView] = useState<View>({ target: root, pending: "refresh" });
+  const current = useRef<AbortController>(undefined);
+  const destination = useRef(root);
+  const visited = useRef(false);
+  const begin = useCallback((target: Destination) => {
+    current.current?.abort();
+    const request = new AbortController();
+    current.current = request;
+    destination.current = target;
+    return request;
+  }, []);
+  const active = useCallback((request: AbortController) => current.current === request && !request.signal.aborted, []);
+
+  const readGate = useCallback(async (signal: AbortSignal) =>
+    availableGate(await localFolderStatus(client, projectId, signal), connected), [client, connected, projectId]);
+
+  const refresh = useCallback(async (target: Destination, message?: string) => {
+    const request = begin(target);
+    // Hide previously visible entries and text before any revalidation.
+    setView(previous => ({ target, gate: previous.gate, pending: "refresh" }));
+    let gate: LocalFolderStatus | undefined;
+    let page: LocalFolderPage | undefined;
+    try {
+      gate = await readGate(request.signal);
+      if (!active(request)) return;
+      if (gate.status !== "available") {
+        setView({ target, gate });
+        return;
+      }
+      page = await localFolderPage(client, projectId, target.directory, request.signal);
+      assertPath(target.directory, page.path);
+      if (!active(request)) return;
+      if (!visited.current) {
+        visited.current = true;
+        onVisit();
+      }
+      const preview = target.file ? await localFolderPreview(client, projectId, target.file, request.signal) : undefined;
+      if (preview) assertPath(target.file!, preview.path);
+      if (active(request)) setView({ target, gate, page, preview, message });
+    } catch (problem) {
+      if (!active(request)) return;
+      if (gate?.status === "available") {
+        // A failed preview can be a moved file or a revoked project. Keep
+        // metadata only when a fresh status check confirms the grant.
+        const checked = await readGate(request.signal).catch(() => undefined);
+        if (active(request)) setView({
+          target, gate: checked, page: checked?.status === "available" ? page : undefined,
+          error: checked && checked.status !== "available" ? undefined
+            : page ? previewError(problem) : "暂时无法读取该目录。请返回上级或刷新。",
+        });
+      } else {
+        setView({ target, error: "暂时无法核验本机文件夹，请刷新。" });
+      }
+    }
+  }, [active, begin, client, onVisit, projectId, readGate]);
+
+  useEffect(() => {
+    const check = () => void refresh(destination.current);
+    check();
+    window.addEventListener("focus", check);
+    return () => {
+      window.removeEventListener("focus", check);
+      current.current?.abort();
+    };
+  }, [refresh]);
+
+  async function previewFile(file: string) {
+    const target = { directory: view.target.directory, file };
+    const request = begin(target);
+    const { gate, page } = view;
+    setView({ target, gate, page, pending: "preview" });
+    try {
+      const preview = await localFolderPreview(client, projectId, file, request.signal);
+      assertPath(file, preview.path);
+      if (active(request)) setView({ target, gate, page, preview });
+    } catch (problem) {
+      if (!active(request)) return;
+      setView({ target, gate, pending: "preview" });
+      const checked = await readGate(request.signal).catch(() => undefined);
+      if (active(request)) setView({
+        target, gate: checked, page: checked?.status === "available" ? page : undefined,
+        error: checked && checked.status !== "available" ? undefined : previewError(problem),
+      });
+    }
+  }
+
+  async function more() {
+    const { gate, page, preview, target } = view;
+    const cursor = page?.next_cursor;
+    if (!page || !cursor) return;
+    const request = begin(target);
+    setView({ target, gate, page, preview, pending: "more" });
+    try {
+      const next = await localFolderPage(client, projectId, target.directory, request.signal, cursor);
+      assertPath(target.directory, next.path);
+      if (active(request)) setView({ target, gate, preview, page: { ...next, entries: [...page.entries, ...next.entries] } });
+    } catch (problem) {
+      if (active(request)) {
+        const changed = problem instanceof HarnessError && problem.status === 409;
+        await refresh(target, changed ? "目录已变化，已重新从第一页读取。" : "未能读取下一页，已重新核验目录。");
+      }
+    }
+  }
+
+  async function reveal() {
+    const { target, gate, page, preview } = view;
+    const request = begin(target);
+    setView({ target, gate, page, preview, pending: "reveal" });
+    try {
+      const result = await revealLocalFolder(client, projectId, request.signal);
+      if (!result.opened) throw new Error("Folder was not opened");
+      if (active(request)) setView({ target, gate, page, preview, message: "已请求在本机打开文件夹。" });
+    } catch {
+      if (active(request)) await refresh(target, "暂时无法在本机打开文件夹。");
+    }
+  }
+
+  if (view.gate?.status === "unbound") return null;
+  const status = view.gate?.status;
+  const canRead = connected && status === "available";
+  const parts = view.target.directory ? view.target.directory.split("/") : [];
+  const file = view.target.file?.split("/").at(-1);
+  const list = canRead ? view.page : undefined;
+  const preview = canRead ? view.preview : undefined;
+  const loadPath = (directory: string) => void refresh({ directory });
+
+  return <section aria-label="本机文件夹" className="dara-local-folder-tree">
+    <header className="dara-harness-row">
+      <h3>本机文件夹</h3>
+      <button type="button" className="dara-secondary" onClick={() => void refresh(view.target)}>刷新</button>
+      {canRead && <button type="button" className="dara-secondary" disabled={Boolean(view.pending)}
+        onClick={() => void reveal()}>在本机打开文件夹</button>}
+    </header>
+    {status && status !== "available" && <p role="status">{unavailable[status]}</p>}
+    {canRead && <nav aria-label="文件夹路径" className="dara-local-folder-path">
+      <button type="button" className="dara-chip" aria-current={parts.length ? undefined : "location"}
+        onClick={() => loadPath("")}>{view.gate?.alias || "根目录"}</button>
+      {parts.map((part, index) => {
+        const path = parts.slice(0, index + 1).join("/");
+        return <button type="button" className="dara-chip" key={path}
+          aria-current={index === parts.length - 1 ? "location" : undefined} onClick={() => loadPath(path)}>{part}</button>;
+      })}
+      {parts.length > 0 && <button type="button" className="dara-chip"
+        onClick={() => loadPath(parts.slice(0, -1).join("/"))}>上级</button>}
+    </nav>}
+    {view.error && <p role="alert">{view.error}</p>}
+    {view.pending && <p role="status">{view.pending === "preview" ? "正在读取文件…" : "正在核验本机文件夹…"}</p>}
+    {view.message && <p role="status">{view.message}</p>}
+    {list && <>
+      {list.skipped > 0 && <p>此目录有 {list.skipped} 个条目未展示。</p>}
+      {list.limited && <p>此目录超出展示上限，列表可能不完整。</p>}
+      {list.entries.length === 0 && <p>{list.skipped || list.limited ? "当前没有可展示的条目。" : "此文件夹为空。"}</p>}
+      <ul aria-label="目录条目" className="dara-local-folder-entries">
+        {list.entries.map(entry => {
+          const path = [...parts, entry.name].join("/");
+          const Icon = entry.kind === "directory" ? Folder : entry.previewable ? FileText : File;
+          const label = <><Icon size={16} aria-hidden="true" /><span>{entry.name}</span></>;
+          return <li key={entry.name}>
+            {entry.kind === "directory" || entry.previewable ? <button type="button"
+              aria-pressed={entry.previewable ? view.target.file === path : undefined}
+              onClick={() => entry.kind === "directory" ? loadPath(path) : void previewFile(path)}>{label}</button>
+              : <span className="dara-local-folder-name">{label}</span>}
+            <small>{entryNote(entry)}{entry.size_bytes === null ? "" : " · " + entry.size_bytes + " 字节"}</small>
+          </li>;
+        })}
+      </ul>
+      {list.next_cursor && <button type="button" className="dara-secondary" disabled={Boolean(view.pending)}
+        onClick={() => void more()}>下一页</button>}
+    </>}
+    {canRead && file && <section aria-label="文件预览" className="dara-local-file-preview">
+      <header className="dara-harness-row"><h4>{file}</h4><button type="button" className="dara-secondary" onClick={() => {
+        const target = { directory: view.target.directory };
+        begin(target);
+        if (view.page) setView({ target, gate: view.gate, page: view.page });
+        else void refresh(target);
+      }}>关闭预览</button></header>
+      {preview && <><p className="dara-local-file-preview-meta">
+        <span>版本 <code title={preview.version} aria-label={"文件版本 " + preview.version}>{preview.version.slice(0, 12)}</code></span>
+        <span>{preview.size_bytes} 字节</span>
+      </p><pre>{preview.text}</pre></>}
+    </section>}
+  </section>;
+}

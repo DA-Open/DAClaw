@@ -6,13 +6,15 @@ import { PreviewTable } from "./HarnessArtifacts";
 import { loadTablePreview, TablePreviewError, tablePreviewMessage } from "./harnessTable";
 import { HarnessProjectOverview } from "./HarnessProjectOverview";
 import { HarnessProjectDeviceManagement } from "./HarnessDeviceManagement";
+import { HarnessLocalFolderTree } from "./HarnessLocalFolderTree";
 
 type ProjectPreview = { source: Source; requestKey: string; value?: unknown; error?: string; taskEnded?: boolean };
 
-export function HarnessProjectFiles({client, project, close, analyze, capabilities, localConnection, onAccessChange, capabilityLoading, capabilityError, retryCapabilities}: {
+export function HarnessProjectFiles({client, project, close, analyze, capabilities, localConnection, accessVersion, onLocalVisit, onAccessChange, capabilityLoading, capabilityError, retryCapabilities}: {
   client: HarnessClient; project: Project; close: () => void; analyze: (s: Source) => void; capabilities: HarnessCapabilities;
   onAccessChange: () => void; capabilityLoading: boolean; capabilityError?: string; retryCapabilities: () => void;
   localConnection?: boolean;
+  accessVersion: number; onLocalVisit: () => void;
 }) {
   const path = "/projects/" + pathId(project.id);
   const [sources, setSources] = useState<Source[]>([]);
@@ -92,6 +94,9 @@ export function HarnessProjectFiles({client, project, close, analyze, capabiliti
     {capabilityLoading && <p role="status">正在读取上传能力…</p>}
     {capabilityError && <div role="status"><p>暂时无法读取扩展能力，仍可使用已有项目入口。</p>
       <button type="button" className="dara-secondary" onClick={retryCapabilities}>重新读取能力</button></div>}
+    {capabilities.local_folder_tree === 1 && capabilities.local_session === 1 && <HarnessLocalFolderTree
+      key={project.id + "/" + accessVersion + "/" + localConnection} client={client} projectId={project.id}
+      connected={localConnection === true} onVisit={onLocalVisit} />}
     {error && <p role="alert">{error}</p>}
     {uploadNotice && <p role="status">{uploadNotice}</p>}
     <div className="dara-harness-row">{upload()}<button type="button" className="dara-secondary" disabled={busy}
