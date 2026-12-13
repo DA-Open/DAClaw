@@ -18,7 +18,10 @@ def routes(system):
         if reason:
             raise ApiError(403, ErrorCode.FORBIDDEN, reason)
 
-    async def require_local_account(actor):
+    async def require_local_account(request):
+        if request.scope.get("dara.desktop_browser"):
+            raise ApiError(403, ErrorCode.FORBIDDEN, "本机文件夹计划需要从 DaraOS 桌面版设置。")
+        actor = request.state.actor
         if reason := await runner.local_unavailable_reason(actor):
             raise ApiError(403, ErrorCode.FORBIDDEN, reason)
 
@@ -27,12 +30,14 @@ def routes(system):
         actor = request.state.actor
         reason = await runner.unavailable_reason(actor)
         result = {"items": await tasks.list(actor), "can_schedule": reason is None, "unavailable_reason": reason}
-        if tasks.workspace_enabled(actor):
+        if not request.scope.get("dara.desktop_browser") and tasks.workspace_enabled(actor):
             result["can_schedule_local_workspace"] = await runner.local_unavailable_reason(actor) is None
         return result
 
     @router.post("/local-receipt")
     async def local_receipt(request: Request, key: str | None = Header(None, alias="Idempotency-Key")):
+        if request.scope.get("dara.desktop_browser"):
+            raise ApiError(403, ErrorCode.FORBIDDEN, "本机文件夹计划回执请从 DaraOS 桌面版打开。")
         return await tasks.local_receipt(request.state.actor, _evidence_key(key))
 
     @router.post("/preview")
@@ -45,7 +50,7 @@ def routes(system):
     async def create(payload: TaskSpec, request: Request, key: str | None = Header(None, alias="Idempotency-Key")):
         actor = request.state.actor
         if payload.kind == "local_workspace":
-            await require_local_account(actor)
+            await require_local_account(request)
             return await tasks.create(actor, payload, runner.clock(), key=_evidence_key(key))
         await require_active(actor)
         await runner.require_model(actor, payload.model_profile_id)
@@ -70,7 +75,7 @@ def routes(system):
             await require_active(actor)
             await runner.require_model(actor, spec.model_profile_id)
         if spec.kind == "local_workspace" and (payload.paused is False or (changes and payload.paused is not True)):
-            await require_local_account(actor)
+            await require_local_account(request)
         baseline = None
         reset_baseline = (spec.source != previous.source or spec.schedule != previous.schedule
                           or (payload.paused is False and expected["status"] == "paused"))

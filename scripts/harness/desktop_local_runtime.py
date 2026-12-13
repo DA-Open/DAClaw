@@ -33,10 +33,18 @@ from scripts.harness.desktop_runtime_state import (
     LocalIdentity, NativePathUnavailable, native_postgres_paths, own_windows_process_tree, private_directory, state_lock,
 )
 from scripts.harness.remote_folder_bridge import create_bridge
+from scripts.harness.local_personal_session import LoopbackPersonalSession, mint_pairing_code
 
 _HOST = "127.0.0.1"
 _DB_USER = "dara_owner"
 _BROWSER_SESSION = "/api/harness/me/browser-session"
+_BROWSER_PAIR_CODE = "/api/harness/me/browser-pairing/code"
+_API_PREFIX = "/api/harness"
+_DEVICE_ONLY = re.compile(
+    r"/(?:personal-device|device/v1|me/(?:devices|local-[^/]+)|"
+    r"projects/(?:open-local-folder|[^/]+/(?:local-[^/]+|workspaces|table-syncs)))"
+    r"(?:/|$)"
+)
 _MODIFY = {"POST", "PUT", "PATCH", "DELETE"}
 
 
@@ -180,26 +188,57 @@ def _spec(owner, token, version_root):
             "features": {scope: features}}
 
 
-def _managed_browser(app, token: str, origin: str):
-    """Only the host shell may establish the installed account's browser session."""
+def _managed_browser(app, api, token: str, origin: str, browser_db):
+    """Share the account with an explicitly paired browser, through the API alone."""
     authorization = ("Bearer " + token).encode("ascii")
     expected_host = origin.removeprefix("http://")
 
+    async def browser_api(scope, receive, send):
+        if _DEVICE_ONLY.match(scope["path"]):
+            await Response(status_code=404)(scope, receive, send)
+        else:
+            await api(scope | {"dara.desktop_browser": True}, receive, send)
+
+    session = LoopbackPersonalSession(browser_api, browser_api, token, browser_db, expected_host,
+                                      browser_can_mint=False)
+
     async def guard(scope, receive, send):
         path = scope.get("path", "")
-        if scope["type"] == "http" and path.startswith("/api/harness/"):
-            headers = Headers(scope=scope)
-            supplied = headers.getlist("authorization")
-            client = scope.get("client")
-            if (headers.get("host") != expected_host or client is None or client[0] != _HOST
-                    or len(supplied) != 1 or not hmac.compare_digest(supplied[0].encode("latin-1"), authorization)
-                    or (scope["method"] in _MODIFY and headers.get("origin") != origin)):
-                await Response(status_code=401)(scope, receive, send)
+        if scope["type"] != "http":
+            await app(scope, receive, send)
+            return
+        headers = Headers(scope=scope)
+        client = scope.get("client")
+        if (headers.getlist("host") != [expected_host] or client is None or client[0] != _HOST):
+            await Response(status_code=404)(scope, receive, send)
+            return
+        if not path.startswith(_API_PREFIX + "/"):
+            if path == "/personal-device" or path.startswith("/personal-device/"):
+                await Response(status_code=404)(scope, receive, send)
+            else:
+                await app(scope, receive, send)
+            return
+        supplied = headers.getlist("authorization")
+        if not supplied:
+            if scope["method"] in _MODIFY and headers.getlist("origin") != [origin]:
+                await Response(status_code=403)(scope, receive, send)
                 return
-            if path == _BROWSER_SESSION and scope["method"] in {"GET", "DELETE"}:
-                await JSONResponse({"available": True, "remembered": scope["method"] == "GET"},
-                                   headers={"Cache-Control": "no-store"})(scope, receive, send)
-                return
+            stripped_path = path.removeprefix(_API_PREFIX)
+            await session(scope | {"path": stripped_path, "raw_path": stripped_path.encode("utf-8"),
+                                   "root_path": ""}, receive, send)
+            return
+        if (len(supplied) != 1 or not hmac.compare_digest(supplied[0].encode("latin-1"), authorization)
+                or (scope["method"] in _MODIFY and headers.getlist("origin") != [origin])):
+            await Response(status_code=401)(scope, receive, send)
+            return
+        result = None
+        if path == _BROWSER_SESSION and scope["method"] in {"GET", "DELETE"}:
+            result = {"available": True, "remembered": scope["method"] == "GET"}
+        elif path == _BROWSER_PAIR_CODE and scope["method"] == "POST":
+            result = {"code": mint_pairing_code(browser_db)}
+        if result is not None:
+            await JSONResponse(result, headers={"Cache-Control": "no-store"})(scope, receive, send)
+            return
         await app(scope, receive, send)
 
     return guard
@@ -232,8 +271,9 @@ async def _running(dsn, postgres, folder, web_dist, identity, token, nonce, stop
     with _listener() as api_socket, _listener() as bridge_socket:
         api_origin, bridge_origin = _origin(api_socket), _origin(bridge_socket)
         bridge = create_bridge(api_origin, owner, folder / "device", bridge_origin, web_dist)
-        api_server = _server(create_app(system, auth))
-        bridge_server = _server(_managed_browser(bridge, token, bridge_origin))
+        api = create_app(system, auth)
+        api_server = _server(api)
+        bridge_server = _server(_managed_browser(bridge, api, token, bridge_origin, folder / "browser-sessions.sqlite"))
         async with system.lifespan():
             database_exit = asyncio.create_task(postgres.wait())
             services = {

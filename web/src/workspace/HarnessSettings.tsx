@@ -189,17 +189,27 @@ export function HarnessSettings({ feishuLogin, client, dara, me, onMe, close, si
             controls={browserSession.remembered ? <span>已保持登录</span> : button("在此浏览器保持登录", () => {
               void run(async () => setBrowserSession(await client.write<BrowserSession>("/me/browser-session", "POST")), "已保持本人登录");
             })} />}
-          {!managedLocal && !feishuLogin && browserSession?.available && <SettingsRow title="在另一浏览器使用本人账号"
-            description="生成的配对码在 5 分钟内有效，只能用一次。"
+          {!feishuLogin && browserSession?.available && browserSession.pairing_admin !== false &&
+          <SettingsRow title={managedLocal ? "在本机浏览器打开 DaraOS" : "在另一浏览器使用本人账号"}
+            description={managedLocal
+              ? "桌面运行时，可在本机浏览器使用同一账号的项目和对话。本机原件操作仍需在桌面批准。"
+              : "生成的配对码在 5 分钟内有效，只能用一次。"}
             controls={button("生成配对码", () => {
               void run(async () => {
                 const value = await client.write<{ code: string }>("/me/browser-pairing/code", "POST");
                 setPairingCode(value.code);
               }, "");
             })}>
+            {managedLocal && <div className="dara-harness-row">
+              <span>{window.location.origin}</span>
+              {button("复制浏览器地址", () => {
+                void run(() => navigator.clipboard.writeText(window.location.origin), "已复制浏览器地址");
+              })}
+            </div>}
             {pairingCode && <div className="dara-harness-row">
               <output aria-label="本人配对码">{pairingCode}</output>
               {button("复制配对码", () => { void run(() => navigator.clipboard.writeText(pairingCode), "已复制配对码"); })}
+              {managedLocal && <span>在浏览器选择「使用本人账号」并输入配对码。配对码 5 分钟内有效，只能使用一次。</span>}
             </div>}
           </SettingsRow>}
           {!managedLocal && <SettingsRow title="切换账号" description={feishuLogin ? "返回登录页。换浏览器时，也可以用同一飞书账号登录。" : "返回登录页，使用另一账号连接。"}

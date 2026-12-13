@@ -11,7 +11,10 @@ import pytest
 from harness.api.app import create_app
 from harness.api.auth import TokenAuth, token_digest
 from harness.api.feishu_login import COOKIE, FeishuLogin
+from harness.contracts import TaskStatus
+from harness.runtime.models import ScriptedModelAdapter, result_step
 from harness.storage.memory import InMemoryRepositories
+from scripts.harness.desktop_local_runtime import _managed_browser
 from scripts.harness.local_personal_session import LoopbackPersonalSession, mint_pairing_code
 
 from ..fakes import ACTOR, Clock
@@ -103,6 +106,66 @@ async def test_pairing_is_local_explicit_and_single_use(tmp_path):
             identity = await browser.get(PREFIX + "/example")
             assert identity.json()["name"] == ("owner" if result.status_code == 200 else "shared")
 
+
+
+@pytest.mark.asyncio
+async def test_managed_desktop_and_paired_browser_share_project_without_device_routes(tmp_path):
+    repos = InMemoryRepositories()
+    model = ScriptedModelAdapter([result_step("A shared reply")], repeat_last=True)
+    system = _system(tmp_path, repos, Clock(), model)
+    auth = TokenAuth([{"sha256": token_digest("owner-fixture"), "scope_id": ACTOR.scope_id, "actor_id": ACTOR.actor_id}])
+    api = create_app(system, auth)
+    shell = FastAPI()
+    shell.mount(PREFIX, api)
+    listener = _managed_browser(shell, api, "owner-fixture", ORIGIN, tmp_path / "managed-browser.sqlite")
+    transport = httpx.ASGITransport(app=listener)
+    pairing = PREFIX + "/me/browser-pairing"
+    projects = PREFIX + "/projects"
+    # Chromium accepts Secure cookies on loopback HTTP. The HTTP client's
+    # cookie jar needs HTTPS here, even though the app checks the HTTP origin.
+    url = ORIGIN.replace("http:", "https:")
+    async with (
+        system.lifespan(),
+        httpx.AsyncClient(transport=transport, base_url=url, headers=MUTATION | OWNER) as desktop,
+        httpx.AsyncClient(transport=transport, base_url=url, headers=MUTATION) as browser,
+        httpx.AsyncClient(transport=transport, base_url=url, headers=MUTATION) as other,
+    ):
+        desktop_id = (await desktop.post(projects, json={"name": "Desktop fixture"})).json()["id"]
+        assert (await browser.get(projects)).status_code == 401
+        assert (await browser.get(ROUTE)).json()["pairing"] is True
+        assert (await browser.post(pairing + "/code")).status_code == 403
+        code = (await desktop.post(pairing + "/code")).json()["code"]
+        assert (await browser.post(pairing, json={"code": code}, headers={"Origin": "http://else.invalid"})).status_code == 403
+        assert (await browser.post(pairing, json={"code": code})).status_code == 200
+        assert (await other.post(pairing, json={"code": code})).status_code == 401
+        assert (await browser.post(pairing + "/code")).status_code == 403
+        assert (await browser.get(ROUTE)).json()["pairing_admin"] is False
+        assert (await browser.get(projects + "/" + desktop_id)).status_code == 200
+        browser_id = (await browser.post(projects, json={"name": "Browser fixture"})).json()["id"]
+        assert (await desktop.get(projects + "/" + browser_id)).status_code == 200
+        conversations = PREFIX + "/conversations"
+        created = await desktop.post(conversations, json={"project_id": desktop_id, "title": "Shared conversation"})
+        messages = conversations + "/" + created.json()["id"] + "/messages"
+        for sender, receiver, question in ((desktop, browser, "From the desktop"), (browser, desktop, "From the browser")):
+            submission = await sender.post(messages, json={"text": question}, headers={"Idempotency-Key": question})
+            assert submission.status_code == 202
+            assert (await system.worker().run_once()).status is TaskStatus.SUCCEEDED
+            visible = (await receiver.get(messages)).json()["items"]
+            assert {item["text"] for item in visible} >= {question, "A shared reply"}
+        blocked = await browser.post(messages, json={"text": "No local handoff",
+            "workspace_binding_id": "workspace_" + "0" * 32}, headers={"Idempotency-Key": "no-handoff"})
+        assert blocked.status_code == 404 and "requires the desktop" in blocked.text
+        assert (await browser.get(PREFIX + "/me/session")).json()["login_method"] == "local_session"
+        desktop_skills = (await desktop.get(PREFIX + "/dialogue/skills")).json()
+        browser_skills = (await browser.get(PREFIX + "/dialogue/skills")).json()
+        assert desktop_skills["workspace_management"] == 1 and "workspace_management" not in browser_skills
+        assert (await desktop.get(PREFIX + "/me/devices")).status_code == 200
+        for private in ("/me/devices", "/me/local-session", "/device/v1/status", f"/projects/{desktop_id}/workspaces"):
+            assert (await browser.get(PREFIX + private)).status_code == 404
+        assert (await browser.get(projects, headers={"Authorization": "Bearer unrelated"})).status_code == 401
+        assert (await browser.delete(ROUTE)).status_code == 200
+        assert (await browser.get(projects)).status_code == 401
+        assert (await desktop.get(projects + "/" + browser_id)).status_code == 200
 
 
 @pytest.mark.asyncio

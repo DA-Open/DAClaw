@@ -51,8 +51,10 @@ class LoopbackPersonalSession:
     endpoint = "/me/browser-session"
     safe_methods = {"GET", "HEAD", "OPTIONS"}
 
-    def __init__(self, normal, personal, bearer: str, database: Path, authority: str, *, web_login=False):
+    def __init__(self, normal, personal, bearer: str, database: Path, authority: str, *,
+                 web_login=False, browser_can_mint=True):
         self.web_login = web_login
+        self.browser_can_mint = browser_can_mint
         self.normal = normal
         self.personal = personal
         self.bearer = bearer
@@ -106,7 +108,10 @@ class LoopbackPersonalSession:
         if method == "GET":
             if by_cookie:
                 self._persist(value)
-            await self._respond(send, 200, {"available": explicit or by_cookie, "remembered": by_cookie or (explicit and valid), "pairing": not explicit},
+            values = {"available": explicit or by_cookie, "remembered": by_cookie or (explicit and valid), "pairing": not explicit}
+            if not self.browser_can_mint:
+                values["pairing_admin"] = explicit
+            await self._respond(send, 200, values,
                                 self._cookie_header(value, self.lifetime) if by_cookie else None)
         elif not valid_origin:
             await self._respond(send, 403, {"message": "请从本机 DaraOS 页面操作。"})
@@ -193,7 +198,7 @@ class LoopbackPersonalSession:
                                 re.search(rb"(?:^|;\s*)dara_web_session=", headers.get(b"cookie", b"")))):
             await self.personal(scope, receive, send)
         elif scope["path"] == "/me/browser-pairing/code" and local_browser:
-            if method == "POST" and valid_origin and (explicit or by_cookie):
+            if method == "POST" and valid_origin and (explicit or by_cookie and self.browser_can_mint):
                 await self._respond(send, 200, {"code": mint_pairing_code(self.database)})
             else:
                 await self._respond(send, 403, {"message": "请在已连接的本人网页生成配对码。"})

@@ -251,10 +251,11 @@ def routes(system):
     async def skills_catalog(request: Request):
         result = {"items": catalog(system.policy, _actor(request), MODES, vision_available=dialogue.vision_enabled),
                   "max_table_inputs": dialogue.max_table_inputs}
+        desktop_browser = request.scope.get("dara.desktop_browser", False)
         if dialogue.transform.versions is not None:
             result["foreground_tables"] = {"uploads": 1, "versions": 1}
             result["table_input_revisions"] = 1
-        if local_devices is not None and local_devices.enabled(_actor(request)):
+        if not desktop_browser and local_devices is not None and local_devices.enabled(_actor(request)):
             result["workspace_management"] = 1
             bridge = getattr(request.app.state, "local_device_bridge", None)
             if bridge is not None and bridge(request):
@@ -271,24 +272,24 @@ def routes(system):
             discovery = getattr(request.app.state, "local_folder_discovery_available", None)
             if discovery is not None and discovery(request):
                 result["local_folder_discovery"] = 1
-        if workspace_evidence is not None and workspace_evidence.enabled(_actor(request)):
+        if not desktop_browser and workspace_evidence is not None and workspace_evidence.enabled(_actor(request)):
             result["workspace_evidence"] = 1
-        if workspace_waits is not None and workspace_waits.enabled(_actor(request)):
+        if not desktop_browser and workspace_waits is not None and workspace_waits.enabled(_actor(request)):
             result["workspace_wait"] = 1
-        if workspace_pages is not None and workspace_pages.enabled(_actor(request)):
+        if not desktop_browser and workspace_pages is not None and workspace_pages.enabled(_actor(request)):
             result["workspace_pages"] = 1
             if workspace_pages.multi_enabled(_actor(request)):
                 result["workspace_multi_source"] = 1
         device_exports = getattr(dialogue, "device_exports", None)
-        if device_exports is not None and device_exports.enabled(_actor(request)):
+        if not desktop_browser and device_exports is not None and device_exports.enabled(_actor(request)):
             result["device_export"] = 1
             if device_exports.revisions_enabled(_actor(request)):
                 result["device_revision"] = 1
         table_syncs = getattr(dialogue, "table_syncs", None)
-        if table_syncs is not None and table_syncs.enabled(_actor(request)):
+        if not desktop_browser and table_syncs is not None and table_syncs.enabled(_actor(request)):
             result["table_sync"] = 1
         fixed_jobs = getattr(dialogue, "fixed_jobs", None)
-        if fixed_jobs is not None and fixed_jobs.enabled(_actor(request)):
+        if not desktop_browser and fixed_jobs is not None and fixed_jobs.enabled(_actor(request)):
             result["device_fixed_jobs"] = 1
         if recovery_enabled(dialogue, _actor(request)):
             result["dialogue_recovery"] = 1
@@ -544,6 +545,10 @@ def routes(system):
                    key: str | None = Header(None, alias="Idempotency-Key"), include_input_revisions: bool = False):
         actor = _actor(request)
         key = _idempotency(key)
+        if request.scope.get("dara.desktop_browser") and (
+            payload.workspace_binding_id or payload.workspace_snapshot_id or payload.workspace_evidence_id
+        ):
+            raise NotFound("local workspace submission requires the desktop")
         if payload.workspace_binding_id:
             if workspace_waits is None:
                 raise NotFound("local workspace questions are unavailable")

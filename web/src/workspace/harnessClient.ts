@@ -6,7 +6,7 @@ import { desktopBridge } from "./desktopSession";
 const sessionKey = "daraos-harness-session";
 let desktopSessionToken = "";
 
-export type BrowserSession = { available: boolean; remembered: boolean; pairing?: boolean };
+export type BrowserSession = { available: boolean; remembered: boolean; pairing?: boolean; pairing_admin?: boolean };
 export type Me = { nickname: string; avatar?: string | null; use_memory: boolean; proactive_paused: boolean; scope_paused: boolean; global_paused: boolean };
 export type ModelSettings = { enabled: boolean; configured: boolean; base_url?: string; model?: string; api_key_mask?: string };
 export type Memory = { id: string; summary: string; source: string; status: string; updated_at?: string };
