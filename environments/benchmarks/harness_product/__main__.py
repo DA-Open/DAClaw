@@ -1,7 +1,7 @@
 """Offline product compatibility runner and separate synthetic scoring."""
 import argparse
 import asyncio
-from collections import Counter
+from collections import Counter, defaultdict
 import json
 from pathlib import Path
 import platform
@@ -46,7 +46,7 @@ async def run(args):
         metadata = revision() | {"official_judge": False, "model": args.model if args.loopback_url else "scripted",
                                  "backend": "isolated ASGI Harness with memory repositories",
                                  "max_adapter_calls_per_case": args.max_calls, "max_cases": args.max_cases,
-                                 "max_task_retries": args.retries,
+                                 "max_task_retries": args.retries, "workflow_retries": 0,
                                  "wire": "loopback OpenAI Chat, SDK retries disabled"
                                          if args.loopback_url else "none (scripted)"}
         write_json(args.output / "run.json", metadata)
@@ -77,6 +77,7 @@ async def run(args):
     write_json(args.output / "summary.json", {
         "denominator": len(reports), "statuses": dict(statuses), "cases": reports, "model_score": None,
         "adapter_calls": sum(item["adapter_calls"] for item in reports),
+        "tool_refusals": sum(item.get("tool_refusals", 0) for item in reports),
         "cost_usd": None,
     })
     (args.output / "hypotheses.jsonl").write_text(
@@ -88,9 +89,14 @@ def score(args):
     """A separate deterministic smoke oracle; no rubric is loaded by run()."""
     summary = json.loads((args.run / "summary.json").read_text(encoding="utf-8"))
     expected = json.loads(args.key.read_text(encoding="utf-8"))
+    suites = defaultdict(set)
+    for case in summary["cases"]:
+        suites[case["id"]].add(case["suite"])
+    if any(len(values) > 1 and key in expected for key, values in suites.items()):
+        raise ValueError("ambiguous unqualified oracle ID; use suite/id")
     outcomes = []
     for item in summary["cases"]:
-        query = expected.get(item["id"])
+        query = expected.get(f"{item['suite']}/{item['id']}", expected.get(item["id"]))
         text = item.get("hypothesis", "") or ""
         report = item.get("report")
         if report is not None:
@@ -99,7 +105,7 @@ def score(args):
                 raise ValueError("report digest differs from recorded evidence")
             text = content.decode("utf-8")
         match = query is not None and item["status"] == query["status"] and query.get("contains", "") in text
-        outcomes.append({"id": item["id"], "status": item["status"],
+        outcomes.append({"id": item["id"], "suite": item["suite"], "status": item["status"],
                          "expected_fixture_behavior": match if query is not None else None})
     write_json(args.output, {"denominator": len(outcomes), "outcomes": outcomes,
                             "matching_contract_expectations": sum(row["expected_fixture_behavior"] is True
@@ -120,7 +126,8 @@ def main():
     runner.add_argument("--model")
     runner.add_argument("--max-calls", type=int, default=10)
     runner.add_argument("--max-cases", type=int, default=20)
-    runner.add_argument("--retries", type=int, default=1)
+    runner.add_argument("--retries", type=int, default=1,
+                        help="retry a standalone turn after a retryable model failure; workflows are not resubmitted")
     scorer = commands.add_parser("score")
     scorer.add_argument("--run", type=Path, required=True)
     scorer.add_argument("--key", type=Path, required=True)

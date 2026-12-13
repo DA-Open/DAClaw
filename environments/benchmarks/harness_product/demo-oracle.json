@@ -1,30 +1,30 @@
 {
-  "seats-direct": {
+  "dacomp-da/seats-direct": {
     "status": "delivered",
     "contains": "there are 9"
   },
-  "seats-workflow": {
+  "dacomp-da/seats-workflow": {
     "status": "delivered",
     "contains": "there are 9"
   },
-  "wrong-citation": {
+  "dacomp-da/wrong-citation": {
     "status": "failed"
   },
-  "unavailable-source": {
-    "status": "refused"
+  "dacomp-da/unavailable-source": {
+    "status": "failed"
   },
-  "sqlite-original": {
+  "dacomp-da/sqlite-original": {
     "status": "unsupported"
   },
-  "oak-recall": {
+  "longmemeval/oak-recall": {
     "status": "delivered",
     "contains": "OAK-RIVER"
   },
-  "oak-retry": {
+  "longmemeval/oak-retry": {
     "status": "delivered",
     "contains": "OAK-RIVER"
   },
-  "oak-abs": {
+  "longmemeval/oak-abs": {
     "status": "delivered",
     "contains": "does not establish the accession"
   }

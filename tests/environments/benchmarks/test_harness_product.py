@@ -3,13 +3,15 @@ import asyncio
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from threading import Thread
+from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from environments.benchmarks.harness_product.__main__ import run, score
 from environments.benchmarks.harness_product.demo import CANARIES, cases
 from environments.benchmarks.harness_product.inputs import Unsupported, normalize
-from environments.benchmarks.harness_product.product import loopback_url
+from environments.benchmarks.harness_product.product import ProductCase, loopback_url, result_status
 
 
 def load(path):
@@ -42,11 +44,13 @@ def test_demo_run_keeps_scope_workflow_and_failed_denominators(tmp_path):
     asyncio.run(run(options(out)))
     summary = load(out / "summary.json")
     assert summary["denominator"] == 8
-    assert summary["statuses"] == {"delivered": 5, "failed": 1, "refused": 1, "unsupported": 1}
+    assert summary["statuses"] == {"delivered": 5, "failed": 2, "unsupported": 1}
+    assert summary["tool_refusals"] == 1
     assert summary["model_score"] is None and summary["cost_usd"] is None
     by_id = {item["id"]: item for item in summary["cases"]}
     assert by_id["sqlite-original"]["adapter_calls"] == 0
     assert by_id["unavailable-source"]["tool_refusals"] == 1
+    assert by_id["unavailable-source"]["status"] == "failed"
     assert by_id["wrong-citation"]["report"] is None
     assert any(check["id"] == "report_numbers" and check["status"] == "failed"
                for verdict in by_id["wrong-citation"]["tasks"][0]["verification"] for check in verdict["checks"])
@@ -122,3 +126,71 @@ def test_loopback_sdk_uses_unlabelled_actual_model_messages(tmp_path):
     actual_user = "\n".join(message["content"] for message in request["messages"] if message["role"] == "user")
     assert "OAK-RIVER" in actual_user and raw["question"] in actual_user
     assert all(label not in json.dumps(request) for label in (*CANARIES, "has_answer", "answer_session_ids"))
+
+
+def test_terminal_failure_keeps_earlier_tool_refusal_separate():
+    for error in ("verification_failed", "budget_exhausted", "model_error"):
+        task = {"status": "failed", "error": {"code": error}}
+        assert result_status({"tasks": [task], "tool_refusals": 1}) == "failed"
+    assert result_status({
+        "tasks": [{"status": "failed", "error": {"code": "forbidden"}}], "tool_refusals": 0,
+    }) == "refused"
+    assert result_status({"tasks": [{"status": "cancelled"}], "tool_refusals": 1}) == "cancelled"
+    assert result_status({"tasks": [], "runner_http_status": 403, "tool_refusals": 0}) == "refused"
+
+
+@pytest.mark.parametrize("status", [200, 403])
+def test_truncated_hypothesis_uses_only_full_authorized_resource(tmp_path, status):
+    endpoint = "/conversations/c1"
+    reply_id = "msg_1:assistant"
+    task_id = "task_1"
+    result_ref = "art_1"
+    published = f"{endpoint}/messages/{reply_id}/artifacts/{result_ref}/view"
+    long_reply = "春" * 6000 + "结论在尾部"
+    paths = []
+
+    def handle(request):
+        paths.append(request.url.path)
+        if request.url.path == endpoint + "/messages":
+            return httpx.Response(200, json={"items": [
+                {"id": reply_id, "kind": "assistant", "status": "succeeded", "task_id": task_id,
+                 "text": "春" * 5461, "preview_truncated": True, "full_text_url": published},
+            ]})
+        assert request.url.path == published
+        return httpx.Response(status, text=long_reply)
+
+    async def exercise():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="http://test") as api:
+            runner = ProductCase(SimpleNamespace(suite="longmemeval", transform=""), api,
+                                 SimpleNamespace(worker=lambda: None), None, tmp_path, fixture=False)
+            runner.tasks.append({"id": task_id, "status": "succeeded", "result_ref": result_ref,
+                                 "verification": [{"status": "passed", "result_ref": result_ref}]})
+            if status == 403:
+                with pytest.raises(httpx.HTTPStatusError):
+                    await runner.deliver(endpoint, {"reply_id": reply_id})
+            else:
+                _, _, value = await runner.deliver(endpoint, {"reply_id": reply_id})
+                assert value == long_reply
+
+    asyncio.run(exercise())
+    assert paths == [endpoint + "/messages", published]
+
+
+def test_oracle_qualifies_duplicate_case_ids_by_suite(tmp_path):
+    run = tmp_path / "summary.json"
+    run.write_text(json.dumps({"cases": [
+        {"id": "overlap", "suite": "dacomp-da", "status": "unsupported"},
+        {"id": "overlap", "suite": "longmemeval", "status": "delivered", "hypothesis": "exact"},
+    ]}), encoding="utf-8")
+    key = tmp_path / "key.json"
+    result = tmp_path / "grade.json"
+    key.write_text('{"overlap":{"status":"unsupported"}}', encoding="utf-8")
+    with pytest.raises(ValueError, match="ambiguous unqualified oracle ID"):
+        score(argparse.Namespace(run=tmp_path, key=key, output=result))
+    assert not result.exists()
+    key.write_text(json.dumps({"dacomp-da/overlap": {"status": "unsupported"},
+                               "longmemeval/overlap": {"status": "delivered", "contains": "exact"}}))
+    score(argparse.Namespace(run=tmp_path, key=key, output=result))
+    scores = load(result)
+    assert scores["denominator"] == scores["matching_contract_expectations"] == 2
+    assert [row["suite"] for row in scores["outcomes"]] == ["dacomp-da", "longmemeval"]

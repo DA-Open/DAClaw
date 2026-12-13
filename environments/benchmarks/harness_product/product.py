@@ -216,7 +216,18 @@ class ProductCase:
         if not delivered:
             return receipt, None, None
         if self.case.suite == "longmemeval":
-            return receipt, None, reply["text"]
+            text = reply["text"]
+            if reply.get("preview_truncated"):
+                path = f"{endpoint}/messages/{reply['id']}/artifacts/{last['result_ref']}/view"
+                if reply.get("full_text_url") != path:
+                    raise RuntimeError("missing owner-authorized full reply")
+                response = (await self.api.get(path)).raise_for_status()
+                if response.headers["content-type"].split(";", 1)[0] != "text/plain":
+                    raise RuntimeError("expected a plain-text full reply")
+                text = response.content.decode("utf-8")
+            if not isinstance(text, str) or not text.strip():
+                raise RuntimeError("missing published reply text")
+            return receipt, None, text
         result = (await self.api.get(f"/artifacts/{last['result_ref']}")).raise_for_status()
         self.out.joinpath("report.md").write_bytes(result.content)
         return receipt, {"ref": last["result_ref"], "file": "report.md",
@@ -285,11 +296,20 @@ async def run_case(case, out, *, max_calls, retries, url, model_name):
         "model_errors_observed": sum("retryable_error" in call for call in evidence["model_inputs"]),
         "elapsed_sec": round(time.monotonic() - started, 4),
     })
-    if evidence.get("report") is not None or evidence.get("hypothesis") is not None:
-        evidence["status"] = "delivered"
-    else:
-        evidence["status"] = "refused" if refused else "failed"
+    evidence["status"] = result_status(evidence)
     return evidence
+
+
+def result_status(evidence):
+    if evidence.get("report") is not None or evidence.get("hypothesis") is not None:
+        return "delivered"
+    last = evidence["tasks"][-1] if evidence["tasks"] else None
+    if last and last["status"] == "cancelled":
+        return "cancelled"
+    if last and last["status"] == "failed":
+        error = last.get("error") or {}
+        return "refused" if error.get("code") in {"forbidden", "unauthenticated"} else "failed"
+    return "refused" if evidence.get("runner_http_status") in {401, 403} else "failed"
 
 
 def write_json(path, value):
