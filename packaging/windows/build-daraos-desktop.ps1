@@ -79,7 +79,36 @@ foreach ($relative in @('runtime/python/python.exe','runtime/python/python313.dl
     if (!(Test-Path -LiteralPath (Join-Path $payload $relative))) { throw "Missing runtime component $relative." }
 }
 $py = Join-Path $privatePython 'python.exe'
-& $py -I -B -c "import sys, site; from pathlib import Path; sys.path[:0] = [sys.argv[1], str(Path(sys.argv[1]) / 'src')]; import tkinter, asyncpg, duckdb, pyarrow, cryptography; assert not site.ENABLE_USER_SITE; assert (duckdb.__version__, pyarrow.__version__) == ('1.5.6', '23.0.1'); import harness.api.app; import scripts.harness.remote_folder_bridge; print(sys.version.split()[0], tkinter.Tcl().eval('info patchlevel'), duckdb.__version__, pyarrow.__version__)" $application
+$runtimeCheck = @'
+import sys, site
+from datetime import datetime, timedelta
+from io import BytesIO
+from pathlib import Path
+from zoneinfo import ZoneInfo, reset_tzpath
+
+import tkinter, asyncpg, duckdb, pyarrow, cryptography, pandas, tzdata
+from openpyxl import Workbook
+
+assert not site.ENABLE_USER_SITE
+assert (duckdb.__version__, pyarrow.__version__) == ('1.5.6', '23.0.1')
+reset_tzpath(())
+assert datetime(2026, 1, 1, tzinfo=ZoneInfo('UTC')).utcoffset() == timedelta(0)
+assert datetime(2026, 1, 1, tzinfo=ZoneInfo('Asia/Shanghai')).utcoffset() == timedelta(hours=8)
+book = Workbook()
+book.active.append(['amount'])
+book.active.append([67])
+with BytesIO() as stream:
+    book.save(stream)
+    stream.seek(0)
+    assert pandas.read_excel(stream, engine='openpyxl')['amount'].tolist() == [67]
+
+sys.path[:0] = [sys.argv[1], str(Path(sys.argv[1]) / 'src')]
+import harness.api.app
+import scripts.harness.remote_folder_bridge
+print(sys.version.split()[0], tkinter.Tcl().eval('info patchlevel'), duckdb.__version__, pyarrow.__version__,
+      pandas.__version__, tzdata.__version__)
+'@
+& $py -I -B -c $runtimeCheck $application
 if ($LASTEXITCODE -ne 0) { throw 'Bundled Python runtime failed the isolated application import.' }
 & (Join-Path $privatePostgres 'bin/postgres.exe') --version
 if ($LASTEXITCODE -ne 0) { throw 'Bundled PostgreSQL failed its native smoke check.' }

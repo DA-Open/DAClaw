@@ -97,6 +97,12 @@ harness = [
   "pyarrow==23.0.1",
   "jsonschema>=4,<5",
 ]
+# The self-contained Windows desktop has neither system zoneinfo data nor the
+# full DataAgent extra. Keep its existing XLSX profile backend available.
+harness-windows = [
+  "pandas>=1.5.0,<3; sys_platform == 'win32'",
+  "tzdata>=2025.3; sys_platform == 'win32'",
+]
 data = [
   # DataAgent: DuckDB is the unified SQL engine; pandas/openpyxl bridge Excel &
   # SQLite; pyarrow enables Parquet. Charts inline vendored ECharts (no dep).

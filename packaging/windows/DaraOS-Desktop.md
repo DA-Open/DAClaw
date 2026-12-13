@@ -10,7 +10,7 @@ The **模型** settings page accepts the service URL, model, and API key for the
 
 Use a Windows x64 development host with Git, Node/npm, PowerShell 7, uv and a redistributable Microsoft Visual C++ x64 runtime directory. The target user does not run these tools.
 
-1. Check out a fixed source commit. Run `prepare-daraos-runtimes.ps1 -Cache <vendor-cache> -Output <fresh-ASCII-directory>`. Use the resulting `runtimes.json` to locate standalone CPython with Tk, PostgreSQL and the portable Inno compiler. Preparation extracts signed Python components and installs only hash-pinned wheels from the repository lock.
+1. Check out a fixed source commit. Run `prepare-daraos-runtimes.ps1 -Cache <vendor-cache> -Output <fresh-ASCII-directory>`. Use the resulting `runtimes.json` to locate standalone CPython with Tk, PostgreSQL and the portable Inno compiler. Preparation extracts signed Python components and installs only hash-pinned wheels from the repository lock. The Windows extra includes IANA time-zone data for schedules and pandas for the existing XLSX data profile.
 2. Run `build-daraos-desktop.ps1 -Revision <commit> -Version <x.y.z> -PythonRuntime <python-dir> -PostgresRuntime <pgsql-dir> -VcRuntime <x64-redist-CRT-dir> -InnoCompiler <ISCC.exe> -Output <fresh-build-dir>`. The source snapshot, payload file hashes, installer hash and signature status are recorded beside the executable.
 3. Verify installation in a disposable current-user directory with a separate managed data directory. Exercise the actual shortcut target, account bootstrap, native folder selection and a restart before accepting the build. Recheck the original starting state after uninstall. An installer built without a signing certificate must be identified as unsigned.
 

@@ -63,7 +63,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not bootstrap pip from the bundled stdli
 $lock = Join-Path $runtimeRoot 'harness-windows.lock.txt'
 Push-Location $repo
 try {
-    & uv export --frozen --extra harness --no-dev --no-emit-project --format requirements-txt --no-header --output-file $lock | Out-Null
+    & uv export --frozen --extra harness --extra harness-windows --no-dev --no-emit-project --format requirements-txt --no-header --output-file $lock | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Could not export the immutable Harness dependency lock.' }
 } finally { Pop-Location }
 $wheels = Join-Path $cacheRoot 'wheelhouse'
