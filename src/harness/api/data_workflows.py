@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ..contracts import InvalidTransition, NotFound
 from ..dialogue_skills import Skill
+from ..order_refunds_recipe import OrderRefundRequest
 from ..project_preview import attachment_pin, message_pin, start_preview
 from .dialogue import TableRevisions, _idempotency
 
@@ -53,6 +54,19 @@ def routes(system):
     @router.get("/conversations/{cid}/data-workflows/{flow_id}")
     async def status(cid: str, flow_id: str, request: Request):
         return await flows.status(request.state.actor, cid, flow_id)
+
+    @router.post("/conversations/{cid}/data-workflows/order-refunds", status_code=202)
+    async def reconcile(cid: str, payload: OrderRefundRequest, request: Request,
+                        key: str | None = Header(None, alias="Idempotency-Key")):
+        from ..order_refunds import submit
+
+        return await submit(dialogue, request.state.actor, cid, _idempotency(key), payload)
+
+    @router.get("/conversations/{cid}/data-workflows/{flow_id}/method")
+    async def method(cid: str, flow_id: str, request: Request):
+        from ..order_refunds import verified_method
+
+        return await verified_method(dialogue, request.state.actor, cid, flow_id)
 
     @router.post("/conversations/{cid}/data-workflows/{flow_id}/restart", status_code=202)
     async def restart(cid: str, flow_id: str, request: Request, analysis_only: bool = False,

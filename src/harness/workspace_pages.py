@@ -40,6 +40,14 @@ def active_snapshot():
     return _ACTIVE.get()
 
 
+def claimed_snapshot_reference(body, task_id=None):
+    if parent := body.get("order_refund_origin"):
+        return parent["snapshot_id"], parent["task_id"]
+    if job := body.get("order_refunds"):
+        return job["policy_snapshot_id"], task_id
+    return body.get("workspace_snapshot_id"), task_id
+
+
 def _seal(key, value, name):
     nonce = token_bytes(12)
     return nonce + AESGCM(key).encrypt(nonce, value, name.encode())
@@ -146,6 +154,20 @@ def _page_source(row, ref):
             meta = {"relative_path": row["relative_path"], "file_sha256": row["file_sha256"], "total_bytes": len(data)}
             return meta, 0, data
     raise NotFound("workspace snapshot is unavailable")
+
+
+def _reconciliation_items(row):
+    if row["relative_path"] == _MULTI_PATH:
+        return [(meta, data) for meta, _, data in _sources(row)]
+    meta, _, data = _page_source(row, row["id"])
+    return [(meta, data)]
+
+
+async def claimed_reconciliation_sources(store, actor, task, snapshot_id, now):
+    async with store.transaction() as tx:
+        conv = await tx.owned("conversations", task.conversation_id, actor)
+        row = await consumed_snapshot(tx, actor, conv, snapshot_id, task.id, now)
+    return _reconciliation_items(row)
 
 
 class WorkspacePages:
@@ -310,6 +332,23 @@ class WorkspacePages:
         if sha256(data).hexdigest() != row["file_sha256"]:
             raise NotFound("workspace snapshot is unavailable")
         return data, row["relative_path"], row["file_sha256"], row["expires_at"]
+
+    async def reconciliation_draft(self, actor, conversation, snapshot_id, *, key, goal):
+        """Read the rule draft that is about to be claimed by this operation."""
+        self._require(actor)
+        async with self.store.transaction() as tx:
+            live = await tx.owned("conversations", conversation["id"], actor)
+            row = await tx.owned(SNAPSHOTS, snapshot_id, actor)
+            device = await tx.get("local_devices", row["device_id"])
+            binding = await tx.get("workspace_bindings", row["binding_id"])
+            now = self.clock()
+            if (not device or not binding or not _live(live, device, binding, now) or live["archived"]
+                    or row["conversation_id"] != live["id"] or row["claimed_task_id"] is not None
+                    or row["claim_by"] <= now or row["key_digest"] != text_digest(key)):
+                raise NotFound("已选口径的快照不可用。")
+            self._replay(row, device, binding, now, text_digest(goal))
+            self._require_row(actor, row)
+        return _reconciliation_items(row)
 
     async def _task_row(self, tx, task, snapshot_id, *, lock=False):
         actor = Actor(scope_id=task.scope_id, actor_id=task.actor_id)

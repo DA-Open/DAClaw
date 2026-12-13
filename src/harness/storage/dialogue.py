@@ -223,7 +223,8 @@ class DialogueRepository:
             await tx.clear_expired_workspace_evidence(now)
 
     async def accept(self, actor, conversation_id, key, body, task, *, output_binding=None, workspace_evidence=None,
-                     workspace_waits=None, workspace_pages=None, fixed_jobs=None, check_versions=False):
+                     workspace_waits=None, workspace_pages=None, fixed_jobs=None, check_versions=False,
+                     workspace_snapshot_key=None):
         async with self.transaction() as tx:
             if fixed_jobs is not None or check_versions:
                 # Match the publishers' scope-before-binding order. Hold it
@@ -270,6 +271,10 @@ class DialogueRepository:
                 if workspace_pages is None:
                     raise NotFound("workspace snapshot is unavailable")
                 await workspace_pages.claim(tx, actor, conversation, snapshot_id, key, task)
+            if body.get("order_refunds"):
+                from ..order_refunds import claim
+
+                await claim(tx, actor, conversation, body, workspace_snapshot_key, task, workspace_pages)
             revision = await self.advance(tx, conversation, task.created_at)
             number = revision
             if "workflow" in body:

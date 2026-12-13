@@ -12,6 +12,7 @@ import pyarrow
 from pyarrow.parquet import ParquetWriter
 
 from ..fixed_job_recipe import FixedJobPlan, MAX_GROUPS, MAX_INPUT_BYTES, OUTPUT_MODEL, csv_column, frequency_result
+from ..order_refunds_recipe import OUTPUT_MODEL as ORDER_REFUND_OUTPUT, RECIPE as ORDER_REFUND_RECIPE, summarize
 from ..personal.transform_types import DUCKDB_VERSION, PYARROW_VERSION, TransformArguments
 from .connectors.data import MAX_SOURCE_BYTES, _literal, _quoted, _restricted_connection, _SUFFIXES, file_digest
 from .connectors.data_sql import disable_network, limit_address_space, REPLY
@@ -155,6 +156,32 @@ def _run_fixed_job(request, spec, inputs):
             "sha256": file_digest(output), "size_bytes": output.stat().st_size}
 
 
+def _run_order_refunds(request, spec, inputs):
+    plan = request["order_refunds"]
+    expected = {"orders_1", "refunds_1", "orders_2", "refunds_2"}
+    if plan["recipe"] != ORDER_REFUND_RECIPE or set(inputs) != expected or spec.output_model != ORDER_REFUND_OUTPUT:
+        raise ValueError("the admitted order and refund plan is unavailable")
+    results = summarize(plan, inputs)
+    schema = pyarrow.schema([
+        ("month", pyarrow.string()), ("order_rows", pyarrow.int64()), ("refund_rows", pyarrow.int64()),
+        ("gross_amount", pyarrow.decimal128(26, 2)), ("refund_amount", pyarrow.decimal128(26, 2)),
+        ("net_amount", pyarrow.decimal128(26, 2)), ("matched_orders", pyarrow.int64()), ("max_refunds", pyarrow.int64()),
+    ])
+    output = Path(request["output_path"])
+    table = pyarrow.Table.from_pylist(results, schema=schema)
+    with output.open("xb") as file, LimitingWriter(file) as bounded:
+        with ParquetWriter(bounded, schema, compression="snappy") as writer:
+            writer.write_table(table)
+    if any(file_digest(Path(item["path"])) != item["sha256"] for item in inputs.values()):
+        raise ValueError("a confirmed source changed during reconciliation")
+    sample = {"columns": [{"name": field.name, "type": str(field.type)} for field in schema],
+              "rows": [[str(row[field.name]) for field in schema] for row in results], "column_count": len(schema)}
+    model = {"name": ORDER_REFUND_OUTPUT, "status": "ok", "row_count": table.num_rows, "warnings": [],
+             "upstream": [f"source:{name}" for name in sorted(inputs)], "sample": sample}
+    return {"pipeline_version": plan["pipeline_version"], "models": [model], "source_samples": {},
+            "sha256": file_digest(output), "size_bytes": output.stat().st_size}
+
+
 def run_transform(request):
     spec = TransformArguments.model_validate(request["pipeline"])
     inputs = request["inputs"]
@@ -164,6 +191,8 @@ def run_transform(request):
         raise ValueError(f"transformations require DuckDB {DUCKDB_VERSION} and PyArrow {PYARROW_VERSION}")
     if request.get("fixed_job") is not None:
         return _run_fixed_job(request, spec, inputs)
+    if request.get("order_refunds") is not None:
+        return _run_order_refunds(request, spec, inputs)
     paths = [Path(item["path"]) for item in inputs.values()]
     if any(file_digest(Path(item["path"])) != item["sha256"] for item in inputs.values()):
         raise ValueError("a source differs from its admitted version")

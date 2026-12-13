@@ -8,7 +8,7 @@ from sqlalchemy.exc import DBAPIError
 
 from ..contracts import ActionStatus, HarnessError, InvalidTransition, NotFound, Subscription, TaskStatus
 from ..workspace_evidence import consumed_evidence, consumed_evidence_matches
-from ..workspace_pages import consumed_snapshot, snapshot_matches
+from ..workspace_pages import claimed_snapshot_reference, consumed_snapshot, snapshot_matches
 from ..workspace_waits import WAIT_ENTRY, WAITING_LOCAL
 from . import schema
 
@@ -736,11 +736,12 @@ class MemoryDialogue:
                 self.rows["workspace_bindings"].get(evidence["binding_id"]), task.id, now,
             ):
                 return False
-        if snapshot_id := entry["body"].get("workspace_snapshot_id"):
+        snapshot_id, snapshot_task = claimed_snapshot_reference(entry["body"], task.id)
+        if snapshot_id:
             snapshot = self.rows["workspace_snapshots"].get(snapshot_id)
             if not snapshot or not snapshot_matches(
                 snapshot, conv, self.rows["local_devices"].get(snapshot["device_id"]),
-                self.rows["workspace_bindings"].get(snapshot["binding_id"]), task.id, now,
+                self.rows["workspace_bindings"].get(snapshot["binding_id"]), snapshot_task, now,
             ):
                 return False
         return (conv["deleted_at"] is None and entry["task_id"] == task.id and entry["position"] > conv["cleared"]
@@ -801,14 +802,15 @@ async def pg_publishable(conn, task, now, *, task_repository=None):
             await consumed_evidence(tx, actor, conversation, evidence_id, task.id, now, lock=True)
         except NotFound:
             return False
-    if snapshot_id := row.body.get("workspace_snapshot_id"):
+    snapshot_id, snapshot_task = claimed_snapshot_reference(row.body, task.id)
+    if snapshot_id:
         from ..contracts import Actor
 
         tx = _Pg(conn, None)
         actor = Actor(scope_id=task.scope_id, actor_id=task.actor_id)
         conversation = await tx.get("conversations", task.conversation_id)
         try:
-            await consumed_snapshot(tx, actor, conversation, snapshot_id, task.id, now, lock=True)
+            await consumed_snapshot(tx, actor, conversation, snapshot_id, snapshot_task, now, lock=True)
         except NotFound:
             return False
     ids = {pin["id"] for pin in row.body["sources"] if not pin["id"].startswith("att_")}

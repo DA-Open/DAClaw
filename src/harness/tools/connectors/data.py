@@ -62,6 +62,7 @@ from ...contracts import (
 )
 from ...interfaces import ArtifactStore
 from ...personal.memory_lookup import VERSIONED_ANALYSIS
+from ...order_refunds_recipe import ANALYSIS_CAPABILITY as ORDER_REFUND_ANALYSIS
 from ...personal.transform_types import TRANSFORM_CAPABILITY
 from ...storage.repositories import TaskRepository
 from ..local_process import LocalProcessTerminated, run_local_module
@@ -539,7 +540,7 @@ class DataConnector(_Base):
                 except PermissionError as exc:
                     return _failed(ErrorCode.FORBIDDEN, str(exc))
         if task:
-            if task.capability_ref in VERSIONED_ANALYSIS:
+            if task.capability_ref in VERSIONED_ANALYSIS or task.capability_ref == ORDER_REFUND_ANALYSIS:
                 versions = {source["path"]: source["sha256"] for source in session.views.values()}
         try:
             result, = await query_readonly([_source(meta) for meta in session.views.values()], [sql], preview=limit,

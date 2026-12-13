@@ -102,6 +102,8 @@ class DataWorkflows:
             raise NotFound("original workflow input not found")
         original = await self.dialogue.parent(actor, conversation, message_ids(entry)[0])
         body = original["body"]
+        if body.get("order_refunds"):
+            raise InvalidTransition("此核算需重新确认两个月份、四张表和口径。")
         if not await self.dialogue.permitted(actor, conversation, body, current=True):
             raise InvalidTransition("原输入已变化或不可用，请在对话中选择当前可读的表格。")
         source_ids = [pin["id"] for pin in body["selected"] if not pin["id"].startswith("att_")]
@@ -156,6 +158,8 @@ class DataWorkflows:
             rows = await tx.analysis_inputs(conversation, 6)
         results = []
         for row in rows:
+            if row["body"].get("order_refunds"):
+                continue
             if not await self.dialogue.permitted(actor, conversation, row["body"], current=True):
                 continue
             names = []
@@ -197,6 +201,8 @@ class DataWorkflows:
                 raise InvalidTransition("没有找到可复用的分析，请添加数据表或引用一条分析消息。")
             return None
         original = origin["body"]
+        if original.get("order_refunds"):
+            raise InvalidTransition("请从核算入口重新确认月份、表和口径。")
         pins = original["selected"]
         check_expected_revisions(pins, expected_revisions)
         if not await self.dialogue.permitted(actor, conversation, original, current=True):
@@ -313,6 +319,8 @@ class DataWorkflows:
                     "selected": [pin], "sources": [*parent["body"]["sources"], pin],
                     "notices": parent["body"]["notices"], "workflow_parent": task.id,
                     "request_hash": digest(["analysis of published version", task.id, event.id])}
+            if job := parent["body"].get("order_refunds"):
+                body["order_refund_origin"] = {"task_id": task.id, "snapshot_id": job["policy_snapshot_id"]}
             selection = parent["body"]["workflow"]["skills"]
             if selection is not None:
                 body["skills"] = selection

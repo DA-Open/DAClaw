@@ -31,6 +31,7 @@ from harness.local_devices import _digest
 from scripts.harness.local_device_session import LOCAL_BRIDGE_PROBE, install_local_session
 from scripts.harness.local_folder_projects import _mac, install_folder_projects
 from scripts.harness.local_folder_plans import install_local_plans
+from scripts.harness.local_folder_order_refunds import install_order_refunds_bridge
 from scripts.harness.local_folder_revisions import install_local_revisions
 from scripts.harness.local_folder_tree import Grant, install_folder_tree
 from scripts.harness.local_folder_write_routes import install_folder_writes
@@ -80,13 +81,14 @@ class RemoteAuthority:
         self.owner = owner
         self.state_path = state_path
 
-    async def _request(self, method, path, *, credential=None, data=None, prefix=PREFIX, headers=None, expected=(200,)):
+    async def _request(self, method, path, *, credential=None, data=None, content=None, params=None,
+                       prefix=PREFIX, headers=None, expected=(200,)):
         headers = {"Authorization": _AUTH.get()} | (headers or {})
         if credential is not None:
             headers[CREDENTIAL_HEADER] = credential
         try:
             result = await self.client.request(method, self.upstream.copy_with(path=prefix + path),
-                                               json=data, headers=headers, timeout=10)
+                                               json=data, content=content, params=params, headers=headers, timeout=10)
         except httpx.HTTPError:
             raise errors.ApiError(503, ErrorCode.INTERNAL, "暂时无法连接常驻服务，请用原操作重试。",
                                   retryable=True) from None
@@ -115,6 +117,12 @@ class RemoteAuthority:
     async def user_api(self, method, path, *, data=None, key=None, expected=(200,)):
         headers = {"Idempotency-Key": key} if key else None
         return await self._request(method, path, prefix="", data=data, headers=headers, expected=expected)
+
+    async def foreground_upload(self, project_id, filename, content, key):
+        path = f"/foreground/projects/{quote(project_id, safe='')}/uploads"
+        return await self._request("POST", path, prefix="", params={"filename": filename}, content=content,
+                                   headers={"Idempotency-Key": key, "Content-Type": "application/octet-stream"},
+                                   expected=(201,))
 
     async def device_api(self, path, credential, data, *, key=None, expected=(200,)):
         headers = {
@@ -239,6 +247,7 @@ def create_bridge(upstream, owner, folder, origin, web_dist, *, chooser=pick_fol
     tree = install_folder_tree(api, system=system, owner=owner, session=session, state_path=state_path,
                                available=available, reveal=None, grant=authority.tree_grant)
     install_local_plans(api, tree=tree, session=session, authority=authority, available=available)
+    install_order_refunds_bridge(api, tree=tree, authority=authority, available=available)
     writes = install_folder_writes(api, tree, folder, available)
     install_local_revisions(api, tree=tree, session=session, authority=authority, available=available, writes=writes)
 
@@ -317,6 +326,8 @@ def create_bridge(upstream, owner, folder, origin, web_dist, *, chooser=pick_fol
                 payload = result.json()
             finally:
                 await result.aclose()
+            if payload.get("order_refund_reconciliation") == 1:
+                payload["local_order_refund_intake"] = 1
             return JSONResponse(payload | {"local_session": 1, "local_folder_projects": 1, "local_folder_tree": 1,
                                            "local_folder_renewal": 1, "local_folder_discovery": 1},
                                 headers={"Cache-Control": "no-store"})

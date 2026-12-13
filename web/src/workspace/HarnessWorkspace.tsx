@@ -28,6 +28,7 @@ import type { WorkspaceBinding, WorkspaceWaitReceipt } from "./workspaceEvidence
 import { HarnessMessageRecovery } from "./HarnessMessageRecovery";
 import { HarnessProjectFiles } from "./HarnessProjectFiles";
 import { HarnessLocalFolderDiscovery } from "./HarnessLocalFolderDiscovery";
+import { HarnessOrderRefundAnalysis } from "./HarnessOrderRefundAnalysis";
 import { HarnessRecentMenu } from "./HarnessRecentMenu";
 import { copyConversationTitle, copyPrivateConversationLink, copyRecentConversationText, exportRecentConversationMarkdown } from "./harnessConversationActions";
 import { MessageActions } from "./MessageActions";
@@ -1075,6 +1076,10 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
             && workspaceEntry?.panel !== "projects" && <HarnessLocalFolderDiscovery
               key={activeProject + "/" + accessVersion} client={client} projectId={activeProject}
               connected={localConnection === true} />}
+          {capabilities.order_refund_reconciliation === 1 && capabilities.local_order_refund_intake === 1
+            && activeProject && currentConversation && !research && !attention && !scheduled && <HarnessOrderRefundAnalysis
+              key={currentConversation + "/" + accessVersion} client={client} projectId={activeProject}
+              conversationId={currentConversation} connected={localConnection === true} />}
           <button type="button" className="dara-icon" aria-label={dark ? "切换浅色" : "切换深色"} onClick={setTheme}>{dark ? <Sun /> : <Moon />}</button>
         </div>
       </header>

@@ -14,12 +14,13 @@ from .contracts import (
 )
 from .personal.analysis_types import VERSION_SOURCE
 from .personal.transform_types import FIXED_JOB_CAPABILITY, FOREGROUND_TRANSFORMS
+from .order_refunds_recipe import ANALYSIS_CAPABILITY as ORDER_REFUND_ANALYSIS
 from .personal.dialogue_memory import observations_available
 from .personal.dialogue_profile import PreferenceCompactor, authorized_preference, current_fact, current_preference, prompt_preferences
 from .results.checkers.analysis_time import allowed_time_intents
 from .storage.dialogue import SCHEDULED_NOTICE_PREFIX, notice_is_after_clear
 from .workspace_evidence import WORKSPACE_DATA_KIND
-from .workspace_pages import PAGE_KIND, PAGE_TOOL
+from .workspace_pages import PAGE_KIND, PAGE_TOOL, claimed_snapshot_reference
 from .workspace_waits import WAIT_ENTRY, wait_view
 from . import dialogue_attachments as uploads
 from . import dialogue_context as continuity
@@ -30,6 +31,7 @@ LEGACY_CHAT = "dialogue_text@1"
 CHAT = "dialogue_text@2"
 CHAT_CAPABILITIES = {LEGACY_CHAT, CHAT}
 ANALYSIS = "data_analysis@5"
+ANALYSIS_CAPABILITIES = {ANALYSIS, ORDER_REFUND_ANALYSIS}
 TRANSFORM = "data_transform@1"
 MODES = {"text": CHAT, "analysis": ANALYSIS, "transform": TRANSFORM}
 MAIN_PROFILE = "main@1"
@@ -434,11 +436,12 @@ class Dialogue:
         return None
 
     async def permitted(self, actor, conversation, body, *, current=False, task_id=None):
-        if snapshot_id := body.get("workspace_snapshot_id"):
+        snapshot_id, snapshot_task = claimed_snapshot_reference(body, task_id)
+        if snapshot_id:
             if self.workspace_pages is None:
                 return False
             try:
-                await self.workspace_pages.read(actor, conversation, snapshot_id, task_id)
+                await self.workspace_pages.read(actor, conversation, snapshot_id, snapshot_task)
             except NotFound:
                 return False
         if evidence_id := body.get("workspace_evidence_id"):
@@ -601,6 +604,8 @@ class Dialogue:
                               subject_ref=pins[0]["logical"] if pins else None)
         origin = TaskOrigin(agent_role=AgentRole.MAIN, agent_profile_ref=MAIN_PROFILE,
                             run_lane=RunLane.FOREGROUND, trigger_type=TriggerType.USER, trigger_ref=key)
+        if body.get("order_refund_origin"):
+            return self.tasks.prepare(request.model_copy(update={"capability_ref": ORDER_REFUND_ANALYSIS}), actor, origin)
         return await self.tasks.prepare_for_storage(request, actor, origin)
 
     def resolve_skills(self, actor, mode, selection):
@@ -741,7 +746,7 @@ class Dialogue:
                 task = await self.tasks.get(actor.scope_id, row["task_id"])
                 projection = (task.status.value if await self.permitted(actor, conversation, row["body"], task_id=task.id)
                               else UNAVAILABLE)
-                if (projection != UNAVAILABLE and task.capability_ref in FOREGROUND_TRANSFORMS | {ANALYSIS}
+                if (projection != UNAVAILABLE and task.capability_ref in FOREGROUND_TRANSFORMS | ANALYSIS_CAPABILITIES
                         and not task.status.terminal and task.status != TaskStatus.QUEUED):
                     # Keep the timeline revision sensitive to visible tool changes within one running phase.
                     projection = canonical_json({"status": task.status.value, "progress": await self.display_progress(task)})
@@ -772,7 +777,7 @@ class Dialogue:
         return {"preview_truncated": False}
 
     async def display_answer(self, actor, conversation, mid, task):
-        if task.capability_ref not in FOREGROUND_TRANSFORMS | {ANALYSIS}:
+        if task.capability_ref not in FOREGROUND_TRANSFORMS | ANALYSIS_CAPABILITIES:
             return await self.answer(task), await self.preview_fields(task, conversation["id"], mid)
         if task.status != TaskStatus.SUCCEEDED or not task.result_ref:
             return None, {"preview_truncated": False}
@@ -957,7 +962,7 @@ class Dialogue:
             user["inputs"] = inputs
         assistant |= {"status": task.status.value, "task_id": task.id, "text": content,
                       "created_at": task.updated_at} | preview
-        if task.capability_ref in FOREGROUND_TRANSFORMS | {ANALYSIS}:
+        if task.capability_ref in FOREGROUND_TRANSFORMS | ANALYSIS_CAPABILITIES:
             if not task.status.terminal and row["projection"].startswith("{"):
                 progress = json.loads(row["projection"]).get("progress")
                 if progress:
