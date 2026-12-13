@@ -10,6 +10,7 @@ const os = require('node:os');
 const path = require('node:path');
 const readline = require('node:readline');
 const test = require('node:test');
+const { setTimeout: delay } = require('node:timers/promises');
 const vm = require('node:vm');
 const { createUpdater, loadUpdateSettings, releasePin, updateTrustFile } = require('../updates.cjs');
 const { createUpdateUi } = require('../update-ui.cjs');
@@ -388,4 +389,47 @@ test('Windows handoff waits for sibling images and open handles and reclaims a c
   }
   assert.equal((await exited)[0], 0);
   await assert.rejects(fs.access(directory), { code: 'ENOENT' });
+});
+
+test('Windows handoff launches and reclaims a verified fixture after the owning process exits', {
+  skip: process.platform !== 'win32', timeout: 25_000,
+}, async t => {
+  const root = await testFolder(t);
+  const appPath = path.join(root, 'DaraHandoffOwner.exe');
+  await fs.copyFile(process.execPath, appPath);
+  const directory = await makeUpdateStage(root);
+  const file = path.join(directory, assetName);
+  const bytes = await fs.readFile(path.join(process.env.SystemRoot, 'System32', 'where.exe'));
+  await fs.writeFile(file, bytes);
+  const download = { directory, file, digest: sha(bytes), size: bytes.length, expires: Date.now() + 20_000 };
+  const code = `
+    const { prepareInstaller } = require(process.argv[1]);
+    prepareInstaller(JSON.parse(process.argv[2])).then(async handoff => {
+      await handoff.arm();
+      process.stdout.write('armed\\n');
+    }).catch(error => { console.error(error); process.exitCode = 1; });
+  `;
+  const parent = spawn(appPath, ['-e', code, require.resolve('../update-windows.cjs'), JSON.stringify(download)], {
+    detached: true, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  t.after(() => parent.kill());
+  let stdout = '';
+  let stderr = '';
+  parent.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
+  parent.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+  assert.deepEqual(await once(parent, 'close'), [0, null], stderr);
+  assert.equal(stdout.trim(), 'armed');
+
+  const deadline = Date.now() + 8_000;
+  while (Date.now() < deadline) {
+    try {
+      await fs.access(directory);
+    } catch (error) {
+      if (error.code === 'ENOENT') return;
+      throw error;
+    }
+    await delay(100);
+  }
+  await assert.rejects(fs.access(directory), { code: 'ENOENT' },
+    'the updater worker must outlive the exited app to launch and reclaim the fixture');
 });

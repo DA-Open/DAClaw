@@ -56,7 +56,38 @@ function Wait-ApplicationReleased($oldApp, $appPath, $expires) {
     throw 'process'
 }
 
+function Invoke-HandoffRelay {
+    $start = [Diagnostics.ProcessStartInfo]::new([IO.Path]::Combine($PSHOME, 'powershell.exe'))
+    $start.Arguments = '-NoLogo -NoProfile -NonInteractive -EncodedCommand ' + $env:DARA_UPDATE_HELPER_CODE
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardInput = $true
+    $start.RedirectStandardOutput = $true
+    $start.EnvironmentVariables.Remove('DARA_UPDATE_HELPER_CODE')
+    $start.EnvironmentVariables['DARA_UPDATE_OPERATION'] = 'handoff'
+    $worker = [Diagnostics.Process]::Start($start)
+    try {
+        if ($worker.StandardOutput.ReadLine() -cne 'READY') { throw 'worker' }
+        [Console]::WriteLine('READY')
+        if ([Console]::ReadLine() -cne 'GO') { throw 'approval' }
+        $worker.StandardInput.WriteLine('GO')
+        $worker.StandardInput.Close()
+        if ($worker.StandardOutput.ReadLine() -cne 'ARMED') { throw 'worker' }
+        [Console]::WriteLine('ARMED')
+        $worker.WaitForExit()
+    } finally {
+        # EOF cancels an unapproved worker, including when Windows kills this
+        # relay. After ARMED the worker uses no additional pipe messages.
+        $worker.StandardInput.Close()
+        $worker.Dispose()
+    }
+}
+
 try {
+    if ($env:DARA_UPDATE_OPERATION -eq 'relay') {
+        Invoke-HandoffRelay
+        exit 0
+    }
     $script:owner = [Security.Principal.WindowsIdentity]::GetCurrent().User
     $directory = $env:DARA_UPDATE_STAGE
     if ($env:DARA_UPDATE_OPERATION -eq 'stage') {

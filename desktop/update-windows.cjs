@@ -84,7 +84,7 @@ function expectLine(child, expected) {
 }
 
 async function prepareInstaller(download) {
-  const { powershell, args, options } = await helper('handoff', {
+  const { powershell, args, options } = await helper('relay', {
     DARA_UPDATE_STAGE: download.directory,
     DARA_UPDATE_FILE: download.file,
     DARA_UPDATE_BYTES: String(download.size),
@@ -93,8 +93,9 @@ async function prepareInstaller(download) {
     DARA_UPDATE_APP: process.execPath,
     DARA_UPDATE_PID: String(process.pid),
   });
-  // A detached Windows console would take over the helper's standard I/O and
-  // make the READY/GO handshake unreliable. Unref only after it is armed.
+  // Windows PowerShell needs a native child to survive libuv killing its
+  // direct child at app exit. The relay preserves the private pipe handshake.
+  options.env.DARA_UPDATE_HELPER_CODE = args.at(-1);
   const child = spawn(powershell, args, { ...options, stdio: ['pipe', 'pipe', 'ignore'] });
   child.on('error', () => {});
   child.stdin.on('error', () => {});
