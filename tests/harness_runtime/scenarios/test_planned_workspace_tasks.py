@@ -134,3 +134,67 @@ async def test_planned_wait_is_deduplicated_and_resumes_same_pinned_text(repos, 
                     system.scheduled_tasks.workspace_waits = system.dialogue.workspace_waits
                     await system.local_devices.revoke_device(ACTOR, opened["binding"]["device_id"])
                     assert (await api.post(resume, json={"confirm": True})).status_code == 409
+
+
+async def test_planned_wait_recovers_lost_creation_without_repeating_create(repos, tmp_path):
+    from harness.api.app import create_app
+
+    clock = Clock(utcnow())
+    auth, tokens = credentials()
+    web, folder = build_files(tmp_path)
+    private = tmp_path / "state"
+    system = build_system(
+        HarnessConfig(artifact_root=tmp_path / "server", remote_local_folders=True, planned_workspace_tasks=True),
+        ScriptedModelAdapter([result_step("Reviewed the reconnected plan.")]), repos=repos, clock=clock, policy_spec={
+            "users": {ACTOR.scope_id: {"main": {"paths": [str(tmp_path)]}}},
+            "features": {ACTOR.scope_id: {"local_devices": True, "workspace_evidence": True, "workspace_wait": True}},
+        },
+    )
+    async with system.lifespan():
+        with bound_socket() as srv:
+            wire = Wire(create_app(system, auth))
+            async with listening(wire, srv) as upstream:
+                with bound_socket() as first:
+                    origin = f"http://127.0.0.1:{first.getsockname()[1]}"
+                    app = create_bridge(upstream, ACTOR, private, origin, web, chooser=Chooser(folder), clock=clock)
+                    async with listening(app, first), browser(origin, tokens[0]) as api:
+                        await _connect(api)
+                        opened = await _json_ok(_open(api, await _selection(api), "original-project"))
+                        project = opened["project"]["id"]
+                        conversation = await api.post("/conversations", json={"project_id": project, "title": "Restored project"})
+                        assert conversation.status_code == 201, conversation.text
+                        cid = conversation.json()["id"]
+                        prefix = f"/projects/{project}/local-folder"
+                        picked = await _json_ok(api.get(prefix + "/preview", params={"path": "测试.md"}))
+                        wire.drop_once.add(("POST", "/me/scheduled-tasks"))
+                        dropped = await api.post(prefix + "/plans", headers={"Idempotency-Key": "lost-no-resubmit"}, json={
+                            "path": "测试.md", "version": picked["version"], "conversation_id": cid,
+                            "name": "Restore receipt", "instruction": "Review the approved file",
+                            "at": (clock() + timedelta(minutes=1)).isoformat(), "confirm": True,
+                        })
+                        assert dropped.status_code == 503
+                        rule, = (await _json_ok(api.get("/me/scheduled-tasks")))["items"]
+                        assert ("POST", "/me/scheduled-tasks/local-receipt") not in wire.calls
+                clock.advance(61)
+                await system.scheduler.scheduled_tasks.tick()
+                with bound_socket() as restarted:
+                    origin = f"http://127.0.0.1:{restarted.getsockname()[1]}"
+                    app = create_bridge(upstream, ACTOR, private, origin, web, chooser=Chooser(), clock=clock)
+                    async with listening(app, restarted), browser(origin, tokens[0]) as api:
+                        await _connect(api)
+                        occurrence, = (await _json_ok(api.get(f"/me/scheduled-tasks/{rule['id']}/runs")))["items"]
+                        wait = occurrence["workspace_wait"]["wait_id"]
+                        resume = prefix + f"/plans/{wait}/resume"
+                        system.scheduled_tasks.workspace_waits = None
+                        assert (await api.post(resume, json={"confirm": True})).status_code == 404
+                        assert ("POST", "/me/scheduled-tasks/local-receipt") not in wire.calls
+                        system.scheduled_tasks.workspace_waits = system.dialogue.workspace_waits
+                        receipt = await _json_ok(api.post(resume, json={"confirm": True}))
+                        assert receipt["reply_id"] == f"{wait}:assistant" and receipt["task_id"]
+                        assert await _json_ok(api.post(resume, json={"confirm": True})) == receipt
+                        assert wire.calls.count(("POST", "/me/scheduled-tasks")) == 1
+                        assert wire.calls.count(("POST", "/me/scheduled-tasks/local-receipt")) == 1
+                        completion = await system.worker().run_once()
+                        assert completion is not None and completion.status is TaskStatus.SUCCEEDED
+                        await system.local_devices.revoke_device(ACTOR, opened["binding"]["device_id"])
+                        assert (await api.post(resume, json={"confirm": True})).status_code == 409

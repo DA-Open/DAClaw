@@ -193,6 +193,12 @@ def _owner(actor):
     return {"scope_id": actor.scope_id, "actor_id": actor.actor_id}
 
 
+def local_plan_id(actor, key):
+    return "scheduled_" + uuid5(
+        NAMESPACE_URL, canonical_json(["daraos:folder-plan", actor.scope_id, actor.actor_id, key]),
+    ).hex
+
+
 def _rule_view(row):
     return {**row["spec"], **{key: row[key] for key in _RULE_PUBLIC}}
 
@@ -245,21 +251,15 @@ class ScheduledTasks:
                 view["last_status"] = (await self._run_view(tx, runs[0]))["status"]
         return view
 
-    @staticmethod
-    def _local_id(actor, key):
-        return "scheduled_" + uuid5(
-            NAMESPACE_URL, canonical_json(["daraos:folder-plan", actor.scope_id, actor.actor_id, key]),
-        ).hex
-
     async def local_receipt(self, actor, key):
         async with self.store.transaction() as tx:
-            row = await tx.owned("scheduled_rules", self._local_id(actor, key), actor)
+            row = await tx.owned("scheduled_rules", local_plan_id(actor, key), actor)
             if row["spec"]["kind"] != "local_workspace":
                 raise NotFound("没有本机计划回执。")
             return await self._visible_rule(tx, row)
 
     async def create(self, actor, spec, now, *, baseline=None, key=None):
-        identity = self._local_id(actor, key) if key is not None else new_id("scheduled")
+        identity = local_plan_id(actor, key) if key is not None else new_id("scheduled")
         values = {"id": identity, **_owner(actor), "spec": spec.record(),
                   "status": "enabled", "created_at": now, "updated_at": now, "deleted_at": None,
                   "last_run_at": None, "last_status": None, "lease_until": MINIMUM_LEASE,

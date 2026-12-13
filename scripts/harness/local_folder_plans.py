@@ -11,6 +11,7 @@ from harness.api.local_devices import WAIT_DETAIL, WAIT_SUBMIT, _evidence_key
 from harness.api.errors import ApiError
 from harness.contracts import IdempotencyConflict, InvalidRequest, InvalidTransition, NotFound, canonical_json
 from harness.device_workspace import WorkspaceReadError, read_selected_text_version, workspace_contains_credential
+from harness.storage.scheduled_tasks import local_plan_id
 from scripts.harness.local_folder_tree import _relative
 
 _LIMIT = 4096
@@ -88,9 +89,42 @@ def _intent(session, key, project, fingerprint, path=None, rule=None):
         if prior and (prior[1], prior[2]) != (project, fingerprint):
             raise IdempotencyConflict("原操作键已用于其他文件或计划。")
         if prior and rule is not None:
+            if prior[3] is not None and prior[3] != rule:
+                raise IdempotencyConflict("本机已有不同的计划回执。")
             db.execute("UPDATE local_plan_intents SET rule=? WHERE owner=? AND k=?",
                        (rule, session.owner, prior[0]))
         return (prior[0], prior[3]) if prior else None
+
+
+def _pending_receipt(session, owner, project, rule):
+    with session.host_state._connect() as db, db:
+        _prepare(db)
+        rows = db.execute(
+            "SELECT k, fingerprint FROM local_plan_intents WHERE owner=? AND project=? AND rule IS NULL",
+            (session.owner, project),
+        )
+        return next(((key, fingerprint) for key, fingerprint in rows if local_plan_id(owner, key) == rule), None)
+
+
+async def _reconnect_plan_path(session, authority, grant, detail):
+    project = grant.project_id
+    rule = detail["receipt"]["workspace_wait"]["planned"]["id"]
+    path = await asyncio.to_thread(_plan_path, session, rule, project)
+    if path is not None:
+        return path
+    pending = await asyncio.to_thread(_pending_receipt, session, authority.owner, project, rule)
+    if pending is None:
+        return None
+    key, fingerprint = pending
+    receipt = await authority.user_api("POST", _SCHEDULES + "/local-receipt", key=key)
+    expected = {"conversation_id": detail["conversation_id"], "binding_id": grant.binding_id,
+                "binding_generation": grant.binding_generation, "device_generation": grant.device_generation,
+                **detail["expected_file"]}
+    if (receipt.get("id") != rule or receipt.get("kind") != "local_workspace"
+            or receipt.get("source", {}).get("workspace") != expected):
+        raise InvalidTransition("原计划回执与当前会话、授权或文件版本不一致。")
+    await asyncio.to_thread(_intent, session, key, project, fingerprint, rule=rule)
+    return await asyncio.to_thread(_plan_path, session, rule, project)
 
 
 def install_local_plans(app, *, tree, session, authority, available):
@@ -164,7 +198,7 @@ def install_local_plans(app, *, tree, session, authority, available):
         if wait["status"] == "submitted":
             await tree._finish(project_id, grant, epoch, local)
             return receipt
-        path = await asyncio.to_thread(_plan_path, session, wait["planned"]["id"], project_id)
+        path = await _reconnect_plan_path(session, authority, grant, detail)
         if path is None:
             raise InvalidTransition("请在创建计划的原设备继续。")
         text, version, digest = await asyncio.to_thread(_snapshot, local.path, path, local.identity)
