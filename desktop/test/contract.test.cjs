@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const { chatRoute, localOriginFor, loopbackOrigin, parseReadiness, trustedAppPage } = require('../contract.cjs');
+const { chatRoute, localOriginFor, loopbackOrigin, parseChatRoute, parseReadiness, trustedAppPage } = require('../contract.cjs');
 
 const origin = 'http://127.0.0.1:18754';
 
@@ -67,4 +67,12 @@ test('the bridge equals-form arguments bind the same trusted desktop account', (
   assert.equal(rememberBinding(config(pairs)), rememberBinding(config(equals)));
   assert.equal(rememberBinding(config([...equals, '--actor=other'])), null);
   assert.equal(rememberBinding(config(['--scope=', ...equals.slice(1)])), null);
+});
+
+test('an actual dialogue reply suffix retains a safe same-origin deep link', () => {
+  const target = '/chat/conv_1?message=msg_1%3Aassistant';
+  assert.equal(chatRoute({ conversationId: 'conv_1', messageId: 'msg_1:assistant' }), target);
+  assert.equal(parseChatRoute(target), target);
+  assert.equal(chatRoute({ conversationId: 'conv_1', messageId: 'msg_1:other' }), null);
+  assert.equal(parseChatRoute(target + '&next=outside'), null);
 });

@@ -6,6 +6,8 @@ const { parseArgs } = require('node:util');
 
 const readinessPrefix = 'DARA_DESKTOP_READY ';
 const identifier = /^[A-Za-z0-9_-]{1,100}$/;
+const messageIdentifier = /^[A-Za-z0-9_-]{1,100}(?::(?:user|assistant))?$/;
+const chatLocation = /^\/chat\/([A-Za-z0-9_-]{1,100})(?:\?message=([A-Za-z0-9_-]{1,100}(?:%3A(?:user|assistant))?))?$/;
 
 function loopbackOrigin(value) {
   if (typeof value !== 'string' || !/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/.test(value)) return null;
@@ -49,7 +51,14 @@ function chatRoute(value) {
   if (typeof conversation !== 'string' || !identifier.test(conversation)) return null;
   const base = '/chat/' + conversation;
   if (message === undefined) return base;
-  return typeof message === 'string' && identifier.test(message) ? base + '?message=' + message : null;
+  return typeof message === 'string' && messageIdentifier.test(message) ? base + '?message=' + encodeURIComponent(message) : null;
+}
+
+function parseChatRoute(route) {
+  if (typeof route !== 'string') return null;
+  const parts = chatLocation.exec(route);
+  if (!parts) return null;
+  return chatRoute({ conversationId: parts[1], messageId: parts[2] ? decodeURIComponent(parts[2]) : undefined });
 }
 
 function parseLaunchArgs(args) {
@@ -81,4 +90,4 @@ function readConfig(file) {
   return config;
 }
 
-module.exports = { chatRoute, localOriginFor, loopbackOrigin, parseLaunchArgs, parseReadiness, readConfig, trustedAppPage };
+module.exports = { chatRoute, localOriginFor, loopbackOrigin, parseChatRoute, parseLaunchArgs, parseReadiness, readConfig, trustedAppPage };

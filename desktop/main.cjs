@@ -4,7 +4,7 @@ const path = require('node:path');
 const { app, BrowserWindow, ipcMain, Menu, Notification, safeStorage, session } = require('electron');
 const { startBridge } = require('./bridge.cjs');
 const { credentialStore, rememberBinding } = require('./credentials.cjs');
-const { chatRoute, localOriginFor, parseLaunchArgs, readConfig, trustedAppPage } = require('./contract.cjs');
+const { chatRoute, localOriginFor, parseChatRoute, parseLaunchArgs, readConfig, trustedAppPage } = require('./contract.cjs');
 
 const retryUrl = 'dara-desktop-action://retry/';
 const diagnosticUrl = 'data:text/html;charset=utf-8,' + encodeURIComponent([
@@ -196,8 +196,8 @@ ipcMain.on(routeChannel, (event, destination) => {
 app.on('second-instance', (_event, _argv, _cwd, data) => {
   if (data?.file !== invocation.file) return;
   // Do not permit the second process to pass a navigation URL.
-  const parts = /^\/chat\/([A-Za-z0-9_-]{1,100})(?:\?message=([A-Za-z0-9_-]{1,100}))?$/.exec(data.route);
-  if (parts) activateRoute(chatRoute({ conversationId: parts[1], messageId: parts[2] }));
+  const route = parseChatRoute(data.route);
+  if (route) activateRoute(route);
   focusWindow();
 });
 
