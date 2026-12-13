@@ -1,0 +1,79 @@
+name: DaraOS Release Artifacts
+
+on:
+  push:
+    branches: [DaraOS]
+    tags: ['daraos-v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Trial version (x.y.z). Defaults to the source candidate version.
+        required: false
+        type: string
+      windows:
+        description: Also build the current-user Windows installer
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ${{ (github.event_name == 'push' || inputs.windows) && 'windows-2022' || 'ubuntu-latest' }}
+    env:
+      DARA_REQUESTED_VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve the candidate version
+        shell: pwsh
+        run: |
+          $version = (Get-Content -LiteralPath 'packaging/release/candidate-version.txt' -Raw).Trim()
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_EVENT_NAME -eq 'push') {
+            if ($env:GITHUB_REF_NAME -ne "daraos-v$version") { throw 'The tag must match the source candidate version.' }
+            git merge-base --is-ancestor HEAD refs/remotes/origin/DaraOS
+            if ($LASTEXITCODE -ne 0) { throw 'The tagged commit must be a part of DaraOS history.' }
+          }
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch' -and $env:DARA_REQUESTED_VERSION) {
+            $version = $env:DARA_REQUESTED_VERSION.Trim()
+          }
+          if ($version -cnotmatch '\A(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\z') { throw 'Expected an x.y.z candidate version.' }
+          "DARA_RELEASE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24.15.0'
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        if: github.event_name == 'push' || inputs.windows
+      - name: Build Web artifacts
+        if: github.event_name != 'push' && !inputs.windows
+        shell: pwsh
+        run: |
+          ./packaging/release/build-daraos-release.ps1 -Revision $env:GITHUB_SHA -Version $env:DARA_RELEASE_VERSION -Output out/dara-release -WebOnly
+      - name: Build Web and Windows artifacts
+        if: github.event_name == 'push' || inputs.windows
+        shell: pwsh
+        run: |
+          $runtimeDir = Join-Path $env:RUNNER_TEMP 'dara-runtimes'
+          ./packaging/windows/prepare-daraos-runtimes.ps1 -Cache (Join-Path $env:RUNNER_TEMP 'dara-vendor') -Output $runtimeDir
+          $runtime = Get-Content -LiteralPath (Join-Path $runtimeDir 'runtimes.json') -Raw | ConvertFrom-Json
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = (& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath).Trim()
+          if ($LASTEXITCODE -ne 0 -or !$vs) { throw 'Visual C++ runtime discovery failed.' }
+          $crt = Get-ChildItem -Path (Join-Path $vs 'VC/Redist/MSVC/*/x64/Microsoft.VC143.CRT') -Directory |
+            Sort-Object { [version]$_.Parent.Parent.Name } -Descending | Select-Object -First 1
+          if (!$crt) { throw 'The x64 Visual C++ redistributable was not found.' }
+          ./packaging/release/build-daraos-release.ps1 -Revision $env:GITHUB_SHA -Version $env:DARA_RELEASE_VERSION -Output out/dara-release -PythonRuntime $runtime.PythonRuntime -PostgresRuntime $runtime.PostgresRuntime -VcRuntime $crt.FullName -InnoCompiler $runtime.InnoCompiler
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: daraos-${{ env.DARA_RELEASE_VERSION }}-${{ github.sha }}
+          path: |
+            out/dara-release/DaraOS-Web.zip
+            out/dara-release/web-assets.json
+            out/dara-release/DaraOS-Setup.exe
+            out/dara-release/installer.json
+            out/dara-release/payload.sha256
+            out/dara-release/release-artifacts.json
+          if-no-files-found: error

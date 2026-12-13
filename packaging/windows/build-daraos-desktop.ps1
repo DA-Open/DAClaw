@@ -6,7 +6,10 @@ param(
     [Parameter(Mandatory)][string] $PostgresRuntime,
     [Parameter(Mandatory)][string] $VcRuntime,
     [Parameter(Mandatory)][string] $InnoCompiler,
-    [Parameter(Mandatory)][string] $Output
+    [Parameter(Mandatory)][string] $Output,
+    [string] $WebArtifact,
+    [string] $UpdateConfigFile,
+    [switch] $Offline
 )
 
 $ErrorActionPreference = 'Stop'
@@ -21,6 +24,11 @@ $pythonRoot = (Resolve-Path -LiteralPath $PythonRuntime).Path
 $postgresRoot = (Resolve-Path -LiteralPath $PostgresRuntime).Path
 $crtRoot = (Resolve-Path -LiteralPath $VcRuntime).Path
 $compiler = (Resolve-Path -LiteralPath $InnoCompiler).Path
+$artifactTool = Join-Path $repo 'packaging/release/release-assets.cjs'
+$npmOptions = @('--prefer-offline', '--no-audit', '--no-fund')
+if ($Offline) { $npmOptions += '--offline' }
+$updateConfig = @()
+if ($UpdateConfigFile) { $updateConfig += (Resolve-Path -LiteralPath $UpdateConfigFile).Path }
 $snapshot = Join-Path $outputRoot 'source'
 $payload = Join-Path $outputRoot 'payload'
 $application = Join-Path $payload 'app'
@@ -113,19 +121,38 @@ if ($LASTEXITCODE -ne 0) { throw 'Bundled Python runtime failed the isolated app
 & (Join-Path $privatePostgres 'bin/postgres.exe') --version
 if ($LASTEXITCODE -ne 0) { throw 'Bundled PostgreSQL failed its native smoke check.' }
 
-foreach ($name in @('web', 'desktop')) {
-    Push-Location (Join-Path $snapshot $name)
+$webDist = Join-Path $payload 'web-dist'
+$webManifest = Join-Path $outputRoot 'web-assets.json'
+if ($WebArtifact) {
+    $webRoot = (Resolve-Path -LiteralPath $WebArtifact).Path
+    & node $artifactTool stage $snapshot $Version $sha (Join-Path $webRoot 'web-dist') (Join-Path $webRoot 'web-assets.json') $webDist $webManifest
+    if ($LASTEXITCODE -ne 0) { throw 'The shared Web artifact did not match this desktop build.' }
+} else {
+    Push-Location (Join-Path $snapshot 'web')
     try {
-        & npm.cmd ci --prefer-offline --no-audit --no-fund
-        if ($LASTEXITCODE -ne 0) { throw "npm ci failed for $name." }
-        if ($name -eq 'web') {
-            & npm.cmd run build -- --outDir (Join-Path $payload 'web-dist')
-        } else {
-            & npm.cmd run pack:win -- (Join-Path $payload 'shell') $Version
-        }
-        if ($LASTEXITCODE -ne 0) { throw "Could not build $name." }
+        & npm.cmd ci @npmOptions
+        if ($LASTEXITCODE -ne 0) { throw 'npm ci failed for Web.' }
+        & npm.cmd run build -- --outDir $webDist
+        if ($LASTEXITCODE -ne 0) { throw 'Could not build Web.' }
     } finally { Pop-Location }
+    & node $artifactTool create $snapshot $Version $sha $webDist $webManifest
+    if ($LASTEXITCODE -ne 0) { throw 'Could not record the built Web assets.' }
 }
+
+Push-Location (Join-Path $snapshot 'desktop')
+try {
+    & npm.cmd ci @npmOptions
+    if ($LASTEXITCODE -ne 0) { throw 'npm ci failed for desktop.' }
+    & npm.cmd run pack:win -- (Join-Path $payload 'shell') $Version @updateConfig
+    if ($LASTEXITCODE -ne 0) { throw 'Could not build desktop.' }
+} finally { Pop-Location }
+$shellApp = Join-Path $payload 'shell/resources/app'
+if ($UpdateConfigFile -and !(Test-Path -LiteralPath (Join-Path $shellApp 'update-config.json'))) {
+    throw 'The fixed source does not package a trusted update configuration.'
+}
+& node $artifactTool desktop $snapshot $Version $sha (Join-Path $shellApp 'dara-build.json')
+if ($LASTEXITCODE -ne 0) { throw 'Could not record the installed desktop identity.' }
+
 Copy-Item -LiteralPath (Join-Path $snapshot 'web/public/favicon.ico') -Destination (Join-Path $payload 'DaraOS.ico')
 @("commit=$sha", "version=$Version", 'architecture=windows-x64') |
     Set-Content -LiteralPath (Join-Path $payload 'version.txt') -Encoding utf8
@@ -145,6 +172,7 @@ $definition = Join-Path $snapshot 'packaging/windows/DaraOSDesktop.iss'
 & $compiler "/DPayload=$payload" "/DDestination=$outputRoot" "/DProductVersion=$Version" "/DShortCommit=$($sha.Substring(0, 8))" $definition
 if ($LASTEXITCODE -ne 0) { throw 'Inno Setup could not build DaraOS-Setup.exe.' }
 $setup = Join-Path $outputRoot 'DaraOS-Setup.exe'
+$webIdentity = Get-Content -LiteralPath $webManifest -Raw | ConvertFrom-Json
 @{
     commit = $sha
     version = $Version
@@ -152,4 +180,7 @@ $setup = Join-Path $outputRoot 'DaraOS-Setup.exe'
     bytes = (Get-Item -LiteralPath $setup).Length
     files = $manifest.Count
     signature = (Get-AuthenticodeSignature -LiteralPath $setup).Status.ToString()
+    api_compat = $webIdentity.api_compat
+    pg_schema = $webIdentity.pg_schema
+    web_assets_sha256 = $webIdentity.assets_sha256
 } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $outputRoot 'installer.json') -Encoding utf8

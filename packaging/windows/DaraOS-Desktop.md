@@ -6,7 +6,13 @@ The default installation path is `%LOCALAPPDATA%\Programs\DaraOS Desktop`. Accou
 
 The **模型** settings page accepts the service URL, model, and API key for the local account. Use an OpenAI Chat Completions endpoint reachable directly over public HTTPS on port 443. The installed model client does not use system proxies or reach a local model endpoint. Chats and model-dependent data tasks need an enabled profile. Fixed column-frequency calculations can run without one. Device-backed writes need an explicitly authorized project and an operation confirmation. Reversible NTFS edits also need a protected private journal on the target volume. The desktop reports an unavailable private directory before allowing a write. Originals whose Windows attributes, permissions, or additional streams cannot be preserved stay read-only. Remote deployments continue to use the [explicit desktop configuration](../../desktop/README.md).
 
-## Build
+## Build Web and Desktop together
+
+Run `packaging/release/build-daraos-release.ps1` with the revision, version, runtime and compiler parameters below. It builds the personal Web app once and produces `DaraOS-Web.zip`, `DaraOS-Setup.exe`, and their manifests. The installer checks version, revision, and every file hash before staging the shared Web assets. For Web only, use `-WebOnly` without the runtime parameters. With the dependencies already cached, `-Offline` disables npm network access.
+
+The output directory is local. Use the [Web deployment instructions](../release/Web-deploy.md) for a separate lab site. The **DaraOS Release Artifacts** workflow builds candidates on DaraOS updates, matching release tags, or manual dispatch. It stores build artifacts without deploying them. The default installer has updates unconfigured. Set build-time update trust only for the intended distribution channel and keep its signing key outside the source tree and artifacts.
+
+## Build Windows separately
 
 Use a Windows x64 development host with Git, Node/npm, PowerShell 7, uv and a redistributable Microsoft Visual C++ x64 runtime directory. The target user does not run these tools.
 
