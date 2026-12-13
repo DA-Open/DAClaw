@@ -43,7 +43,7 @@ _DEVICE_PREFIX = "/personal-device"
 _AUTH = ContextVar("remote_folder_browser_auth", default="")
 _MODIFY = {"POST", "PUT", "PATCH", "DELETE"}
 _REQUEST_HEADERS = {"accept", "authorization", "content-type", "content-length", "idempotency-key", "last-event-id",
-                    "if-match", "range", "if-none-match"}
+                    "expected-revision", "if-match", "range", "if-none-match"}
 _RESPONSE_HEADERS = {"cache-control", "content-type", "content-length", "content-disposition", "content-range",
                      "content-encoding", "etag", "retry-after", "x-request-id"}
 _PUBLIC_ASSETS = {"favicon.ico": "image/x-icon", "favicon.svg": "image/svg+xml",
