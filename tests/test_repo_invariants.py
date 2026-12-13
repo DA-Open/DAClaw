@@ -12,7 +12,7 @@ import re
 import sys
 from pathlib import Path
 from textwrap import dedent
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import pytest
 
@@ -223,19 +223,20 @@ def test_web_server_loads_only_current_profile_env(monkeypatch, tmp_path, profil
         (profile_home / ".env").write_text(f"{value_key}=custom\n", encoding="utf-8")
         monkeypatch.setenv("DACLAW_HOME", str(profile_home))
 
-    with patch.dict(os.environ):
-        os.environ.pop(value_key, None)
-        os.environ.pop(default_only_key, None)
-        if profile == "process-precedence":
-            os.environ[value_key] = "process"
-        web_server._load_daclaw_env_into_environ()
-        assert os.environ[value_key] == {
-            "default": "default", "custom": "custom", "process-precedence": "process",
-        }[profile]
-        if profile == "default":
-            assert os.environ[default_only_key] == "default-only"
-        else:
-            assert os.environ.get(default_only_key) is None
+    # Track both keys even if absent, since the loader assigns them directly.
+    monkeypatch.setenv(value_key, "process")
+    monkeypatch.setenv(default_only_key, "unused")
+    if profile != "process-precedence":
+        monkeypatch.delenv(value_key)
+    monkeypatch.delenv(default_only_key)
+    web_server._load_daclaw_env_into_environ()
+    assert os.environ[value_key] == {
+        "default": "default", "custom": "custom", "process-precedence": "process",
+    }[profile]
+    if profile == "default":
+        assert os.environ[default_only_key] == "default-only"
+    else:
+        assert os.environ.get(default_only_key) is None
 
 
 @pytest.mark.parametrize(("narrate", "expected_calls"), [(False, 0), ("false", 0), ("0", 0), (True, 2)])
