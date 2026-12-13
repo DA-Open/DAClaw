@@ -6,7 +6,8 @@ RUN useradd --create-home --uid 10000 harness \
     && install -d -m 0700 -o harness -g harness /run/harness-transform
 WORKDIR /opt/harness
 COPY pyproject.toml uv.lock README.md ./
-RUN uv sync --locked --extra harness --extra data --no-install-project
+RUN uv sync --locked --extra harness --extra data --extra feishu --no-install-project \
+    && .venv/bin/python -I -B -c "from importlib.metadata import version; from lark_oapi.ws import Client; assert version('lark-oapi') == '1.5.3'"
 COPY src ./src
 COPY agent ./agent
 COPY tools ./tools

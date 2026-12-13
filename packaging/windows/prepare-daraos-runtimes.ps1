@@ -63,7 +63,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not bootstrap pip from the bundled stdli
 $lock = Join-Path $runtimeRoot 'harness-windows.lock.txt'
 Push-Location $repo
 try {
-    & uv export --frozen --extra harness --extra harness-windows --no-dev --no-emit-project --format requirements-txt --no-header --output-file $lock | Out-Null
+    & uv export --frozen --extra harness --extra harness-windows --extra feishu --no-dev --no-emit-project --format requirements-txt --no-header --output-file $lock | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Could not export the immutable Harness dependency lock.' }
 } finally { Pop-Location }
 $wheels = Join-Path $cacheRoot 'wheelhouse'
@@ -71,6 +71,8 @@ $wheels = Join-Path $cacheRoot 'wheelhouse'
 if ($LASTEXITCODE -ne 0) { throw 'Could not prepare the pinned Windows wheels.' }
 & $python -I -m pip --isolated --disable-pip-version-check install --no-index --no-compile --require-hashes --find-links $wheels -r $lock
 if ($LASTEXITCODE -ne 0) { throw 'Could not assemble the standalone Python runtime.' }
+& $python -I -B -c "from importlib.metadata import version; from lark_oapi.ws import Client; assert version('lark-oapi') == '1.5.3'"
+if ($LASTEXITCODE -ne 0) { throw 'The locked Feishu long-connection SDK failed its standalone import.' }
 
 & tar.exe -xf $postgresArchive -C $runtimeRoot pgsql/bin pgsql/lib pgsql/share pgsql/server_license.txt pgsql/commandlinetools_3rd_party_licenses.txt
 if ($LASTEXITCODE -ne 0) { throw 'Could not extract the verified PostgreSQL runtime.' }
