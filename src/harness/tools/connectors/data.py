@@ -642,6 +642,9 @@ class DataConnector(_Base):
         }
         if versions:
             evidence.update(source_versions=versions, series_numeric_columns=result["series_numeric_columns"])
+        grain = result.get("join_grain")
+        if grain:
+            evidence["join_grain"] = grain
         json_ref = await self._artifacts.put(
             ArtifactInput(
                 scope_id=call.scope_id,
@@ -653,7 +656,7 @@ class DataConnector(_Base):
             )
         )
         # The model needs the reference to cite it; the preview alone does not carry it.
-        summary = f"query_ref: {json_ref.id}\n" + result["preview"]
+        summary = f"query_ref: {json_ref.id}\n" + _grain_summary(grain) + result["preview"]
         if len(summary) > INLINE_CHARS:
             summary = summary[:INLINE_CHARS] + "\n[preview truncated; read the csv artifact for the rows]"
         return ToolResult(
@@ -665,7 +668,7 @@ class DataConnector(_Base):
                 "columns": columns,
                 "row_count": total,
                 "row_count_capped": capped,
-            },
+            } | ({"join_grain": grain} if grain else {}),
             artifact_refs=[json_ref.id, csv_ref.id],
         )
 
@@ -749,6 +752,23 @@ def data_connectors(artifacts: ArtifactStore, *, tasks: TaskRepository | None = 
 
 
 # -- helpers -------------------------------------------------------------------
+
+
+def _grain_summary(review):
+    if not review:
+        return ""
+    if review["status"] == "suspected":
+        findings = "; ".join(
+            f'{row["table"]}.{json.dumps(row["column"][:120], ensure_ascii=False)} repeats from '
+            f'{row["other_table"]} on {row["matched_keys"]} matched key(s), up to {row["max_matches"]} matches per key'
+            for row in review["findings"]
+        )
+        return (f"JOIN grain review: possible repeated sum input. {findings}. "
+                "Check the requested grain and join-key multiplicity. If the right side only tests existence, "
+                "consider EXISTS; otherwise check whether pre-aggregation at the business key is appropriate.\n")
+    if review["status"] == "unknown":
+        return f'JOIN grain review: unknown ({review["reason"]}); verify the join grain independently.\n'
+    return ""
 
 
 def _describe(con: duckdb.DuckDBPyConnection, name: str) -> tuple[list[dict[str, str]], int]:

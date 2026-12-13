@@ -4,6 +4,7 @@ import errno
 from decimal import Decimal
 from pathlib import Path
 import sys
+from time import monotonic
 
 import duckdb
 from pydantic import TypeAdapter
@@ -13,10 +14,12 @@ if sys.platform == "linux":
 
 from ..local_process import load_seccomp, read_local_request
 from .data import ReadonlySource, _render, _to_csv, file_digest, open_readonly, register_source, run_readonly
+from .join_grain import review_join_grain
 
 REPLY = TypeAdapter(dict)
 MAX_REPLY_BYTES = 32 * 1024 * 1024
 SQL_ADDRESS_SPACE_BYTES = 1536 * 1024 * 1024
+REVIEW_START_LIMIT_SECONDS = 2
 
 
 def limit_address_space():
@@ -57,6 +60,7 @@ def disable_network():
 
 
 def execute(request):
+    started = monotonic()
     if "statements" not in request:
         return register_source(Path(request["path"]), request["kind"], request["name"],
                                request["catalog"], request["registration"])
@@ -88,6 +92,13 @@ def execute(request):
                 output["rows"] = result.rows[:request["rows"]]
             if request["preview"] is not None or request["rows"] is not None:
                 output["csv"] = _to_csv(result.columns, result.rows)
+            # Interactive versioned queries request a preview. Leave older unlocked
+            # data and rows-only replay unchanged.
+            if request["preview"] is not None and digests:
+                review = review_join_grain(con, sources, statement, result.columns, digests,
+                                           budget_expired=monotonic() - started >= REVIEW_START_LIMIT_SECONDS)
+                if review:
+                    output["join_grain"] = review
             results.append(output)
     for path, digest in digests.items():
         if file_digest(Path(path)) != digest:

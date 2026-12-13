@@ -395,7 +395,8 @@ class AnalysisTimeChecks:
             return await report_numbers(spec, ctx)
         intent = ctx.candidate.time_intent
         try:
-            history = await HistoricalNumbers.for_task(self.lookup, _reader(ctx), ctx.candidate.memory_refs)
+            evidence = _reader(ctx)
+            history = await HistoricalNumbers.for_task(self.lookup, evidence, ctx.candidate.memory_refs)
         except RENDER_ERRORS as error:
             return _failed(spec, error)
 
@@ -419,4 +420,5 @@ class AnalysisTimeChecks:
             return await history.fill(evidence, text, refs, allow_history=intent != "recompute",
                                       history_only=intent == "historical")
 
-        return await report_numbers(spec, ctx, check_text=check, fill_text=fill, history_only=intent == "historical")
+        return await report_numbers(spec, ctx, check_text=check, fill_text=fill, history_only=intent == "historical",
+                                    evidence=evidence)

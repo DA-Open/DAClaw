@@ -17,6 +17,7 @@ from .personal.transform_types import FIXED_JOB_CAPABILITY, FOREGROUND_TRANSFORM
 from .order_refunds_recipe import ANALYSIS_CAPABILITY as ORDER_REFUND_ANALYSIS
 from .personal.dialogue_memory import observations_available
 from .personal.dialogue_profile import PreferenceCompactor, authorized_preference, current_fact, current_preference, prompt_preferences
+from .results.checkers.analysis_artifacts import GRAIN_REVIEW_CHECK, GRAIN_REVIEW_TEXT
 from .results.checkers.analysis_time import allowed_time_intents
 from .storage.dialogue import SCHEDULED_NOTICE_PREFIX, notice_is_after_clear
 from .workspace_evidence import WORKSPACE_DATA_KIND
@@ -788,12 +789,22 @@ class Dialogue:
         if artifact.media_type.split(";")[0] not in {"text/plain", "text/markdown"} or artifact.size_bytes > _VIEW_LIMIT:
             return None, {"preview_truncated": False}
         content = await self.delivery.artifacts.read(artifact.id, actor)
-        text = analysis_text(content.content.decode())
+        text = await self.analysis_reply(task, content.content.decode())
         visible = text.encode()
         truncated = len(visible) > 16384
         preview = {"preview_truncated": truncated,
                    "full_text_url": self.artifact_view_url(conversation["id"], mid, artifact.id)}
         return getincrementaldecoder("utf-8")().decode(visible[:16384], final=not truncated), preview
+
+    async def analysis_reply(self, task, content):
+        from .delivery.service import verified_result
+
+        text = analysis_text(content)
+        if task.capability_ref == ANALYSIS:
+            verdict = await verified_result(self.repos, task, task.result_ref)
+            if verdict and any(check.id == GRAIN_REVIEW_CHECK and check.evidence_refs for check in verdict.checks):
+                text = GRAIN_REVIEW_TEXT + "\n\n" + text
+        return text
 
     @staticmethod
     def artifact_view_url(cid, mid, ref):
@@ -868,7 +879,9 @@ class Dialogue:
         content = await self.delivery.artifacts.read(ref, actor)
         if item["kind"] == "result" and artifact.media_type.split(";")[0] in {"text/plain", "text/markdown"}:
             text = content.content.decode()
-            view = analysis_text(text) if task.capability_ref == ANALYSIS else text, "text/plain"
+            if task.capability_ref == ANALYSIS:
+                text = await self.analysis_reply(task, text)
+            view = text, "text/plain"
         elif item.get("verified_html_hash") and artifact.media_type == "text/html":
             html = content.content.decode()
             if not await self.safe_renderer_inputs(actor, task, artifact) or not await to_thread(safe_generated_html, html):
