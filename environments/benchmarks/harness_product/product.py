@@ -1,0 +1,296 @@
+"""Send an unlabelled case through authenticated Harness API and Workers."""
+from contextlib import asynccontextmanager
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import ipaddress
+import json
+import secrets
+import time
+from urllib.parse import urlsplit
+
+import httpx
+from openai import AsyncOpenAI
+
+from harness.api.app import create_app
+from harness.api.auth import TokenAuth, token_digest
+from harness.app import build_system
+from harness.config import HarnessConfig
+from harness.contracts import Limits
+from harness.runtime.models import ScriptedModelAdapter
+from harness.runtime.models.base import ModelError
+from harness.runtime.models.config import ModelConfig
+from harness.runtime.models.openai_chat import OpenAIChatAdapter
+
+from . import demo
+
+
+SCOPE = "harness-product-bench"
+ACTOR = "fixture-owner"
+LIMIT_TOOLS = 24
+LIMIT_SECONDS = 90
+LIMIT_TOKENS = 24_000
+
+
+def digest(body):
+    return sha256(body).hexdigest()
+
+
+def loopback_url(value):
+    parts = urlsplit(value)
+    if (parts.scheme not in {"http", "https"} or not parts.hostname or
+            parts.username is not None or parts.password is not None or parts.query or parts.fragment):
+        raise ValueError("use a plain loopback HTTP(S) model base URL")
+    try:
+        allowed = ipaddress.ip_address(parts.hostname).is_loopback
+    except ValueError:
+        allowed = False
+    if not allowed:
+        raise ValueError("only a numeric loopback model address is allowed")
+    if parts.port is None:
+        raise ValueError("choose the model server's explicit loopback port")
+    return value
+
+
+class RecordingModel:
+    """Bound the whole case across stages and capture what reached the adapter."""
+
+    def __init__(self, adapter, cap, canaries):
+        self.adapter = adapter
+        self.cap = cap
+        self.calls = []
+        self.canaries = canaries
+
+    def __getattr__(self, name):
+        return getattr(self.adapter, name)
+
+    async def next_step(self, context, *, max_output_tokens=None):
+        if len(self.calls) >= self.cap:
+            raise ModelError("benchmark case call cap reached")
+        encoded = context.model_dump_json()
+        leaked = any(canary in encoded for canary in self.canaries)
+        record = {
+            "sha256": digest(encoded.encode()), "roles": [message["role"] for message in context.messages],
+            "tools": [spec.name for spec in context.tool_specs], "blocked_fixture_label": leaked,
+        }
+        self.calls.append(record)
+        if leaked:
+            raise ModelError("benchmark labels must not reach model input")
+        try:
+            step = await self.adapter.next_step(context, max_output_tokens=max_output_tokens)
+        except ModelError as exc:
+            record["retryable_error"] = exc.retryable
+            raise
+        return step
+
+
+@asynccontextmanager
+async def model_for(url, name, limit, fixture):
+    if url is None:
+        yield RecordingModel(ScriptedModelAdapter(), limit, demo.CANARIES if fixture else ())
+        return
+    config = ModelConfig(provider="custom", model=name, base_url=loopback_url(url),
+                         timeout_sec=20, max_output_tokens=1024, max_retries=0)
+    http = httpx.AsyncClient(trust_env=False, follow_redirects=False)
+    async with AsyncOpenAI(api_key="loopback-only", base_url=config.base_url, max_retries=0,
+                           timeout=config.timeout_sec, http_client=http) as sdk:
+        yield RecordingModel(OpenAIChatAdapter(config, client=sdk), limit, ())
+
+
+async def record_task(api, system, report):
+    trace = (await api.get(f"/tasks/{report.task_id}/trace")).raise_for_status().json()
+    record = trace["task"]
+    verifications = await system.repos.verifications.list_for_task(report.task_id)
+    relevant = {"model_call", "tool_action", "tool_refused", "verification_recorded"}
+    steps = [{k: v for k, v in step.items() if k != "error"} for step in trace["steps"] if step["type"] in relevant]
+    error = record["error"]
+    return {
+        "id": report.task_id, "status": record["status"], "result_ref": record["result_ref"],
+        "error": {"code": error["code"], "retryable": error["retryable"]} if error else None,
+        "requested_capability": record["capability_ref"],
+        "effective_capability": system.policy.effective_capability(
+            SCOPE, record["agent_role"], record["capability_ref"]),
+        "attempts": trace["attempts"], "usage": trace["usage"], "steps": steps,
+        "verification": [{"status": v.status.value, "result_ref": v.result_ref,
+                          "checks": [{"id": ck.id, "status": ck.status.value, "evidence_refs": ck.evidence_refs}
+                                     for ck in v.checks]} for v in verifications],
+    }
+
+
+def is_verified(task):
+    return any(v["status"] == "passed" and v["result_ref"] == task["result_ref"]
+               for v in task["verification"])
+
+
+async def upload_sources(api, pid, files):
+    for number, (name, body) in enumerate(files):
+        await_request = await api.post(f"/foreground/projects/{pid}/uploads", params={"filename": name},
+                                      content=body, headers={"Idempotency-Key": f"input-{number}",
+                                                             "Content-Type": "application/octet-stream"})
+        await_request.raise_for_status()
+    items = (await api.get(f"/projects/{pid}/sources")).raise_for_status().json()["items"]
+    # The project only contains the authorized, just-uploaded copies.
+    if len(items) != len(files) or not all(item["available"] for item in items):
+        raise RuntimeError("not all authorized inputs were admitted")
+    return items
+
+
+class ProductCase:
+    def __init__(self, case, api, system, model, out, *, fixture):
+        self.case = case
+        self.api = api
+        self.system = system
+        self.worker = system.worker()
+        self.model = model
+        self.out = out
+        self.fixture = fixture
+        self.tasks = []
+
+    def script(self, steps):
+        if self.fixture:
+            self.model.adapter = ScriptedModelAdapter(steps)
+
+    async def perform(self, stage, task_id):
+        start = time.monotonic()
+        report = await self.worker.run_once()
+        if report is None or report.task_id != task_id:
+            raise RuntimeError("Worker did not claim the expected product task")
+        evidence = await record_task(self.api, self.system, report)
+        evidence["stage"] = stage
+        evidence["seconds"] = round(time.monotonic() - start, 4)
+        self.tasks.append(evidence)
+        return evidence
+
+    async def workflow(self, endpoint, sources):
+        workflow_url = endpoint + "/data-workflows"
+        post = await self.api.post(workflow_url, json={"analysis": self.case.question,
+                                   "transform": self.case.transform, "source_ids": [row["id"] for row in sources]},
+                                   headers={"Idempotency-Key": "case-workflow"})
+        initial = post.raise_for_status().json()
+        status_url = f"{workflow_url}/{initial['id']}"
+        if self.fixture:
+            self.script(demo.transform_steps(sources[0]["path"]))
+        await self.perform("transform", initial["transform_task_id"])
+        # The scheduler uses this same continuation handler.
+        await self.system.dialogue.workflows.advance_ready()
+        workflow = (await self.api.get(status_url)).raise_for_status().json()
+        if workflow.get("analysis_task_id"):
+            if self.fixture:
+                event = await self.system.repos.subscriptions.event(SCOPE, workflow["version_event"])
+                self.script(demo.analysis_steps(self.case, event.subject_ref, prepared=True))
+            await self.perform("analysis", workflow["analysis_task_id"])
+            workflow = (await self.api.get(status_url)).raise_for_status().json()
+        return workflow
+
+    async def turn(self, endpoint, sources, retries):
+        mode = "text" if self.case.suite == "longmemeval" else "analysis"
+        post = await self.api.post(endpoint + "/messages", headers={"Idempotency-Key": "case-turn"},
+                                   json={"mode": mode, "text": self.case.message(),
+                                         "source_ids": [row["id"] for row in sources]})
+        published = post.raise_for_status().json()
+        if self.fixture:
+            self.script(demo.text_steps(self.case) if mode == "text"
+                        else demo.analysis_steps(self.case, sources[0]["path"]))
+        task = await self.perform(mode, published["task_id"])
+        for attempt in range(retries):
+            if not task["error"] or task["error"]["code"] != "model_error" or not task["error"]["retryable"]:
+                break
+            retry_url = f"{endpoint}/messages/{published['reply_id']}/retry"
+            submitted = await self.api.post(retry_url, headers={"Idempotency-Key": f"case-retry-{attempt}"})
+            published = submitted.raise_for_status().json()
+            if self.fixture:
+                self.script(demo.text_steps(self.case, retry=True) if mode == "text"
+                            else demo.analysis_steps(self.case, sources[0]["path"]))
+            task = await self.perform(mode, published["task_id"])
+        return {"reply_id": published["reply_id"], "retry_count": len(self.tasks) - 1}
+
+    async def deliver(self, endpoint, link):
+        items = (await self.api.get(endpoint + "/messages")).raise_for_status().json()["items"]
+        last = self.tasks[-1]
+        replies = [item for item in items if item["kind"] == "assistant" and item.get("task_id") == last["id"]]
+        reply = next((item for item in replies if item["id"] == link.get("reply_id")),
+                     replies[0] if replies else None)
+        receipt = {"id": reply["id"], "status": reply["status"]} if reply else None
+        delivered = (reply is not None and reply["status"] == "succeeded" and last["status"] == "succeeded"
+                     and is_verified(last) and (not self.case.transform or link["phase"] == "succeeded"))
+        if not delivered:
+            return receipt, None, None
+        if self.case.suite == "longmemeval":
+            return receipt, None, reply["text"]
+        result = (await self.api.get(f"/artifacts/{last['result_ref']}")).raise_for_status()
+        self.out.joinpath("report.md").write_bytes(result.content)
+        return receipt, {"ref": last["result_ref"], "file": "report.md",
+                         "sha256": digest(result.content), "bytes": len(result.content)}, None
+
+    async def execute(self, retries):
+        if self.case.suite == "dacomp-da":
+            project = (await self.api.post("/projects", json={"name": "Isolated benchmark project"}))
+            project_id = project.raise_for_status().json()["id"]
+            sources = await upload_sources(self.api, project_id, self.case.data)
+            conversation = {"project_id": project_id}
+        else:
+            project_id, sources = None, []
+            conversation = {"title": "Isolated timestamped history case"}
+        opened = (await self.api.post("/conversations", json=conversation)).raise_for_status().json()
+        endpoint = f"/conversations/{opened['id']}"
+        link = await self.workflow(endpoint, sources) if self.case.transform else await self.turn(endpoint, sources, retries)
+        reply, report, hypothesis = await self.deliver(endpoint, link)
+        return {"conversation_id": opened["id"], "project_id": project_id, "receipt": reply,
+                "link": link, "report": report, "hypothesis": hypothesis}
+
+
+async def run_case(case, out, *, max_calls, retries, url, model_name):
+    started = time.monotonic()
+    out.mkdir()
+    input_hash, sources = case.fingerprint()
+    evidence = {"input_sha256": input_hash, "sources": sources, "cost_usd": None,
+                "cost_status": "provider billing unavailable",
+                "track": "reference-text" if case.suite == "longmemeval" else "authorized-project-data"}
+    limits = Limits(max_model_calls=max_calls, max_total_tokens=LIMIT_TOKENS,
+                    max_tool_calls=LIMIT_TOOLS, timeout_sec=LIMIT_SECONDS)
+    with TemporaryDirectory(prefix="runtime-", dir=out) as directory:
+        root = Path(directory).resolve()
+        config = HarnessConfig(artifact_root=root / "artifacts", data_version_root=root / "versions",
+                               default_limits=limits, model_call_measurement=True, max_attempts=1,
+                               feishu_app_id_env="DARA_BENCH_UNUSED_FEISHU_ID",
+                               feishu_app_secret_env="DARA_BENCH_UNUSED_FEISHU_SECRET")
+        token = secrets.token_urlsafe(24)
+        auth = TokenAuth([{"scope_id": SCOPE, "actor_id": ACTOR, "sha256": token_digest(token)}])
+        async with model_for(url, model_name, max_calls, url is None) as model:
+            system = build_system(config, model, policy_spec={
+                "users": {SCOPE: {"main": {"paths": [str(root)]}}},
+                "disabled_tools": ["feishu.send_message"],
+            })
+            app = create_app(system, auth)
+            async with system.lifespan(), httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                base_url="http://product-benchmark.invalid", headers={"Authorization": f"Bearer {token}"},
+                trust_env=False) as api:
+                runner = ProductCase(case, api, system, model, out, fixture=url is None)
+                try:
+                    evidence.update(await runner.execute(retries))
+                except Exception as exc:
+                    evidence["runner_error"] = type(exc).__name__
+                    if isinstance(exc, httpx.HTTPStatusError):
+                        evidence["runner_http_status"] = exc.response.status_code
+                evidence["tasks"] = runner.tasks
+                evidence["model_inputs"] = model.calls
+    steps = [step for task in evidence["tasks"] for step in task["steps"]]
+    refused = sum(step["type"] == "tool_refused" or
+                  (step["type"] == "tool_action" and step.get("status") == "denied") for step in steps)
+    evidence.update({
+        "adapter_calls": len(evidence["model_inputs"]),
+        "model_events": sum(step["type"] == "model_call" for step in steps),
+        "tool_actions": sum(step["type"] == "tool_action" for step in steps),
+        "tool_refusals": refused,
+        "model_errors_observed": sum("retryable_error" in call for call in evidence["model_inputs"]),
+        "elapsed_sec": round(time.monotonic() - started, 4),
+    })
+    if evidence.get("report") is not None or evidence.get("hypothesis") is not None:
+        evidence["status"] = "delivered"
+    else:
+        evidence["status"] = "refused" if refused else "failed"
+    return evidence
+
+
+def write_json(path, value):
+    path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

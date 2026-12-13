@@ -1,0 +1,31 @@
+{
+  "seats-direct": {
+    "status": "delivered",
+    "contains": "there are 9"
+  },
+  "seats-workflow": {
+    "status": "delivered",
+    "contains": "there are 9"
+  },
+  "wrong-citation": {
+    "status": "failed"
+  },
+  "unavailable-source": {
+    "status": "refused"
+  },
+  "sqlite-original": {
+    "status": "unsupported"
+  },
+  "oak-recall": {
+    "status": "delivered",
+    "contains": "OAK-RIVER"
+  },
+  "oak-retry": {
+    "status": "delivered",
+    "contains": "OAK-RIVER"
+  },
+  "oak-abs": {
+    "status": "delivered",
+    "contains": "does not establish the accession"
+  }
+}
