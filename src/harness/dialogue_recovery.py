@@ -21,15 +21,21 @@ def _attempts(turn):
 
 async def _versions(dialogue, actor, entry):
     inputs = []
-    for pin in entry["body"].get("selected", ()):
-        source, used = pin["id"], pin.get("revision")
-        try:
-            current = (await dialogue.source_version(actor, pin["logical"], foreground=True)).seq
-        except (NotFound, PermissionError):
-            current = None
-        inputs.append({"source_id": source, "used_revision": used, "version_event": pin.get("event"),
-                       "current_revision": current,
-                       "still_current": None if used is None or current is None else used == current})
+    body = entry["body"]
+    authorized = {(source.get("id"), source.get("logical"), source.get("event")) for source in body.get("sources", ())}
+    for pin in body.get("selected", ()):
+        source, logical, event = pin.get("id"), pin.get("logical"), pin.get("event")
+        used = pin.get("revision")
+        current = None
+        if source and logical and event and (source, logical, event) in authorized:
+            try:
+                current = await dialogue.source_version(actor, logical, foreground=True)
+            except (NotFound, PermissionError):
+                pass
+        inputs.append({"source_id": source, "used_revision": used, "version_event": event,
+                       "current_revision": current.seq if current else None,
+                       "still_current": (used == current.seq and event == current.id)
+                       if used is not None and current is not None else None})
     return inputs
 
 
@@ -53,6 +59,16 @@ def _current(turn):
     return next((task for task in turn.tasks if task.id == turn.current_id), None)
 
 
+async def _workflow_stage(dialogue, actor, conversation, turn, version_reads):
+    if turn.entry_id not in version_reads:
+        entry = await dialogue.parent(actor, conversation, f"{turn.entry_id}:user")
+        version_reads[turn.entry_id] = (entry, await _versions(dialogue, actor, entry))
+    entry, inputs = version_reads[turn.entry_id]
+    if entry["revision"] != turn.revision or entry["task_id"] != turn.current_id:
+        raise InvalidTransition("workflow changed while being read; retry the query")
+    return _attempts(turn) | {"inputs": inputs, "output": await _result(dialogue, actor, _current(turn))}
+
+
 async def _workspace(dialogue, actor, conversation, entry):
     body, task_id = entry["body"], entry["task_id"]
     if body.get("workspace_wait") and not task_id:
@@ -73,7 +89,7 @@ async def _workspace(dialogue, actor, conversation, entry):
     return None
 
 
-async def _fixed_job(dialogue, actor, conversation, entry):
+async def _fixed_job(dialogue, actor, conversation, entry, task):
     job = entry["body"].get("fixed_job")
     if not job:
         return None
@@ -83,8 +99,11 @@ async def _fixed_job(dialogue, actor, conversation, entry):
         raise NotFound("device fixed job is unavailable")
     view = await service._view(actor, entry)
     sync = await syncs.recovery_version(actor, conversation, job)
-    return {field: view[field] for field in ("recipe", "revision", "sha256", "published", "available",
-                                            "output_source_id", "output_revision")} | {"sync": sync}
+    verified = bool(task and task.result_ref and await verified_result(dialogue.repos, task, task.result_ref))
+    return {field: view[field] for field in ("recipe", "revision", "sha256", "published", "output_source_id",
+                                            "output_revision")} | {
+        "sync": sync, "verified": verified, "available": verified and view["available"],
+    }
 
 
 def _next(status, inputs, output, device):
@@ -120,9 +139,9 @@ async def recovery_view(dialogue, actor, cid, mid, *, device_operation_id=None):
     if task:
         await dialogue.check_task(actor, task)
     inputs = await _versions(dialogue, actor, entry)
-    output = await _result(dialogue, actor, task)
+    version_reads = {entry["id"]: (entry, inputs)}
     workspace = await _workspace(dialogue, actor, conversation, entry)
-    fixed = await _fixed_job(dialogue, actor, conversation, entry)
+    fixed = await _fixed_job(dialogue, actor, conversation, entry, task)
     device = None
     if device_operation_id:
         service = getattr(dialogue, "device_exports", None)
@@ -132,29 +151,38 @@ async def recovery_view(dialogue, actor, cid, mid, *, device_operation_id=None):
     flow = None
     status = task.status.value if task else (workspace or {}).get("status", "unknown")
     body = entry["body"]
+    decision_inputs = inputs
     if flow_id := (history.current_id if body.get("workflow") else body.get("workflow_parent")):
         flow = await workflow_runs(dialogue, actor, cid, flow_id)
         analysis_task = _current(flow.analysis) if flow.analysis else None
         status = analysis_task.status.value if analysis_task else flow.phase
-        transform_output = await _result(dialogue, actor, _current(flow.transform))
-        analysis_output = await _result(dialogue, actor, analysis_task)
-        output = analysis_output
+        transform = await _workflow_stage(dialogue, actor, conversation, flow.transform, version_reads)
+        analysis = await _workflow_stage(dialogue, actor, conversation, flow.analysis, version_reads) if flow.analysis else None
+        decision_inputs = transform["inputs"] + (analysis["inputs"] if analysis else [])
+        output = analysis["output"] if analysis else await _result(dialogue, actor, None)
+    elif fixed:
+        output = {field: fixed[field] for field in ("verified", "published", "available")}
+    else:
+        output = await _result(dialogue, actor, task)
     latest = await dialogue.store.get("conversations", cid, actor)
     reread = await dialogue.parent(actor, latest, mid)
     if reread["revision"] != history.revision or reread["task_id"] != history.current_id:
         raise InvalidTransition("operation changed while being read; retry the query")
     if task and (await dialogue.tasks.get(actor.scope_id, task.id)).version != task.version:
         raise InvalidTransition("operation changed while being read; retry the query")
-    if flow and flow != await workflow_runs(dialogue, actor, cid, flow.id):
-        raise InvalidTransition("workflow changed while being read; retry the query")
+    if flow:
+        for stage_entry, before in version_reads.values():
+            if before != await _versions(dialogue, actor, stage_entry):
+                raise InvalidTransition("workflow inputs changed while being read; retry the query")
+        if flow != await workflow_runs(dialogue, actor, cid, flow.id):
+            raise InvalidTransition("workflow changed while being read; retry the query")
     result = {"message_id": user_id, "reply_id": reply_id, "status": status,
-              "next_action": _next(status, inputs, output, device),
+              "next_action": _next(status, decision_inputs, output, device),
               "inputs": inputs, "output": output} | _attempts(history)
     if flow:
         result["workflow"] = {"workflow_id": flow.id, "phase": flow.phase,
                               "previous_message_id": flow.previous_message_id,
-                              "transform": _attempts(flow.transform) | {"output": transform_output},
-                              "analysis": _attempts(flow.analysis) | {"output": analysis_output} if flow.analysis else None}
+                              "transform": transform, "analysis": analysis}
     if workspace:
         result["workspace"] = workspace
     if fixed:
