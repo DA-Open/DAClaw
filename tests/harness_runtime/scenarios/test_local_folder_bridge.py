@@ -98,6 +98,9 @@ async def test_native_folder_cancel_drop_response_and_open_original_conversation
                 assert binding["project_id"] == project["id"] and binding["status"] == "active"
                 assert binding["permission"] == "read"
                 assert binding["expires_at"] == selected["access_expires_at"]
+                if os.name == "posix":
+                    installation = tmp_path / "paired" / "folder-bridge.sqlite3"
+                    assert installation.stat().st_mode & 0o077 == 0
                 assert (await _open(owner, selected, "folder-1", name="Other meaning")).status_code == 409
                 assert (await _json_ok(owner.get("/me/devices")))["items"][0]["id"] == binding["device_id"]
                 assert (await peer.get(f"/projects/{project['id']}")).status_code == 404
