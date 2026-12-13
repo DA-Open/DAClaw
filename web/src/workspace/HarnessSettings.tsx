@@ -1,6 +1,7 @@
+import { HarnessAccountDeviceManagement } from "./HarnessDeviceManagement";
 import { HarnessFeishuSettings } from "./HarnessFeishuSettings";
 import { useEffect, useRef, useState } from "react";
-import { Archive, Bell, Brain, CircleUser, Cpu, Radio, Search, Send } from "lucide-react";
+import { Archive, Bell, Brain, CircleUser, Cpu, Laptop, Radio, Search, Send } from "lucide-react";
 import { Dialog } from "./components";
 import { HarnessAccountAvatar } from "./HarnessAccountAvatar";
 import { HarnessArchivedSettings } from "./HarnessArchivedSettings";
@@ -8,7 +9,7 @@ import { HarnessMemorySettings } from "./HarnessMemorySettings";
 import { HarnessModelSettings } from "./HarnessModelSettings";
 import { HarnessWatchSettings } from "./HarnessWatchSettings";
 import { SettingsGroup, SettingsRow } from "./HarnessSettingsLayout";
-import type { BrowserSession, HarnessClient, Me, Page, Watch } from "./harnessClient";
+import type { BrowserSession, HarnessClient, Me, Page, Project, Watch } from "./harnessClient";
 
 const sections = {
   个人信息: { icon: CircleUser, description: "设置在对话中显示的昵称和头像。" },
@@ -17,6 +18,7 @@ const sections = {
   模型: { icon: Cpu, description: "个人模型用于文本聊天和 Dara 对话。数据专家和主动任务使用部署模型。" },
   主动服务: { icon: Radio, description: "管理个人提醒，查看关注任务的调度状态。" },
   关注: { icon: Bell, description: "管理关注指标的触发方式和提醒频率。" },
+  设备: { icon: Laptop, description: "查看配对设备、所属项目和设备授权。" },
   飞书: { icon: Send, description: "选择用哪个机器人接收 Dara 提醒。" },
 } as const;
 type Section = keyof typeof sections;
@@ -35,9 +37,10 @@ const runtimeLabels: Record<string, string> = {
   result_ready: "已有提醒", silent: "上次检查未产生提醒", revoked: "关注已取消",
 };
 
-export function HarnessSettings({ feishuLogin, client, dara, me, onMe, close, signOut, onRestore }: {
+export function HarnessSettings({ feishuLogin, client, dara, me, onMe, close, signOut, onRestore, devices, projects, onAccessChange }: {
   client: HarnessClient; dara?: string; me: Me; onMe: (value: Me) => void; close: () => void; signOut: () => Promise<void>;
   onRestore: () => Promise<void>; feishuLogin: boolean;
+  devices: boolean; projects: Project[]; onAccessChange: () => void;
 }) {
   const [section, setSection] = useState<Section>("个人信息");
   const [filter, setFilter] = useState("");
@@ -114,7 +117,7 @@ export function HarnessSettings({ feishuLogin, client, dara, me, onMe, close, si
 
   return <Dialog title="设置" close={close} className="dara-account-settings">
     <aside className="dara-settings-side"><label className="dara-settings-search"><Search size={16}/><input aria-label="搜索设置" placeholder="搜索设置" value={filter} onChange={e => setFilter(e.target.value)} /></label>
-    <nav aria-label="设置分类">{sectionNames.filter(name => name.includes(filter.trim())).map(name => {
+    <nav aria-label="设置分类">{sectionNames.filter(name => name !== "设备" || devices).filter(name => name.includes(filter.trim())).map(name => {
       const Icon = sections[name].icon;
       return <button type="button" key={name} disabled={busy} aria-pressed={section === name}
         onClick={() => {
@@ -124,6 +127,8 @@ export function HarnessSettings({ feishuLogin, client, dara, me, onMe, close, si
     })}{!sectionNames.some(name => name.includes(filter.trim())) && <p>没有匹配的设置</p>}</nav></aside>
     <section className="dara-harness-settings-body dara-settings-pane" aria-label={section} key={section}>
       <div className="dara-settings-page-title"><h2>{section}</h2><p>{sections[section].description}</p></div>
+      {section === "设备" && devices && <HarnessAccountDeviceManagement client={client} management={devices}
+        projects={projects} onChange={onAccessChange} />}
       {section === "已归档对话" && <HarnessArchivedSettings client={client} onRestore={onRestore} />}
       {section === "个人信息" && <form onSubmit={event => {
         event.preventDefault();

@@ -1,0 +1,26 @@
+.dara-recovery-buttons { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-block-start: 8px; }
+.dara-recovery-buttons:empty { display: none; }
+.dara-recovery-buttons > :is(button) {
+  flex: 0 1 auto; min-height: 32px; max-width: 100%; padding: 5px 9px; border: 1px solid var(--dara-line);
+  border-radius: 9px; background: var(--dara-card); color: var(--dara-ink); white-space: normal; text-align: start;
+  font-size: 13px; line-height: 1.4;
+}
+.dara-recovery-buttons > :is(button):hover { background: var(--dara-hover); }
+.dara-recovery-buttons > button[aria-pressed="true"] { background: var(--dara-tint); border-color: var(--dara-accent); }
+@media (max-width: 560px) { .dara-recovery-buttons > :is(button) { min-height: 36px; } }
+.dara-recovery-content { display: grid; gap: 12px; min-width: 0; overflow-wrap: anywhere; }
+.dara-recovery-content > .dara-chip { justify-self: start; }
+.dara-recovery-content h3, .dara-recovery-content h4, .dara-recovery-section h4 { font-weight: 650; }
+.dara-recovery-section { display: grid; gap: 8px; min-width: 0; padding-block: 8px; border-block-end: 1px solid var(--dara-line); }
+.dara-recovery-content .dara-recovery-section .dara-recovery-section { padding-block: 4px; border-block-end: 0; }
+.dara-recovery-list { display: grid; gap: 6px; padding: 0; list-style: none; }
+.dara-recovery-list li { display: grid; gap: 3px; min-width: 0; padding: 7px 9px; border-radius: 7px; background: var(--dara-tint); }
+.dara-recovery-list span, .dara-recovery-muted { color: var(--dara-muted); }
+.dara-recovery-verdict { display: flex; flex-wrap: wrap; column-gap: 15px; row-gap: 4px; }
+.dara-recovery-verdict div { display: flex; gap: 5px; }
+.dara-recovery-verdict dt { color: var(--dara-muted); }
+.dara-recovery-verdict dd { margin: 0; }
+.dara-recovery-operation { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
+.dara-recovery-operation label { display: grid; gap: 4px; flex: 1 0 min(100%, 210px); }
+.dara-recovery-operation input { min-width: 0; padding: 7px 9px; border: 1px solid var(--dara-line); border-radius: 7px; background: var(--dara-card); }
+.dara-operation-dialog .dara-dialog-inner { min-width: 0; }

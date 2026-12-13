@@ -1,11 +1,16 @@
 import { useEffect, useState } from "react";
-import { key, pathId, type HarnessClient, type Page, type Project, type Source } from "./harnessClient";
+import { HarnessError, key, pathId, type HarnessClient, type Page, type Project, type ProjectUpload, type Source } from "./harnessClient";
+import type { HarnessCapabilities } from "./harnessCapabilities";
 import { Dialog } from "./components";
 import { PreviewTable } from "./HarnessArtifacts";
 import { loadTablePreview } from "./harnessTable";
 import { HarnessProjectOverview } from "./HarnessProjectOverview";
+import { HarnessProjectDeviceManagement } from "./HarnessDeviceManagement";
 
-export function HarnessProjectFiles({client, project, close, analyze}: {client: HarnessClient; project: Project; close: () => void; analyze: (s: Source) => void}) {
+export function HarnessProjectFiles({client, project, close, analyze, capabilities, onAccessChange, capabilityLoading, capabilityError, retryCapabilities}: {
+  client: HarnessClient; project: Project; close: () => void; analyze: (s: Source) => void; capabilities: HarnessCapabilities;
+  onAccessChange: () => void; capabilityLoading: boolean; capabilityError?: string; retryCapabilities: () => void;
+}) {
   const path = "/projects/" + pathId(project.id);
   const [sources, setSources] = useState<Source[]>([]);
   const [candidates, setCandidates] = useState<Source[]>();
@@ -15,7 +20,8 @@ export function HarnessProjectFiles({client, project, close, analyze}: {client: 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [query, setQuery] = useState("");
-  const [pending, setPending] = useState<{ file: File; source?: string; request: string }>();
+  const [pending, setPending] = useState<ProjectUpload>();
+  const [uploadNotice, setUploadNotice] = useState("");
   useEffect(() => {
     const ctrl = new AbortController();
     void client.get<Page<Source>>(path + "/sources", ctrl.signal).then(v => setSources(v.items)).catch(e => { if (!ctrl.signal.aborted) setError(String(e)); });
@@ -26,22 +32,53 @@ export function HarnessProjectFiles({client, project, close, analyze}: {client: 
     try { await work(); setSources((await client.get<Page<Source>>(path + "/sources")).items); }
     catch (e) { setError(String(e)); } finally { setBusy(false); }
   }
-  function submitUpload(uploading: NonNullable<typeof pending>) {
+  async function refreshSources() {
+    setSources((await client.get<Page<Source>>(path + "/sources")).items);
+  }
+  async function submitUpload(uploading: ProjectUpload) {
     setPending(uploading);
-    void run(async () => {
-      await client.uploadProjectFile(project.id, uploading.file, uploading.source, uploading.request);
+    setBusy(true); setError(""); setUploadNotice("");
+    try {
+      const receipt = await client.uploadProjectFile(project.id, uploading);
       setPending(undefined); setTable(undefined); setDetails("");
-    });
+      setUploadNotice(receipt ? [
+        receipt.outcome === "created" ? "已发布新版本" : "内容相同，未新增版本",
+        "回执版本 " + receipt.revision, receipt.replayed ? "已取回原操作回执" : "",
+      ].filter(Boolean).join(" · ") : "上传成功。");
+    } catch (problem) {
+      const conflict = problem instanceof HarnessError && problem.status === 409;
+      setError(conflict ? "上传冲突。可重查本次操作；如需覆盖更新后的表，请刷新并确认当前版本，再选择文件。"
+        : String(problem));
+      return;
+    } finally {
+      setBusy(false);
+    }
+    try { await refreshSources(); }
+    catch (problem) { setError("已保存上传回执，暂时无法刷新当前版本。" + String(problem)); }
   }
   function upload(source?: Source) {
-    return <label className="dara-file-action">{source ? "上传新版本" : "上传数据表"}<input type="file" disabled={busy}
+    return <label className="dara-file-action">{source ? "上传新版本" : "上传数据表"}<input type="file" disabled={busy || capabilityLoading}
       accept=".csv,.tsv,.parquet,.xlsx" onChange={e => {
         const file = e.target.files?.[0]; e.target.value = "";
-        if (file) submitUpload({ file, source: source?.id, request: key() });
+        if (!file) return;
+        // This API currently projects the stable private-upload layout in Source.path.
+        const privateUpload = source && (!source.path || /(?:^|[\\/])private-uploads[\\/]/.test(source.path));
+        const foreground = source ? capabilities.foregroundVersions && !!privateUpload && !source.awaiting_upload : capabilities.foregroundUploads;
+        if (source && foreground && (source.revision === undefined || !Number.isSafeInteger(source.revision) || source.revision < 1)) {
+          setError("列表缺少有效版本。请刷新项目数据，核对当前版本后重新选择文件。");
+          return;
+        }
+        void submitUpload({ file, source: source?.id, revision: source?.revision, foreground, request: key() });
       }}/></label>;
   }
   return <Dialog title={project.name + " · 项目数据"} close={close} className="dara-harness-settings"><div className="dara-harness-settings-body">
-    {error && <p role="alert">{error}</p>}{upload()}
+    {capabilityLoading && <p role="status">正在读取上传能力…</p>}
+    {capabilityError && <div role="status"><p>暂时无法读取扩展能力，仍可使用已有项目入口。</p>
+      <button type="button" className="dara-secondary" onClick={retryCapabilities}>重新读取能力</button></div>}
+    {error && <p role="alert">{error}</p>}
+    {uploadNotice && <p role="status">{uploadNotice}</p>}
+    <div className="dara-harness-row">{upload()}<button type="button" className="dara-secondary" disabled={busy}
+      onClick={() => { setError(""); void refreshSources().catch(problem => setError(String(problem))); }}>刷新项目数据</button></div>
     {pending && !busy && <div className="dara-harness-row">
       <button type="button" className="dara-secondary" onClick={() => submitUpload(pending)}>重试上传 {pending.file.name}</button>
       <button type="button" className="dara-secondary" onClick={() => setPending(undefined)}>取消重试</button>
@@ -53,6 +90,7 @@ export function HarnessProjectFiles({client, project, close, analyze}: {client: 
     })}>添加 {c.name || c.path}</button>)}
     {candidates?.length === 0 && <p>没有可添加的匹配数据源。</p>}
     {sources.map(s => <article key={s.id}><h3>{s.name || s.path}</h3>
+      {s.revision !== undefined && <p>当前版本 {s.revision}</p>}
       <div className="dara-harness-row"><button className="dara-secondary" disabled={!s.available || busy} onClick={() => analyze(s)}>分析此表</button>
         <button type="button" className="dara-secondary" disabled={!s.available || busy} onClick={() => void run(async () => {
           setDetails(""); setTable(undefined);
@@ -68,11 +106,15 @@ export function HarnessProjectFiles({client, project, close, analyze}: {client: 
         <button className="dara-secondary" disabled={busy} onClick={() => {
           if (window.confirm("从此项目移除该数据源？")) void run(async () => {
             await client.write(path + "/sources/" + pathId(s.id), "DELETE");
+            onAccessChange();
             setDetails(""); setTable(undefined);
           });
         }}>移除</button></div>
       {overview === s.id && <HarnessProjectOverview key={s.id} client={client} endpoint={path + "/sources/" + pathId(s.id) + "/overview"}
         onClose={() => setOverview(undefined)} />}</article>)}
+    {(capabilities.workspace_management === 1 || capabilities.table_sync === 1) && <HarnessProjectDeviceManagement
+      client={client} projectId={project.id} projectName={project.name} sources={sources}
+      management={capabilities.workspace_management === 1} sync={capabilities.table_sync === 1} onChange={onAccessChange} />}
     {!sources.length && <p>项目中暂无数据表。</p>}{details && <pre>{details}</pre>}
     {table && <section aria-label={table.name + " · 数据预览"}><h3>{table.name}</h3><PreviewTable value={table.value} /></section>}
   </div></Dialog>;

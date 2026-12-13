@@ -17,6 +17,11 @@ import { HarnessSettings } from "./HarnessSettings";
 import { HarnessAttentionPage } from "./HarnessAttentionPage";
 import { HarnessScheduledTasks } from "./HarnessScheduledTasks";
 import { HarnessTaskPanel } from "./HarnessTaskPanel";
+import { readHarnessCapabilities } from "./harnessCapabilities";
+import { hasWorkspaceContext, withoutWorkspaceContent } from "./harnessWorkspaceProjection";
+import { WorkspaceComposer, WorkspaceMessageDetails } from "./HarnessWorkspaceEvidence";
+import type { WorkspaceBinding, WorkspaceWaitReceipt } from "./workspaceEvidenceApi";
+import { HarnessMessageRecovery } from "./HarnessMessageRecovery";
 import { HarnessProjectFiles } from "./HarnessProjectFiles";
 import { HarnessRecentMenu } from "./HarnessRecentMenu";
 import { copyConversationTitle, copyPrivateConversationLink, copyRecentConversationText, exportRecentConversationMarkdown } from "./harnessConversationActions";
@@ -32,8 +37,8 @@ const HarnessAnswerMarkdown = lazy(() => import("./HarnessAnswerMarkdown"));
 
 type Session = { client: HarnessClient; id: string; me: Me };
 type WorkspaceEntry = { panel: "skills" | "settings" | "projects" | "watches" | "scheduled"; projectId?: string };
-type SourceChoice = { file: File; label: string } | { sourceId: string; label: string };
-type SourceSelection = SourceChoice & { id: string; uploaded?: { cid: string; id: string }; error?: string };
+type SourceChoice = { file: File; label: string } | { sourceId: string; label: string; revision?: number };
+type SourceSelection = SourceChoice & { id: string; foreground?: boolean; uploaded?: { cid: string; id: string }; error?: string };
 type Retry = { request: string; reuseReply?: string };
 type DataReuseCandidate = { message_id: string; inputs: { name: string; revision?: number }[] };
 type DataReuseChoice = { draft: string; question: string; items: DataReuseCandidate[]; message?: string };
@@ -237,15 +242,18 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   const [entryProjectError, setEntryProjectError] = useState<{ id: string; message: string }>();
   const [catalogRetry, setCatalogRetry] = useState(0);
   const [catalog, setCatalog] = useState<HarnessSkill[]>();
+  const [capabilities, setCapabilities] = useState(readHarnessCapabilities);
+  const [accessVersion, setAccessVersion] = useState(0);
   const [tableLimit, setTableLimit] = useState(12);
   const [catalogError, setCatalogError] = useState("");
   useEffect(() => {
     const abort = new AbortController();
     setCatalog(undefined); setCatalogError("");
-    void client.get<Page<HarnessSkill> & { max_table_inputs?: number }>("/dialogue/skills", abort.signal).then(value => {
+    void client.get<Page<HarnessSkill> & { max_table_inputs?: number } & NonNullable<Parameters<typeof readHarnessCapabilities>[0]>>("/dialogue/skills", abort.signal).then(value => {
       if (abort.signal.aborted) return;
       setTableLimit(value.max_table_inputs ?? 12);
       setCatalog(value.items);
+      setCapabilities(readHarnessCapabilities(value));
     })
       .catch(error => { if (!abort.signal.aborted) setCatalogError(String(error)); });
     return () => abort.abort();
@@ -272,6 +280,9 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   const [selections, setSelections] = useState<Partial<Record<SourceKind, SourceSelection[]>>>({});
   const [reminder, setReminder] = useState<Message>();
   const [parent, setParent] = useState<string>();
+  const [workspaceInput, setWorkspaceInput] = useState<{ draft: string; binding: WorkspaceBinding }>();
+  const [timelineRefresh, setTimelineRefresh] = useState(0);
+  const evidenceVisible = useRef(false);
   const [sending, setSending] = useState(false);
   const tableInput = useRef<HTMLInputElement>(null);
   const imageInput = useRef<HTMLInputElement>(null);
@@ -290,6 +301,8 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   const maxPages = currentConversation === historyLimit.id ? historyLimit.pages : 1;
   const activeProject = id ? active?.project_id : project;
   const draftKey = id ? "chat:" + id : "new:" + (project ?? "");
+  const workspaceBinding = capabilities.workspace_wait === 1 && workspaceInput?.draft === draftKey &&
+    workspaceInput.binding.project_id === activeProject ? workspaceInput.binding : undefined;
   const text = drafts[draftKey] ?? "";
   const currentDraft = useRef(draftKey);
   const partnerName = legacyPartnerName && (!dara || dara.title === "你的 Dara")
@@ -300,10 +313,14 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   const selectedSkill = skills.find(skill => skill.id === skillId);
   const sourceKind = sourceKindFor(skillId);
   const selection = sourceKind ? selections[sourceKind] : undefined;
-  const canSend = !!text.trim() && !sending && !waitingForDara &&
-    (!skillId || !!selectedSkill?.enabled) && (!sourceKind || !!selection?.length) && (sourceKind !== "table" || (selection?.length ?? 0) <= tableLimit);
   const shownTimeline = anchor ? historical.result : timeline;
   const items = useMemo(() => active ? shownTimeline?.items ?? [] : [], [active, shownTimeline?.items]);
+  const waitingOnDevice = items.some(item => item.workspace_wait?.status === "waiting_local");
+  const hasAttachments = Object.values(selections).some(files => !!files.length);
+  const workspaceBlocked = sending || !!parent || !!skillId || hasAttachments || !!reuseChoice || waitingOnDevice;
+  const canSend = !!text.trim() && !sending && !waitingForDara && !waitingOnDevice &&
+    (workspaceBinding ? !workspaceBlocked : (!skillId || !!selectedSkill?.enabled) &&
+      (!sourceKind || !!selection?.length) && (sourceKind !== "table" || (selection?.length ?? 0) <= tableLimit));
   const latestUserPosition = items.reduce((latest, item) => item.kind === "user" ? Math.max(latest, item.position) : latest, 0);
   const byId = useMemo(() => new Map(items.map(item => [item.id, item])), [items]);
   const workflowInputs = useMemo(() => new Set(items.flatMap(item =>
@@ -312,6 +329,36 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   const replyTarget = parent && active ? byId.get(parent) : undefined;
 
   useEffect(() => { currentDraft.current = draftKey; }, [draftKey]);
+  useEffect(() => { evidenceVisible.current = items.some(item => hasWorkspaceContext(item) || !!item.fixed_job); }, [items]);
+
+  function refreshAfterDeviceChange() {
+    setAccessVersion(value => value + 1);
+    setWorkspaceInput(undefined);
+    if (anchor) historical.retry();
+    else {
+      setTimeline(previous => ({ ...previous, items: previous.items.map(item =>
+        item.kind === "assistant" && hasWorkspaceContext(item) ? withoutWorkspaceContent(item) : item) }));
+      setTimelineRefresh(value => value + 1);
+    }
+  }
+
+  function refreshAfterWorkspaceWait(receipt?: WorkspaceWaitReceipt) {
+    if (anchor) historical.retry();
+    else setTimelineRefresh(value => value + 1);
+    if (receipt?.workspace_wait.status === "submitted") follow.current = true;
+  }
+
+  function recoveryControl(message: Message, allowSource = false) {
+    if (!active || (!capabilities.dialogue_recovery && !capabilities.device_export &&
+        !capabilities.device_revision && !capabilities.device_fixed_jobs)) return null;
+    return <HarnessMessageRecovery key={active.id + "/" + message.id} client={client}
+      conversationId={active.id} message={message} projectId={active.project_id}
+      canRecover={capabilities.dialogue_recovery === 1} canExport={capabilities.device_export === 1}
+      canRevise={capabilities.device_revision === 1} canFixedJobs={capabilities.device_fixed_jobs === 1}
+      accessVersion={accessVersion} onSelectSource={allowSource && active.project_id && !waitingOnDevice
+        ? (sourceId, revision) => chooseSources("table", [{sourceId, revision, label: "项目派生表 · 版本 " + revision}], true)
+        : undefined} />;
+  }
   useEffect(() => {
     if (!pickerProject) return;
     const abort = new AbortController();
@@ -389,10 +436,13 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
     let initial = true;
     let cursor: string | undefined;
     let delay = 1500;
+    let lastFullRead = 0;
     async function load() {
       try {
         if (document.hidden && !initial) return;
         const id = currentConversation!;
+        // Full reads also reproject completed device-backed replies after external revocation.
+        if (cursor && evidenceVisible.current && Date.now() - lastFullRead >= 12000) cursor = undefined;
         const next = await client.get<Timeline>(messagePath(id) + "?limit=30" + (cursor ? "&after=" + pathId(cursor) : ""), signal);
         if (next.reset) {
           cursor = undefined; setTimeline({ items: [] }); setFlows({}); return;
@@ -413,7 +463,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
             if (partner.kind !== "dara" && partner.unread) clearRecentUnread(id);
           }
         }
-        if (!cursor) setTimeline(next);
+        if (!cursor) { setTimeline(next); lastFullRead = Date.now(); }
         else if (next.items.length) setTimeline(previous => {
           const merged = new Map(previous.items.map(item => [item.id, item]));
           for (const item of next.items) {
@@ -443,7 +493,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
     }
     void load();
     return () => { abort.abort(); window.clearTimeout(timer); };
-  }, [client, currentConversation, maxPages, clearRecentUnread, anchor]);
+  }, [client, currentConversation, maxPages, clearRecentUnread, anchor, timelineRefresh]);
 
   useEffect(() => {
     const abort = new AbortController();
@@ -481,7 +531,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
     setDrawer(false); setPeek(undefined); setError("");
     setConnectionIssue("");
     if (to !== location.pathname + location.search) { setConversation(undefined); setTimeline({ items: [] }); setFlows({}); }
-    setParent(undefined); setPickerProject(undefined); closeComposerMenu(); setReminder(undefined);
+    setParent(undefined); setWorkspaceInput(undefined); setPickerProject(undefined); closeComposerMenu(); setReminder(undefined);
     follow.current = true;
     if (!keep) {
       draftConversation.current = undefined; setSelections({}); setSkillId(undefined); retry.current = undefined;
@@ -534,7 +584,10 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
       setSkillId(next);
       if (next === "data_expert") setParent(undefined);
     }
-    setSelections(current => ({ ...current, [kind]: [...previous, ...added.map(item => ({ ...item, id: key() }))] }));
+    setWorkspaceInput(undefined);
+    setSelections(current => ({ ...current, [kind]: [...previous, ...added.map(item => ({
+      ...item, id: key(), foreground: kind === "table" && capabilities.foregroundUploads,
+    }))] }));
     retry.current = undefined;
     setPickerProject(undefined);
     setError("");
@@ -578,7 +631,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
     const update = (change: Partial<Pick<SourceSelection, "error" | "uploaded">>) =>
       setSelections(current => ({ ...current, [kind]: current[kind]?.map(value => value.id === item.id ? { ...value, ...change } : value) }));
     try {
-      const result = await client.upload(cid, item.file, item.id);
+      const result = await client.upload(cid, item.file, item.id, item.foreground);
       update({ uploaded: { cid, id: result.id }, error: undefined });
       return result.id;
     } catch (error) {
@@ -618,7 +671,23 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
         }
         cid = draft.cid;
       }
-      if (sourceKind && selection?.length) {
+      if (workspaceBinding) {
+        if (reuseReply) throw new Error("目录留题需独立提交。");
+        const receipt = await client.write<WorkspaceWaitReceipt>(messagePath(cid), "POST", {
+          text: question, mode: "text", workspace_binding_id: workspaceBinding.id,
+        }, operation.request);
+        if (!receipt.workspace_wait) throw new Error("没有收到目录留题的回执，请重试同一操作。");
+        refreshAfterWorkspaceWait(receipt);
+      } else if (sourceKind && selection?.length) {
+        const exactSources = selection.flatMap(item => "sourceId" in item && item.revision !== undefined ? [item] : []);
+        if (exactSources.length) {
+          if (!activeProject) throw new Error("请在派生表所属的项目中继续分析。");
+          const { items: current } = await client.get<Page<Source>>("/projects/" + pathId(activeProject) + "/sources");
+          if (exactSources.some(item => !current.some(source =>
+            source.id === item.sourceId && source.available && source.revision === item.revision))) {
+            throw new Error("派生表的原发布版本已发生变化或不可读。请重新选择当前有权使用的表。");
+          }
+        }
         const files: string[] = [];
         const sourceIds: string[] = [];
         let uploadFailed = false;
@@ -662,7 +731,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
         draftConversation.current = undefined;
         if (sourceKind) removeSource(sourceKind);
         if (skillId === "web_search") setSkillId(undefined);
-        setParent(undefined); retry.current = undefined;
+        setParent(undefined); setWorkspaceInput(undefined); retry.current = undefined;
         follow.current = true;
         if (!currentConversation) go("/chat/" + pathId(cid), true);
         else if (anchor) go(location.pathname, true);
@@ -682,18 +751,20 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   function chooseSkill(skill: ComposerSkillId) {
     if (research || workspaceEntry?.panel === "watches" || workspaceEntry?.panel === "scheduled") go("/");
     if (skill === "data_expert") setParent(undefined);
+    setWorkspaceInput(undefined);
     setSkillId(current => current === skill ? undefined : skill);
     closeDirectory(); closeComposerMenu();
     retry.current = undefined;
     window.requestAnimationFrame(() => editor.current?.focus());
   }
   function shortcut({ id: skill, icon: Icon, label }: ComposerSkill) {
-    return <button key={skill} type="button" className="dara-chip" disabled={sending}
+    return <button key={skill} type="button" className="dara-chip" disabled={sending || !!workspaceBinding}
       title={label} aria-pressed={skillId === skill} onClick={() => chooseSkill(skill)}><Icon size={16} aria-hidden="true" /><span>{label}</span></button>;
   }
 
   function pickReply(item: Message) {
     setSkillId(undefined);
+    setWorkspaceInput(undefined);
     setParent(item.id);
     setReminder(undefined);
     setError("");
@@ -946,6 +1017,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
                 {item.reused_from_message_id && <small>复用历史分析的数据</small>}
                 {active && !!item.inputs?.length && <HarnessMessageInputs client={client} cid={active.id} mid={item.id}
                   inputs={item.inputs} showVersions={!!item.reused_from_message_id} />}
+                {recoveryControl(item)}
               </div></section>;
             }
             if (flow && flow.transform_task_id === item.task_id && flow.analysis_task_id && timelineTasks.has(flow.analysis_task_id)) return null;
@@ -965,9 +1037,11 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
                   整理（DE）· {statuses[flow.transform_status] ?? flow.transform_status} → 分析（DA）· {flow.analysis_status
                     ? statuses[flow.analysis_status] ?? flow.analysis_status : workflowEnded ? "未开始" : "等待整理"}
                 </p>}
-                {answer ? <Suspense fallback={<p>{answer}</p>}><HarnessAnswerMarkdown text={answer} dark={dark} /></Suspense> : !flow && !finished && <p role="status">
+                {answer ? <Suspense fallback={<p>{answer}</p>}><HarnessAnswerMarkdown text={answer} dark={dark} /></Suspense> : !flow && !finished && !(item.workspace_wait && !item.task_id) && <p role="status">
                   {statuses[item.status ?? "queued"] ?? item.status}{item.queue_position ? ` · 排队第 ${item.queue_position} 位` : ""}
                 </p>}
+                {active && <WorkspaceMessageDetails key={active.id + "/" + item.id} client={client} conversationId={active.id}
+                  message={item} onRefresh={refreshAfterWorkspaceWait} />}
                 {!finished && item.progress && <p role="status">
                   {item.progress.status === "running" ? "当前步骤" : "最近步骤"} · {item.progress.label} ·
                   {" "}{statuses[item.progress.status] ?? (item.progress.status === "needs_approval" ? "等待审批" : "等待确认")}
@@ -990,6 +1064,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
                   </button>}
                 </>}
                 {active && !combinedPrep && <HarnessArtifacts client={client} conversation={active} message={item} mode={user?.mode} flow={flow?.analysis_task_id === item.task_id ? flow : undefined} />}
+                {recoveryControl(item, true)}
                 {detailTask && <button type="button" className="dara-task-details" onClick={() => setTaskId(detailTask)}>任务详情</button>}
               </div>
               {item.status === "succeeded" && <MessageActions value={item.reaction ?? undefined} onReact={emoji => { void react(item, emoji); }}
@@ -1003,7 +1078,14 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
         </div></div>}
         <div className={id ? "dara-thread-composer" : "dara-home"}><div className={id ? "" : "dara-home-inner"}>
           {!id && <h1>{project ? projects.items.find(value => value.id === project)?.name ?? "项目对话" : "今天想聊些什么？"}</h1>}
-          <ComposerForm onFiles={sending ? undefined : dropFiles} onSubmit={event => { void send(event); }}>
+          <ComposerForm onFiles={sending || workspaceBinding ? undefined : dropFiles} onSubmit={event => { void send(event); }}>
+            {waitingOnDevice && <p className="dara-harness-source">这条会话正在等待本机设备。可在原消息查看或取消，也可切换到其他会话。</p>}
+            {activeProject && <WorkspaceComposer key={draftKey + "/" + activeProject + "/" + accessVersion}
+              client={client} projectId={activeProject} conversationId={currentConversation} capabilities={capabilities}
+              selection={workspaceBinding} blocked={workspaceBlocked} onSelect={binding => {
+                setWorkspaceInput(binding ? { draft: draftKey, binding } : undefined);
+                retry.current = undefined;
+              }} />}
             {reuseChoice?.draft === draftKey && reuseChoice.question === text.trim() && !selection?.length && !parent &&
               <div role="group" aria-label="选择要重新分析的数据">
                 <p className="dara-harness-source">{reuseChoice.message || "请选择要复用的数据。"}<button type="button"
@@ -1034,14 +1116,14 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
             <div className="dara-compose-actions">
               <button type="button" className="dara-icon dara-attach" aria-label="添加附件" aria-haspopup="dialog"
                 aria-expanded={composerMenu === "attachments"} aria-controls={composerMenu === "attachments" ? "dara-composer-attachments" : undefined}
-                data-composer-trigger="attachments" disabled={sending}
+                data-composer-trigger="attachments" disabled={sending || !!workspaceBinding}
                 onClick={() => setComposerMenu(menu => menu === "attachments" ? undefined : "attachments")}><Plus size={20} /></button>
               <div className="dara-harness-shortcuts" aria-label="常用技能">
                 {skills.filter(skill => skill.enabled).map(shortcut)}
               </div>
               <button type="button" className="dara-chip dara-harness-more-skills" aria-label="更多技能" aria-haspopup="dialog"
                 aria-expanded={composerMenu === "skills"} aria-controls={composerMenu === "skills" ? "dara-composer-skills" : undefined}
-                data-composer-trigger="skills" disabled={sending}
+                data-composer-trigger="skills" disabled={sending || !!workspaceBinding}
                 onClick={() => setComposerMenu(menu => menu === "skills" ? undefined : "skills")}><Puzzle size={16} /><span>更多技能</span></button>
               <button type="submit" aria-label="发送" className="dara-send"
                 disabled={!canSend}><ArrowUp size={20} /></button>
@@ -1061,13 +1143,17 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
     {(settings || workspaceEntry?.panel === "settings") && <HarnessSettings feishuLogin={feishuLogin} client={client} dara={dara?.id} me={me} onMe={onMe} close={() => {
       setSettings(false);
       if (workspaceEntry?.panel === "settings") navigate("/", { replace: true });
-    }} signOut={signOut} onRestore={refreshNavigation} />}
+    }} signOut={signOut} onRestore={refreshNavigation} devices={capabilities.workspace_management === 1}
+      projects={projects.items} onAccessChange={refreshAfterDeviceChange} />}
     {taskId && <HarnessTaskPanel key={taskId} id={taskId} client={client} close={() => setTaskId(undefined)} />}
-    {fileProject && <HarnessProjectFiles project={fileProject} client={client} close={() => setFileProject(undefined)} analyze={s => {
+    {fileProject && <HarnessProjectFiles key={fileProject.id} project={fileProject} client={client}
+      capabilities={capabilities} onAccessChange={refreshAfterDeviceChange}
+      capabilityLoading={!catalog && !catalogError} capabilityError={catalogError} retryCapabilities={() => setCatalogRetry(count => count + 1)} close={() => setFileProject(undefined)} analyze={s => {
       setProject(fileProject.id); go("/"); chooseSources("table", [{sourceId: s.id, label: s.name || s.path}], true); setFileProject(undefined);
     }}/>}
     {projectEntryId && entryProject?.id === projectEntryId && <HarnessProjectFiles key={projectEntryId} project={entryProject} client={client}
-      close={() => navigate("/", { replace: true })} analyze={source => {
+      capabilities={capabilities} onAccessChange={refreshAfterDeviceChange}
+      capabilityLoading={!catalog && !catalogError} capabilityError={catalogError} retryCapabilities={() => setCatalogRetry(count => count + 1)} close={() => navigate("/", { replace: true })} analyze={source => {
         setProject(entryProject.id); go("/"); chooseSources("table", [{sourceId: source.id, label: source.name || source.path}], true);
       }} />}
     {workspaceEntry?.panel === "projects" && (!projectEntryId || entryProject?.id !== projectEntryId) && projectName === undefined &&

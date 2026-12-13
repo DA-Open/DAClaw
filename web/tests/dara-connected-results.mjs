@@ -280,7 +280,8 @@ test("an analysis result follows its source once and opens the saved rule on the
   await rule.getByRole("link", {name:"查看原对话", exact:true}).click();
   await followed.waitFor();
   await artifacts.getByText("已暂停", {exact:true}).waitFor();
-  await page.getByRole("link", {name:"关注", exact:true}).click();
+  await page.getByRole("link", {name:"定时任务", exact:true}).click();
+  await page.getByRole("link", {name:"管理数据与网页关注", exact:true}).click();
   await rule.getByRole("button", {name:"恢复", exact:true}).click();
   await rule.getByText("已启用", {exact:true}).waitFor();
   assert.deepEqual(pauseChanges, [true, false]);

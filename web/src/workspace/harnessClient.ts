@@ -1,3 +1,6 @@
+import type { FixedJob } from "./HarnessMessageRecovery";
+import type { WorkspaceMessageFields } from "./workspaceEvidenceApi";
+
 const sessionKey = "daraos-harness-session";
 
 export type BrowserSession = { available: boolean; remembered: boolean; pairing?: boolean };
@@ -11,10 +14,15 @@ export type Feishu = { bound: boolean; route_allowed: boolean | null; auto_dispa
   auto_dispatch_policy?: boolean; scheduler_healthy?: boolean | null; app_credentials_verified?: boolean | null; bot_app_id?: string; local_personal_entry?: boolean };
 export type Project = { id: string; name: string; pinned: boolean };
 export type Conversation = { id: string; title: string; kind: "ordinary" | "dara" | "project"; project_id?: string; pinned: boolean; unread?: boolean; new_reminders?: number };
-export type Source = { id: string; path: string; name?: string; available?: boolean; revision?: number };
-export type Status = "queued" | "running" | "waiting" | "cancelling" | "cancelled" | "failed" | "succeeded" | "unavailable";
+export type Source = { id: string; path: string; name?: string; available?: boolean; revision?: number; awaiting_upload?: boolean };
+export type TableVersionReceipt = {
+  source_id: string; outcome: "created" | "no_change"; replayed: boolean; revision: number; event_id: string; sha256: string;
+};
+export type ProjectUpload = { file: File; source?: string; request: string; foreground: boolean; revision?: number };
+export type Status = "queued" | "running" | "waiting" | "cancelling" | "cancelled" | "failed" | "succeeded" | "unavailable" | "waiting_local" | "expired" | "revoked";
 export type MessageInput = { id: string; name: string; media: "table" | "image"; revision?: number };
-export type Message = {
+export type Message = WorkspaceMessageFields & {
+  fixed_job?: FixedJob;
   inputs?: MessageInput[];
   reused_from_message_id?: string;
   id: string; position: number; version: number; kind: "user" | "assistant" | "reminder";
@@ -180,20 +188,28 @@ export class HarnessClient {
     return new Blob([bytes], { type: "application/octet-stream" });
   }
 
-  async upload(id: string, file: File, idempotency: string): Promise<{ id: string }> {
+  async upload(id: string, file: File, idempotency: string, foreground = false): Promise<{ id: string }> {
     const query = new URLSearchParams({ filename: file.name });
     const headers = { "Content-Type": "application/octet-stream", "Idempotency-Key": idempotency };
-    return this.json<{ id: string }>(convPath(id) + "/attachments?" + query, {
+    return this.json<{ id: string }>((foreground ? "/foreground" : "") + convPath(id) + "/attachments?" + query, {
       method: "POST", headers, body: file, signal: AbortSignal.timeout(300000),
     });
   }
 
-  async uploadProjectFile(project: string, file: File, source?: string, idempotency: string = key()) {
-    const path = "/projects/" + pathId(project) + (source ? "/sources/" + pathId(source) + "/versions" : "/uploads?" + new URLSearchParams({filename: file.name}));
-    await this.request(path, {
-      method: source ? "PUT" : "POST", headers: {"Content-Type": "application/octet-stream", "Idempotency-Key": idempotency},
-      body: file, signal: AbortSignal.timeout(300000),
-    });
+  async uploadProjectFile(project: string, upload: ProjectUpload): Promise<TableVersionReceipt | undefined> {
+    const { file, source, request, foreground, revision } = upload;
+    const prefix = foreground ? "/foreground" : "";
+    const path = prefix + "/projects/" + pathId(project) + (source ? "/sources/" + pathId(source) + "/versions"
+      : "/uploads?" + new URLSearchParams({filename: file.name}));
+    const headers = new Headers({"Content-Type": "application/octet-stream", "Idempotency-Key": request});
+    if (foreground && source) {
+      if (revision === undefined || !Number.isSafeInteger(revision) || revision < 1) throw new Error("请核对当前版本后重新选择文件。");
+      headers.set("Expected-Revision", String(revision));
+    }
+    const input = { method: source ? "PUT" : "POST", headers, body: file, signal: AbortSignal.timeout(300000) };
+    if (foreground && source) return this.json<TableVersionReceipt>(path, input);
+    await this.request(path, input);
+    return undefined;
   }
 
   async messageArtifact(path: string) {

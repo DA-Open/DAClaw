@@ -142,7 +142,7 @@ export function HarnessArtifacts({ client, conversation, message, flow, mode }: 
   }
   const published = artifacts?.items.filter(item =>
     item.kind !== "result" || (!message.text && !(message.preview_truncated && message.full_text_url))) ?? [];
-  const transformId = flow?.transform_task_id || (mode === "transform" ? message.task_id : undefined);
+  const transformId = message.fixed_job ? undefined : (flow?.transform_task_id || (mode === "transform" ? message.task_id : undefined));
   const hasEvidence = !!(artifacts?.evidence?.sources.length || artifacts?.evidence?.output);
   const hasFullText = message.preview_truncated && !!message.full_text_url;
   if (!published.length && !hasEvidence && !hasFullText && !listError && !transformId) return null;
