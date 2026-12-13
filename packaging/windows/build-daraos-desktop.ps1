@@ -88,8 +88,10 @@ foreach ($relative in @('runtime/python/python.exe','runtime/python/python313.dl
 }
 $py = Join-Path $privatePython 'python.exe'
 $runtimeCheck = @'
+import json
 import sys, site
 from datetime import datetime, timedelta
+from importlib.metadata import PackageNotFoundError, version
 from io import BytesIO
 from pathlib import Path
 from zoneinfo import ZoneInfo, reset_tzpath
@@ -112,9 +114,46 @@ with BytesIO() as stream:
 
 sys.path[:0] = [sys.argv[1], str(Path(sys.argv[1]) / 'src')]
 import harness.api.app
+from harness import feishu_socket
 import scripts.harness.remote_folder_bridge
+
+# Validate the trimmed runtime, including the SDK's protobuf and event
+# dispatcher, before packaging the shell. This performs no network calls.
+for package, expected in (('lark-oapi', feishu_socket.SDK_VERSION), ('websockets', '15.0.1')):
+    try:
+        installed = version(package)
+    except PackageNotFoundError:
+        raise SystemExit(
+            f'Bundled Python is missing {package}=={expected}. Rebuild the Windows Python runtime from uv.lock.'
+        ) from None
+    if installed != expected:
+        raise SystemExit(
+            f'Bundled Python requires {package}=={expected}, found {installed}. Rebuild the Windows Python runtime from uv.lock.'
+        )
+
+from lark_oapi.ws.pb.pbbp2_pb2 import Frame
+
+app_id = 'cli_runtime_fixture'
+events = []
+client = feishu_socket._sdk_client(
+    app_id, 'isolated-runtime-probe', lambda event: events.append(feishu_socket._sdk_message(event, app_id)),
+)
+payload = json.dumps({
+    'schema': '2.0',
+    'header': {'event_id': 'ev_runtime', 'app_id': app_id, 'event_type': 'im.message.receive_v1', 'token': ''},
+    'event': {
+        'sender': {'sender_type': 'user', 'sender_id': {'open_id': 'ou_runtime'}},
+        'message': {'message_id': 'om_runtime', 'chat_id': 'oc_runtime', 'chat_type': 'p2p',
+                    'message_type': 'text', 'content': '{"text":"runtime smoke"}', 'create_time': '1797200000123'},
+    },
+}).encode()
+decoded = Frame.FromString(Frame(SeqID=1, LogID=1, service=1, method=1, payload=payload).SerializeToString())
+client._event_handler.do_without_validation(decoded.payload)
+assert len(events) == 1 and events[0] is not None and events[0].text == 'runtime smoke'
+assert events[0].sender_open_id == 'ou_runtime' and events[0].chat_type == 'p2p'
 print(sys.version.split()[0], tkinter.Tcl().eval('info patchlevel'), duckdb.__version__, pyarrow.__version__,
       pandas.__version__, tzdata.__version__)
+print(f'Feishu SDK {version("lark-oapi")}, websockets {version("websockets")}: decoded a private text event offline')
 '@
 & $py -I -B -c $runtimeCheck $application
 if ($LASTEXITCODE -ne 0) { throw 'Bundled Python runtime failed the isolated application import.' }

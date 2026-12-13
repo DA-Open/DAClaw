@@ -149,7 +149,7 @@ test("standalone Feishu commands open a preview, questions and referenced text s
   assert.equal(calls.filter(call => call[0] === "confirm").length, 0);
   await button(dialog(page), "关闭弹窗").click();
 
-  for (const question of ["怎么给飞书发你好？", "给飞书发你好可以吗", "「给飞书发你好」"]) {
+  for (const question of ["怎么给飞书发你好？", "给飞书发你好可以吗", "给飞书发送怎么操作", "「给飞书发送：你好」"]) {
     const received = page.waitForRequest(req => req.method() === "POST" && req.url().includes("/messages"));
     await ask(page, question);
     await received;
@@ -229,14 +229,16 @@ test("production React calls the authenticated loopback API and reads the real c
   await visible(button(page, "飞书实跑的个人设置"));
   await visible(button(page, "发到飞书"));
   // Start with no conversation. The product opens one and stores the preview there.
-  await ask(page, "给飞书发：真人未收到，合成验收\n第二行");
+  const body = "  真人未收到，合成验收\n第二行  ";
+  await ask(page, "给飞书发送：" + body);
   await visible(dialog(page).getByText("待本人确认"));
+  assert.equal(await dialog(page).locator("pre").textContent(), body);
   assert.equal((await (await page.request.get(live + "/qa/provider")).json()).count, 0);
   await button(dialog(page), "确认发送").click();
   await visible(dialog(page).getByText("飞书已受理", { exact: true }));
   await visible(dialog(page).getByText("om_browser_fixture"));
   const provider = await (await page.request.get(live + "/qa/provider")).json();
-  assert.deepEqual(provider, { count: 1, text: "真人未收到，合成验收\n第二行" });
+  assert.deepEqual(provider, { count: 1, text: body });
   const original = page.url();
   await button(dialog(page), "关闭弹窗").click();
   await page.goto(original);

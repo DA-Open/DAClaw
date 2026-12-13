@@ -22,7 +22,7 @@ export type FeishuDraft = { text: string; original?: string; record?: FeishuSend
 export type SendPage = { items: FeishuSend[]; before: string | null; available: boolean; unavailable_reason: string | null };
 
 export function explicitFeishuText(text: string) {
-  const command = /^给飞书发([\s\S]*)$/.exec(text.trimStart());
+  const command = /^给飞书(?:发送|发)([\s\S]*)$/.exec(text.trimStart());
   if (!command) return undefined;
   const tail = command[1];
   const delimited = /^[：:]/.test(tail);

@@ -79,10 +79,22 @@ class PrivatePeer:
         return FeishuAccountClient(transport=transport)
 
 
-def running_system(tmp_path, repos, clock, page, account_client):
+LEGACY_RECIPIENT = "open_id:ou_previous_app"
+
+
+def running_system(tmp_path, repos, clock, page, account_client, *, legacy_policy=None):
+    allowed = (LEGACY_RECIPIENT,) if legacy_policy and legacy_policy != "deployment_recipient_denied" else ()
     config = HarnessConfig(artifact_root=tmp_path / "artifacts", data_version_root=tmp_path / "versions",
-                           actor_model_key=urlsafe_b64encode(b"s" * 32).decode(), feishu_personal_schedules=True)
+                           actor_model_key=urlsafe_b64encode(b"s" * 32).decode(), feishu_personal_schedules=True,
+                           feishu_allowed_recipients=allowed)
     policy = _spec(ACTOR, "fixture-desktop-token", config.data_version_root)
+    if legacy_policy:
+        policy["tokens"][0]["feishu_recipient"] = LEGACY_RECIPIENT
+        policy["tokens"][0]["personal_feishu"] = legacy_policy != "account_not_opted_in"
+        grant = policy["users"][ACTOR.scope_id][AgentRole.PROACTIVE]
+        grant["recipients"] = ["open_id:ou_other_actor"] if legacy_policy == "role_recipient_denied" else [LEGACY_RECIPIENT]
+        if legacy_policy == "role_tool_denied":
+            grant["tools"] = ["files.read"]
     system = build_system(config, ScriptedModelAdapter([]), repos=repos, policy_spec=policy, clock=clock)
     system.feishu_bots.client = account_client
     system.feishu_bots.clock = lambda: clock().timestamp()
@@ -232,6 +244,67 @@ async def test_disconnect_and_pause_fence_a_scheduled_send_and_retry(repos, tmp_
         assert len(peer.requests) == 3 and len(peer.delivered) == 2
         await response_json(api.delete(bot))
         assert (await response_json(api.get(BOTS)))["items"] == []
+
+
+@pytest.mark.parametrize("legacy_policy", [
+    "allowed", "deployment_recipient_denied", "role_recipient_denied", "role_tool_denied", "account_not_opted_in",
+])
+async def test_legacy_binding_requires_current_personal_schedule_authorization(repos, tmp_path, monkeypatch, legacy_policy):
+    clock, page, peer = Clock(NOW), TestPage(), PrivatePeer()
+    monkeypatch.setattr(account, "utcnow", clock)
+    system = running_system(tmp_path, repos, clock, page, peer.mock(monkeypatch), legacy_policy=legacy_policy)
+    runner = system.scheduler.scheduled_tasks
+    async with system.lifespan(), clients(system) as (api, _, _):
+        system.scheduler._heartbeat()
+        current = await response_json(api.get(BOTS))
+        assert current["selected_id"] == "deployment"
+        assert not current["delivery_available"]
+        assert await system.dispatcher.route_for_personal_schedule(ACTOR) is None
+        if legacy_policy != "account_not_opted_in":
+            unready = await api.post(BASE, json=once(clock, 10))
+            assert unready.status_code == 409, unready.text
+        # Persist a previous schedule without an account-controlled delivery pin.
+        old = await system.scheduled_tasks.create(ACTOR, TaskSpec.model_validate(once(clock, 5)), clock(),
+                                                  baseline={"digest": "old", "sample": "旧页面"})
+
+        added = await response_json(api.post(BOTS, json={"app_id": APP_ID, "app_secret": APP_SECRET, "recipient": RECIPIENT}))
+        saved, = [item for item in added["items"] if item["id"] != "deployment"]
+        code, = peer.verifications
+        checked = await response_json(api.post(f"{BOTS}/{saved['id']}/verify", json={"code": code}))
+        assert checked["selected_id"] == saved["id"]
+        assert not checked["delivery_available"]
+        assert "feishu.send_message" in system.policy.disabled_tools
+        assert not system.policy.check_tool("feishu.send_message", scope_id=ACTOR.scope_id, role=AgentRole.PROACTIVE,
+                                            tool_policy_ref="proactive_tools@1", capability_ref=None).allowed
+        assert await system.dispatcher.route_for_actor(ACTOR.scope_id, ACTOR.actor_id) is None
+
+        if legacy_policy == "allowed":
+            assert checked["scheduled_delivery_status"] == "ready"
+            confirmed = await response_json(api.post(BASE, json=once(clock, 10)))
+            assert confirmed["feishu_confirmation"]
+        elif legacy_policy == "account_not_opted_in":
+            assert checked["scheduled_delivery_status"] == "not_enabled"
+            assert await system.dispatcher.route_for_personal_schedule(ACTOR) is None
+            confirmed = await response_json(api.post(BASE, json=once(clock, 10)))
+            assert not confirmed.get("feishu_confirmation")
+        else:
+            assert checked.get("scheduled_delivery_unavailable_reason")
+            refused = await api.post(BASE, json=once(clock, 10))
+            assert refused.status_code == 409
+            confirmed = None
+
+        page.text = "本次更新应只发给已验证的私人机器人"
+        clock.advance(301)
+        await runner.tick()
+        [unarmed] = (await run_list(api, old["id"]))["items"]
+        assert unarmed["delivery"]["feishu"] == "suppressed"
+        assert not peer.requests
+        clock.advance(300)
+        await runner.tick()
+        if confirmed:
+            [outcome] = (await run_list(api, confirmed["id"]))["items"]
+            assert outcome["delivery"]["feishu"] == ("succeeded" if legacy_policy == "allowed" else "suppressed")
+        assert len(peer.requests) == len(peer.delivered) == int(legacy_policy == "allowed")
 
 
 @pytest.mark.integration

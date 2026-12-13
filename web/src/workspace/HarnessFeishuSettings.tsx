@@ -16,6 +16,7 @@ type SavedBots = {
   enabled: boolean; items: BotRecord[]; selected_id: string | null;
   local_personal_entry: boolean; delivery_available: boolean | null; unavailable_reason?: string;
   scheduled_delivery_status?: "not_enabled" | "needs_verified_bot" | "paused" | "waiting_scheduler" | "ready";
+  scheduled_delivery_unavailable_reason?: string | null;
   private_chat_available?: boolean;
   private_chat_status?: keyof typeof inboundLabels;
 };
@@ -193,9 +194,10 @@ export function HarnessFeishuSettings({ client, nickname }: { client: HarnessCli
         </>} />)}
     </SettingsGroup>
     {bots && <SettingsGroup title="飞书与 Dara">
-      <SettingsRow title="定时私聊投递" description={bots.scheduled_delivery_status && bots.scheduled_delivery_status !== "not_enabled"
+      <SettingsRow title="定时私聊投递" description={bots.scheduled_delivery_unavailable_reason ??
+        (bots.scheduled_delivery_status && bots.scheduled_delivery_status !== "not_enabled"
         ? scheduledLabels[bots.scheduled_delivery_status]
-        : bots.delivery_available ? "现有部署已启用提醒投递。" : scheduledLabels.not_enabled} />
+        : bots.delivery_available ? "现有部署已启用提醒投递。" : scheduledLabels.not_enabled)} />
       <SettingsRow title="飞书私聊中的 Dara"
         description={!bots.private_chat_available ? "当前运行环境未启用私聊问答。"
           : selectedBot?.verified && !selectedBot.inbound_can_enable
@@ -237,7 +239,8 @@ export function HarnessFeishuSettings({ client, nickname }: { client: HarnessCli
         <p>填写自建应用的信息，机器人会向你的飞书私聊发送验证码。</p>
         <label>应用 ID<input name="app_id" required maxLength={100} spellCheck={false} placeholder="cli_…" /></label>
         <label>应用密钥<input name="app_secret" type="password" autoComplete="new-password" required minLength={8} maxLength={256} /></label>
-        <label>你的飞书邮箱<input name="recipient" required maxLength={256} spellCheck={false} placeholder="个人飞书邮箱，也可填写 Open ID" /></label>
+        <label>你的飞书邮箱或个人 Open ID<input name="recipient" required maxLength={256} spellCheck={false}
+          placeholder="双向私聊请填此应用内的个人 Open ID" /></label>
         <label>机器人名称（可选）<input name="name" maxLength={80} placeholder="留空使用飞书里的名称" /></label>
         <details><summary>在哪里找到这些信息？</summary><p>在飞书开放平台的应用「凭证与基础信息」中查看应用 ID 和密钥。收件人可填自己的飞书登录邮箱，也可填管理员提供的、你在这个应用下的 Open ID。</p></details>
         <button type="submit" className="dara-primary" disabled={disabled}>{busy ? "发送中…" : "发送验证码"}</button>

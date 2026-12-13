@@ -8,7 +8,7 @@ import pytest
 
 from harness.app import build_system
 from harness.config import HarnessConfig
-from harness.contracts import TaskStatus
+from harness.contracts import RunLane, TaskStatus
 from harness.feishu_socket import SocketMessage
 from harness.personal.feishu_inbound import FeishuInbound
 from harness.runtime.models import ScriptedModelAdapter, result_step
@@ -60,8 +60,9 @@ def event(clock, *, message_id="om_input", text="上周已经约定的合成检�
 async def tick(inbound):
     await inbound.tick()
     await asyncio.sleep(0)
-    if inbound.processing:
-        await asyncio.gather(*inbound.processing.values())
+    jobs = (*inbound.processing.values(), *inbound.submitting.values())
+    if jobs:
+        await asyncio.gather(*jobs)
 
 
 async def test_verified_private_text_enters_same_dara_and_sends_exactly_one_reply(tmp_path, repos, monkeypatch):
@@ -193,3 +194,92 @@ async def test_unknown_private_reply_is_durable_and_not_replayed_after_restart(t
             assert len(model.calls) == len(provider.messages) == 1
         finally:
             await again.close()
+
+
+async def test_private_ingress_preserves_arrival_order_on_clock_ties(tmp_path, repos):
+    clock = Clock()
+    system = setup(tmp_path, repos, clock, ScriptedModelAdapter([]))
+    inbound = system.dialogue.feishu_inbound
+    async with system.lifespan(), clients(system) as (api, _, _):
+        target = await verify_bot(api, system.feishu_bots.client)
+        await response_json(api.post(target + "/inbound", json={"enabled": True}))
+        try:
+            await tick(inbound)
+            events = [event(clock, message_id=f"om_{index}", text=f"顺序问题 {index}") for index in (8, 1, 3)]
+            for message in events:
+                assert await inbound.socket.receive(message)
+            assert await inbound.socket.receive(events[0])
+            await tick(inbound)
+            cid = (await response_json(api.get("/conversations/dara")))["id"]
+            messages = (await page(api, cid))["items"]
+            turns = sorted((message for message in messages if message["kind"] == "user"), key=lambda message: message["position"])
+            assert [message["text"] for message in turns] == [message.text for message in events]
+            async with inbound.store.transaction() as tx:
+                receipts = await tx.rows("feishu_inbound", {"status": "queued"}, order="arrival")
+            assert [row["arrival"] for row in receipts] == [1, 2, 3]
+        finally:
+            await inbound.close()
+
+
+async def test_finished_feishu_reply_passes_older_running_tasks(tmp_path, repos, monkeypatch):
+    clock = Clock()
+    provider = FakeProvider(monkeypatch)
+    system = setup(tmp_path, repos, clock, ScriptedModelAdapter([result_step("后到的正式回复")]))
+    inbound = system.dialogue.feishu_inbound
+    async with system.lifespan(), clients(system) as (api, peer, _):
+        for index in range(4):
+            cid = (await response_json(peer.post("/conversations", json={"title": "未完成对照"})))["id"]
+            await response_json(send(peer, cid, "合成检查任务", f"held-{index}"))
+            lease = await system.tasks.claim(f"held-{index}", [RunLane.FOREGROUND])
+            assert lease is not None
+            async with inbound.store.transaction() as tx:
+                await tx.insert("feishu_inbound", {
+                    "id": f"held-fixture-{index}", "scope_id": ACTOR.scope_id, "actor_id": "other-actor",
+                    "route_key": "older-fixture", "text": None, "receipt_ref": None, "status": "queued", "arrival": index,
+                    "created_at": clock(), "updated_at": clock(), "deleted_at": None,
+                    "conversation_id": cid, "task_id": lease.task_id,
+                })
+            clock.advance(1)
+        target = await verify_bot(api, system.feishu_bots.client)
+        await response_json(api.post(target + "/inbound", json={"enabled": True}))
+        try:
+            await tick(inbound)
+            assert await inbound.socket.receive(event(clock))
+            await tick(inbound)
+            assert (await system.worker().run_once()).status is TaskStatus.SUCCEEDED
+            await tick(inbound)
+            assert [json.loads(message["content"]) for message in provider.messages] == [{"text": "后到的正式回复"}]
+            async with inbound.store.transaction() as tx:
+                waiting = await tx.rows("feishu_inbound", {"status": "queued"}, limit=10)
+            assert {row["id"] for row in waiting} == {f"held-fixture-{index}" for index in range(4)}
+        finally:
+            await inbound.close()
+
+
+async def test_exhausted_socket_releases_lease_during_cooldown(tmp_path, repos):
+    class Exhausted(Socket):
+        async def run(self, app_id, app_secret, receive, *, on_state):
+            on_state("unavailable")
+
+    clock = Clock()
+    system = setup(tmp_path, repos, clock, ScriptedModelAdapter([]))
+    inbound = system.dialogue.feishu_inbound
+    inbound.socket = Exhausted()
+    successor = FeishuInbound(system.dialogue, system.feishu_bots, system.dispatcher.connector, clock, Socket())
+    async with system.lifespan(), clients(system) as (api, _, _):
+        target = await verify_bot(api, system.feishu_bots.client)
+        await response_json(api.post(target + "/inbound", json={"enabled": True}))
+        try:
+            await tick(inbound)
+            await tick(inbound)
+            assert not inbound.connections and inbound.cooldowns
+            assert (await response_json(api.get(BASE)))["private_chat_status"] == "unavailable"
+            await tick(successor)
+            await tick(successor)
+            assert successor.socket.receive is not None
+            assert (await response_json(api.get(BASE)))["private_chat_status"] == "connected"
+            await tick(inbound)
+            assert not inbound.connections
+        finally:
+            await successor.close()
+            await inbound.close()

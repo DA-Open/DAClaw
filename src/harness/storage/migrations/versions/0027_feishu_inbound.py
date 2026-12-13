@@ -10,7 +10,7 @@ branch_labels = depends_on = None
 
 
 def upgrade():
-    for table in feishu_inbound_tables(MetaData()):
+    for table in feishu_inbound_tables(MetaData(), with_arrival=False):
         table.create(op.get_bind())
 
 

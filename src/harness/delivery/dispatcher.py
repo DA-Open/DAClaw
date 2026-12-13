@@ -83,12 +83,12 @@ class NoticeDispatcher:
         self.reconcile_grace = timedelta(seconds=reconcile_grace_sec)
         self.feishu_bots = None
 
-    def _recipient_grant(self, scope_id: str, recipient: str):
+    def _recipient_grant(self, scope_id: str, recipient: str, *, personal_schedule=False):
         policy = self.delivery.policy
         tool = self.connector.spec.name
         grant = policy.user_grant(scope_id, AgentRole.PROACTIVE)
         if (grant and grant.recipients and recipient in grant.recipients
-                and (grant.tools is None or tool in grant.tools) and tool not in policy.disabled_tools
+                and (grant.tools is None or tool in grant.tools) and (personal_schedule or tool not in policy.disabled_tools)
                 and policy.check_recipient(tool, recipient, scope_id=scope_id, role=AgentRole.PROACTIVE).allowed):
             return grant
         return None
@@ -129,8 +129,8 @@ class NoticeDispatcher:
             return None
         since = datetime.fromisoformat(selected["selected_since"]) if selected.get("selected_since") else None
         generation = selected.get("selection_generation")
-        allowed = self._owner_recipients(scope_id, owner)
         if selected["id"] == "deployment":
+            allowed = self._owner_recipients(scope_id, owner)
             if len(allowed) == 1:
                 app_id = self.feishu_bots.app_id if registered else None
                 return _Route(allowed[0], self._recipient_grant(scope_id, allowed[0]).ref,
@@ -140,7 +140,9 @@ class NoticeDispatcher:
         # Feishu assigns a different open_id to the same human in each app.
         binding = (self.actor_bindings or {}).get(scope_id, {}).get(owner)
         if binding:
-            grant = self._recipient_grant(scope_id, binding)
+            # The account's opted-in schedule only delivers through the selected,
+            # verified personal bot. The model tool and deployment route stay disabled.
+            grant = self._recipient_grant(scope_id, binding, personal_schedule=personal_schedule)
         else:
             # Only actors explicitly opted into self-managed personal bots get
             # here. An explicitly narrowed recipient/tool grant still applies.

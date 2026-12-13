@@ -183,6 +183,13 @@ class _Pg(_Owned):
             query = query.limit(limit)
         return [dict(row) for row in (await self.conn.execute(query)).mappings()]
 
+    async def feishu_ready_replies(self, limit):
+        messages, tasks = schema.dialogue_feishu_inbound, schema.tasks
+        query = (sa.select(messages).outerjoin(tasks, tasks.c.id == messages.c.task_id)
+                 .where(messages.c.status == "queued", sa.or_(tasks.c.id.is_(None), tasks.c.status.in_(_TERMINAL)))
+                 .order_by(messages.c.created_at, messages.c.arrival, messages.c.id).limit(limit))
+        return [dict(row) for row in (await self.conn.execute(query)).mappings()]
+
     async def insert(self, name, values):
         table = _TABLES[name]
         return dict((await self.conn.execute(table.insert().values(values).returning(*table.c))).mappings().one())
@@ -502,6 +509,12 @@ class _Memory(_Owned):
         if order:
             rows.sort(key=lambda row: row[order], reverse=descending)
         return deepcopy(rows[:limit])
+
+    async def feishu_ready_replies(self, limit):
+        tasks = self.engine.store.tasks
+        ready = (row for row in self.engine.rows["feishu_inbound"].values() if row["status"] == "queued"
+                 and ((task := tasks.get(row["task_id"])) is None or task.status.terminal))
+        return deepcopy(sorted(ready, key=lambda row: (row["created_at"], row["arrival"], row["id"]))[:limit])
 
     async def insert(self, name, values):
         key = values[_KEY[name]]

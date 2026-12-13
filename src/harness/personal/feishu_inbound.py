@@ -33,7 +33,6 @@ class Connection:
     grant: Grant
     task: asyncio.Task | None = None
     status: str = "connecting"
-    restart_at: datetime | None = None
 
 
 class FeishuInbound:
@@ -43,7 +42,9 @@ class FeishuInbound:
         self.max_apps = max_apps
         self.instance = str(uuid4())
         self.connections = {}
+        self.cooldowns: dict[str, tuple[str, datetime]] = {}
         self.processing = {}
+        self.submitting = {}
 
     async def _grant(self, actor):
         try:
@@ -77,27 +78,31 @@ class FeishuInbound:
         if not await self._authorized(grant):
             return "ambiguous"
         row = await self.store.lookup(_SOCKETS, grant.app_id)
-        if row is None or row["route_key"] != grant.generation or self.clock() - row["updated_at"] >= _LEASE:
+        if row is None or row["route_key"] != grant.generation:
+            return "waiting"
+        visible_for = _RECONNECT_WAIT if row["status"] == "unavailable" else _LEASE
+        if self.clock() - row["updated_at"] >= visible_for:
             return "waiting"
         return row["status"]
 
-    async def _lease(self, connection, *, release=False):
+    async def _lease(self, connection, *, release_status=None):
         grant = connection.grant
         async with self.store.transaction() as tx:
             await tx.lock_scope("feishu-inbound:" + grant.app_id)
             now = self.clock()
             row = await tx.get(_SOCKETS, grant.app_id, lock=True)
-            if release and (row is None or row["owner"] != self.instance):
+            if release_status is not None and (row is None or row["owner"] != self.instance):
                 return False
-            if row and row["owner"] != self.instance and row["status"] != "stopped" and now - row["updated_at"] < _LEASE:
+            if (row and row["owner"] != self.instance and row["status"] not in {"stopped", "unavailable"}
+                    and now - row["updated_at"] < _LEASE):
                 return False
             values = {"scope_id": grant.actor.scope_id, "actor_id": grant.actor.actor_id,
                       "route_key": grant.generation, "owner": self.instance,
-                      "status": "stopped" if release else connection.status, "updated_at": now}
+                      "status": release_status or connection.status, "updated_at": now}
             if row:
                 await tx.update(_SOCKETS, grant.app_id, values)
             else:
-                await tx.insert(_SOCKETS, {"id": grant.app_id, **values})
+                await tx.insert(_SOCKETS, {"id": grant.app_id, "last_arrival": 0, **values})
             return True
 
     async def receive(self, grant, message):
@@ -115,6 +120,7 @@ class FeishuInbound:
             owner = await tx.get(_SOCKETS, grant.app_id)
             now = self.clock()
             if (owner is None or owner["owner"] != self.instance or owner["route_key"] != grant.generation
+                    or owner["status"] in {"stopped", "unavailable"}
                     or now - owner["updated_at"] >= _LEASE):
                 return False
             identity = {"scope_id": grant.actor.scope_id, "actor_id": grant.actor.actor_id}
@@ -122,9 +128,11 @@ class FeishuInbound:
                        for state in ("received", "queued")]
             if sum(map(len, pending)) >= _MAX_PENDING:
                 return False
+            arrival = owner["last_arrival"] + 1
+            await tx.update(_SOCKETS, grant.app_id, {"last_arrival": arrival})
             await tx.insert(_MESSAGES, {"id": key, "scope_id": grant.actor.scope_id,
                                       "actor_id": grant.actor.actor_id, "route_key": grant.generation,
-                                      "text": message.text, "status": "received", "created_at": now,
+                                      "text": message.text, "status": "received", "created_at": now, "arrival": arrival,
                                       "updated_at": now, "deleted_at": None, "conversation_id": None,
                                       "task_id": None, "receipt_ref": None})
         return True
@@ -206,17 +214,14 @@ class FeishuInbound:
 
     async def _run_socket(self, connection):
         grant = connection.grant
-        try:
-            await self.socket.run(grant.app_id, grant.secret, lambda message: self.receive(grant, message),
-                                  on_state=lambda state: setattr(connection, "status", state))
-        finally:
-            connection.restart_at = self.clock() + _RECONNECT_WAIT
+        await self.socket.run(grant.app_id, grant.secret, lambda message: self.receive(grant, message),
+                              on_state=lambda state: setattr(connection, "status", state))
 
     async def _close(self, connection):
         if connection.task is not None:
             connection.task.cancel()
             await asyncio.gather(connection.task, return_exceptions=True)
-        await self._lease(connection, release=True)
+        await self._lease(connection, release_status="stopped")
 
     async def _advance(self, grants, row):
         try:
@@ -224,44 +229,76 @@ class FeishuInbound:
         except (InvalidTransition, NotFound):
             await self._change(row, "revoked", text=None)
 
-    async def tick(self):
-        allowed = {app: grants[0] for app, grants in (await self.grants()).items() if len(grants) == 1}
-        for app, current in tuple(self.connections.items()):
-            if allowed.get(app) != current.grant or not await self._lease(current):
-                self.connections.pop(app)
-                await self._close(current)
-        for app, grant in allowed.items():
-            current = self.connections.get(app)
-            if current is None:
-                if len(self.connections) >= self.max_apps:
-                    continue
-                current = Connection(grant)
-                if not await self._lease(current):
-                    continue
-                self.connections[app] = current
-            if current.task is None or (current.task.done() and self.clock() >= current.restart_at):
-                if current.task is not None:
-                    await asyncio.gather(current.task, return_exceptions=True)
-                current.task = asyncio.create_task(self._run_socket(current))
-        by_actor = {(grant.actor.scope_id, grant.actor.actor_id): grant for grant in allowed.values()}
+    async def _ordered_admission(self, grant, rows):
+        owner = (grant.actor.scope_id, grant.actor.actor_id)
+        for row in rows:
+            await self._advance({owner: grant}, row)
+
+    async def _next_work(self, grants):
+        by_actor = {(grant.actor.scope_id, grant.actor.actor_id): grant for grant in grants.values()}
+        for active in (self.submitting, self.processing):
+            for key, task in tuple(active.items()):
+                if task.done():
+                    active.pop(key)
+                    await task
         async with self.store.transaction() as tx:
-            pending = [row for status in ("sending", "received", "queued")
-                       for row in await tx.rows(_MESSAGES, {"status": status}, order="created_at", limit=4)]
-        for key, task in tuple(self.processing.items()):
-            if task.done():
-                self.processing.pop(key)
-                await task
+            pending = await tx.rows(_MESSAGES, {"status": "sending"},
+                lt={"updated_at": self.clock() - _RECEIPT_DEADLINE}, order="created_at", limit=8)
+            pending += await tx.feishu_ready_replies(16)
+            received = []
+            for connection in self.connections.values():
+                actor = connection.grant.actor
+                owner = (actor.scope_id, actor.actor_id)
+                if owner in self.submitting:
+                    continue
+                rows = await tx.rows(_MESSAGES, {"status": "received", "scope_id": actor.scope_id, "actor_id": actor.actor_id},
+                                     order="arrival", limit=_MAX_PENDING)
+                if rows:
+                    received.append((owner, connection.grant, rows))
+            stale = await tx.rows(_MESSAGES, {"status": "received"}, lt={"created_at": self.clock() - _RECEIVE_TTL},
+                                  order="created_at", limit=8)
+            pending.extend(stale)
+        for owner, grant, rows in received:
+            self.submitting[owner] = asyncio.create_task(self._ordered_admission(grant, rows))
         for row in pending:
             if len(self.processing) >= 8:
                 break
             if row["id"] not in self.processing:
                 self.processing[row["id"]] = asyncio.create_task(self._advance(by_actor, row))
 
+    async def tick(self):
+        allowed = {app: grants[0] for app, grants in (await self.grants()).items() if len(grants) == 1}
+        for app, current in tuple(self.connections.items()):
+            if allowed.get(app) != current.grant:
+                self.connections.pop(app)
+                await self._close(current)
+            elif current.task.done():
+                self.connections.pop(app)
+                await asyncio.gather(current.task, return_exceptions=True)
+                self.cooldowns[app] = current.grant.generation, self.clock() + _RECONNECT_WAIT
+                await self._lease(current, release_status="unavailable")
+            elif not await self._lease(current):
+                self.connections.pop(app)
+                await self._close(current)
+        for app, (generation, until) in tuple(self.cooldowns.items()):
+            grant = allowed.get(app)
+            if grant is None or grant.generation != generation or self.clock() >= until:
+                self.cooldowns.pop(app)
+        for app, grant in allowed.items():
+            if app in self.connections or app in self.cooldowns or len(self.connections) >= self.max_apps:
+                continue
+            current = Connection(grant)
+            if await self._lease(current):
+                current.task = asyncio.create_task(self._run_socket(current))
+                self.connections[app] = current
+        await self._next_work(allowed)
+
     async def close(self):
         live = tuple(self.connections.values())
         self.connections.clear()
-        operations = tuple(self.processing.values())
+        operations = (*self.processing.values(), *self.submitting.values())
         self.processing.clear()
+        self.submitting.clear()
         for operation in operations:
             operation.cancel()
         await asyncio.gather(*operations, return_exceptions=True)
