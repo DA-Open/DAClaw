@@ -54,7 +54,7 @@ function outcomeText(receipt: LocalWriteReceipt) {
 }
 
 export function HarnessLocalFolderEditor({
-  client, projectId, directory, preview, selectedFile, checkingPreview, onApplied,
+  client, projectId, directory, preview, selectedFile, checkingPreview, onApplied, copyText,
 }: {
   client: HarnessClient;
   projectId: string;
@@ -62,11 +62,14 @@ export function HarnessLocalFolderEditor({
   preview?: LocalFolderPreview;
   selectedFile?: string;
   checkingPreview: boolean;
-  onApplied: (intent: LocalWriteIntent, receipt: LocalWriteReceipt) => void;
+  onApplied?: (intent: LocalWriteIntent, receipt: LocalWriteReceipt) => void;
+  copyText?: string;
 }) {
   const [permission, setPermission] = useState<LocalWritePermission>();
   const [enablePrompt, setEnablePrompt] = useState(false);
-  const [draft, setDraft] = useState<Draft>();
+  const copying = copyText !== undefined;
+  const [draft, setDraft] = useState<Draft | undefined>(() => copying
+    ? { kind: "text", name: "", text: copyText, alternate: true } : undefined);
   const [proposal, setProposal] = useState<Proposal>();
   const [last, setLast] = useState<{ operation: Operation; receipt?: LocalWriteReceipt }>();
   const [error, setError] = useState("");
@@ -152,11 +155,15 @@ export function HarnessLocalFolderEditor({
       return;
     }
     const path = replacing ? draft.source!.path : [directory, name].filter(Boolean).join("/");
+    if (copying && !/\.(txt|md)$/i.test(name)) {
+      setError("新文件名须以 .txt 或 .md 结尾。");
+      return;
+    }
     let intent: LocalWriteIntent;
     if (draft.kind === "directory") {
       intent = { kind: "mkdir", path };
     } else {
-      const body = serialize(draft.text, draft.source);
+      const body = copying ? copyText : serialize(draft.text, draft.source);
       if (body === null || encode.encode(body).length > 64 * 1024) {
         setError(body === null ? "该文件的混合换行暂只能预览。" : "文本超过 64 KiB 的保存限制。");
         return;
@@ -187,7 +194,7 @@ export function HarnessLocalFolderEditor({
       setLast({ operation: submission, receipt });
       if (receipt.status === "applied") {
         if (submission.intent.kind !== "undo") setDraft(undefined);
-        onApplied(submission.intent, receipt);
+        onApplied?.(submission.intent, receipt);
       } else {
         setError(outcomeText(receipt));
         if (receipt.reason === "authorization_required") void refreshPermission();
@@ -216,10 +223,15 @@ export function HarnessLocalFolderEditor({
     <div className="dara-harness-row dara-local-editor-actions">
       {writable ? <>
         <span>本机写权限至 {new Date(permission.expires_at!).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })}</span>
-        <button className="dara-secondary" type="button" disabled={busy} onClick={() => void changePermission(false)}>关闭写权限</button>
-      </> : <button className="dara-secondary" type="button" disabled={busy || enablePrompt}
-        onClick={() => setEnablePrompt(true)}>启用本机编辑</button>}
-      {writable && !draft && <>
+        {!copying && <button className="dara-secondary" type="button" disabled={busy} onClick={() => void changePermission(false)}>关闭写权限</button>}
+      </> : <>
+        {copying && <p role="status">{permission
+          ? "请先明确启用本机编辑，再核对新文件名。"
+          : "暂未取得本机写权限。请核对项目文件夹与本机连接。"}</p>}
+        {(!copying || permission) && <button className="dara-secondary" type="button" disabled={busy || enablePrompt}
+          onClick={() => setEnablePrompt(true)}>启用本机编辑</button>}
+      </>}
+      {writable && !draft && !copying && <>
         {preview && !readOnlyFormat && <button className="dara-secondary" type="button" disabled={busy}
           onClick={() => edit(preview)}>编辑文本</button>}
         <button className="dara-secondary" type="button" disabled={busy} onClick={() => create("text")}>新建文本</button>
@@ -247,7 +259,7 @@ export function HarnessLocalFolderEditor({
             onClick={() => edit(selected)}>重载磁盘版本并放弃草稿</button>
         </>}
       </div>}
-      {draft.kind === "text" && <label>草稿内容<textarea value={draft.text} rows={7}
+      {draft.kind === "text" && !copying && <label>草稿内容<textarea value={draft.text} rows={7}
         disabled={!editing || busy || Boolean(proposal)}
         onChange={event => setDraft({ ...draft, text: event.target.value })} /></label>}
       {(!source || draft.alternate) && <label>{draft.kind === "text" ? "文件名" : "文件夹名"}
@@ -256,12 +268,12 @@ export function HarnessLocalFolderEditor({
           onChange={event => setDraft({ ...draft, name: event.target.value })} /></label>}
       <div className="dara-harness-row dara-local-editor-actions">
         <button className="dara-secondary" type="button"
-          disabled={!editing || busy || Boolean(proposal) || Boolean(source && !draft.alternate && (conflict || checkingPreview))}
+          disabled={!editing || busy || Boolean(proposal) || Boolean(copying && mayCheck) || Boolean(source && !draft.alternate && (conflict || checkingPreview))}
           onClick={prepare}>{source ? (draft.alternate ? "核对另存" : "核对保存") : "核对新建"}</button>
         {source && !draft.alternate && <button className="dara-secondary" type="button" disabled={busy || Boolean(proposal)}
           onClick={() => setDraft({ ...draft, alternate: true })}>另存为新文件</button>}
-        <button className="dara-secondary" type="button" disabled={busy || Boolean(proposal)}
-          onClick={() => { setDraft(undefined); setError(""); }}>放弃草稿</button>
+        {!copying && <button className="dara-secondary" type="button" disabled={busy || Boolean(proposal)}
+          onClick={() => { setDraft(undefined); setError(""); }}>放弃草稿</button>}
       </div>
     </div>}
     {proposal && <div className="dara-local-editor-confirm">

@@ -7,6 +7,9 @@ import { DaraOutline, DaraProfile, Dialog, Wordmark } from "./components";
 import { HarnessMessageInputs } from "./HarnessMessageInputs";
 import { HarnessArtifacts } from "./HarnessArtifacts";
 import { AttachmentMenu, ComposerPopover, SelectedAttachments, SkillList } from "./HarnessComposerMenus";
+import { ConfirmTextQuote, SaveTextQuote, TextQuotePreview } from "./HarnessTextQuote";
+import { countMessageCharacters, readTextQuote, textQuoteLimit, textQuoteMessage } from "./harnessTextQuoteData";
+import type { TextQuote } from "./harnessTextQuoteData";
 import { ComposerForm } from "./ComposerForm";
 import type { ComposerMenu } from "./HarnessComposerMenus";
 import { acceptsAttachment, attachmentFormats, composerSkills, sourceKindFor } from "./harnessComposer";
@@ -48,6 +51,8 @@ type SourceChoice = { file: File; label: string } |
   { sourceId: string; label: string; revision?: number; requireLegacyRevisionCheck?: boolean };
 type SourceSelection = SourceChoice & { id: string; foreground?: boolean; uploaded?: UploadedAttachment & { cid: string }; error?: string };
 type Retry = { request: string; reuseReply?: string };
+type QuoteAttempt = { cid: string; payload: string; request: string };
+type QuoteDraft = { scope: string; file: TextQuote; dialog?: "send" | "save"; attempt?: QuoteAttempt };
 type DataReuseCandidate = { message_id: string; inputs: { name: string; revision?: number }[]; expected_revisions?: Record<string, number> };
 type DataReuseChoice = { draft: string; question: string; items: DataReuseCandidate[]; message?: string };
 type RecentDecision = { action: "rename" | "delete"; conversation: Conversation };
@@ -324,6 +329,12 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   const [sending, setSending] = useState(false);
   const tableInput = useRef<HTMLInputElement>(null);
   const imageInput = useRef<HTMLInputElement>(null);
+  const textInput = useRef<HTMLInputElement>(null);
+  const [quoteDraft, setQuoteDraft] = useState<QuoteDraft>();
+  const [readingQuote, setReadingQuote] = useState<string>();
+  const quoteRead = useRef(0);
+  const quoteScopeRef = useRef<string>(undefined);
+  const quoteSend = useRef<AbortController>(undefined);
   const editor = useRef<HTMLTextAreaElement>(null);
   const log = useRef<HTMLDivElement>(null);
   const anchorNode = useRef<HTMLElement>(null);
@@ -355,10 +366,19 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   const items = useMemo(() => active ? shownTimeline?.items ?? [] : [], [active, shownTimeline?.items]);
   const waitingOnDevice = items.some(item => item.workspace_wait?.status === "waiting_local");
   const hasAttachments = Object.values(selections).some(files => !!files.length);
-  const workspaceBlocked = sending || !!parent || !!skillId || hasAttachments || !!reuseChoice || waitingOnDevice;
-  const canSend = !!text.trim() && !sending && !waitingForDara && !waitingOnDevice &&
-    (workspaceBinding ? !workspaceBlocked : (!skillId || !!selectedSkill?.enabled) &&
-      (!sourceKind || !!selection?.length) && (sourceKind !== "table" || (selection?.length ?? 0) <= tableLimit));
+  const quoteScope = JSON.stringify([draftKey, activeProject, workspaceEntry?.panel, research]);
+  const quote = quoteDraft?.scope === quoteScope ? quoteDraft : undefined;
+  if (quoteDraft && !quote) setQuoteDraft(undefined);
+  if (readingQuote && readingQuote !== quoteScope) setReadingQuote(undefined);
+  const conflictingInputs = !!parent || !!skillId || hasAttachments || !!reuseChoice || waitingOnDevice;
+  const quoteBlocked = conflictingInputs || !!workspaceBinding || Boolean(id && !active);
+  const quoteMessage = quote ? textQuoteMessage(text.trim(), quote.file) : "";
+  const quoteTooLong = Boolean(quote && countMessageCharacters(quoteMessage) > textQuoteLimit);
+  const workspaceBlocked = sending || conflictingInputs || !!quote;
+  const canSend = !!text.trim() && !sending && readingQuote !== quoteScope && !waitingForDara && !waitingOnDevice &&
+    (quote ? !quoteBlocked && !quoteTooLong && !quote.attempt :
+      workspaceBinding ? !workspaceBlocked : (!skillId || !!selectedSkill?.enabled) &&
+        (!sourceKind || !!selection?.length) && (sourceKind !== "table" || (selection?.length ?? 0) <= tableLimit));
   const latestUserPosition = items.reduce((latest, item) => item.kind === "user" ? Math.max(latest, item.position) : latest, 0);
   const byId = useMemo(() => new Map(items.map(item => [item.id, item])), [items]);
   const workflowInputs = useMemo(() => new Set(items.flatMap(item =>
@@ -367,6 +387,14 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   const replyTarget = parent && active ? byId.get(parent) : undefined;
 
   useEffect(() => { currentDraft.current = draftKey; }, [draftKey]);
+  useLayoutEffect(() => {
+    quoteScopeRef.current = quoteScope;
+    return () => {
+      quoteScopeRef.current = undefined;
+      quoteRead.current += 1;
+      quoteSend.current?.abort();
+    };
+  }, [quoteScope]);
   useEffect(() => { evidenceVisible.current = items.some(item => hasWorkspaceContext(item) || !!item.fixed_job); }, [items]);
 
   function refreshAfterDeviceChange() {
@@ -581,6 +609,10 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
     setConnectionIssue("");
     if (to !== location.pathname + location.search) { setConversation(undefined); setTimeline({ items: [] }); setFlows({}); }
     setParent(undefined); setWorkspaceInput(undefined); setPickerProject(undefined); closeComposerMenu(); setReminder(undefined);
+    quoteRead.current += 1;
+    quoteSend.current?.abort();
+    setQuoteDraft(undefined);
+    setReadingQuote(undefined);
     follow.current = true;
     if (!keep) {
       draftConversation.current = undefined; setSelections({}); setSkillId(undefined); retry.current = undefined;
@@ -699,9 +731,92 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
     finally { setSending(false); }
   }
 
+  async function selectTextQuote(files: File[]) {
+    if (!files.length || sending) return;
+    if (files.length !== 1 || quote || quoteBlocked) {
+      setError("每次只能单独引用一个文本文件。请先移除已有输入。");
+      return;
+    }
+    const sequence = ++quoteRead.current;
+    setReadingQuote(quoteScope);
+    setError("");
+    try {
+      const file = await readTextQuote(files[0]);
+      if (quoteScopeRef.current !== quoteScope || quoteRead.current !== sequence) return;
+      setQuoteDraft({ scope: quoteScope, file });
+      editor.current?.focus();
+    } catch (problem) {
+      if (quoteScopeRef.current === quoteScope && quoteRead.current === sequence) {
+        setError(problem instanceof Error ? problem.message : "无法读取所选文本文件。");
+      }
+    } finally {
+      if (quoteRead.current === sequence) setReadingQuote(undefined);
+    }
+  }
+
+  async function sendTextQuote() {
+    if (!quote || quoteBlocked || sending || quoteSend.current || (!quote.attempt && (quote.dialog !== "send" || !canSend))) return;
+    const request = new AbortController();
+    quoteSend.current = request;
+    const signal = AbortSignal.any([request.signal, AbortSignal.timeout(60000)]);
+    setQuoteDraft({ ...quote, dialog: undefined });
+    setSending(true);
+    setError("");
+    let attempt = quote.attempt;
+    try {
+      if (!attempt) {
+        let cid = currentConversation;
+        if (!cid) {
+          const saved = draftConversation.current;
+          cid = saved?.draft === draftKey ? saved.cid : undefined;
+          if (!cid) {
+            const created = await client.write<Conversation>("/conversations", "POST", {
+              title: text.trim().replace(/\s+/g, " ").slice(0, 80), project_id: project,
+            }, undefined, signal);
+            if (request.signal.aborted) return;
+            cid = created.id;
+            draftConversation.current = { draft: draftKey, cid };
+          }
+        }
+        attempt = { cid, payload: quoteMessage, request: key() };
+        setQuoteDraft({ ...quote, dialog: undefined, attempt });
+      }
+      const accepted = await client.write<{ message_id?: string }>(messagePath(attempt.cid), "POST",
+        { text: attempt.payload, mode: "text" }, attempt.request, signal);
+      if (!accepted.message_id) throw new Error("Missing message receipt");
+      if (request.signal.aborted) return;
+      setQuoteDraft(undefined);
+      setText("");
+      retry.current = undefined;
+      draftConversation.current = undefined;
+      follow.current = true;
+      if (!currentConversation) go("/chat/" + pathId(attempt.cid), true);
+      else setTimelineRefresh(value => value + 1);
+      void refreshNavigation().catch(() => {});
+    } catch (problem) {
+      if (request.signal.aborted) return;
+      if (!attempt) {
+        setError("尚未发送引用。请先在最近对话中核对是否已创建会话。");
+        void refreshNavigation().catch(() => {});
+      } else if (problem instanceof HarnessError && [400, 403, 404, 422].includes(problem.status)) {
+        setQuoteDraft({ ...quote, dialog: undefined, attempt: undefined });
+        setError(problem.message);
+      } else {
+        setError("没有收到这条消息的受理回执。可以重试同一条消息。");
+      }
+    } finally {
+      quoteSend.current = undefined;
+      setSending(false);
+    }
+  }
+
   async function send(event?: FormEvent, reuseReply?: string) {
     event?.preventDefault();
     if (!canSend) return;
+    if (quote) {
+      if (!reuseReply) setQuoteDraft({ ...quote, dialog: "send" });
+      return;
+    }
     const question = text.trim();
     setSending(true); setError("");
     const pending = retry.current;
@@ -1217,11 +1332,23 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
             {selectedSkill && <div className="dara-harness-current-skill"><button type="button" className="dara-selected-skill"
               aria-label="清除已选技能" disabled={sending} onClick={() => chooseSkill(selectedSkill.id)}>{selectedSkill.label}<X size={14} aria-hidden="true" /></button></div>}
             <SelectedAttachments files={selections} active={sourceKind} busy={sending} remove={removeSource} retry={(kind, id) => void retryUpload(kind, id)} />
+            {readingQuote === quoteScope && <p role="status">正在本机读取文本…</p>}
+            {quote && <TextQuotePreview quote={quote.file} blocked={quoteBlocked} waiting={Boolean(quote.attempt)}
+              canSave={Boolean(activeProject && localFolderTree && localConnection)} busy={sending}
+              remove={() => { setQuoteDraft(undefined); setError(""); }}
+              retry={() => void sendTextQuote()} save={() => setQuoteDraft({ ...quote, dialog: "save" })} />}
+            {quoteTooLong && <p role="alert">问题、引用和说明合计超过 8000 字。请缩短问题或更换文本文件。</p>}
+            <input ref={textInput} type="file" aria-label="选择引用文本文件" hidden accept=".txt,.md"
+              onChange={event => {
+                const files = Array.from(event.currentTarget.files ?? []);
+                event.currentTarget.value = "";
+                void selectTextQuote(files);
+              }} />
             <input ref={tableInput} type="file" multiple={tableLimit > 1} aria-label="选择本机数据表" hidden accept={attachmentFormats.table}
               onChange={event => { const files = Array.from(event.currentTarget.files ?? []); event.currentTarget.value = ""; chooseFiles("table", files); }} />
             {canAddImage && <input ref={imageInput} type="file" aria-label="选择本机图片" hidden accept={attachmentFormats.image}
               onChange={event => { const files = Array.from(event.currentTarget.files ?? []); event.currentTarget.value = ""; chooseFiles("image", files); }} />}
-            <textarea ref={editor} aria-label="消息" placeholder={id === "dara" ? `给 ${partnerName} 发消息` : "给 DaraOS 发消息"} rows={2} value={text} maxLength={8000} disabled={sending}
+            <textarea ref={editor} aria-label="消息" placeholder={id === "dara" ? `给 ${partnerName} 发消息` : "给 DaraOS 发消息"} rows={2} value={text} maxLength={8000} disabled={sending || Boolean(quote?.attempt)}
               onChange={event => { setText(event.target.value); retry.current = undefined; setReuseChoice(undefined); }}
               onKeyDown={event => {
                 if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
@@ -1248,6 +1375,8 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
                 loading={!catalog && !catalogError} error={catalogError} retry={() => setCatalogRetry(count => count + 1)} focusSearch />
                 : <AttachmentMenu singleTable={tableLimit === 1} canAddTable={Boolean(preferredTable)} canAddImage={canAddImage} hasProject={Boolean(activeProject)}
                   selectFile={kind => { closeComposerMenu(); (kind === "table" ? tableInput : imageInput).current?.click(); }}
+                  selectText={() => { closeComposerMenu(); textInput.current?.click(); }}
+                  textUnavailable={quote ? "请先移除当前引用" : readingQuote === quoteScope ? "正在读取文本" : quoteBlocked ? "请先清除其他输入" : ""}
                   selectProject={openProjectPicker} skills={skills} selectSkill={chooseSkill} selected={skillId}
                   loading={!catalog && !catalogError} error={catalogError} retry={() => setCatalogRetry(count => count + 1)} />}
             </ComposerPopover>}
@@ -1255,6 +1384,11 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
         </div></div>
       </>}
     </main>
+    {quote?.dialog === "send" && <ConfirmTextQuote message={quoteMessage}
+      close={() => setQuoteDraft({ ...quote, dialog: undefined })} send={() => void sendTextQuote()} />}
+    {quote?.dialog === "save" && activeProject && localFolderTree && localConnection &&
+      <SaveTextQuote client={client} project={activeProject} quote={quote.file}
+        close={() => setQuoteDraft({ ...quote, dialog: undefined })} />}
     {(settings || workspaceEntry?.panel === "settings") && <HarnessSettings feishuLogin={feishuLogin} client={client} dara={dara?.id} me={me} onMe={onMe} close={() => {
       setSettings(false);
       setShowDevicesFirst(false);
