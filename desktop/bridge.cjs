@@ -5,19 +5,25 @@ const { randomUUID } = require('node:crypto');
 const { StringDecoder } = require('node:string_decoder');
 
 const { parseReadiness } = require('./contract.cjs');
+const { newLocalSession } = require('./local-runtime.cjs');
 
 const startupTimeout = 30_000;
 const shutdownTimeout = 3_000;
 const maxLine = 4_096;
+const phasePrefix = 'DARA_DESKTOP_PHASE ';
+const phases = new Set(['state', 'database', 'database_path', 'migration', 'services']);
 
 function startBridge(config, { onReady, onClose }) {
   const nonce = randomUUID();
+  const token = config.managedLocal ? newLocalSession() : undefined;
+  const env = { ...(config.python.env || process.env), DARA_DESKTOP_READY_NONCE: nonce };
+  if (token) env.DARA_DESKTOP_SESSION_TOKEN = token;
   const child = spawn(config.python.executable, config.python.argv, {
     cwd: config.python.cwd,
     stdio: ['pipe', 'pipe', 'ignore'],
     shell: false,
     windowsHide: true,
-    env: { ...process.env, DARA_DESKTOP_READY_NONCE: nonce },
+    env,
   });
   const decoder = new StringDecoder('utf8');
 
@@ -26,17 +32,18 @@ function startBridge(config, { onReady, onClose }) {
   let announced = false;
   let stopping = false;
   let stopped = false;
+  let phase = 'state';
   let stopTimer;
   let enableStop;
   const closed = new Promise((resolve) => { enableStop = resolve; });
-  const readyTimer = setTimeout(() => stop(), startupTimeout);
+  const readyTimer = setTimeout(() => stop(), config.managedLocal ? 120_000 : startupTimeout);
 
   function stop() {
     if (!stopping && !stopped) {
       stopping = true;
       clearTimeout(readyTimer);
       child.stdin.end();
-      stopTimer = setTimeout(() => child.kill(), shutdownTimeout);
+      stopTimer = setTimeout(() => child.kill(), config.managedLocal ? 25_000 : shutdownTimeout);
     }
     return closed;
   }
@@ -48,7 +55,7 @@ function startBridge(config, { onReady, onClose }) {
     clearTimeout(readyTimer);
     clearTimeout(stopTimer);
     enableStop();
-    onClose();
+    onClose(config.managedLocal ? phase : undefined);
   });
   child.stdout.on('data', (chunk) => {
     // Keep draining stdout, but never record launcher output or accept a second proof.
@@ -57,15 +64,19 @@ function startBridge(config, { onReady, onClose }) {
     const ending = pieces.pop();
     for (const piece of pieces) {
       const line = pending + piece;
-      const origin = !dropping && line.length <= maxLine
-        ? parseReadiness(line.trimEnd(), nonce, config.origin)
-        : null;
+      const complete = !dropping && line.length <= maxLine;
+      const normalized = complete ? line.trimEnd() : '';
+      if (config.managedLocal && normalized.startsWith(phasePrefix)) {
+        const reported = normalized.slice(phasePrefix.length);
+        if (phases.has(reported)) phase = reported;
+      }
+      const origin = parseReadiness(normalized, nonce, config.origin);
       pending = '';
       dropping = false;
       if (origin) {
         announced = true;
         clearTimeout(readyTimer);
-        onReady(origin);
+        onReady(origin, token);
         return;
       }
     }

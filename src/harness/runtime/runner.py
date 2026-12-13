@@ -160,6 +160,7 @@ class AgentRunner:
         self._features = features or {}
         self._measure_model_calls = measure_model_calls
         self.personal_models = None
+        self.personal_model_owner: Actor | None = None
 
     async def run(
         self,
@@ -180,8 +181,9 @@ class AgentRunner:
         model = self._model
         configuration_error = None
         dialogue = getattr(self, "dialogue", None)
-        if dialogue is not None and task.capability_ref in DIALOGUE_CAPABILITIES and task.request_key.startswith("dialogue:"):
-            actor = Actor(scope_id=task.scope_id, actor_id=task.actor_id)
+        actor = Actor(scope_id=task.scope_id, actor_id=task.actor_id)
+        dialogue_model = task.capability_ref in DIALOGUE_CAPABILITIES and task.request_key.startswith("dialogue:")
+        if dialogue is not None and (dialogue_model or actor == self.personal_model_owner):
             try:
                 if self.personal_models:
                     model = await self.personal_models.adapter(actor) or model

@@ -4,16 +4,29 @@ const path = require('node:path');
 const { app, BrowserWindow, ipcMain, Menu, Notification, safeStorage, session } = require('electron');
 const { startBridge } = require('./bridge.cjs');
 const { credentialStore, rememberBinding } = require('./credentials.cjs');
-const { chatRoute, localOriginFor, parseChatRoute, parseLaunchArgs, readConfig, trustedAppPage } = require('./contract.cjs');
+const { chatRoute, localOriginFor, parseChatRoute, trustedAppPage } = require('./contract.cjs');
+const { desktopLaunch, localRequestHeaders } = require('./local-runtime.cjs');
 
 const retryUrl = 'dara-desktop-action://retry/';
-const diagnosticUrl = 'data:text/html;charset=utf-8,' + encodeURIComponent([
-  '<!doctype html><html lang="zh-CN"><meta charset="utf-8">',
-  '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'">',
-  '<title>本机连接未就绪</title><main><h1>本机连接未就绪</h1>',
-  '<p>检查本机服务及网络，再重试连接。浏览器里的原入口仍可使用。</p>',
-  '<p><a href="' + retryUrl + '">重新连接</a></p></main></html>',
-].join(''));
+const startupFailure = {
+  state: '未能初始化本机用户状态。请检查安装是否完整、用户数据目录是否可写，然后重试。',
+  database: '未能打开本机数据库。请检查磁盘空间与安装完整性，然后重试。',
+  database_path: '本机数据库无法识别当前 Windows 路径。请在英文路径下安装，再重试。',
+  migration: '未能升级本机数据库。请保留原有数据，核对安装版本后再重试。',
+  services: '本机服务已停止。请重试启动。',
+};
+
+function diagnosticPage(message) {
+  return 'data:text/html;charset=utf-8,' + encodeURIComponent([
+    '<!doctype html><html lang="zh-CN"><meta charset="utf-8">',
+    '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'">',
+    '<title>本机连接未就绪</title><main><h1>本机连接未就绪</h1>',
+    '<p>' + message + '</p>',
+    '<p><a href="' + retryUrl + '">重新连接</a></p></main></html>',
+  ].join(''));
+}
+
+let diagnosticUrl = diagnosticPage('检查本机服务及网络，再重试连接。浏览器里的原入口仍可使用。');
 
 const routeChannel = 'dara:conversation-notification';
 const started = Date.now();
@@ -21,11 +34,13 @@ const launch = process.argv.slice(app.isPackaged ? 1 : 2);
 let invocation;
 let config;
 try {
-  invocation = parseLaunchArgs(launch);
-  config = readConfig(invocation.file);
+  ({ invocation, config } = desktopLaunch(launch, {
+    packaged: app.isPackaged, executable: process.execPath,
+    localAppData: process.env.LOCALAPPDATA, environment: process.env,
+  }));
   app.setPath('userData', config.userData);
 } catch {
-  console.error('DaraOS 无法启动：请检查 --config 路径和本机启动配置。');
+  console.error('DaraOS 无法启动：请检查本机启动选项。');
   app.exit(2);
   return;
 }
@@ -38,6 +53,7 @@ if (!app.requestSingleInstanceLock({ file: invocation.file, route: invocation.ro
 let bridge;
 let window;
 let origin;
+let localSession;
 let quitting = false;
 let queuedRoute = invocation.route;
 let pageGeneration = 0;
@@ -53,7 +69,7 @@ const webPreferences = {
   webSecurity: true,
   webviewTag: false,
   preload: path.join(__dirname, 'preload.cjs'),
-  additionalArguments: isolation ? ['--dara-credential-isolation'] : [],
+  additionalArguments: config.managedLocal ? ['--dara-managed-local'] : isolation ? ['--dara-credential-isolation'] : [],
 };
 
 function smoke(event, detail = {}) {
@@ -95,16 +111,20 @@ function offline() {
 function connect() {
   if (bridge || quitting) return;
   bridge = startBridge(config, {
-    onReady(ownOrigin) {
+    onReady(ownOrigin, token) {
       if (quitting) return;
       origin = ownOrigin;
+      localSession = token;
       smoke('bridge_ready', { bridge_pid: bridge.pid });
       if (!queuedRoute) queuedRoute = '/';
       activateRoute();
     },
-    onClose() {
+    onClose(phase) {
       bridge = undefined;
       origin = undefined;
+      localSession = undefined;
+      if (phase) diagnosticUrl = diagnosticPage(startupFailure[phase]);
+      if (phase && !quitting) smoke('managed_runtime_stopped', { phase });
       pageGeneration++;
       offline();
     },
@@ -202,7 +222,7 @@ app.on('second-instance', (_event, _argv, _cwd, data) => {
 });
 
 app.whenReady().then(() => {
-  app.setAppUserModelId('com.daraos.desktop');
+  app.setAppUserModelId(config.managedLocal ? 'org.daopen.daraos.desktop' : 'com.daraos.desktop');
   const allowedWebPermission = (permission, requestingUrl) => (
     permission === 'clipboard-sanitized-write' && localOriginFor(requestingUrl, origin)
   );
@@ -219,9 +239,22 @@ app.whenReady().then(() => {
     const requestedApp = resourceType === 'mainFrame' ? trustedAppPage(url, origin) : localOriginFor(url, origin);
     callback({ cancel: !(requestedApp || internalDocument || (resourceType !== 'mainFrame' && (ownBlob || embeddedImage))) });
   });
+  if (config.managedLocal) {
+    session.defaultSession.webRequest.onBeforeSendHeaders((details, callback) => {
+      const top = details.webContents && BrowserWindow.fromWebContents(details.webContents)?.webContents.mainFrame;
+      callback({ requestHeaders: localRequestHeaders(details, origin, localSession, top) });
+    });
+    if (config.hidden) {
+      session.defaultSession.webRequest.onCompleted((details) => {
+        if (details.statusCode === 200 && details.url === origin + '/api/harness/me/session') {
+          smoke('desktop_account_loaded');
+        }
+      });
+    }
+  }
   window = new BrowserWindow({
     title: 'DaraOS', width: 1280, height: 860, show: false, autoHideMenuBar: true,
-    webPreferences,
+    icon: config.icon, webPreferences,
   });
   Menu.setApplicationMenu(Menu.buildFromTemplate([{ label: 'DaraOS', submenu: [
     { label: '重新连接', accelerator: 'CmdOrCtrl+R', click: () => {
