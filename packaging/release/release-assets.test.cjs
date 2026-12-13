@@ -84,6 +84,8 @@ test('separate personal Web proxy keeps device routing restrictions and works wi
   assert(output.includes('~^(GET|POST):/api/harness/conversations/[^/]+/feishu-sends$ 0;'));
   assert(output.includes('~^POST:/api/harness/conversations/[^/]+/messages/[^/]+/inputs/[^/]+/preview$ 0;'));
   assert(output.includes('~^GET:/api/harness/conversations/[^/]+/messages/[^/]+/inputs/[^/]+/lineage$ 0;'));
+  assert(output.includes('~^(GET|PATCH):/api/harness/data-transforms/[^/]+/registration$ 0;'));
+  assert(output.includes('~^POST:/api/harness/data-transforms/[^/]+/register$ 0;'));
   assert(!output.includes('/feishu/webhook'));
   assert(!output.includes('/local-folder/discovery'));
   assert(!output.includes('location = /api/harness/version'));

@@ -140,6 +140,8 @@ function webProxy(source, output) {
     'GET:/api/harness/tasks/[^/]+(/trace)?',
     'POST:/api/harness/tasks/[^/]+/(cancel|resume|approvals/[^/]+|actions/[^/]+/resolve)',
     'GET:/api/harness/artifacts/[^/]+',
+    '(GET|PATCH):/api/harness/data-transforms/[^/]+/registration',
+    'POST:/api/harness/data-transforms/[^/]+/register',
     '(GET|POST):/api/harness/memories',
     'GET:/api/harness/memories/[^/]+',
     'POST:/api/harness/memories/[^/]+/(confirm|reject|forget|revise)',
