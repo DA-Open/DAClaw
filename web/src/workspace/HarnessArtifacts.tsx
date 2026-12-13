@@ -13,7 +13,7 @@ type Evidence = {
   nodes: { id: string; name: string; upstream: string[]; row_count?: number; sql?: string; sql_truncated?: boolean }[];
   queries: Sample[];
 };
-type Artifacts = { items: Artifact[]; evidence?: Evidence };
+type Artifacts = { items: (Artifact & { grain_review_required?: boolean })[]; evidence?: Evidence };
 type Loaded = { type: "text"; title: string; value: string } | { type: "html"; title: string; document: string; scripts: boolean }
   | { type: "evidence"; title: string; value: Evidence };
 type FileView = Exclude<Loaded, { type: "evidence" }>;
@@ -148,8 +148,12 @@ export function HarnessArtifacts({ client, conversation, message, flow, mode }: 
   if (!published.length && !hasEvidence && !hasFullText && !listError && !transformId) return null;
   return <section className="dara-data-artifacts" aria-label="本轮产物">
     <div>
-      {published.map(item => fileButtons(labels[item.kind], item.url, item.media_type.startsWith("text/html"),
-        item.verified_html_hash, item.kind !== "result"))}
+      {published.map(item => item.grain_review_required
+        ? <span key={item.url} className="dara-artifact-file" role="status">
+          {labels[item.kind]}口径待核。重新计算后可预览和下载。
+        </span>
+        : fileButtons(labels[item.kind], item.url, item.media_type.startsWith("text/html"),
+          item.verified_html_hash, item.kind !== "result"))}
       {hasFullText && fileButtons("完整正文", message.full_text_url!)}
       {transformId && <HarnessTransformRegistration key={transformId} client={client} taskId={transformId} />}
       {hasEvidence && <button type="button" disabled={loading} onClick={() => { void read(async () => {

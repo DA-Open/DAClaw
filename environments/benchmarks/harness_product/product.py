@@ -215,19 +215,27 @@ class ProductCase:
                      and is_verified(last) and (not self.case.transform or link["phase"] == "succeeded"))
         if not delivered:
             return receipt, None, None
+        text = reply.get("text")
+        if self.case.suite == "dacomp-da" or reply.get("preview_truncated"):
+            path = f"{endpoint}/messages/{reply['id']}/artifacts/{last['result_ref']}/view"
+            if reply.get("full_text_url") != path:
+                raise RuntimeError("missing owner-authorized full reply")
+            response = (await self.api.get(path)).raise_for_status()
+            if response.headers.get("content-type", "").split(";", 1)[0] != "text/plain":
+                raise RuntimeError("expected a plain-text full reply")
+            text = response.content.decode("utf-8")
+        if not isinstance(text, str) or not text.strip():
+            raise RuntimeError("missing published reply text")
         if self.case.suite == "longmemeval":
-            text = reply["text"]
-            if reply.get("preview_truncated"):
-                path = f"{endpoint}/messages/{reply['id']}/artifacts/{last['result_ref']}/view"
-                if reply.get("full_text_url") != path:
-                    raise RuntimeError("missing owner-authorized full reply")
-                response = (await self.api.get(path)).raise_for_status()
-                if response.headers["content-type"].split(";", 1)[0] != "text/plain":
-                    raise RuntimeError("expected a plain-text full reply")
-                text = response.content.decode("utf-8")
-            if not isinstance(text, str) or not text.strip():
-                raise RuntimeError("missing published reply text")
             return receipt, None, text
+        visible = text.encode("utf-8")
+        self.out.joinpath("answer.txt").write_bytes(visible)
+        receipt["visible_answer"] = {"file": "answer.txt", "sha256": digest(visible), "bytes": len(visible)}
+        receipt["grain_review_flagged"] = any(
+            check["id"] == "join_grain_review" and check["evidence_refs"]
+            for verdict in last["verification"] if verdict["status"] == "passed"
+            for check in verdict["checks"]
+        )
         result = (await self.api.get(f"/artifacts/{last['result_ref']}")).raise_for_status()
         self.out.joinpath("report.md").write_bytes(result.content)
         return receipt, {"ref": last["result_ref"], "file": "report.md",

@@ -17,7 +17,7 @@ from .personal.transform_types import FIXED_JOB_CAPABILITY, FOREGROUND_TRANSFORM
 from .order_refunds_recipe import ANALYSIS_CAPABILITY as ORDER_REFUND_ANALYSIS
 from .personal.dialogue_memory import observations_available
 from .personal.dialogue_profile import PreferenceCompactor, authorized_preference, current_fact, current_preference, prompt_preferences
-from .results.checkers.analysis_artifacts import GRAIN_REVIEW_CHECK, GRAIN_REVIEW_TEXT
+from .results.checkers.analysis_artifacts import GRAIN_OUTPUT_CHECK, GRAIN_REVIEW_CHECK, GRAIN_REVIEW_TEXT
 from .results.checkers.analysis_time import allowed_time_intents
 from .storage.dialogue import SCHEDULED_NOTICE_PREFIX, notice_is_after_clear
 from .workspace_evidence import WORKSPACE_DATA_KIND
@@ -64,6 +64,27 @@ def check_expected_revisions(pins, expected):
         raise InvalidRequest("请为每张所选数据表提供预期版本。")
     if selected != expected:
         raise VersionConflict("所选数据表的版本已变化，请重新选择当前版本。")
+
+
+async def _renderer_queries(dialogue, actor, task, artifact):
+    checked, pending = set(), list(artifact.source_refs)
+    while pending:
+        ref = pending.pop()
+        if ref in checked or not ref.startswith("art_"):
+            continue
+        checked.add(ref)
+        metadata = await dialogue.repos.artifacts.get(actor.scope_id, ref)
+        if metadata.task_id != task.id:
+            continue
+        kind = (metadata.name or "").partition("/")[0]
+        if kind == "chart":
+            pending.extend(metadata.source_refs)
+        if kind == "query" and metadata.media_type == "application/json":
+            if metadata.size_bytes > _VIEW_LIMIT:
+                yield None
+                continue
+            data = json.loads((await dialogue.delivery.artifacts.read(ref, actor)).content)
+            yield data if isinstance(data, dict) else None
 
 
 class Dialogue:
@@ -846,6 +867,7 @@ class Dialogue:
             return {"items": []}
         refs = {task.result_ref}
         renderer_refs = {}
+        output_review = next((check for check in verified.checks if check.id == GRAIN_OUTPUT_CHECK), None)
         for check in verified.checks:
             if check.id in {"chart_provenance", "report_numbers"} and check.status == "passed":
                 checked = {x for x in check.evidence_refs if x.startswith("art_")}
@@ -862,6 +884,18 @@ class Dialogue:
                 view = {"kind": kind, "id": ref, "media_type": artifact.media_type, "url": url}
                 if ref in renderer_refs.get(kind, ()):
                     view["verified_html_hash"] = artifact.content_hash
+                    if output_review is None:
+                        # Older verdicts recorded source-level findings only.
+                        try:
+                            async for query in _renderer_queries(self, actor, task, artifact):
+                                review = query.get("join_grain") if query else None
+                                if isinstance(review, dict) and review.get("status") == "suspected":
+                                    view["grain_review_required"] = True
+                                    break
+                        except (NotFound, ValueError):
+                            pass
+                    elif ref in output_review.evidence_refs:
+                        view["grain_review_required"] = True
                 items.append(view)
         result = {"items": items}
         if evidence_view and task.capability_ref == ANALYSIS:
@@ -884,6 +918,8 @@ class Dialogue:
         item = next((item for item in items if item["id"] == ref), None)
         if item is None:
             raise NotFound("published result not found")
+        if item.get("grain_review_required"):
+            raise InvalidRequest(GRAIN_REVIEW_TEXT + " 请重新计算后预览或下载。")
         artifact = await self.repos.artifacts.get(actor.scope_id, ref)
         if artifact.size_bytes > _VIEW_LIMIT:
             raise InvalidRequest("该产物超过预览大小限制。")
@@ -905,24 +941,9 @@ class Dialogue:
 
     async def safe_renderer_inputs(self, actor, task, artifact):
         # The verified renderer records its exact query dependencies even for SELECT *.
-        checked, pending = set(), list(artifact.source_refs)
-        while pending:
-            ref = pending.pop()
-            if ref in checked or not ref.startswith("art_"):
-                continue
-            checked.add(ref)
-            metadata = await self.repos.artifacts.get(actor.scope_id, ref)
-            if metadata.task_id != task.id:
-                continue
-            kind = (metadata.name or "").partition("/")[0]
-            if kind == "chart":
-                pending.extend(metadata.source_refs)
-            if kind == "query" and metadata.media_type == "application/json":
-                if metadata.size_bytes > _VIEW_LIMIT:
-                    return False
-                data = json.loads((await self.delivery.artifacts.read(ref, actor)).content)
-                if any(secret_field(name) for name in data["columns"]) or projected_sql(data["sql"]) == HIDDEN:
-                    return False
+        async for data in _renderer_queries(self, actor, task, artifact):
+            if data is None or any(secret_field(name) for name in data["columns"]) or projected_sql(data["sql"]) == HIDDEN:
+                return False
         return True
 
     async def render(self, actor, conversation, row):

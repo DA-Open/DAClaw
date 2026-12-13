@@ -61,6 +61,24 @@ def test_diagnostic_observes_only_filtered_matching_keys_and_the_summed_side(csv
     assert old["rows"] == flagged["rows"] and "join_grain" not in old
 
 
+def test_mixed_unchecked_projection_cannot_claim_no_repeats(csv_sources):
+    source = " FROM orders o JOIN checks c USING(id)"
+    query = "SELECT sum(c.charge), "
+    cast = "o.gross::DECIMAL(12,2)"
+    rows = _measure(csv_sources, [
+        query + f"COALESCE(SUM({cast}), 0)" + source,
+        query + f"SUM({cast}) / 10000" + source,
+        query + f"AVG({cast})" + source,
+        "SELECT SUM(c.charge) / 10, SUM(o.gross::DECIMAL(12,2)) AS risky" + source,
+        "SELECT o.period, CAST('batch' AS VARCHAR), SUM(c.charge)" + source + " GROUP BY o.period",
+    ])
+    assert rows[0]["rows"] == [(46, Decimal("392.15"))]
+    assert all(row["join_grain"] == {"status": "unknown", "reason": "aggregate_shape"} for row in rows[:3])
+    assert rows[3]["join_grain"]["status"] == "suspected"
+    assert rows[3]["join_grain"]["findings"][0]["output_columns"] == ["risky"]
+    assert rows[4]["join_grain"] == {"status": "no_repeat_observed"}
+
+
 def test_budget_or_diagnostic_failure_does_not_replace_sql_result(csv_sources, monkeypatch):
     sql = "SELECT sum(gross::DECIMAL(12,2)) FROM orders JOIN checks USING(id)"
     checks = Path(next(source["path"] for source in csv_sources if source["primary"] == "checks"))

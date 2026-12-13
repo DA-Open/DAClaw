@@ -11,7 +11,7 @@ from .contracts import IdempotencyConflict, InvalidRequest, InvalidTransition, N
 from .delivery.service import verified_result
 from .device_labels import DEVICE_CREDENTIAL
 from .dialogue import ANALYSIS_CAPABILITIES, CHAT_CAPABILITIES, message_ids
-from .dialogue_presentation import analysis_text, redact_text, secret_field
+from .dialogue_presentation import redact_text, secret_field
 from .results.checkers.analysis_evidence import ARCHIVE_QUERY_ERRORS, AnalysisEvidence
 from .workspace_evidence import _live, text_digest
 from .workspace_pages import PRIVATE_URI, consumed_snapshot
@@ -112,12 +112,17 @@ class DeviceExports:
                                                          for column in table.columns)
                     or any(not _clean_cell(value) for row in table.rows for value in row)):
                 raise NotFound("verified export table is unavailable")
+            # A whole-table CSV includes columns the conversation may not
+            # have quoted. Do not add prose to, or alter, its verified bytes.
+            reader.use_columns(table.ref, table.columns)
+            if reader.take_grain_review_refs():
+                raise NotFound("口径待核：该表包含可能重复计入的汇总列，请核对后重新分析再导出。")
             form, content_type = "csv", "text/csv"
         else:
             raise NotFound("exportable result not found")
         data = (await dialogue.delivery.artifacts.read(artifact_id, actor)).content
         if form == "txt" and task.capability_ref in ANALYSIS_CAPABILITIES:
-            data = analysis_text(data.decode("utf-8")).encode("utf-8")
+            data = (await dialogue.analysis_reply(task, data.decode("utf-8"))).encode("utf-8")
         if not 0 < len(data) <= MAX_EXPORT_BYTES or b"\0" in data:
             raise NotFound("exportable result not found")
         # CSV rows come from the verified table, excluding its header and embedded newlines.

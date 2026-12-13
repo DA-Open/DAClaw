@@ -57,6 +57,14 @@ def _sum_column(node):
     return argument if argument.get("class") == "COLUMN_REF" else None
 
 
+def _plain_projection(node):
+    # These expressions cannot hide aggregation. Leave computed projections
+    # conservative when their full expression tree wasn't checked.
+    if node.get("class") == "CAST":
+        return _plain_projection(node["child"])
+    return node.get("class") in {"CONSTANT", "COLUMN_REF"}
+
+
 def _identifier(node, sides, schemas, *, qualified=False):
     if not node or node.get("class") != "COLUMN_REF":
         return None
@@ -182,6 +190,7 @@ def review_join_grain(con, sources, statement, output_columns, locked_paths, *, 
                     if (col := _sum_column(field)) is not None]
         if not selected or len(selected) > MAX_SUMS:
             return _unknown("aggregate_shape")
+        incomplete = any(_sum_column(field) is None and not _plain_projection(field) for field in fields)
 
         catalog = {str(view).lower(): source for source in sources
                    for view in (source.tables or {source.primary: source.primary}).values()}
@@ -213,6 +222,9 @@ def review_join_grain(con, sources, statement, output_columns, locked_paths, *, 
             if output_columns.count(output) != 1:
                 return _unknown("output_shape")
             sums[index].setdefault(column, []).append(output)
-        return _profile(con, sides, keys, sums, filters)
+        findings = _profile(con, sides, keys, sums, filters)
+        if findings["status"] == "no_repeat_observed" and incomplete:
+            return _unknown("aggregate_shape")
+        return findings
     except (duckdb.Error, OSError, ValueError, KeyError, TypeError, RecursionError, MemoryError):
         return _unknown("diagnostic_unavailable")
