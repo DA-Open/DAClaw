@@ -27,7 +27,7 @@ fs.cpSync(runtime, output, {
 fs.renameSync(path.join(output, path.basename(binary)), path.join(output, 'DaraOS.exe'));
 const application = path.join(output, 'resources', 'app');
 fs.mkdirSync(application);
-for (const file of ['package.json', 'main.cjs', 'contract.cjs', 'bridge.cjs', 'credentials.cjs', 'preload.cjs']) {
+for (const file of ['package.json', 'main.cjs', 'contract.cjs', 'bridge.cjs', 'credentials.cjs', 'preload.cjs', 'local-runtime.cjs']) {
   fs.copyFileSync(path.join(__dirname, file), path.join(application, file));
 }
 console.log('Created the Windows Electron shell directory.');
