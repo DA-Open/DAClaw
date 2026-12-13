@@ -8,7 +8,8 @@ from fastapi import Header, Request
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool
 
 from harness.api.local_devices import WAIT_DETAIL, WAIT_SUBMIT, _evidence_key
-from harness.contracts import InvalidRequest, InvalidTransition, NotFound
+from harness.api.errors import ApiError
+from harness.contracts import IdempotencyConflict, InvalidRequest, InvalidTransition, NotFound, canonical_json
 from harness.device_workspace import WorkspaceReadError, read_selected_text_version, workspace_contains_credential
 from scripts.harness.local_folder_tree import _relative
 
@@ -49,24 +50,58 @@ def _snapshot(root, path, identity):
     return text, version, digest
 
 
-def _plan_path(session, plan_id, project_id, *, path=None):
+def _plan_path(session, plan_id, project_id):
     host = session.host_state
     with host._connect() as db, db:
-        db.execute("CREATE TABLE IF NOT EXISTS local_plan_paths (owner TEXT, plan TEXT, project TEXT, path TEXT, "
-                   "PRIMARY KEY(owner, plan))")
-        if path is not None:
-            db.execute("INSERT OR IGNORE INTO local_plan_paths VALUES (?,?,?,?)", (session.owner, plan_id, project_id, path))
-        value = db.execute("SELECT path FROM local_plan_paths WHERE owner=? AND plan=? AND project=?",
+        _prepare(db)
+        found = db.execute("SELECT path FROM local_plan_intents WHERE owner=? AND rule=? AND project=?",
                            (session.owner, plan_id, project_id)).fetchone()
-        return value[0] if value else None
+        if found:
+            return found[0]
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='local_plan_paths'").fetchone():
+            legacy = db.execute("SELECT path FROM local_plan_paths WHERE owner=? AND plan=? AND project=?",
+                                (session.owner, plan_id, project_id)).fetchone()
+            if legacy:
+                return legacy[0]
+        return None
+
+
+def _prepare(db):
+    db.execute("CREATE TABLE IF NOT EXISTS local_plan_intents (owner TEXT, k TEXT, project TEXT, fingerprint TEXT, "
+               "path TEXT, rule TEXT, PRIMARY KEY(owner,k))")
+
+
+def _intent(session, key, project, fingerprint, path=None, rule=None):
+    with session.host_state._connect() as db, db:
+        _prepare(db)
+        if path is not None:
+            db.execute("INSERT OR IGNORE INTO local_plan_intents VALUES (?,?,?,?,?,NULL)",
+                       (session.owner, key, project, fingerprint, path))
+        prior = db.execute("SELECT k,project,fingerprint,rule FROM local_plan_intents WHERE owner=? AND k=?",
+                           (session.owner, key)).fetchone()
+        if prior is None:
+            prior = db.execute(
+                "SELECT k,project,fingerprint,rule FROM local_plan_intents "
+                "WHERE owner=? AND project=? AND fingerprint=? AND rule IS NULL ORDER BY rowid DESC LIMIT 1",
+                (session.owner, project, fingerprint),
+            ).fetchone()
+        if prior and (prior[1], prior[2]) != (project, fingerprint):
+            raise IdempotencyConflict("原操作键已用于其他文件或计划。")
+        if prior and rule is not None:
+            db.execute("UPDATE local_plan_intents SET rule=? WHERE owner=? AND k=?",
+                       (rule, session.owner, prior[0]))
+        return (prior[0], prior[3]) if prior else None
 
 
 def install_local_plans(app, *, tree, session, authority, available):
     async def enabled(request):
         if not available(request):
             raise NotFound("此入口仅限受信的本机网页。")
-        if not (await authority.user_api("GET", _SCHEDULES)).get("can_schedule_local_workspace"):
+        offered = (await authority.user_api("GET", _SCHEDULES)).get("can_schedule_local_workspace")
+        if offered is None:
             raise NotFound("本机计划未开启。")
+        if not offered:
+            raise InvalidTransition("当前账号的后台任务不可用。计划尚未提交。")
 
     @app.get("/projects/{project_id}/local-folder/plans")
     async def supported(project_id: str, request: Request):
@@ -77,11 +112,26 @@ def install_local_plans(app, *, tree, session, authority, available):
     @app.post("/projects/{project_id}/local-folder/plans")
     async def create(project_id: str, request: Request, data: CreatePlan,
                      key: str | None = Header(None, alias="Idempotency-Key")):
-        await enabled(request)
+        if not available(request):
+            raise NotFound("此入口仅限受信的本机网页。")
         if not data.confirm:
             raise InvalidTransition("请明确确认本机计划和输入版本。")
         key = _evidence_key(key)
         grant, epoch, local = await tree._start(project_id)
+        fingerprint = sha256(canonical_json([project_id, data.model_dump(mode="json")]).encode()).hexdigest()
+        prior = await asyncio.to_thread(_intent, session, key, project_id, fingerprint)
+        if prior:
+            key = prior[0]
+            try:
+                result = await authority.user_api("POST", _SCHEDULES + "/local-receipt", key=key)
+            except ApiError as exc:
+                if exc.status != 404 or prior[1] is not None:
+                    raise
+            else:
+                await tree._finish(project_id, grant, epoch, local)
+                await asyncio.to_thread(_intent, session, key, project_id, fingerprint, rule=result["id"])
+                return {"id": result["id"], "next_run_at": result["next_run_at"]}
+        await enabled(request)
         _, version, digest = await asyncio.to_thread(_snapshot, local.path, data.path, local.identity)
         if version != data.version:
             raise InvalidTransition("文件版本已变化，请刷新预览后重新确认。")
@@ -92,10 +142,10 @@ def install_local_plans(app, *, tree, session, authority, available):
                                             "binding_generation": grant.binding_generation,
                                             "version": version, "sha256": digest}},
                    "schedule": {"kind": "once", "at": data.at.isoformat(), "timezone": "UTC"}}
+        await asyncio.to_thread(_intent, session, key, project_id, fingerprint, path=data.path)
         result = await authority.user_api("POST", _SCHEDULES, data=payload, key=key)
-        remembered = await asyncio.to_thread(_plan_path, session, result["id"], project_id, path=data.path)
-        if remembered != data.path:
-            raise InvalidTransition("本机计划路径记录不可用，请检查本机状态。")
+        await asyncio.to_thread(_intent, session, key, project_id, fingerprint, rule=result["id"])
+        await tree._finish(project_id, grant, epoch, local)
         return {"id": result["id"], "next_run_at": result["next_run_at"]}
 
     @app.post("/projects/{project_id}/local-folder/plans/{wait_id}/resume")

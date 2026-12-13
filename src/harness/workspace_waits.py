@@ -236,6 +236,10 @@ class WorkspaceWaits:
         cid = conversation["id"]
         task_key = "dialogue:" + text_digest(canonical_json([cid, row["key"]]))
         body = row["body"].copy()
+        if planned and not row["task_id"]:
+            gate = self.dialogue.scheduled_tasks.local_account_gate
+            if gate is not None and await gate(actor):
+                raise InvalidTransition("本机计划当前暂停，尚未提交给会话。")
         task = None if row["task_id"] else await self.dialogue.prepare(actor, conversation, task_key, body)
         async with self.store.transaction() as tx:
             if planned:

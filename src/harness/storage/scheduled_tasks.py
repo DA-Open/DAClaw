@@ -100,6 +100,8 @@ class TaskSpec(_Input):
             if (self.source.url or self.source.query or self.source.lookback_days or self.delivery.feishu
                     or self.delivery.send_local_time or self.model_profile_id or self.use_preferences):
                 raise ValueError("本机待续接计划只接原会话与已确认的本机输入。")
+            if self.schedule.kind != "once":
+                raise ValueError("依赖本机文件版本的计划只运行一次。")
         elif self.kind == "web_change":
             if self.source.url is None or self.source.query is not None or self.source.lookback_days is not None:
                 raise ValueError("网页变化任务需要一个公开 HTTPS 地址。")
@@ -210,6 +212,7 @@ class ScheduledTasks:
     def __init__(self, dialogue_store, *, clock=utcnow, workspace_waits=None):
         self.store, self.clock = dialogue_store, clock
         self.workspace_waits = workspace_waits
+        self.local_account_gate = None
 
     def workspace_enabled(self, actor):
         return self.workspace_waits is not None and self.workspace_waits.enabled(actor)
@@ -228,16 +231,35 @@ class ScheduledTasks:
         async with self.store.transaction() as tx:
             rows = await tx.rows("scheduled_rules", {**_owner(actor), "deleted_at": None},
                                  order="created_at", descending=True, limit=MAX_RULES)
-            return [_rule_view(row) for row in rows]
+            return [await self._visible_rule(tx, row) for row in rows]
 
     async def get(self, actor, task_id):
         async with self.store.transaction() as tx:
-            return _rule_view(await tx.owned("scheduled_rules", task_id, actor))
+            return await self._visible_rule(tx, await tx.owned("scheduled_rules", task_id, actor))
+
+    async def _visible_rule(self, tx, row):
+        view = _rule_view(row)
+        if row["spec"]["kind"] == "local_workspace" and row["last_status"] == "waiting_local":
+            runs = await tx.rows("scheduled_runs", {"task_id": row["id"]}, order="ordinal", descending=True, limit=1)
+            if runs:
+                view["last_status"] = (await self._run_view(tx, runs[0]))["status"]
+        return view
+
+    @staticmethod
+    def _local_id(actor, key):
+        return "scheduled_" + uuid5(
+            NAMESPACE_URL, canonical_json(["daraos:folder-plan", actor.scope_id, actor.actor_id, key]),
+        ).hex
+
+    async def local_receipt(self, actor, key):
+        async with self.store.transaction() as tx:
+            row = await tx.owned("scheduled_rules", self._local_id(actor, key), actor)
+            if row["spec"]["kind"] != "local_workspace":
+                raise NotFound("没有本机计划回执。")
+            return await self._visible_rule(tx, row)
 
     async def create(self, actor, spec, now, *, baseline=None, key=None):
-        identity = "scheduled_" + uuid5(
-            NAMESPACE_URL, canonical_json(["daraos:folder-plan", actor.scope_id, actor.actor_id, key]),
-        ).hex if key is not None else new_id("scheduled")
+        identity = self._local_id(actor, key) if key is not None else new_id("scheduled")
         values = {"id": identity, **_owner(actor), "spec": spec.record(),
                   "status": "enabled", "created_at": now, "updated_at": now, "deleted_at": None,
                   "last_run_at": None, "last_status": None, "lease_until": MINIMUM_LEASE,
@@ -261,12 +283,16 @@ class ScheduledTasks:
             if spec.kind == "local_workspace" or expected["kind"] == "local_workspace":
                 await tx.lock_scope(actor.scope_id)
             current = await tx.owned("scheduled_rules", task_id, actor, lock=True)
-            if _rule_view(current) != expected:
+            if await self._visible_rule(tx, current) != expected:
                 raise InvalidTransition("定时任务已更新，请重新读取后再修改。")
             old = TaskSpec.model_validate(current["spec"])
             if "local_workspace" in {old.kind, spec.kind}:
                 if old.kind != spec.kind or spec.source != old.source:
                     raise InvalidTransition("请新建计划以确认不同的本机文件或授权。")
+                if current["status"] == "completed":
+                    if old == spec:
+                        return expected
+                    raise InvalidTransition("本机计划已经触发。请重新确认当前文件版本并另存计划。")
                 if paused is not True:
                     await self._workspace_authorization(tx, actor, spec)
             state = current["status"]
@@ -465,12 +491,22 @@ class ScheduledTasks:
             try:
                 conversation = await tx.owned("conversations", target["conversation_id"], actor)
                 wait = await tx.get("entries", target["wait_id"])
-                if not self.workspace_enabled(actor):
-                    raise NotFound("本机计划已关闭。")
-                self.workspace_waits._match_wait(wait, conversation)
-                result["status"] = await self.workspace_waits._status(tx, actor, conversation, wait)
+                from ..workspace_waits import WAITING_LOCAL, WorkspaceWaits, wait_view
+
+                WorkspaceWaits._match_wait(wait, conversation)
+                state = wait_view(wait)["status"]
+                if state == WAITING_LOCAL:
+                    state = await self.workspace_waits._status(tx, actor, conversation, wait) if self.workspace_enabled(actor) else "revoked"
+                result["status"] = state
             except NotFound:
                 result["status"] = "revoked"
+            result["summary"] = {
+                "waiting_local": "等待原设备确认同一版本的文件。",
+                "submitted": "已将核对过的文件交给原会话。",
+                "revoked": "原会话或目录权限当前不可用。",
+                "cancelled": "已取消本次续作。",
+                "expired": "本次续作已过期。",
+            }[result["status"]]
         return result
 
     async def notices(self, actor, *, since=None, limit=100):

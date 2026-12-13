@@ -104,6 +104,13 @@ class ScheduledTaskRunner:
             raise InvalidTransition("此部署未启用个人模型配置。")
         return await self.models.adapter_for(actor, profile_id)
 
+    async def local_unavailable_reason(self, actor):
+        if self.account_gate is not None:
+            return await self.account_gate(actor)
+        if (await self.events.pauses()).intersection(pause_keys(actor.scope_id, actor_id=actor.actor_id)):
+            return "后台检查已暂停，恢复调度后可以继续。"
+        return None
+
     async def baseline_for_once(self, spec):
         first_due(spec.schedule, self.clock())
         try:
@@ -166,7 +173,9 @@ class ScheduledTaskRunner:
         actor = _actor(claim)
         spec = TaskSpec.model_validate(claim["spec"])
         if spec.kind == "local_workspace":
-            if self.account_gate and await self.account_gate(actor):
+            from ..workspace_waits import WAIT_TTL
+
+            if self.clock() < claim["next_run_at"] + WAIT_TTL and await self.local_unavailable_reason(actor):
                 await self.store.defer(claim, self.clock())
             else:
                 await self.store.complete(claim, self.clock(), status="workspace_due", summary="")

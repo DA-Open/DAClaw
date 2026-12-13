@@ -494,6 +494,7 @@ def build_system(
             account_gate=web_watch_runner.unavailable_reason, web_origin=config.public_web_origin,
             preferences=lambda actor: scheduled_preferences(dialogue, actor),
         )
+        scheduled_tasks.local_account_gate = scheduled_runner.local_unavailable_reason
 
     async def authorized_feishu_action(scope_id, task_id, args):
         task = await repos.tasks.get(scope_id, task_id)

@@ -10,6 +10,7 @@ from harness.app import build_system
 from harness.config import HarnessConfig
 from harness.contracts import TaskStatus, utcnow
 from harness.runtime.models import ScriptedModelAdapter, result_step
+from harness.storage.runtime_controls import actor_pause_key
 from scripts.harness.remote_folder_bridge import create_bridge
 
 from ..fakes import ACTOR, Clock
@@ -56,6 +57,17 @@ async def test_planned_wait_is_deduplicated_and_resumes_same_pinned_text(repos, 
                               "instruction": "Summarize the approved notes",
                               "at": (clock() + timedelta(minutes=1)).isoformat(), "confirm": True}
                     headers = {"Idempotency-Key": "plan-a"}
+                    pause = actor_pause_key(ACTOR.scope_id, ACTOR.actor_id)
+                    await repos.events.set_pause(pause, True, clock())
+                    assert (await api.post(prefix + "/plans", json=create, headers=headers)).status_code == 409
+                    await repos.events.set_pause(pause, False, clock())
+                    wire.drop_once.add(("POST", "/me/scheduled-tasks"))
+                    assert (await api.post(prefix + "/plans", json=create, headers=headers)).status_code == 503
+                    # The original approval can be reconciled after a lost HTTP
+                    # response even when the installation now sees new bytes.
+                    original = (folder / "测试.md").read_bytes()
+                    changed = folder / "测试.md"
+                    changed.write_text("external update", encoding="utf-8")
                     saved = await _json_ok(api.post(prefix + "/plans", json=create, headers=headers))
                     assert await _json_ok(api.post(prefix + "/plans", json=create, headers=headers)) == saved
                     assert (await api.post(prefix + "/plans", json=create | {"name": "changed"}, headers=headers)).status_code == 409
@@ -73,9 +85,6 @@ async def test_planned_wait_is_deduplicated_and_resumes_same_pinned_text(repos, 
                     wait = runs[0]["workspace_wait"]["wait_id"]
                     resume = prefix + f"/plans/{wait}/resume"
                     assert (await api.post(resume, json={"confirm": False})).status_code == 400
-                    original = (folder / "测试.md").read_bytes()
-                    changed = folder / "测试.md"
-                    changed.write_text("external update", encoding="utf-8")
                     assert (await api.post(resume, json={"confirm": True})).status_code == 409
                     async with repos.dialogue.transaction() as tx:
                         assert await tx.rows("runs", {}) == []
@@ -83,6 +92,12 @@ async def test_planned_wait_is_deduplicated_and_resumes_same_pinned_text(repos, 
                     # wait is explicitly cancelled before the next occurrence.
                     cancelled = await api.delete(f"/conversations/{cid}/workspace-waits/{wait}")
                     assert cancelled.status_code == 200, cancelled.text
+                    listing = (await _json_ok(api.get("/me/scheduled-tasks")))["items"]
+                    assert next(rule for rule in listing if rule["id"] == plan)["last_status"] == "cancelled"
+                    assert (await api.patch(f"/me/scheduled-tasks/{plan}", json={
+                        "schedule": {"kind": "once", "timezone": "UTC",
+                                     "at": (clock() + timedelta(minutes=2)).isoformat()},
+                    })).status_code == 409
                     current = await _json_ok(api.get(prefix + "/preview", params={"path": "测试.md"}))
                     assert current["text"] != original.decode()
                     new = await _json_ok(api.post(prefix + "/plans", headers={"Idempotency-Key": "plan-b"}, json=create | {
@@ -93,6 +108,9 @@ async def test_planned_wait_is_deduplicated_and_resumes_same_pinned_text(repos, 
                     second = (await _json_ok(api.get(f"/me/scheduled-tasks/{new['id']}/runs")))["items"][0]
                     wait = second["workspace_wait"]["wait_id"]
                     resume = prefix + f"/plans/{wait}/resume"
+                    await repos.events.set_pause(pause, True, clock())
+                    assert (await api.post(resume, json={"confirm": True})).status_code == 409
+                    await repos.events.set_pause(pause, False, clock())
                     a, b = await asyncio.gather(*(api.post(resume, json={"confirm": True}) for _ in range(2)))
                     assert a.status_code == b.status_code == 200, (a.text, b.text)
                     assert a.json() == b.json() and a.json()["task_id"]
@@ -106,5 +124,13 @@ async def test_planned_wait_is_deduplicated_and_resumes_same_pinned_text(repos, 
                     assert result is not None and result.status is TaskStatus.SUCCEEDED
                     messages = await _json_ok(api.get(f"/conversations/{cid}/messages"))
                     assert "Checked the approved plan input." in json.dumps(messages)
+                    # Simulate reopening with local plan creation/scheduling
+                    # disabled, while keeping the original dialogue data live.
+                    system.scheduled_tasks.workspace_waits = None
+                    listing = (await _json_ok(api.get("/me/scheduled-tasks")))["items"]
+                    assert next(rule for rule in listing if rule["id"] == new["id"])["last_status"] == "submitted"
+                    assert (await _json_ok(api.get(f"/me/scheduled-tasks/{new['id']}/runs")))["items"][0]["status"] == "submitted"
+                    assert (await api.get(prefix + "/plans")).status_code == 404
+                    system.scheduled_tasks.workspace_waits = system.dialogue.workspace_waits
                     await system.local_devices.revoke_device(ACTOR, opened["binding"]["device_id"])
                     assert (await api.post(resume, json={"confirm": True})).status_code == 409
