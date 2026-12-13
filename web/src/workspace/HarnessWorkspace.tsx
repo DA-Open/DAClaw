@@ -98,7 +98,7 @@ export function HarnessWorkspace({ id, research, workspaceEntry }: { id?: string
       if (signal?.aborted) return;
       if (desktopIntent !== undefined && desktopBridge?.credentialIsolation
           && !await desktopBridge.login(value, desktopIntent)) {
-        throw new Error("无法核验此桌面所配置的账号，或保持登录当前不可用。");
+        throw new Error("无法核验此桌面所配置的账号。一个桌面配置仅连接一个账号，更换账号请使用对应配置重启。");
       }
       if (signal?.aborted) return;
       rememberSession(value);

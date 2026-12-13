@@ -11,9 +11,14 @@ function rememberBinding(config) {
   const argv = config.python.argv;
   if (!config.origin || argv[0] !== '-m' || argv[1] !== 'scripts.harness.remote_folder_bridge') return null;
   const values = {};
-  for (let index = 2; index < argv.length; index += 2) {
-    if (!argv[index].startsWith('--') || !argv[index + 1] || argv[index] in values) return null;
-    values[argv[index]] = argv[index + 1];
+  for (let index = 2; index < argv.length; index++) {
+    const argument = argv[index];
+    const equals = argument.indexOf('=');
+    const key = equals === -1 ? argument : argument.slice(0, equals);
+    if (!key.startsWith('--') || key in values) return null;
+    const value = equals === -1 ? argv[++index] : argument.slice(equals + 1);
+    if (!value) return null;
+    values[key] = value;
   }
   if (!values['--scope'] || !values['--actor'] || !values['--upstream']) return null;
   const profile = path.resolve(config.userData).toLowerCase();

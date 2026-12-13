@@ -57,3 +57,14 @@ test('the desktop credential binding changes with the account, upstream, app por
   }
   assert.equal(rememberBinding({ ...config, origin: undefined }), null);
 });
+
+test('the bridge equals-form arguments bind the same trusted desktop account', () => {
+  const { rememberBinding } = require('../credentials.cjs');
+  const start = ['-m', 'scripts.harness.remote_folder_bridge'];
+  const config = (argv) => ({ origin, userData: 'profile-a', python: { argv: [...start, ...argv] } });
+  const pairs = ['--scope', 'workspace', '--actor', 'owner', '--upstream', 'https://api.example'];
+  const equals = ['--scope=workspace', '--actor=owner', '--upstream=https://api.example'];
+  assert.equal(rememberBinding(config(pairs)), rememberBinding(config(equals)));
+  assert.equal(rememberBinding(config([...equals, '--actor=other'])), null);
+  assert.equal(rememberBinding(config(['--scope=', ...equals.slice(1)])), null);
+});

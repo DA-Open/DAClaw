@@ -35,9 +35,11 @@ npm --prefix desktop start -- --config 'C:\DaraTrial\desktop.json'
 }
 ```
 
-远端 API 使用可信 HTTPS。本机合成测试可用字面地址 `127.0.0.1`。壳只在对应 Python 子进程以本轮 nonce 证明 HTTP 就绪后载入该 loopback 页面。固定端口与专用 Chromium profile 支持稳定登录。同一 profile 的第二次启动聚焦原窗口。支持 `--conversation ID` 及可选的 `--message ID` 打开已授权的原会话。
+远端 API 使用可信 HTTPS。本机合成测试可用字面地址 `127.0.0.1`。壳只在对应 Python 子进程以本轮 nonce 证明 HTTP 就绪后载入该 loopback 页面。固定端口与专用 Chromium profile 支持稳定登录。已受信的远端桥在变更字面回环端口后可使用原私有安装状态读取已有目录授权，桌面可能需要重新登录。Python CLI 的长参数支持成对形式及 `--scope=my-scope` 形式。同一 profile 的第二次启动聚焦原窗口。支持 `--conversation ID` 及可选的 `--message ID` 打开已授权的原会话。
 
-首次登录时，可以主动勾选「在此桌面保持登录」。Electron 主进程向同一 Python 桥复核令牌和所配置的账号，然后通过 Windows DPAPI 加密保存。普通进程退出后可再次核验和恢复。在「个人设置 → 切换账号」移除该登录。浏览器入口继续使用自己的会话行为。
+首次登录时，可以主动勾选「在此桌面保持登录」。Electron 主进程向同一 Python 桥复核令牌和所配置的账号，然后通过 Windows DPAPI 加密保存。普通进程退出后可再次核验和恢复。在「个人设置 → 切换账号」移除该登录。一个桌面配置只连接所指定的一个服务端账号。使用其他账号时，退出应用后用对应账号的独立配置、桥状态目录和 Electron profile 重新启动。浏览器入口继续使用自己的会话行为。
+
+如果开启本机写入，`--state-dir` 下的私有操作目录与项目原文件必须在同一磁盘卷。跨卷时仍然可用原预览，原件修改会显示同卷要求。使用其他卷的写入按相应私有状态目录在独立配置启动并明确授权。
 
 ## 通知和离线
 

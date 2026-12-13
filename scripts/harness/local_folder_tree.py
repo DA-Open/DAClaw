@@ -21,7 +21,7 @@ from harness.device_workspace import (
 )
 from harness.local_devices import DeviceAuthenticationError, _binding_view, _device_view, _digest
 from scripts.harness.local_folder_discovery import install_folder_discovery
-from scripts.harness.local_folder_projects import Choose, _mac
+from scripts.harness.local_folder_projects import Choose, _mac, bridge_server_matches
 
 
 PAGE_SIZE = 100
@@ -122,7 +122,8 @@ class FolderTree:
             path = self.state_path(grant.project_id)
             state = device_cli._State.model_validate_json(device_cli._read_private_state(path))
             credential = _digest(state.device_token.get_secret_value(), "dara-device-")
-            if state.server != self.session.server or not compare_digest(credential, grant.credential_digest):
+            if (not bridge_server_matches(state.server, self.session.server, allow_port_change=self.remote_grant is not None)
+                    or not compare_digest(credential, grant.credential_digest)):
                 return None, "root_unavailable"
             selection = next((item for item in state.selections if item.directory_id == grant.directory_id), None)
             expected = device_cli._load_root(path, grant.directory_id)

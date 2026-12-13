@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import subprocess
 from typing import Literal
+from urllib.parse import urlsplit
 
 from fastapi import Header, Request
 from fastapi.responses import JSONResponse
@@ -70,10 +71,26 @@ def _identity(path):
         raise InvalidTransition("文件夹已变化或不支持本机读取，请重新选择。") from None
 
 
-def _local_mapping(path, server, credential, row, selected):
+def bridge_server_matches(saved, current, *, allow_port_change=False):
+    if saved == current:
+        return True
+    if not allow_port_change:
+        return False
+    for value in (saved, current):
+        try:
+            port = urlsplit(value).port
+        except ValueError:
+            return False
+        if port is None or not 1 <= port <= 65535 or value != f"http://127.0.0.1:{port}/personal-device":
+            return False
+    return True
+
+
+def _local_mapping(path, server, credential, row, selected, *, allow_port_change=False):
     if path.exists():
         state = device_cli._load_state(path)
-        if state.server != server or not compare_digest(state.device_token.get_secret_value(), credential):
+        if (not bridge_server_matches(state.server, server, allow_port_change=allow_port_change)
+                or not compare_digest(state.device_token.get_secret_value(), credential)):
             raise InvalidTransition("本机配对记录已变化，请检查原项目的设备设置。")
     else:
         state = device_cli._State(server=server, device_token=SecretStr(credential), selections=[])
@@ -87,12 +104,13 @@ def _local_mapping(path, server, credential, row, selected):
     if device_cli._load_root(path, directory_id) != selected.identity:
         raise InvalidTransition("本机目录身份记录不可用。")
     selections = [item for item in state.selections if item.directory_id != directory_id]
-    if state.selections != [*selections, selection] or not path.exists():
-        device_cli._save_state(path, state.model_copy(update={"selections": [*selections, selection]}))
+    if state.server != server or state.selections != [*selections, selection] or not path.exists():
+        device_cli._save_state(path, state.model_copy(update={"server": server, "selections": [*selections, selection]}))
 
 
 class FolderProjects:
     def __init__(self, system, owner, session, state_path, *, authority=None):
+        self.remote = authority is not None
         self.authority = authority or FolderAuthority(system.local_devices, system.clock, owner)
         self.owner = owner
         self.session = session
@@ -155,6 +173,7 @@ class FolderProjects:
                 raise InvalidTransition("文件夹已变化，请重新选择。")
             save = asyncio.create_task(asyncio.to_thread(
                 _local_mapping, self.state_path(project["id"]), self.session.server, credential, binding, folder,
+                allow_port_change=self.remote,
             ))
             try:
                 await asyncio.shield(save)
