@@ -186,6 +186,89 @@ test("web device settings go straight to the selected project authorization on a
   await capture(page, "access-narrow");
 });
 
+test("project data and device access align and support keyboard navigation at 717px", async t => {
+  const candidate = { ...source, id: "extra", name: "可添加流水表.csv", path: "fixture/uploads/ledger.csv" };
+  const recorded = [];
+  const transfers = [];
+  const uploadedSource = { ...source, path: "private-uploads/test/orders.csv" };
+  const root = "/projects/" + project.id;
+  const binding = { ...expiredBinding, alias: "零售资料", device_id: device.id, status: "active" };
+  const sync = { id: "sync_orders", source_id: source.id, workspace_binding_id: binding.id, format: "csv",
+    status: "conflict", revision: 16, current_revision: 17, synced_at: time, expires_at: expiry };
+  const page = await browserFixture(t, ({path, request}) => {
+    if (path === "/dialogue/skills") return { json: { ...managed, foreground_tables: { uploads: 1, versions: 1 } } };
+    if (path === "/foreground" + root + "/uploads") {
+      transfers.push([request.method(), new URL(request.url()).searchParams.get("filename")]);
+      return { status: 201, json: {} };
+    }
+    if (path === "/foreground" + root + "/sources/" + source.id + "/versions") {
+      transfers.push([request.method(), request.headers()["expected-revision"]]);
+      return { json: { outcome: "created", revision: 18 } };
+    }
+    if (path === root + "/sources" && request.method() === "GET") return { json: { items: [uploadedSource] } };
+    if (path === root + "/available-sources") {
+      recorded.push(new URL(request.url()).searchParams.get("q"));
+      return { json: { items: [candidate] } };
+    }
+    if (path === root + "/sources" && request.method() === "POST") {
+      recorded.push(request.postDataJSON());
+      return { json: candidate };
+    }
+    if (path === bases[0]) return { json: { items: [device] } };
+    if (path === bases[1]) return { json: { items: [binding] } };
+    if (path === bases[2]) return { json: { items: [sync] } };
+  }, { width: 717, height: 889 });
+  await page.goto(origin + root);
+  const dialog = page.getByRole("dialog", { name: "合成项目 · 项目数据" });
+  const toolbar = dialog.getByRole("region", { name: "项目数据工具" });
+  const upload = toolbar.locator("label.dara-project-upload");
+  const refresh = button(toolbar, "刷新项目数据");
+  const search = toolbar.getByRole("textbox", { name: "查找已授权的数据源" });
+  const find = button(toolbar, "查找数据源");
+  await dialog.getByRole("article", { name: source.name }).waitFor();
+  const syncRegion = dialog.getByRole("region", { name: "单表同步" });
+  assert.equal(await syncRegion.count(), 0);
+  const alignment = element => element.boundingBox().then(({ y, height }) => [y, height]);
+  assert.deepEqual(await alignment(search), await alignment(find));
+  assert.deepEqual(await alignment(upload), await alignment(refresh));
+  await capture(page, "项目数据-浅色-717");
+  await search.fill("流水");
+  await search.press("Enter");
+  await button(toolbar, "添加 " + candidate.name).click();
+  await button(toolbar, "添加 " + candidate.name).waitFor({ state: "hidden" });
+  assert.deepEqual(recorded, ["流水", { path: candidate.path }]);
+  const file = { name: "合成.csv", mimeType: "text/csv", buffer: Buffer.from("quantity\n7\n") };
+  await toolbar.getByLabel("上传数据表", { exact: true }).setInputFiles(file);
+  await dialog.getByRole("status").getByText("上传成功。").waitFor();
+  const card = dialog.getByRole("article", { name: source.name });
+  await card.getByText("更多操作", { exact: true }).press("Enter");
+  await card.getByLabel("上传新版本", { exact: true }).setInputFiles(file);
+  await dialog.getByRole("status").getByText(/已发布新版本.*18/).waitFor();
+  assert.deepEqual(transfers, [["POST", file.name], ["PUT", "17"]]);
+  await card.getByText("更多操作", { exact: true }).press("Enter");
+  const devices = button(dialog, "设备与同步");
+  await devices.press("Enter");
+  const management = dialog.getByRole("region", { name: "设备与目录授权" });
+  await management.getByText("零售资料", { exact: true }).waitFor();
+  await syncRegion.getByText(/版本冲突/).waitFor();
+  assert.equal(await toolbar.isVisible(), false);
+  assert.ok(await dialog.evaluate(node => node.scrollWidth <= node.clientWidth));
+  await capture(page, "项目授权同步-浅色-717");
+  await button(dialog, "数据表").press("Space");
+  assert.equal(await search.inputValue(), "流水");
+  assert.equal(await syncRegion.isVisible(), false);
+
+  await page.addInitScript(() => localStorage.setItem("daraos-harness-theme:device-owner", "dark"));
+  await page.goto(origin);
+  await page.goto(origin + root);
+  await dialog.getByRole("article", { name: source.name }).waitFor();
+  assert.equal(await page.locator(".dara-workspace").getAttribute("data-theme"), "dark");
+  await capture(page, "项目数据-深色-717");
+  await devices.click();
+  await syncRegion.getByText(/版本冲突/).waitFor();
+  await capture(page, "项目授权同步-深色-717");
+});
+
 test("project device pairing, generation confirmation, sync conflicts and revocations", async t => {
   let paired = false;
   let binding;
@@ -226,7 +309,7 @@ test("project device pairing, generation confirmation, sync conflicts and revoca
     }
   });
   await page.goto(origin + "/projects/" + project.id);
-  const expansion = page.getByText("设备与目录授权 · 单表同步", { exact: true });
+  const expansion = button(page, "设备与同步");
   await expansion.waitFor();
   const management = page.getByRole("region", { name: "设备与目录授权" });
   assert.equal(await management.count(), 0);
@@ -266,6 +349,7 @@ test("project device pairing, generation confirmation, sync conflicts and revoca
   sync = { id: "sync_orders", source_id: source.id, workspace_binding_id: binding.id, format: "csv",
     status: "conflict", revision: 16, current_revision: 17, synced_at: time, expires_at: expiry };
   await button(management, "刷新列表").click();
+  await button(tableSync, "刷新列表").click();
   await tableSync.getByText(/版本冲突/).waitFor();
   await tableSync.getByText("最近同步版本：16").waitFor();
   await tableSync.getByText("项目当前版本：17").waitFor();
@@ -335,7 +419,7 @@ test("the local browser bridge connects only after an explicit folder pick and s
   });
 
   await page.goto(origin + "/projects/" + project.id);
-  const expansion = page.getByText("设备与目录授权 · 单表同步", { exact: true });
+  const expansion = button(page, "设备与同步");
   await expansion.click();
   const management = page.getByRole("region", { name: "设备与目录授权" });
   const projectDevices = management.getByRole("region", { name: "项目设备" });

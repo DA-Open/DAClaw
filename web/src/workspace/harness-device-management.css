@@ -6,24 +6,17 @@
   gap: 10px;
   min-width: 0;
 }
-.dara-project-devices { border-top: 1px solid var(--dara-line); }
-.dara-project-devices > summary {
-  cursor: pointer;
-  font-weight: 600;
-  padding: 12px 0;
-}
 .dara-device-management { padding-bottom: 8px; }
 .dara-device-subgroup { padding-block: 8px; }
 .dara-device-subgroup h4 { color: var(--dara-muted); font-size: 0.9rem; font-weight: 600; }
-.dara-device-tools, .dara-harness-settings-body form.dara-device-pairing {
+.dara-device-tools {
   display: flex;
-  align-items: end;
+  align-items: center;
+  justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px 12px;
 }
-.dara-device-tools { align-items: center; justify-content: space-between; }
-.dara-device-tools p, .dara-device-pairing label { flex: 1 1 12rem; }
-.dara-device-pairing label input { width: 100%; }
+.dara-device-tools p { flex: 1 1 12rem; }
 .dara-device-code {
   justify-items: start;
   padding: 12px;

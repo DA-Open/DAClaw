@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { FolderOpen, KeyRound, RefreshCw } from "lucide-react";
 import { pathId, type HarnessClient, type Page, type Project, type Source } from "./harnessClient";
 import {
   chooseLocalDirectory, deviceManagementError, devicesPath, projectLocalDevice, projectTableSyncs, projectWorkspaces,
@@ -89,7 +90,9 @@ function expiry(value: string) {
 }
 
 function Controls({ refresh, loading }: { refresh: () => void; loading?: boolean }) {
-  return <button type="button" className="dara-secondary" disabled={loading} onClick={refresh}>刷新列表</button>;
+  return <button type="button" className="dara-secondary" disabled={loading} onClick={refresh}>
+    <RefreshCw size={14} aria-hidden="true" />刷新列表
+  </button>;
 }
 
 function ListNotice({ loading, failure, count, empty }: {
@@ -101,10 +104,10 @@ function ListNotice({ loading, failure, count, empty }: {
 }
 
 function DeviceRow({device, projectName, identifiedHere, disabled, revoke}: {
-  device: Device; projectName: string; identifiedHere: boolean; disabled: boolean; revoke: () => void;
+  device: Device; projectName?: string; identifiedHere: boolean; disabled: boolean; revoke: () => void;
 }) {
   return <SettingsRow title={device.name}
-    description={<>所属项目：{projectName} · {deviceStatus[device.status] ?? "状态未知"} · 凭据到期：{expiry(device.expires_at)}</>}
+    description={<>{projectName && <>所属项目：{projectName} · </>}{deviceStatus[device.status] ?? "状态未知"} · 凭据到期：{expiry(device.expires_at)}</>}
     controls={device.status === "active" && <button className="dara-secondary" type="button"
       disabled={disabled} onClick={revoke}>撤销设备授权</button>}>
     {device.status === "active" && !identifiedHere && <span>设备在线状态未知</span>}
@@ -112,10 +115,10 @@ function DeviceRow({device, projectName, identifiedHere, disabled, revoke}: {
 }
 
 function DeviceRows({ items, projectName, localDeviceId, disabled, revoke }: {
-  items?: Device[]; projectName: (id: string) => string; localDeviceId?: string;
+  items?: Device[]; projectName?: (id: string) => string; localDeviceId?: string;
   disabled: boolean; revoke: (device: Device) => void;
 }) {
-  return items?.map(device => <DeviceRow key={device.id} device={device} projectName={projectName(device.project_id)} disabled={disabled}
+  return items?.map(device => <DeviceRow key={device.id} device={device} projectName={projectName?.(device.project_id)} disabled={disabled}
     identifiedHere={device.id === localDeviceId}
     revoke={() => {
       if (window.confirm("撤销「" + device.name + "」的设备授权？该设备的项目目录授权也会失效。")) revoke(device);
@@ -141,7 +144,7 @@ export function HarnessAccountDeviceManagement({ client, management, localDevice
           : localDeviceBridge
             ? "此版本使用 Windows 本机桥。先选项目，再选择文件夹并确认授权，无需手动输入配对码。"
             : "普通网页需要配对设备。选择项目后填写设备名称，申请配对码，在目标设备完成配对和目录登记，再回到项目确认授权。"}</p>
-        {target ? <div className="dara-panel-line">
+        {target ? <div className="dara-device-project-select">
           <select aria-label="授权项目" value={target.id} onChange={event => setSelection(event.target.value)}>
             {projects.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}
           </select>
@@ -172,6 +175,7 @@ function ConfirmButton({ children, question, disabled, action }: {
 }
 
 function DevicePairingForm({ client, projectId, disabled }: { client: HarnessClient; projectId: string; disabled: boolean }) {
+  const nameId = useId();
   const [name, setName] = useState("");
   const [pair, setPair] = useState<{ client: HarnessClient; receipt: Pairing }>();
   const pairing = pair?.client === client ? pair.receipt : undefined;
@@ -184,7 +188,7 @@ function DevicePairingForm({ client, projectId, disabled }: { client: HarnessCli
   }, [pairing]);
 
   return <>
-    <form className="dara-device-pairing" onSubmit={event => {
+    <form className="dara-project-inline-form" onSubmit={event => {
       event.preventDefault();
       setPair(undefined);
       void action.run(() => client.write<Pairing>(devicesPath + "/pairings", "POST", {
@@ -194,8 +198,11 @@ function DevicePairingForm({ client, projectId, disabled }: { client: HarnessCli
         setName("");
       });
     }}>
-      <label>设备名称<input required maxLength={80} value={name} onChange={event => setName(event.target.value)} /></label>
-      <button type="submit" className="dara-secondary" disabled={action.busy || !name.trim() || disabled}>申请配对</button>
+      <label htmlFor={nameId}>设备名称</label>
+      <input id={nameId} required maxLength={80} value={name} onChange={event => setName(event.target.value)} />
+      <button type="submit" className="dara-secondary" disabled={action.busy || !name.trim() || disabled}>
+        <KeyRound size={15} aria-hidden="true" />申请配对
+      </button>
     </form>
     {pairing && <div className="dara-device-code" role="status" aria-label="本次设备配对码">
       <strong>本次配对码 · {expiry(pairing.expires_at)} 到期</strong><code>{pairing.code}</code>
@@ -208,25 +215,14 @@ function DevicePairingForm({ client, projectId, disabled }: { client: HarnessCli
 }
 
 type ProjectDeviceProps = {
-  initiallyOpen?: boolean;
-  client: HarnessClient; projectId: string; projectName?: string; sources?: Source[]; management: boolean;
+  client: HarnessClient; projectId: string; sources?: Source[]; management: boolean;
   bridge?: boolean; localConnection?: boolean; sync: boolean; onChange?: () => void;
 };
 
-export function HarnessProjectDeviceManagement(props: ProjectDeviceProps) {
-  const [open, setOpen] = useState(!!props.initiallyOpen);
-  const { management, sync } = props;
-  if (!management && !sync) return null;
-  const title = management ? (sync ? "设备与目录授权 · 单表同步" : "设备与目录授权") : "单表同步";
-  return <details open={open} className="dara-project-devices" onToggle={event => setOpen(event.currentTarget.open)}>
-    <summary>{title}</summary>
-    {open && <ProjectDevicePanel key={props.projectId} {...props} />}
-  </details>;
-}
-
 type LocalDeviceView = { path: string; client: HarnessClient; read: number; device: Device | null; failure?: string };
 
-function ProjectDevicePanel({ client, projectId, projectName, sources = [], management, bridge, localConnection, sync, onChange }: ProjectDeviceProps) {
+export function HarnessProjectDeviceManagement({ client, projectId, sources = [], management, bridge, localConnection, sync, onChange }: ProjectDeviceProps) {
+  const aliasId = useId();
   const localPath = management && bridge ? projectLocalDevice(projectId) : undefined;
   const connectedPath = localConnection === false ? undefined : localPath;
   const [localView, setLocalView] = useState<LocalDeviceView>();
@@ -262,10 +258,15 @@ function ProjectDevicePanel({ client, projectId, projectName, sources = [], mana
   const projectDevices = devices.items?.filter(device => device.project_id === projectId);
   const bindingName = (id: string) => bindings.items?.find(binding => binding.id === id)?.alias ?? id;
 
-  function refresh() {
-    if (management) { devices.refresh(); bindings.refresh(); }
-    if (sync) syncs.refresh();
+  function refreshAccess() {
+    devices.refresh();
+    bindings.refresh();
     if (localPath) setLocalRead(value => value + 1);
+  }
+
+  function refresh() {
+    if (management) refreshAccess();
+    if (sync) syncs.refresh();
   }
 
   function updateBinding(binding: WorkspaceBinding, confirm: boolean) {
@@ -291,12 +292,12 @@ function ProjectDevicePanel({ client, projectId, projectName, sources = [], mana
           : local?.failure ? localConnection ? "暂时无法核对项目设备。" : "暂时无法核对本机。"
           : localConnection ? "选择文件夹后，请确认该目录的项目授权。"
           : "已识别本机 · 首次选择文件夹时自动连接")
-          : "设备配对后，在本机选择目录发起授权。设备在线状态由本机确认。"}</p>
-        <Controls refresh={refresh} loading={busy || readingLocal || devices.loading || bindings.loading || syncs.loading} />
+          : "先配对设备，再在设备上登记要授权的目录。"}</p>
+        <Controls refresh={refreshAccess} loading={busy || readingLocal || devices.loading || bindings.loading} />
       </div>
       {localPath ? <>
         {local?.failure && <p role="alert">{local.failure}</p>}
-        <form className="dara-device-pairing" onSubmit={event => {
+        <form className="dara-project-inline-form" onSubmit={event => {
           event.preventDefault();
           if (!connectedPath || pickerDisabled) return;
           setLocalNotice("");
@@ -310,17 +311,20 @@ function ProjectDevicePanel({ client, projectId, projectName, sources = [], mana
             },
           );
         }}>
-          <label>目录别名<input required maxLength={80} value={directoryAlias} onChange={event => setDirectoryAlias(event.target.value)} /></label>
-          <button type="submit" className="dara-secondary" disabled={pickerDisabled}>选择文件夹</button>
+          <label htmlFor={aliasId}>目录别名</label>
+          <input id={aliasId} required maxLength={80} value={directoryAlias} onChange={event => setDirectoryAlias(event.target.value)} />
+          <button type="submit" className="dara-secondary" disabled={pickerDisabled}>
+            <FolderOpen size={15} aria-hidden="true" />选择文件夹
+          </button>
         </form>
-        <p>{localConnection === undefined ? "点击后会弹出 Windows 文件夹选择框。" : "选择本机文件夹后，请在下方确认项目授权。"}</p>
+        {localConnection === undefined && <p>选择文件夹会打开 Windows 文件夹选择框。</p>}
         {directoryAction.failure && <p role="alert">{directoryAction.failure}</p>}
         {localNotice && <p role="status">{localNotice}</p>}
       </> : <DevicePairingForm key={projectId} client={client} projectId={projectId} disabled={!!devices.failure || !!bindings.failure} />}
       <section aria-label="项目设备" className="dara-device-subgroup">
         <h4>项目设备</h4>
         <ListNotice {...devices} count={projectDevices?.length} empty="此项目还没有已配对设备。" />
-        <DeviceRows items={projectDevices} projectName={() => projectName ?? projectId} localDeviceId={localDevice?.id}
+        <DeviceRows items={projectDevices} localDeviceId={localDevice?.id}
           disabled={busy || devices.loading || !!devices.failure}
           revoke={device => void action.run(() => client.write<Device>(devicesPath + "/" + pathId(device.id), "DELETE"),
             updated => {
@@ -355,8 +359,8 @@ function ProjectDevicePanel({ client, projectId, projectName, sources = [], mana
     </SettingsGroup>}
     {sync && <SettingsGroup title="单表同步">
       <div className="dara-device-tools">
-        <p>在已配对设备首次绑定、启动或停止同步。网页可撤销同步授权，无法停止设备上的进程。</p>
-        {!management && <Controls refresh={syncs.refresh} loading={syncs.loading} />}
+        <p>从设备端绑定或停止同步，也可在这里撤销授权。</p>
+        <Controls refresh={syncs.refresh} loading={busy || syncs.loading} />
       </div>
       <ListNotice {...syncs} count={syncs.items?.length} empty="此项目还没有单表同步绑定。" />
       {syncs.items?.map(item => {

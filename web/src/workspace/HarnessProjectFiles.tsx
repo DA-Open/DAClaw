@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
+import { Database, FileSpreadsheet, Laptop, RefreshCw, Search, Upload } from "lucide-react";
 import { HarnessError, key, pathId, type HarnessClient, type Page, type Project, type ProjectUpload, type Source } from "./harnessClient";
 import type { HarnessCapabilities } from "./harnessCapabilities";
 import { Dialog } from "./components";
@@ -20,7 +21,11 @@ export function HarnessProjectFiles({client, project, close, analyze, capabiliti
   onDiscoveryHandoff?: (value: DiscoveryHandoff) => void;
 }) {
   const path = "/projects/" + pathId(project.id);
+  const [pane, setPane] = useState<"data" | "devices">(showDevices ? "devices" : "data");
+  const [visitedDevices, setVisitedDevices] = useState(!!showDevices);
   const [sources, setSources] = useState<Source[]>([]);
+  const [sourceLoading, setSourceLoading] = useState(true);
+  const lookupId = useId();
   const [candidates, setCandidates] = useState<Source[]>();
   const [details, setDetails] = useState("");
   const [overview, setOverview] = useState<string>();
@@ -32,12 +37,14 @@ export function HarnessProjectFiles({client, project, close, analyze, capabiliti
   const [uploadNotice, setUploadNotice] = useState("");
   useEffect(() => {
     const ctrl = new AbortController();
-    void client.get<Page<Source>>(path + "/sources", ctrl.signal).then(v => setSources(v.items)).catch(e => { if (!ctrl.signal.aborted) setError(String(e)); });
+    void client.get<Page<Source>>(path + "/sources", ctrl.signal).then(v => setSources(v.items))
+      .catch(e => { if (!ctrl.signal.aborted) setError(String(e)); })
+      .finally(() => { if (!ctrl.signal.aborted) setSourceLoading(false); });
     return () => ctrl.abort();
   }, [client, path]);
-  async function run(work: () => Promise<unknown>) {
+  async function run(work?: () => Promise<unknown>) {
     setBusy(true); setError("");
-    try { await work(); setSources((await client.get<Page<Source>>(path + "/sources")).items); }
+    try { await work?.(); await refreshSources(); }
     catch (e) { setError(String(e)); } finally { setBusy(false); }
   }
   async function refreshSources() {
@@ -79,7 +86,10 @@ export function HarnessProjectFiles({client, project, close, analyze, capabiliti
     catch (problem) { setError("已保存上传回执，暂时无法刷新当前版本。" + String(problem)); }
   }
   function upload(source?: Source) {
-    return <label className="dara-file-action">{source ? "上传新版本" : "上传数据表"}<input type="file" disabled={busy || capabilityLoading}
+    return <label className={"dara-project-upload " + (source ? "dara-secondary" : "dara-primary")}
+      data-disabled={busy || capabilityLoading}>
+      <Upload size={15} aria-hidden="true" /><span>{source ? "上传新版本" : "上传数据表"}</span>
+      <input type="file" disabled={busy || capabilityLoading}
       accept=".csv,.tsv,.parquet,.xlsx" onChange={e => {
         const file = e.target.files?.[0]; e.target.value = "";
         if (!file) return;
@@ -93,17 +103,53 @@ export function HarnessProjectFiles({client, project, close, analyze, capabiliti
         void submitUpload({ file, source: source?.id, revision: source?.revision, foreground, request: key() });
       }}/></label>;
   }
-  const devicePanel = (capabilities.workspace_management === 1 || capabilities.table_sync === 1) && <HarnessProjectDeviceManagement initiallyOpen={showDevices}
-      client={client} projectId={project.id} projectName={project.name} sources={sources}
-      management={capabilities.workspace_management === 1} bridge={capabilities.local_device_bridge === 1} localConnection={localConnection}
-      sync={capabilities.table_sync === 1} onChange={onAccessChange} />;
-  return <Dialog title={project.name + " · 项目数据"} close={close} className="dara-harness-settings dara-project-files"><div className="dara-harness-settings-body">
-    {showDevices && devicePanel}
+  const deviceAvailable = capabilities.workspace_management === 1 || capabilities.table_sync === 1;
+  const showData = !deviceAvailable || pane === "data";
+  const deviceLabel = capabilities.workspace_management === 1
+    ? capabilities.table_sync === 1 ? "设备与同步" : "设备与目录授权"
+    : "单表同步";
+  return <Dialog title={project.name + " · 项目数据"} close={close} className="dara-harness-settings dara-project-files">
+    {deviceAvailable && <nav className="dara-project-view-switch" aria-label="项目数据视图">
+      <button type="button" aria-pressed={showData} onClick={() => setPane("data")}>
+        <Database size={17} aria-hidden="true" />数据表
+      </button>
+      <button type="button" aria-pressed={!showData} onClick={() => { setVisitedDevices(true); setPane("devices"); }}>
+        <Laptop size={17} aria-hidden="true" />{deviceLabel}
+      </button>
+    </nav>}
+    <div className="dara-harness-settings-body dara-project-data-pane" hidden={!showData}>
     {capabilityLoading && <p role="status">正在读取上传能力…</p>}
     {capabilityError && <div role="status"><p>暂时无法读取扩展能力，仍可使用已有项目入口。</p>
       <button type="button" className="dara-secondary" onClick={retryCapabilities}>重新读取能力</button></div>}
-    {capabilities.local_folder_tree !== 1 && capabilities.local_session !== 1 && !capabilityLoading &&
-      <p>普通网页可以上传服务器副本。关联本地文件夹和操作原件需要连接本机桥。</p>}
+    <section className="dara-project-data-tools" aria-label="项目数据工具">
+      <div className="dara-project-data-lead">
+        <div><h3>已保存的数据表</h3><p>{capabilities.local_folder_tree !== 1 && capabilities.local_session !== 1 && !capabilityLoading
+          ? "普通网页可以上传服务器副本。关联本机目录需连接本机桥。"
+          : "上传会保存项目副本，本机原件保持原样。"}</p></div>
+        <div className="dara-project-toolbar">{upload()}
+          <button type="button" className="dara-secondary" disabled={busy || sourceLoading}
+            onClick={() => { void run(); }}>
+            <RefreshCw size={15} aria-hidden="true" />刷新项目数据
+          </button>
+        </div>
+      </div>
+    <form className="dara-project-inline-form" onSubmit={event => {
+      event.preventDefault();
+      if (!busy) void run(async () => setCandidates(
+        (await client.get<Page<Source>>(path + "/available-sources?q=" + encodeURIComponent(query))).items,
+      ));
+    }}>
+      <label htmlFor={lookupId}>查找已授权的数据源</label>
+      <input id={lookupId} maxLength={160} placeholder="输入数据源名称" value={query} onChange={event => setQuery(event.target.value)} />
+      <button type="submit" disabled={busy} className="dara-secondary"><Search size={15} aria-hidden="true" />查找数据源</button>
+    </form>
+    {candidates?.length ? <ul className="dara-project-candidates" aria-label="匹配数据源">{candidates.map(c =>
+      <li key={c.path}><span>{c.name || c.path}</span><button type="button" disabled={busy} className="dara-secondary"
+        aria-label={"添加 " + (c.name || c.path)} onClick={() => void run(async () => {
+          await client.write(path + "/sources", "POST", { path: c.path });
+          setCandidates(undefined);
+        })}>添加</button></li>)}</ul> : candidates && <p role="status">没有可添加的匹配数据源。</p>}
+    </section>
     {capabilities.local_folder_tree === 1 && capabilities.local_session === 1 && <HarnessLocalFolderTree
       key={project.id + "/" + accessVersion + "/" + localConnection} client={client} projectId={project.id}
       connected={localConnection === true} onVisit={onLocalVisit}
@@ -115,24 +161,25 @@ export function HarnessProjectFiles({client, project, close, analyze, capabiliti
       reconciliation={capabilities.order_refund_reconciliation === 1 && capabilities.local_order_refund_intake === 1} />}
     {error && <p role="alert">{error}</p>}
     {uploadNotice && <p role="status">{uploadNotice}</p>}
-    <h3>项目数据副本</h3>
-    <p>上传会在当前项目服务中保存副本，不会关联文件夹或修改本机原件。</p>
-    <div className="dara-harness-row">{upload()}<button type="button" className="dara-secondary" disabled={busy}
-      onClick={() => { setError(""); void refreshSources().catch(problem => setError(String(problem))); }}>刷新项目数据</button></div>
+
     {pending && !busy && <div className="dara-harness-row">
       <button type="button" className="dara-secondary" onClick={() => submitUpload(pending)}>重试上传 {pending.file.name}</button>
       <button type="button" className="dara-secondary" onClick={() => setPending(undefined)}>取消重试</button>
     </div>}
-    <form onSubmit={e => { e.preventDefault(); void run(async () => setCandidates((await client.get<Page<Source>>(path + "/available-sources?q=" + encodeURIComponent(query))).items)); }}>
-      <label>查找已授权的数据源<input maxLength={160} value={query} onChange={e => setQuery(e.target.value)} /></label><button disabled={busy} className="dara-secondary">查找数据源</button></form>
-    {candidates?.map(c => <button key={c.path} disabled={busy} className="dara-secondary" onClick={() => void run(async () => {
-      await client.write(path + "/sources", "POST", {path: c.path}); setCandidates(undefined);
-    })}>添加 {c.name || c.path}</button>)}
-    {candidates?.length === 0 && <p>没有可添加的匹配数据源。</p>}
-    {sources.map(s => <article key={s.id}><h3>{s.name || s.path}</h3>
-      {s.revision !== undefined && <p>当前版本 {s.revision}</p>}
-      <div className="dara-harness-row"><button className="dara-secondary" disabled={!s.available || busy} onClick={() => analyze(s)}>分析此表</button>
-        <button type="button" className="dara-secondary" disabled={!s.available || busy} onClick={() => void preview(s)}>预览数据表</button>
+    <div className="dara-project-source-list">
+    {sources.map(s => <article key={s.id} aria-label={s.name || s.path} className="dara-project-table">
+      <div className="dara-project-table-main">
+        <FileSpreadsheet size={19} aria-hidden="true" />
+        <div><h3>{s.name || s.path}</h3>
+          {(s.revision !== undefined || !s.available) && <p>{s.revision !== undefined && "当前版本 " + s.revision}
+            {!s.available && (s.revision !== undefined ? " · 暂不可用" : "暂不可用")}</p>}
+        </div>
+        <div className="dara-project-toolbar">
+          <button type="button" className="dara-secondary" disabled={!s.available || busy} onClick={() => void preview(s)}>预览数据表</button>
+          <button type="button" className="dara-secondary" disabled={!s.available || busy} onClick={() => analyze(s)}>分析此表</button>
+        </div>
+      </div>
+      <details className="dara-project-table-actions"><summary>更多操作</summary><div className="dara-project-toolbar">
         <button className="dara-secondary" disabled={!s.available || busy} onClick={() => void run(async () => {
           setTable(undefined); setDetails("");
           const data = await client.get<{nodes: {name: string; upstream: string[]}[]}>(path + "/sources/" + pathId(s.id) + "/lineage");
@@ -146,11 +193,13 @@ export function HarnessProjectFiles({client, project, close, analyze, capabiliti
             onAccessChange();
             setDetails(""); setTable(undefined);
           });
-        }}>移除</button></div>
+        }}>移除</button></div></details>
       {overview === s.id && <HarnessProjectOverview key={s.id} client={client} endpoint={path + "/sources/" + pathId(s.id) + "/overview"}
         onClose={() => setOverview(undefined)} />}</article>)}
-    {!showDevices && devicePanel}
-    {!sources.length && <p>项目中暂无数据表。</p>}{details && <pre>{details}</pre>}
+    {sourceLoading ? <p role="status">正在读取项目数据…</p>
+      : !sources.length && !error && <p className="dara-project-empty">项目中暂无数据表。</p>}
+    </div>
+    {details && <pre>{details}</pre>}
     {table && <section aria-label={(table.source.name || "数据表") + " · 数据预览"}><h3>{table.source.name || "数据表"}</h3>
       {table.error ? <p role="alert">{table.error} <button type="button" className="dara-chip" disabled={busy}
         onClick={() => void preview(table.source, table.taskEnded ? undefined : table.requestKey)}>重试</button></p>
@@ -162,5 +211,11 @@ export function HarnessProjectFiles({client, project, close, analyze, capabiliti
           <PreviewTable value={table.value} />
         </>}
     </section>}
-  </div></Dialog>;
+    </div>
+    {deviceAvailable && visitedDevices && <div className="dara-harness-settings-body dara-project-device-pane" hidden={showData}>
+      <HarnessProjectDeviceManagement client={client} projectId={project.id} sources={sources}
+        management={capabilities.workspace_management === 1} bridge={capabilities.local_device_bridge === 1} localConnection={localConnection}
+        sync={capabilities.table_sync === 1} onChange={onAccessChange} />
+    </div>}
+  </Dialog>;
 }
