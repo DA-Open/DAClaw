@@ -176,7 +176,7 @@ test("a failed message keeps its draft and resends with the original idempotency
       deliveries.push({ key: request.headers()["idempotency-key"], body: request.postDataJSON() });
       if (deliveries.length === 1) return { status: 503, json: { message: "发送响应暂不可用。" } };
       clean = true;
-      return { status: 202, json: { reply_id: "history-2" } };
+      return { status: 202, json: { message_id: "sent-2", reply_id: "history-2" } };
     }
     if (clean && url.searchParams.has("after")) {
       return { json: { items: [{ id: "sent-2", position: 2, version: 2, kind: "user", text: message }], after: "cursor-2" } };
@@ -208,7 +208,7 @@ test("Dara keeps the draft and enables sending when its permanent conversation i
     if (path === "/conversations/dara") await pendingDara;
     if (path === "/conversations/dara-1/messages" && request.method() === "POST") {
       sent.push(request.postDataJSON().text);
-      return { status: 202, json: { reply_id: "dara-reply-1" } };
+      return { status: 202, json: { message_id: "dara-sent-1", reply_id: "dara-reply-1" } };
     }
   });
   await page.goto(origin + "/chat/dara");

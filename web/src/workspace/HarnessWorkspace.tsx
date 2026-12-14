@@ -54,7 +54,24 @@ type WorkspaceEntry = { panel: "skills" | "settings" | "projects" | "watches" | 
 type SourceChoice = { file: File; label: string } |
   { sourceId: string; label: string; revision?: number; requireLegacyRevisionCheck?: boolean };
 type SourceSelection = SourceChoice & { id: string; foreground?: boolean; uploaded?: UploadedAttachment & { cid: string }; error?: string };
-type Retry = { request: string; reuseReply?: string };
+type SendReceipt = { messageId?: string; workflowId?: string };
+type OutgoingMessage = {
+  request: string;
+  draft: string;
+  visit: number;
+  cid?: string;
+  text: string;
+  status: "sending" | "accepted" | "failed";
+  after?: number;
+  receipt?: SendReceipt;
+};
+type SendRetry = { request: string; cid?: string; creationUncertain?: boolean };
+
+function replacesOutgoing(item: OutgoingMessage, message: Message) {
+  if (message.kind !== "user") return false;
+  if (item.receipt?.messageId) return message.id === item.receipt.messageId;
+  return Boolean(item.receipt?.workflowId && message.workflow_id === item.receipt.workflowId);
+}
 type QuoteAttempt = { cid: string; payload: string; request: string };
 type QuoteDraft = { scope: string; file: TextQuote; dialog?: "send" | "save"; attempt?: QuoteAttempt };
 type DataReuseCandidate = { message_id: string; inputs: { name: string; revision?: number }[]; expected_revisions?: Record<string, number> };
@@ -335,8 +352,12 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
     project: string; conversation?: string; access: number; value: DiscoveryHandoff;
   }>();
   const [timelineRefresh, setTimelineRefresh] = useState(0);
+  const refreshTimeline = useRef<() => void>(undefined);
   const evidenceVisible = useRef(false);
   const [sending, setSending] = useState(false);
+  const sendingNow = useRef(false);
+  const [outgoing, setOutgoing] = useState<OutgoingMessage[]>([]);
+  const failedSends = useRef(new Map<string, SendRetry>());
   const tableInput = useRef<HTMLInputElement>(null);
   const imageInput = useRef<HTMLInputElement>(null);
   const textInput = useRef<HTMLInputElement>(null);
@@ -354,7 +375,6 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   const log = useRef<HTMLDivElement>(null);
   const anchorNode = useRef<HTMLElement>(null);
   const follow = useRef(true);
-  const retry = useRef<Retry | undefined>(undefined);
   const [reuseChoice, setReuseChoice] = useState<DataReuseChoice>();
   const seenCursor = useRef<string | undefined>(undefined);
   const currentConversation = selectedConversation(id, dara);
@@ -379,7 +399,11 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   const workspaceBinding = capabilities.workspace_wait === 1 && workspaceInput?.draft === draftKey &&
     workspaceInput.binding.project_id === activeProject ? workspaceInput.binding : undefined;
   const text = drafts[draftKey] ?? "";
+  const [visiting, setVisiting] = useState({ locationKey: location.key, visit: 0 });
+  const visit = visiting.locationKey === location.key ? visiting.visit : visiting.visit + 1;
+  if (visit !== visiting.visit) setVisiting({ locationKey: location.key, visit });
   const currentDraft = useRef(draftKey);
+  const currentVisit = useRef(visit);
   const partnerName = legacyPartnerName && (!dara || dara.title === "你的 Dara")
     ? legacyPartnerName : dara?.title || "Dara";
   const skills = useMemo(() => composerSkills(catalog), [catalog]);
@@ -390,6 +414,17 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   const selection = sourceKind ? selections[sourceKind] : undefined;
   const shownTimeline = anchor ? historical.result : timeline;
   const items = useMemo(() => active ? shownTimeline?.items ?? [] : [], [active, shownTimeline?.items]);
+  const visibleOutgoing = outgoing.filter(item => item.cid === currentConversation && Boolean(item.cid) ||
+    item.draft === draftKey && (!item.cid || !currentConversation) &&
+    (item.status !== "accepted" || item.visit === visit));
+  const unreconciled = visibleOutgoing.filter(item => !items.some(message => replacesOutgoing(item, message)) &&
+    (item.status !== "failed" || drafts[item.draft]?.trim() !== item.text));
+  // A competing timeline read may already contain the durable row while POST
+  // is still waiting for its receipt. Hold new user rows and their replies
+  // until the receipt tells us which one belongs to the pending bubble.
+  const heldUsers = new Set(anchor ? [] : items.filter(item => item.kind === "user" &&
+    visibleOutgoing.some(send => send.status === "sending" && send.after !== undefined &&
+      item.position > send.after)).map(item => item.id));
   const waitingOnDevice = items.some(item => item.workspace_wait?.status === "waiting_local");
   const hasAttachments = Object.values(selections).some(files => !!files.length);
   const quoteScope = JSON.stringify([draftKey, activeProject, workspaceEntry?.panel, research]);
@@ -412,7 +447,19 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   const timelineTasks = useMemo(() => new Set(items.flatMap(item => item.task_id ? [item.task_id] : [])), [items]);
   const replyTarget = parent && active ? byId.get(parent) : undefined;
 
-  useEffect(() => { currentDraft.current = draftKey; }, [draftKey]);
+  useLayoutEffect(() => {
+    currentDraft.current = draftKey;
+    currentVisit.current = visit;
+  }, [draftKey, visit]);
+  useEffect(() => {
+    if (!currentConversation || anchor || !items.length) return;
+    setOutgoing(current => {
+      const remaining = current.filter(item => item.cid !== currentConversation ||
+        !items.some(message => replacesOutgoing(item, message)) ||
+        (item.receipt?.workflowId && !flows[item.receipt.workflowId]?.analysis_goal));
+      return remaining.length === current.length ? current : remaining;
+    });
+  }, [items, flows, currentConversation, anchor]);
   useLayoutEffect(() => () => feishuRequest.current?.abort(), [draftKey, anchor]);
   useLayoutEffect(() => {
     quoteScopeRef.current = quoteScope;
@@ -469,12 +516,35 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
     try { sessionStorage.setItem(draftsKey(session.id), JSON.stringify(drafts)); } catch { /* The current tab still has the draft. */ }
   }, [session.id, drafts]);
 
-  function setText(value: string) {
+  function updateDraft(scope: string, change: (value: string) => string) {
     setDrafts(current => {
-      const entries = Object.entries(current).filter(([name]) => name !== draftKey);
-      if (value) entries.push([draftKey, value]);
+      const old = current[scope] ?? "";
+      const value = change(old);
+      if (value === old) return current;
+      const entries = Object.entries(current).filter(([name]) => name !== scope);
+      if (value) entries.push([scope, value]);
       return Object.fromEntries(entries.slice(-40));
     });
+  }
+
+  const setText = (value: string) => updateDraft(draftKey, () => value);
+
+  function setBubble(next: OutgoingMessage) {
+    setOutgoing(current => [...current.filter(item => item.request !== next.request), next].slice(-40));
+  }
+
+  function removeBubble(request: string) {
+    setOutgoing(current => current.filter(item => item.request !== request));
+  }
+
+  function enterSentConversation(cid: string, scope: string) {
+    const target = "chat:" + cid;
+    setDrafts(current => {
+      if (!current[scope] || current[target]) return current;
+      const { [scope]: unsent, ...rest } = current;
+      return { ...rest, [target]: unsent };
+    });
+    go("/chat/" + pathId(cid), true);
   }
 
   const refreshNavigation = useCallback(async (signal?: AbortSignal) => {
@@ -535,8 +605,11 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
     let cursor: string | undefined;
     let delay = 1500;
     let lastFullRead = 0;
+    let loading = false;
+    let refreshRequested = false;
     const desktopNotices = desktopBridge?.capabilities().then(value => value.notifications).catch(() => false);
     async function load() {
+      loading = true;
       try {
         if (document.hidden && !initial && !(desktopNotices && await desktopNotices)) return;
         const id = currentConversation!;
@@ -595,11 +668,26 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
           }
         }
       } finally {
-        if (!signal.aborted) timer = window.setTimeout(() => { void load(); }, delay);
+        loading = false;
+        const wait = refreshRequested ? 0 : delay;
+        refreshRequested = false;
+        if (!signal.aborted) timer = window.setTimeout(() => { void load(); }, wait);
       }
     }
+    const refresh = () => {
+      if (loading) refreshRequested = true;
+      else {
+        window.clearTimeout(timer);
+        void load();
+      }
+    };
+    refreshTimeline.current = refresh;
     void load();
-    return () => { abort.abort(); window.clearTimeout(timer); };
+    return () => {
+      refreshTimeline.current = undefined;
+      abort.abort();
+      window.clearTimeout(timer);
+    };
   }, [client, currentConversation, maxPages, clearRecentUnread, anchor, timelineRefresh]);
 
   useEffect(() => {
@@ -624,7 +712,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
 
   useEffect(() => {
     if (!anchor && follow.current && log.current) log.current.scrollTop = log.current.scrollHeight;
-  }, [items, anchor]);
+  }, [items, outgoing, anchor]);
 
   const locatedAnchor = historical.result ? anchor : undefined;
   useLayoutEffect(() => {
@@ -637,7 +725,10 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   function go(to: string, keep = false) {
     setDrawer(false); setPeek(undefined); setError(""); setFileProject(undefined);
     setConnectionIssue("");
-    if (to !== location.pathname + location.search) { setConversation(undefined); setTimeline({ items: [] }); setFlows({}); }
+    if (to !== location.pathname + location.search) {
+      currentVisit.current = -1;
+      setConversation(undefined); setTimeline({ items: [] }); setFlows({});
+    }
     setParent(undefined); setWorkspaceInput(undefined); setPickerProject(undefined); closeComposerMenu(); setReminder(undefined);
     setDiscoveryDraft(undefined);
     feishuRequest.current?.abort();
@@ -648,7 +739,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
     setReadingQuote(undefined);
     follow.current = true;
     if (!keep) {
-      draftConversation.current = undefined; setSelections({}); setSkillId(undefined); retry.current = undefined;
+      draftConversation.current = undefined; setSelections({}); setSkillId(undefined);
     }
     navigate(to);
   }
@@ -683,7 +774,6 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
 
   function removeSource(kind: SourceKind, id?: string) {
     setSelections(current => ({ ...current, [kind]: id ? current[kind]?.filter(item => item.id !== id) : [] }));
-    retry.current = undefined;
   }
 
   function chooseSources(kind: SourceKind, values: SourceChoice[], usePreferred = false) {
@@ -702,7 +792,6 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
     setSelections(current => ({ ...current, [kind]: [...previous, ...added.map(item => ({
       ...item, id: key(), foreground: kind === "table" && capabilities.foregroundUploads,
     }))] }));
-    retry.current = undefined;
     setPickerProject(undefined);
     setError("");
     editor.current?.focus();
@@ -839,6 +928,13 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
     const request = new AbortController();
     quoteSend.current = request;
     const signal = AbortSignal.any([request.signal, AbortSignal.timeout(60000)]);
+    const requestId = quote.attempt?.request ?? key();
+    const bubble: OutgoingMessage = { request: requestId, draft: draftKey, visit, cid: currentConversation,
+      text: text.trim(), status: "sending", after: active ? latestUserPosition : undefined };
+    const restoreDraft = () => updateDraft(draftKey, current => current || text);
+    setBubble(bubble);
+    updateDraft(draftKey, current => current === text ? "" : current);
+    follow.current = true;
     setQuoteDraft({ ...quote, dialog: undefined });
     setSending(true);
     setError("");
@@ -858,22 +954,24 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
             draftConversation.current = { draft: draftKey, cid };
           }
         }
-        attempt = { cid, payload: quoteMessage, request: key() };
+        attempt = { cid, payload: quoteMessage, request: requestId };
         setQuoteDraft({ ...quote, dialog: undefined, attempt });
       }
       const accepted = await client.write<{ message_id?: string }>(messagePath(attempt.cid), "POST",
         { text: attempt.payload, mode: "text" }, attempt.request, signal);
       if (!accepted.message_id) throw new Error("Missing message receipt");
+      setBubble({ ...bubble, cid: attempt.cid, status: "accepted", receipt: { messageId: accepted.message_id } });
       if (request.signal.aborted) return;
       setQuoteDraft(undefined);
-      setText("");
-      retry.current = undefined;
       draftConversation.current = undefined;
       follow.current = true;
-      if (!currentConversation) go("/chat/" + pathId(attempt.cid), true);
-      else setTimelineRefresh(value => value + 1);
+      if (!currentConversation) enterSentConversation(attempt.cid, draftKey);
+      else refreshTimeline.current?.();
       void refreshNavigation().catch(() => {});
     } catch (problem) {
+      restoreDraft();
+      if (request.signal.aborted) removeBubble(requestId);
+      else setBubble({ ...bubble, status: "failed" });
       if (request.signal.aborted) return;
       if (!attempt) {
         setError("尚未发送引用。请先在最近对话中核对是否已创建会话。");
@@ -885,6 +983,10 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
         setError("没有收到这条消息的受理回执。可以重试同一条消息。");
       }
     } finally {
+      if (request.signal.aborted && !attempt) {
+        removeBubble(requestId);
+        restoreDraft();
+      }
       quoteSend.current = undefined;
       setSending(false);
     }
@@ -892,7 +994,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
 
   async function send(event?: FormEvent, reuseReply?: string) {
     event?.preventDefault();
-    if (!canSend) return;
+    if (!canSend || sendingNow.current) return;
     if (quote) {
       if (!reuseReply) setQuoteDraft({ ...quote, dialog: "send" });
       return;
@@ -911,30 +1013,46 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
       }
     }
     const question = text.trim();
+    const fingerprint = JSON.stringify([draftKey, text, parent, reuseReply, skillId, workspaceBinding?.id,
+      selection?.map(item => [item.id, "sourceId" in item ? item.revision : undefined])]);
+    const operation = failedSends.current.get(fingerprint) ?? { request: key() };
+    if (operation.creationUncertain) {
+      setError("尚未确认新对话是否已创建。请从最近对话打开后再发送。");
+      void refreshNavigation().catch(() => {});
+      return;
+    }
+    const previousConversation = draftConversation.current;
+    let cid = currentConversation ?? operation.cid ??
+      (previousConversation?.draft === draftKey ? previousConversation.cid : undefined);
+    const bubble: OutgoingMessage = {
+      request: operation.request, draft: draftKey, visit, cid, text: question,
+      status: "sending", after: active ? latestUserPosition : undefined,
+    };
+    const stillHere = () => currentDraft.current === draftKey && currentVisit.current === visit;
+    const restoreDraft = () => updateDraft(draftKey, current => current || text);
+    sendingNow.current = true;
+    setBubble(bubble);
+    updateDraft(draftKey, current => current === text ? "" : current);
+    follow.current = true;
     setSending(true); setError("");
-    const pending = retry.current;
-    const operation = pending && pending.reuseReply === reuseReply ? pending : { request: key(), reuseReply };
-    retry.current = operation;
     try {
-      let cid = currentConversation;
       if (!cid) {
-        if (draftConversation.current?.draft !== draftKey) draftConversation.current = { draft: draftKey };
-        const draft = draftConversation.current;
-        if (!draft.cid) {
-          const conversation = await client.write<Conversation>("/conversations", "POST", {
-            title: question.replace(/\s+/g, " ").slice(0, 80), project_id: project,
-          });
-          draft.cid = conversation.id;
-        }
-        cid = draft.cid;
+        const conversation = await client.write<Conversation>("/conversations", "POST", {
+          title: question.replace(/\s+/g, " ").slice(0, 80), project_id: project,
+        });
+        cid = conversation.id;
+        if (stillHere()) draftConversation.current = { draft: draftKey, cid };
       }
+      operation.cid = cid;
+      let receipt: SendReceipt;
       if (workspaceBinding) {
         if (reuseReply) throw new Error("目录留题需独立提交。");
-        const receipt = await client.write<WorkspaceWaitReceipt>(messagePath(cid), "POST", {
+        const accepted = await client.write<WorkspaceWaitReceipt>(messagePath(cid), "POST", {
           text: question, mode: "text", workspace_binding_id: workspaceBinding.id,
         }, operation.request);
-        if (!receipt.workspace_wait) throw new Error("没有收到目录留题的回执，请重试同一操作。");
-        refreshAfterWorkspaceWait(receipt);
+        if (!accepted.workspace_wait) throw new Error("没有收到目录留题的回执，请重试同一操作。");
+        if (stillHere()) refreshAfterWorkspaceWait(accepted);
+        receipt = { messageId: accepted.message_id };
       } else if (sourceKind && selection?.length) {
         const checkVersions = sourceKind === "table" && capabilities.table_input_revisions === 1;
         const exactSources = checkVersions ? [] : selection.flatMap(item =>
@@ -976,51 +1094,74 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
         if (uploadFailed) throw new Error("有附件上传失败。请重试或移除对应文件后发送。");
         const versions = checkVersions ? { expected_revisions: revisions } : {};
         if (skillId === "data_expert") {
-          await client.write<Flow>(convPath(cid) + "/data-workflows", "POST", {
+          const flow = await client.write<Flow>(convPath(cid) + "/data-workflows", "POST", {
             transform: "整理所选表以供后续分析。保留原字段和可读数据，规范空值与类型，保留来源血缘。分析目标：" + question.slice(0, 7600),
             analysis: question, source_ids: sourceIds, attachment_ids: files, ...versions,
           }, operation.request);
+          receipt = { workflowId: flow.id };
         } else {
           const skill = catalog?.find(value => value.id === skillId);
           if (!skill?.enabled) throw new Error("所选技能当前不可用。");
-          await client.write(messagePath(cid), "POST", {
+          const response = await client.write<{ message_id?: string }>(messagePath(cid), "POST", {
             text: question, mode: skill.mode, skills: [skill.id], attachment_ids: files, source_ids: sourceIds, reply_to: parent,
             ...versions,
           }, operation.request);
+          receipt = { messageId: response.message_id };
         }
       } else if (reuseReply && capabilities.table_input_revisions === 1) {
         const expected = reuseChoice?.items.find(item => item.message_id === reuseReply)?.expected_revisions;
         if (!expected || !Object.keys(expected).length) throw new Error("请选择要重新分析的历史任务。");
-        await client.write<Flow>(convPath(cid) + "/data-workflows/reuse", "POST", {
+        const flow = await client.write<Flow>(convPath(cid) + "/data-workflows/reuse", "POST", {
           text: question, reply_to: reuseReply, expected_revisions: expected,
         }, operation.request);
+        receipt = { workflowId: flow.id };
       } else {
         const writingPrompt = "请帮我写一份文稿，要求如下：\n" + question;
         const prompt = skillId === "writing" && !question.startsWith("请帮我写") && writingPrompt.length <= 8000 ? writingPrompt : question;
         const path = messagePath(cid) + (capabilities.table_input_revisions === 1 ? "?include_input_revisions=true" : "");
-        const result = await client.write<{ reuse_candidates?: DataReuseCandidate[]; message?: string }>(path, "POST", {
+        const result = await client.write<{ message_id?: string; reuse_candidates?: DataReuseCandidate[]; message?: string }>(path, "POST", {
           text: prompt, mode: "text", reply_to: reuseReply ?? parent,
           ...(skillId === "web_search" && { skills: ["web_search"] }),
         }, operation.request);
-        if (result.reuse_candidates?.length) {
-          setReuseChoice({draft: draftKey, question, items: result.reuse_candidates, message: result.message});
+        if (result.reuse_candidates) {
+          removeBubble(operation.request);
+          restoreDraft();
+          if (stillHere()) setReuseChoice({ draft: draftKey, question, items: result.reuse_candidates, message: result.message });
           return;
         }
+        receipt = { messageId: result.message_id };
       }
-      setReuseChoice(undefined);
-      setText("");
-      if (currentDraft.current === draftKey) {
+      if (!receipt.messageId && !receipt.workflowId) throw new Error("没有收到消息受理回执，可以重试同一条消息。");
+      failedSends.current.delete(fingerprint);
+      setBubble({ ...bubble, cid, receipt, status: "accepted" });
+      if (stillHere()) {
+        setReuseChoice(undefined);
         draftConversation.current = undefined;
         if (sourceKind) removeSource(sourceKind);
         if (skillId === "web_search") setSkillId(undefined);
-        setParent(undefined); setWorkspaceInput(undefined); retry.current = undefined;
+        setParent(undefined); setWorkspaceInput(undefined);
         follow.current = true;
-        if (!currentConversation) go("/chat/" + pathId(cid), true);
+        if (!currentConversation) enterSentConversation(cid, draftKey);
         else if (anchor) go(location.pathname, true);
+        else if (!workspaceBinding) refreshTimeline.current?.();
+        void refreshNavigation().catch(() => {});
       }
-      void refreshNavigation().catch(() => {});
-    } catch (error) { setError(String(error)); }
-    finally { setSending(false); }
+    } catch (error) {
+      if (!cid && (!(error instanceof HarnessError) || error.status >= 500 || error.status === 408)) {
+        operation.creationUncertain = true;
+        void refreshNavigation().catch(() => {});
+      }
+      const retained = failedSends.current;
+      retained.set(fingerprint, operation);
+      if (retained.size > 40) retained.delete(retained.keys().next().value!);
+      restoreDraft();
+      setBubble({ ...bubble, status: "failed" });
+      if (stillHere()) setError(operation.creationUncertain
+        ? "尚未确认新对话是否已创建。请从最近对话打开后再发送。" : String(error));
+    } finally {
+      sendingNow.current = false;
+      setSending(false);
+    }
   }
 
   function closeFeishu() {
@@ -1095,7 +1236,6 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
     setWorkspaceInput(undefined);
     setSkillId(current => current === skill ? undefined : skill);
     closeDirectory(); closeComposerMenu();
-    retry.current = undefined;
     window.requestAnimationFrame(() => editor.current?.focus());
   }
   function shortcut({ id: skill, icon: Icon, label }: ComposerSkill) {
@@ -1109,7 +1249,6 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
     setParent(item.id);
     setReminder(undefined);
     setError("");
-    retry.current = undefined;
     window.requestAnimationFrame(() => editor.current?.focus());
   }
 
@@ -1361,8 +1500,8 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
       {connectionIssue && id && !anchor && <div className="dara-save-warning" role="alert">正在重新连接 · {connectionIssue}</div>}
       {scheduled ? <HarnessScheduledTasks client={client} openMessage={message => go(daraMessagePath(message))} /> :
         attention ? <HarnessAttentionPage client={client} dara={dara?.id} /> : research ? <ResearchPage account={session.id} client={client} /> : <>
-        {id === "dara" && <div className={items.length ? "dara-harness-portrait" : "dara-harness-portrait is-empty"}>
-          <DaraProfile name={partnerName} compact={items.length > 0} disabled={!dara} rename={renameDara} />
+        {id === "dara" && <div className={items.length || unreconciled.length ? "dara-harness-portrait" : "dara-harness-portrait is-empty"}>
+          <DaraProfile name={partnerName} compact={items.length + unreconciled.length > 0} disabled={!dara} rename={renameDara} />
         </div>}
         {anchor && <div className="dara-history-anchor-bar">
           {historical.error ? <span role="alert">{historical.error}</span> : <span role="status">
@@ -1371,7 +1510,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
           {historical.retryable && <button type="button" className="dara-secondary" onClick={historical.retry}>重新定位</button>}
           <button type="button" className="dara-secondary" onClick={() => go(location.pathname, true)}>返回最新消息</button>
         </div>}
-        {id && (id !== "dara" || items.length > 0 || feishuHistory.items.length > 0) && <div className="dara-log" ref={log} onScroll={event => {
+        {(unreconciled.length > 0 || (id && (id !== "dara" || items.length > 0 || feishuHistory.items.length > 0))) && <div className="dara-log" ref={log} onScroll={event => {
           const node = event.currentTarget; follow.current = node.scrollHeight - node.scrollTop - node.clientHeight < 100;
         }}><div className="dara-thread" aria-label="对话消息">
           {active && shownTimeline?.before && <button type="button" className="dara-secondary" disabled={historical.loadingMore} onClick={() => {
@@ -1381,6 +1520,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
           }}>加载更早消息</button>}
           {historical.moreError && <p role="alert">{historical.moreError}</p>}
           {items.map(item => {
+            if (heldUsers.has(item.id) || (item.kind === "assistant" && item.reply_to && heldUsers.has(item.reply_to))) return null;
             const anchored = item.id === locatedAnchor;
             const anchorProps = anchored ? { ref: anchorNode, tabIndex: -1, "aria-label": "已定位的原消息" } : {};
             const turnClass = anchored ? "dara-turn dara-history-anchor-target" : "dara-turn";
@@ -1397,7 +1537,8 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
               return <section className={turnClass} key={item.id} {...anchorProps}><div className="dara-user-message">
                 {item.quote && !item.workflow_id && <blockquote className="dara-reply-quote">{item.quote.text}</blockquote>}
                 {item.channel === "feishu" && <small>来自飞书私聊</small>}
-                <p>{flow?.analysis_goal || item.text}</p>
+                <p>{flow?.analysis_goal || visibleOutgoing.find(send =>
+                  send.receipt?.workflowId && send.receipt.workflowId === item.workflow_id)?.text || item.text}</p>
                 {item.reused_from_message_id && <small>复用历史分析的数据</small>}
                 {active && !!item.inputs?.length && <HarnessMessageInputs client={client} cid={active.id} mid={item.id}
                   inputs={item.inputs} showVersions={!!item.reused_from_message_id} />}
@@ -1461,6 +1602,12 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
                 } : undefined} />}
             </div></section>;
           })}
+          {unreconciled.map(item => <section className="dara-turn" key={item.request}>
+            <div className="dara-user-message">
+              <p>{item.text}</p>
+              <small role="status">{item.status === "sending" ? "正在发送…" : item.status === "accepted" ? "已提交" : "未确认受理"}</small>
+            </div>
+          </section>)}
           {canOpenFeishu && <FeishuSendHistory history={feishuHistory}
             inspect={record => setFeishuDraft({ scope: draftKey, text: record.text, record })} />}
         </div></div>}
@@ -1476,14 +1623,13 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
               client={client} projectId={activeProject} conversationId={currentConversation} capabilities={capabilities}
               selection={workspaceBinding} blocked={workspaceBlocked} onSelect={binding => {
                 setWorkspaceInput(binding ? { draft: draftKey, binding } : undefined);
-                retry.current = undefined;
               }} />}
             {localEvidenceFolder && capabilities.local_workspace_snapshots === 1 && activeProject && active && !anchor &&
               <LocalEvidenceComposer key={active.id + "/" + accessVersion} client={client} projectId={activeProject}
                 conversationId={active.id} question={text} suggestedPaths={evidencePaths} blocked={workspaceBlocked || !!workspaceBinding}
                 onSubmitted={() => {
                   setDiscoveryDraft(undefined);
-                  setText(""); retry.current = undefined; follow.current = true;
+                  setText(""); follow.current = true;
                   setTimelineRefresh(value => value + 1);
                   void refreshNavigation().catch(() => {});
                 }} />}
@@ -1508,7 +1654,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
             {parent && <p className="dara-harness-source">
               <span>{replyTarget?.status === "unavailable" ? "引用内容已不可用" :
                 replyTarget?.text || replyTarget?.notice?.topic || "引用选中的消息"}</span>
-              <button type="button" onClick={() => { setParent(undefined); retry.current = undefined; }}>取消引用</button></p>}
+              <button type="button" onClick={() => setParent(undefined)}>取消引用</button></p>}
             {selectedSkill && <div className="dara-harness-current-skill"><button type="button" className="dara-selected-skill"
               aria-label="清除已选技能" disabled={sending} onClick={() => chooseSkill(selectedSkill.id)}>{selectedSkill.label}<X size={14} aria-hidden="true" /></button></div>}
             <SelectedAttachments files={selections} active={sourceKind} busy={sending} remove={removeSource} retry={(kind, id) => void retryUpload(kind, id)} />
@@ -1528,8 +1674,9 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
               onChange={event => { const files = Array.from(event.currentTarget.files ?? []); event.currentTarget.value = ""; chooseFiles("table", files); }} />
             {canAddImage && <input ref={imageInput} type="file" aria-label="选择本机图片" hidden accept={attachmentFormats.image}
               onChange={event => { const files = Array.from(event.currentTarget.files ?? []); event.currentTarget.value = ""; chooseFiles("image", files); }} />}
-            <textarea ref={editor} aria-label="消息" placeholder={id === "dara" ? `给 ${partnerName} 发消息` : "给 DaraOS 发消息"} rows={2} value={text} maxLength={8000} disabled={sending || Boolean(quote?.attempt)}
-              onChange={event => { setText(event.target.value); retry.current = undefined; setReuseChoice(undefined); }}
+            <textarea ref={editor} aria-label="消息" placeholder={id === "dara" ? `给 ${partnerName} 发消息` : "给 DaraOS 发消息"} rows={2} value={text} maxLength={8000}
+              disabled={(sending && !outgoing.some(item => item.status === "sending")) || Boolean(quote?.attempt)}
+              onChange={event => { setText(event.target.value); setReuseChoice(undefined); }}
               onKeyDown={event => {
                 if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
                   event.preventDefault(); event.currentTarget.form?.requestSubmit();
