@@ -33,9 +33,15 @@ function Quote-Argument([string]$argument) {
     '"' + (($argument -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"'
 }
 
-function Start-DaraApp([string]$app, [string[]]$arguments, [bool]$recovering) {
+function Restart-Arguments([string]$json) {
+    # Windows PowerShell 5.1 emits the JSON array as one pipeline object.
+    [string[]]$decoded = ConvertFrom-Json -InputObject $json
+    return ($decoded | ForEach-Object { Quote-Argument $_ }) -join ' '
+}
+
+function Start-DaraApp([string]$app, [string]$arguments, [bool]$recovering) {
     $start = [Diagnostics.ProcessStartInfo]::new($app)
-    $start.Arguments = ($arguments | ForEach-Object { Quote-Argument $_ }) -join ' '
+    $start.Arguments = $arguments
     $start.WorkingDirectory = [IO.Directory]::GetParent($app).Parent.FullName
     $start.UseShellExecute = $false
     foreach ($name in @($start.EnvironmentVariables.Keys)) {
@@ -169,7 +175,7 @@ try {
         $root = [IO.Directory]::GetParent($appPath).Parent.Parent.Parent.FullName
         $currentVersion = $env:DARA_UPDATE_CURRENT
         $version = $env:DARA_UPDATE_VERSION
-        $arguments = @(ConvertFrom-Json -InputObject $env:DARA_UPDATE_RESTART_ARGS)
+        $arguments = Restart-Arguments $env:DARA_UPDATE_RESTART_ARGS
         if ($version -notmatch '^\d{1,8}\.\d{1,8}\.\d{1,8}$' -or
             !(Same-Path (Get-RegisteredApp $root $currentVersion) $appPath)) { throw 'registration' }
     }

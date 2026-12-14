@@ -10,7 +10,9 @@ The **模型** settings page accepts the service URL, model, and API key for the
 
 Run `packaging/release/build-daraos-release.ps1` with the revision, version, runtime and compiler parameters below. It builds the personal Web app once and produces `DaraOS-Web.zip`, `DaraOS-Setup.exe`, and their manifests. The installer checks version, revision, and every file hash before staging the shared Web assets. For Web only, use `-WebOnly` without the runtime parameters. With the dependencies already cached, `-Offline` disables npm network access.
 
-The output directory is local. Use the [Web deployment instructions](../release/Web-deploy.md) for a separate lab site. The **DaraOS Release Artifacts** workflow builds candidates on DaraOS updates, matching release tags, or manual dispatch. It stores build artifacts without deploying them. The default installer has updates unconfigured. Set build-time update trust only for the intended distribution channel and keep its signing key outside the source tree and artifacts.
+The output directory is local. Use the [Web deployment instructions](../release/Web-deploy.md) for a separate lab site. The **DaraOS Release Artifacts** workflow normally builds and stores review artifacts without publishing them. A protected product tag can publish only when distribution has been explicitly configured.
+
+The unified release installer includes the public key for the DaraOS GitHub update channel. The desktop checks only when the user selects **Settings → Version → Check for updates**. It verifies the signed manifest at `stable.json` on the public `daraos-updates` branch and downloads the matching GitHub Releases asset only after the user chooses to install it. An approved update reuses the existing install and data directories, then reopens DaraOS. Starting the desktop does not check for updates or open an update dialog. Opening the installer directly still shows the regular Setup wizard. Keep any signing private key outside source control and release artifacts.
 
 ## Build Windows separately
 

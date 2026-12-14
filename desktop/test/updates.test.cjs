@@ -349,6 +349,27 @@ test('only a trusted app-window main frame can explicitly check after startup', 
   assert.deepEqual(effects, ['shown', 'manual', 'install']);
 });
 
+test('Windows PowerShell preserves the separate arguments of the installed desktop on restart', {
+  skip: process.platform !== 'win32',
+}, async () => {
+  const filename = path.join(__dirname, '..', 'update-handoff.ps1');
+  const script = await fs.readFile(filename, 'utf8');
+  const definitions = script.slice(0, script.indexOf('function Assert-PrivateStage'));
+  const argumentsJson = JSON.stringify(['--local-data', 'C:\\Trial Space\\data', '--hidden']);
+  const commands = definitions + '\n'
+    + "Restart-Arguments '[]' | ForEach-Object { [Console]::WriteLine('[' + $_ + ']') }\n"
+    + `[Console]::WriteLine((Restart-Arguments '${argumentsJson}'))\n`;
+  const powershell = path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const child = spawn(powershell, ['-NoProfile', '-NonInteractive', '-EncodedCommand',
+    Buffer.from(commands, 'utf16le').toString('base64')], { windowsHide: true });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
+  child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+  assert.deepEqual(await once(child, 'close'), [0, null], stderr);
+  assert.equal(stdout.trim().replace(/\r\n/g, '\n'), '[]\n"--local-data" "C:\\Trial Space\\data" "--hidden"');
+});
+
 test('Windows private stage and native handoff pin the own process and retain locked bytes before approval', {
   skip: process.platform !== 'win32',
 }, async t => {
