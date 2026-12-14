@@ -77,3 +77,51 @@ jobs:
             out/dara-release/payload.sha256
             out/dara-release/release-artifacts.json
           if-no-files-found: error
+
+  publish:
+    # Deployment is opt-in. Protect this environment with tag rules and a
+    # reviewer. Neither the build job nor a manual trial receives its key.
+    if: github.repository == 'DA-Open/DAClaw' && github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'daraos-v') && vars.DARAOS_ENABLE_RELEASES == 'true'
+    needs: build
+    runs-on: windows-2022
+    environment: daraos-release
+    permissions:
+      actions: read
+      contents: write
+    concurrency:
+      group: daraos-stable
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24.15.0'
+      - name: Download the exact unified build
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = (Get-Content -LiteralPath packaging/release/candidate-version.txt -Raw).Trim()
+          $tip = gh api repos/DA-Open/DAClaw/commits/DaraOS --jq .sha
+          if ($LASTEXITCODE -or $tip -cne $env:GITHUB_SHA) { throw 'Only the current DaraOS tip may publish automatically.' }
+          gh run download $env:GITHUB_RUN_ID --repo DA-Open/DAClaw --name "daraos-$version-$env:GITHUB_SHA" --dir out/dara-release
+          if ($LASTEXITCODE) { throw 'Cannot retrieve the reviewed release.' }
+          $metadata = Get-Content out/dara-release/release-artifacts.json -Raw | ConvertFrom-Json
+          if ($metadata.commit -cne $env:GITHUB_SHA -or $metadata.version -cne $version) { throw 'Build identity mismatch.' }
+      - name: Sign and publish the approved version
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DARAOS_SIGNING_KEY: ${{ secrets.DARAOS_SIGNING_KEY }}
+        run: |
+          if (!$env:DARAOS_SIGNING_KEY) { throw 'Missing environment signing key.' }
+          $key = Join-Path $env:RUNNER_TEMP ("daraos-" + [guid]::NewGuid().ToString('N') + ".pem")
+          try {
+            [IO.File]::WriteAllText($key, $env:DARAOS_SIGNING_KEY)
+            Remove-Item Env:DARAOS_SIGNING_KEY
+            ./packaging/release/publish-github.ps1 -Release out/dara-release -PrivateKey $key -Output out/signed -Publish
+          } finally {
+            if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key }
+          }
