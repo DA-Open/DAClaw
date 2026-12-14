@@ -55,35 +55,139 @@ async function screenshot(page, name) {
   if (evidence) await page.screenshot({ path: evidence + "/" + name + ".png", animations: "disabled" });
 }
 
-test("shows the local UI build identity separately from the API requirement and tolerates legacy bundles", async t => {
+test("checking the website is manual, keeps the loaded build, and can defer or refresh", async t => {
   const page = await context(t, { width: 904, height: 881 }, () => undefined);
   const artifactCommit = process.env.DARA_SETTINGS_REAL_COMMIT;
+  const artifactVersion = process.env.DARA_SETTINGS_REAL_VERSION ?? "0.2.4";
   const commit = artifactCommit ?? "a".repeat(40);
-  let hasStamp = true;
+  let status = 200;
+  let version = artifactVersion;
+  let siteCommit = commit;
   let stampReads = 0;
   await page.route("**/assets/dara-release.json", route => {
     assert.equal(route.request().headers().authorization, undefined);
     stampReads += 1;
-    if (hasStamp && artifactCommit) return route.continue();
-    return route.fulfill(hasStamp ? { json: { version: "0.2.4", commit, api_compat: "harness-v1", pg_schema: "0024" } }
-      : { status: 404 });
+    return route.fulfill({ status, json: { version, commit: siteCommit, api_compat: "harness-v1", pg_schema: "0028" } });
   });
   await page.goto(origin);
   await page.getByRole("button", { name: "验收身份的个人设置" }).click();
   const settings = page.getByRole("dialog", { name: "设置" });
+  await settings.getByRole("button", { name: "版本", exact: true }).click();
+  const check = settings.getByRole("button", { name: "检查更新" });
+  await check.waitFor();
   assert.equal(stampReads, 0);
-  await settings.getByRole("button", { name: "版本", exact: true }).click();
-  await settings.getByText("0.2.4", { exact: true }).waitFor();
-  await settings.getByText("构建要求的 API 兼容级别", { exact: true }).waitFor();
-  assert.equal(await settings.getByText("harness-v1", { exact: true }).count(), 1);
+  assert.equal(await settings.getByRole("button", { name: "一键更新" }).count(), 0);
+  await check.click();
+  if (!artifactCommit) {
+    await settings.getByText("未记录", { exact: true }).waitFor();
+    await settings.getByText(/当前页面未记录构建版本/).waitFor();
+    assert.equal(await settings.getByRole("button", { name: "刷新加载" }).count(), 0);
+    assert.equal(stampReads, 1);
+    return;
+  }
+  await settings.getByText("已加载站点当前版本").waitFor();
   assert.equal(await settings.getByText(commit.slice(0, 12), { exact: true }).getAttribute("title"), commit);
+  assert.equal(await settings.getByText("harness-v1", { exact: true }).count(), 1);
+
+  version = "9.8.7";
+  siteCommit = "c".repeat(40);
+  await check.click();
+  await settings.getByText("站点现可加载版本 9.8.7").waitFor();
+  await settings.getByText(artifactVersion, { exact: true }).waitFor();
   await screenshot(page, "ui-release-version");
-  hasStamp = false;
-  await settings.getByRole("button", { name: "个人信息", exact: true }).click();
+  await settings.getByRole("button", { name: "暂不更新" }).click();
+  await settings.getByText("已暂缓刷新").waitFor();
+  assert.equal(await settings.getByRole("button", { name: "刷新加载" }).count(), 0);
+  status = 503;
+  await check.click();
+  await settings.getByText("无法读取站点版本，可以重试").waitFor();
+  status = 200;
+  await check.click();
+  await Promise.all([
+    page.waitForEvent("framenavigated", frame => frame === page.mainFrame()),
+    settings.getByRole("button", { name: "刷新加载" }).click(),
+  ]);
+  assert.equal(stampReads, 4);
+});
+
+test("a paired browser points to desktop settings and has no install action", async t => {
+  const page = await context(t, { width: 904, height: 881 }, path => path === "/me/browser-session"
+    ? { available: true, remembered: true, pairing_admin: false } : undefined);
+  await page.goto(origin);
+  await page.getByRole("button", { name: "验收身份的个人设置" }).click();
+  const settings = page.getByRole("dialog", { name: "设置" });
   await settings.getByRole("button", { name: "版本", exact: true }).click();
-  await settings.getByText("此构建未提供版本信息", { exact: true }).waitFor();
-  assert.equal(await settings.getByText("harness-v1", { exact: true }).count(), 0);
-  assert.equal(stampReads, 2);
+  await settings.getByText(/升级应用请回到桌面/).waitFor();
+  assert.equal(await settings.getByRole("button", { name: "一键更新" }).count(), 0);
+});
+
+test("desktop shows inline check, defer, confirmation, progress and recoverable failure", async t => {
+  const page = await context(t, { width: 904, height: 881 }, () => undefined);
+  await page.addInitScript(() => {
+    let state = { status: "configured", currentVersion: "0.2.4" };
+    let watcher;
+    const history = [];
+    const set = (status, rest = {}) => {
+      state = { status, currentVersion: "0.2.4", ...rest };
+      watcher?.(state);
+      return state;
+    };
+    window.qaUpdates = { history, empty: true, finish: null };
+    window.daraDesktop = {
+      credentialIsolation: false,
+      capabilities: async () => ({ remember: false, notifications: false }),
+      updates: {
+        watch(listener) { watcher = listener; return () => { watcher = null; }; },
+        status: async () => state,
+        async check() {
+          history.push("check");
+          return window.qaUpdates.empty ? set("empty") :
+            set("available", { version: "0.2.5", notes: "<b>试验发布说明</b>\n第二行" });
+        },
+        async install() {
+          history.push("install");
+          set("downloading", { version: "0.2.5" });
+          await new Promise(resolve => { window.qaUpdates.finish = resolve; });
+          return set("integrity");
+        },
+        async dismiss() { history.push("dismiss"); return set("deferred"); },
+      },
+    };
+  });
+  let metadataRequests = 0;
+  await page.route("**/assets/dara-release.json", route => {
+    metadataRequests++;
+    return route.fulfill({ status: 500 });
+  });
+  const effects = () => page.evaluate(() => window.qaUpdates.history);
+  await page.goto(origin);
+  await page.getByRole("button", { name: "验收身份的个人设置" }).click();
+  const settings = page.getByRole("dialog", { name: "设置" });
+  await settings.getByRole("button", { name: "版本", exact: true }).click();
+  await settings.getByText("尚未检查更新").waitFor();
+  assert.deepEqual(await effects(), []);
+  const check = settings.getByRole("button", { name: "检查更新" });
+  await check.click();
+  await settings.getByText("发布渠道尚无正式版本").waitFor();
+  await page.evaluate(() => { window.qaUpdates.empty = false; });
+  await check.click();
+  await settings.getByText("可用版本 0.2.5").waitFor();
+  await settings.getByText(/<b>试验发布说明<\/b>/).waitFor();
+  await screenshot(page, "desktop-release-offer");
+  await settings.getByRole("button", { name: "暂不更新" }).click();
+  await settings.getByText("已暂缓更新").waitFor();
+  assert.deepEqual(await effects(), ["check", "check", "dismiss"]);
+  await check.click();
+  await settings.getByRole("button", { name: "一键更新" }).click();
+  await settings.getByText("正在下载并核验安装包…").waitFor();
+  assert.equal(await check.isDisabled(), true);
+  assert.equal(await settings.getByRole("button", { name: "一键更新" }).count(), 0);
+  await page.evaluate(() => window.qaUpdates.finish());
+  await settings.getByText("安装包长度或摘要不符").waitFor();
+  await check.click();
+  await settings.getByText("可用版本 0.2.5").waitFor();
+  assert.deepEqual(await effects(), ["check", "check", "dismiss", "check", "install", "check"]);
+  assert.equal(metadataRequests, 0);
 });
 
 test("personal account identifies the authentication method and explains disabled webpage and bot access", async t => {

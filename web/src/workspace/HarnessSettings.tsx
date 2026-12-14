@@ -23,7 +23,7 @@ const sections = {
   关注: { icon: Bell, description: "管理关注指标的触发方式和提醒频率。" },
   设备: { icon: Laptop, description: "查看配对设备、所属项目和设备授权。" },
   飞书: { icon: Send, description: "选择用哪个机器人接收 Dara 提醒。" },
-  版本: { icon: Info, description: "查看当前界面构建及其 API 兼容要求。" },
+  版本: { icon: Info, description: "查看当前版本，按需检查更新。" },
 } as const;
 type Section = keyof typeof sections;
 const loginMethods = { feishu: "飞书登录", bearer: "访问令牌", local_session: "本机浏览器登录" };
@@ -71,7 +71,7 @@ export function HarnessSettings({ feishuLogin, client, dara, me, onMe, close, si
     if (section === "个人信息") void client.get<AccountIdentity>("/me/session", signal).then(value => {
       if (!signal.aborted) setIdentity(value);
     }).catch(report);
-    if (section === "个人信息") void client.browserSession(signal).then(value => {
+    if (section === "个人信息" || (section === "版本" && !desktopBridge)) void client.browserSession(signal).then(value => {
       if (!signal.aborted) setBrowserSession(value);
     }).catch(() => {});
     return () => ctrl.abort();
@@ -256,7 +256,7 @@ export function HarnessSettings({ feishuLogin, client, dara, me, onMe, close, si
       </>}
       {section === "关注" && <HarnessWatchSettings client={client} dara={dara} />}
       {section === "飞书" && <HarnessFeishuSettings client={client} nickname={me.nickname} />}
-      {section === "版本" && <HarnessBuildSettings />}
+      {section === "版本" && <HarnessBuildSettings pairedBrowser={browserSession?.pairing_admin === false} />}
       {status && <p role="status">{status}</p>}
     </section>
   </Dialog>;

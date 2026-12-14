@@ -10,6 +10,17 @@ if (process.isMainFrame) {
     login: (token, remember) => ipcRenderer.invoke('dara:session-login', token, remember),
     restore: () => ipcRenderer.invoke('dara:session-restore'),
     forget: () => ipcRenderer.invoke('dara:session-forget'),
+    updates: {
+      status: () => ipcRenderer.invoke('dara:update-status'),
+      check: () => ipcRenderer.invoke('dara:update-check'),
+      install: () => ipcRenderer.invoke('dara:update-install'),
+      dismiss: () => ipcRenderer.invoke('dara:update-dismiss'),
+      watch(listener) {
+        const receive = (_event, value) => listener(value);
+        ipcRenderer.on('dara:update-state', receive);
+        return () => ipcRenderer.removeListener('dara:update-state', receive);
+      },
+    },
     notifyConversation({ conversationId, messageId } = {}) {
       if (typeof conversationId === 'string' && (messageId === undefined || typeof messageId === 'string')) {
         ipcRenderer.send('dara:conversation-notification', { conversationId, messageId });

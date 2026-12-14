@@ -1,13 +1,13 @@
 'use strict';
 
 const path = require('node:path');
-const { app, BrowserWindow, dialog, ipcMain, Menu, Notification, safeStorage, session } = require('electron');
+const { app, BrowserWindow, ipcMain, Menu, Notification, safeStorage, session } = require('electron');
 const { startBridge } = require('./bridge.cjs');
 const { credentialStore, rememberBinding } = require('./credentials.cjs');
 const { chatRoute, localOriginFor, parseChatRoute, trustedAppPage } = require('./contract.cjs');
 const { desktopLaunch, localRequestHeaders } = require('./local-runtime.cjs');
 const { createUpdater, loadUpdateSettings, releasePin, UpdateError } = require('./updates.cjs');
-const { createUpdateUi, updateStateLabel } = require('./update-ui.cjs');
+const { createUpdateUi } = require('./update-ui.cjs');
 const { makeUpdateStage, prepareInstaller } = require('./update-windows.cjs');
 
 const retryUrl = 'dara-desktop-action://retry/';
@@ -61,7 +61,6 @@ let quitting = false;
 let permitQuit = false;
 let firstFramePainted = false;
 let bridgePageLoaded = false;
-let automaticUpdateChecked = false;
 let queuedRoute = invocation.route;
 let pageGeneration = 0;
 const notices = new Map();
@@ -70,25 +69,18 @@ const credentials = credentialStore(config, safeStorage);
 const isolation = process.platform === 'win32' && Boolean(rememberBinding(config));
 const updateSettings = loadUpdateSettings(__dirname, app.getVersion(), app.isPackaged);
 const updatePin = updateSettings.trust ? releasePin(config.userData, updateSettings.trust) : undefined;
-let updateState = updateSettings.status;
 const updateUi = createUpdateUi({
   updater: createUpdater(updateSettings, { makeStage: () => makeUpdateStage(config.userData), pin: updatePin }),
-  confirm: async (options) => {
-    if (quitting || !window || window.isDestroyed()) return 0;
-    try {
-      const result = await dialog.showMessageBox(window, {
-        ...options, defaultId: 0, cancelId: 0, noLink: true,
-      });
-      return result.response;
-    } catch {
-      return 0;
-    }
+  initial: {
+    status: process.env.DARA_UPDATE_FAILED === '1' ? 'handoff' : updateSettings.status,
+    currentVersion: updateSettings.currentVersion,
   },
   startInstaller: quitForInstaller,
-  onState: (state, offered) => {
-    updateState = state;
-    if (window && !window.isDestroyed()) setDesktopMenu();
-    smoke('desktop_update_state', { state, current: updateSettings.currentVersion, offered });
+  onState: (value) => {
+    if (window && !window.isDestroyed() && trustedAppPage(window.webContents.getURL(), origin)) {
+      window.webContents.send('dara:update-state', value);
+    }
+    smoke('desktop_update_state', { state: value.status, current: value.currentVersion, offered: value.version });
   },
 });
 const webPreferences = {
@@ -114,7 +106,6 @@ function focusWindow() {
 }
 
 function setDesktopMenu() {
-  const updateBusy = ['checking', 'downloading', 'installing'].includes(updateState);
   Menu.setApplicationMenu(Menu.buildFromTemplate([{ label: 'DaraOS', submenu: [
     { label: '重新连接', accelerator: 'CmdOrCtrl+R', click: () => {
       if (origin) {
@@ -123,30 +114,17 @@ function setDesktopMenu() {
       } else connect();
     } },
     { type: 'separator' },
-    { label: updateStateLabel(updateState, updateSettings.currentVersion), enabled: false },
-    { label: '检查更新…', accelerator: 'CmdOrCtrl+Shift+U', enabled: !updateBusy && canCheckForUpdate(),
-      click: () => { if (canCheckForUpdate()) void updateUi.check(true); } },
-    { type: 'separator' },
     { role: 'quit', label: '退出' },
   ] }]));
 }
 
 function canCheckForUpdate() {
-  // An offline window can check manually, provided no new bridge is starting.
-  return firstFramePainted && !quitting && (!bridge || bridgePageLoaded);
-}
-
-function updateWindowReady() {
-  setDesktopMenu();
-  if (!automaticUpdateChecked && bridge && bridgePageLoaded && canCheckForUpdate()) {
-    automaticUpdateChecked = true;
-    void updateUi.check(false);
-  }
+  return firstFramePainted && !quitting && bridge && bridgePageLoaded;
 }
 
 async function quitForInstaller(download) {
   if (!canCheckForUpdate()) throw new UpdateError('handoff');
-  const installer = await prepareInstaller(download);
+  const installer = await prepareInstaller(download, { launch, currentVersion: app.getVersion() });
   if (!canCheckForUpdate()) {
     installer.abort();
     throw new UpdateError('handoff');
@@ -257,6 +235,13 @@ const isLocalTopFrame = (event) => (
   origin && !quitting && event.senderFrame && event.senderFrame === event.sender.mainFrame
   && trustedAppPage(event.senderFrame.url, origin) && BrowserWindow.fromWebContents(event.sender)
 );
+for (const method of ['status', 'check', 'install', 'dismiss']) {
+  ipcMain.handle('dara:update-' + method, (event, ...args) => {
+    if (args.length || !window || event.sender !== window.webContents || !isLocalTopFrame(event)
+        || (method !== 'status' && !canCheckForUpdate())) throw new UpdateError('handoff');
+    return updateUi[method]();
+  });
+}
 
 ipcMain.handle('dara:desktop-capabilities', async (event) => ({
   remember: Boolean(isLocalTopFrame(event) && await credentials.supported()),
@@ -354,7 +339,6 @@ app.whenReady().then(() => {
     firstFramePainted = true;
     smoke('desktop_first_frame');
     focusWindow();
-    updateWindowReady();
   });
   window.webContents.on('did-finish-load', () => {
     if (trustedAppPage(window.webContents.getURL(), origin)) {
@@ -362,7 +346,6 @@ app.whenReady().then(() => {
       smoke('desktop_page_loaded');
     }
     focusWindow();
-    updateWindowReady();
   });
   window.webContents.on('render-process-gone', offline);
   // A finite readiness deadline leads to the same reconnectable offline page.

@@ -1,7 +1,49 @@
 $ErrorActionPreference = 'Stop'
 
 function Same-Path($left, $right) {
-    [StringComparer]::OrdinalIgnoreCase.Equals([IO.Path]::GetFullPath($left), [IO.Path]::GetFullPath($right))
+    [StringComparer]::OrdinalIgnoreCase.Equals(
+        [IO.Path]::GetFullPath($left).TrimEnd('\'), [IO.Path]::GetFullPath($right).TrimEnd('\'))
+}
+
+function Get-RegisteredApp([string]$root, [string]$version) {
+    if ($version -notmatch '^\d{1,8}\.\d{1,8}\.\d{1,8}$') { throw 'version' }
+    $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{3C9E19F3-2FFA-42EC-8BBC-04EE4A78A795}_is1'
+    $entry = Get-ItemProperty -LiteralPath $key
+    $registeredRoot = $entry.'Inno Setup: App Path'
+    if (!$registeredRoot -or !(Same-Path $root $registeredRoot) -or
+        $entry.DisplayVersion -cne $version -or !$entry.DisplayIcon) { throw 'registration' }
+    $icon = ($entry.DisplayIcon -replace ',0$', '').Trim('"')
+    $layout = [IO.Path]::GetDirectoryName($icon)
+    $versions = [IO.Path]::Combine($root, 'versions')
+    if ([IO.Path]::GetFileName($icon) -ine 'DaraOS.ico' -or
+        !(Same-Path ([IO.Path]::GetDirectoryName($layout)) $versions) -or
+        [IO.Path]::GetFileName($layout) -cnotmatch ('^' + [regex]::Escape($version) + '-[a-f0-9]{7,40}$')) {
+        throw 'layout'
+    }
+    $shell = [IO.Path]::Combine($layout, 'shell')
+    $app = [IO.Path]::Combine($shell, 'DaraOS.exe')
+    foreach ($item in @($root, $versions, $layout, $shell, $app)) {
+        if ([IO.File]::GetAttributes($item) -band [IO.FileAttributes]::ReparsePoint) { throw 'layout' }
+    }
+    return $app
+}
+
+function Quote-Argument([string]$argument) {
+    # Windows argv syntax doubles the backslashes before a quote or the end.
+    '"' + (($argument -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"'
+}
+
+function Start-DaraApp([string]$app, [string[]]$arguments, [bool]$recovering) {
+    $start = [Diagnostics.ProcessStartInfo]::new($app)
+    $start.Arguments = ($arguments | ForEach-Object { Quote-Argument $_ }) -join ' '
+    $start.WorkingDirectory = [IO.Directory]::GetParent($app).Parent.FullName
+    $start.UseShellExecute = $false
+    foreach ($name in @($start.EnvironmentVariables.Keys)) {
+        if ($name -like 'DARA_UPDATE_*') { $start.EnvironmentVariables.Remove($name) }
+    }
+    if ($recovering) { $start.EnvironmentVariables['DARA_UPDATE_FAILED'] = '1' }
+    $appProcess = [Diagnostics.Process]::Start($start)
+    $appProcess.Dispose()
 }
 
 function Assert-PrivateStage($directory) {
@@ -83,6 +125,8 @@ function Invoke-HandoffRelay {
     }
 }
 
+$approved = $false
+$restart = $false
 try {
     if ($env:DARA_UPDATE_OPERATION -eq 'relay') {
         Invoke-HandoffRelay
@@ -120,6 +164,15 @@ try {
     $oldApp = [Diagnostics.Process]::GetProcessById([Int32]::Parse($env:DARA_UPDATE_PID))
     $null = $oldApp.Handle  # Hold the specific live image, even if its PID is later reused.
     if ($oldApp.HasExited -or !(Same-Path $oldApp.MainModule.FileName $appPath)) { throw 'process' }
+    $restart = ![string]::IsNullOrEmpty($env:DARA_UPDATE_VERSION)
+    if ($restart) {
+        $root = [IO.Directory]::GetParent($appPath).Parent.Parent.Parent.FullName
+        $currentVersion = $env:DARA_UPDATE_CURRENT
+        $version = $env:DARA_UPDATE_VERSION
+        $arguments = @(ConvertFrom-Json -InputObject $env:DARA_UPDATE_RESTART_ARGS)
+        if ($version -notmatch '^\d{1,8}\.\d{1,8}\.\d{1,8}$' -or
+            !(Same-Path (Get-RegisteredApp $root $currentVersion) $appPath)) { throw 'registration' }
+    }
 
     # Hold a read-only Windows handle without write/delete sharing until the
     # verified executable is loaded. The installer may still open its image.
@@ -132,6 +185,7 @@ try {
         }
         [Console]::WriteLine('READY')
         if ([Console]::ReadLine() -cne 'GO') { exit 1 }
+        $approved = $true
         [Console]::WriteLine('ARMED')
         Wait-ApplicationReleased $oldApp $appPath $expires
         $stream.Position = 0
@@ -139,20 +193,41 @@ try {
             $expires -le [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) {
             throw 'verify'
         }
-        $installer = Start-Process -FilePath $file -WorkingDirectory $directory -PassThru
+        $flags = @('/SP-', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/RESTARTEXITCODE=3010', '/NOCLOSEAPPLICATIONS')
+        if ($restart) {
+            if (!(Same-Path (Get-RegisteredApp $root $currentVersion) $appPath)) { throw 'registration' }
+            $flags += '/DIR=' + (Quote-Argument $root)
+        }
+        $installer = Start-Process -FilePath $file -WorkingDirectory $directory -ArgumentList $flags -PassThru
     } finally {
         $stream.Dispose()
         $sha.Dispose()
         $oldApp.Dispose()
     }
-    $installer.WaitForExit()
-    # On a known installer exit, including Cancel, remove only this validated
-    # package and its now-empty stage. A failure before launch leaves it for a
-    # verified retry. Any unexpected files in the directory are left untouched.
-    Assert-PrivateStage $directory
-    if ([IO.File]::GetAttributes($file) -band [IO.FileAttributes]::ReparsePoint) { throw 'file' }
-    [IO.File]::Delete($file)
-    [IO.Directory]::Delete($directory)
+    try {
+        $installer.WaitForExit()
+        $installerExit = $installer.ExitCode
+    } finally {
+        $installer.Dispose()
+    }
+    try {
+        # Only reclaim this verified package and its now-empty stage.
+        Assert-PrivateStage $directory
+        if ([IO.File]::GetAttributes($file) -band [IO.FileAttributes]::ReparsePoint) { throw 'file' }
+        [IO.File]::Delete($file)
+        [IO.Directory]::Delete($directory)
+    } catch {
+        # A cleanup failure does not change the installer result.
+    }
+    if ($restart) {
+        if ($installerExit -ne 0) { throw 'installer exit' }
+        Start-DaraApp (Get-RegisteredApp $root $version) $arguments $false
+    }
 } catch {
+    if ($approved -and $restart -and (Test-ApplicationReleased $appPath)) {
+        try {
+            Start-DaraApp $appPath $arguments $true
+        } catch { }
+    }
     exit 1
 }

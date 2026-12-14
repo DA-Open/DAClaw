@@ -12,7 +12,7 @@ const readline = require('node:readline');
 const test = require('node:test');
 const { setTimeout: delay } = require('node:timers/promises');
 const vm = require('node:vm');
-const { createUpdater, loadUpdateSettings, releasePin, updateTrustFile } = require('../updates.cjs');
+const { createUpdater, loadUpdateSettings, releasePin, updateTrustFile, UpdateError } = require('../updates.cjs');
 const { createUpdateUi } = require('../update-ui.cjs');
 const { makeUpdateStage, prepareInstaller } = require('../update-windows.cjs');
 
@@ -176,37 +176,79 @@ test('rejects invalid payload length/digest and redirects, allows retry with ver
   await assert.rejects(service.check(), { code: 'network' });
 });
 
-test('startup and manual checks are serialized and download/installation requires affirmative user response', async () => {
+test('checks are passive until explicit install, and busy requests do not overlap', async () => {
   const effects = [];
-  let allow = false;
+  const state = [];
+  let result = 'available';
+  let checkAvailable, finishDownload;
   const ui = createUpdateUi({
+    initial: { status: 'configured', currentVersion: build.version },
     updater: {
       async check() {
         effects.push('check');
-        return { status: 'available', version: nextVersion, currentVersion: build.version, notes: '' };
+        await new Promise(resolve => { checkAvailable = resolve; });
+        return { status: result, version: nextVersion, notes: 'fixture' };
       },
       async download(version) {
         effects.push('download ' + version);
+        await new Promise(resolve => { finishDownload = resolve; });
         return { version };
       },
     },
-    async confirm(params) {
-      assert.equal(params.buttons[0], '暂不更新');
-      assert.equal(params.buttons[1], '安装并退出');
-      effects.push('offer');
-      return Number(allow);
-    },
     async startInstaller(file) { effects.push('install ' + file.version); },
-    onState() {},
+    onState(value) { state.push(value.status); },
   });
-  await Promise.all([ui.check(false), ui.check(true)]);
-  assert.deepEqual(effects, ['check', 'offer']);
-  allow = true;
-  await ui.check(true);
-  assert.deepEqual(effects, ['check', 'offer', 'check', 'offer', 'download ' + nextVersion, 'install ' + nextVersion]);
+  assert.deepEqual(effects, []);
+  assert.equal((await ui.install()).status, 'configured');
+  const first = ui.check();
+  assert.equal((await ui.check()).status, 'checking');
+  assert.equal((await ui.install()).status, 'checking');
+  checkAvailable();
+  assert.deepEqual(await first, {
+    status: 'available', currentVersion: build.version, version: nextVersion, notes: 'fixture',
+  });
+  assert.equal(ui.dismiss().status, 'deferred');
+  assert.equal((await ui.install()).status, 'deferred');
+  assert.deepEqual(effects, ['check']);
+
+  const empty = ui.check();
+  result = 'empty';
+  checkAvailable();
+  assert.deepEqual(await empty, { status: 'empty', currentVersion: build.version });
+
+  const again = ui.check();
+  result = 'available';
+  checkAvailable();
+  await again;
+  const installing = ui.install();
+  assert.equal((await ui.install()).status, 'downloading');
+  assert.equal((await ui.check()).status, 'downloading');
+  finishDownload();
+  assert.equal((await installing).status, 'installing');
+  assert.deepEqual(effects, ['check', 'check', 'check', 'download ' + nextVersion, 'install ' + nextVersion]);
+  assert.deepEqual(state, ['checking', 'available', 'deferred', 'checking', 'empty',
+    'checking', 'available', 'downloading', 'installing']);
 });
 
-test('cold desktop waits for the ready bridge and first displayed product page before checking', async () => {
+test('a download failure clears the offer and can be checked again', async () => {
+  let checks = 0;
+  const ui = createUpdateUi({
+    initial: { status: 'configured', currentVersion: build.version },
+    updater: {
+      async check() { checks++; return { status: 'available', version: nextVersion }; },
+      async download() { throw new UpdateError('integrity'); },
+    },
+    startInstaller() { assert.fail('a damaged download must never start the installer'); },
+    onState() {},
+  });
+  await ui.check();
+  assert.deepEqual(await ui.install(), { status: 'integrity', currentVersion: build.version });
+  assert.equal((await ui.install()).status, 'integrity');
+  assert.equal((await ui.check()).status, 'available');
+  assert.equal(checks, 2);
+});
+
+test('only a trusted app-window main frame can explicitly check after startup', async () => {
   const origin = 'http://127.0.0.1:45123';
   const effects = [];
   const app = Object.assign(new EventEmitter(), {
@@ -223,25 +265,25 @@ test('cold desktop waits for the ready bridge and first displayed product page b
     constructor() {
       super();
       this.webContents = Object.assign(new EventEmitter(), {
-        getURL: () => this.url ?? 'about:blank', setWindowOpenHandler() {},
+        getURL: () => this.url ?? 'about:blank', mainFrame: {}, setWindowOpenHandler() {}, send() {},
       });
       window = this;
     }
     static getAllWindows() { return [window]; }
+    static fromWebContents(contents) { return contents === window.webContents ? window : undefined; }
     isDestroyed() { return false; }
     isMinimized() { return false; }
     isVisible() { return this.visible === true; }
     show() { this.visible = true; effects.push('shown'); }
     focus() {}
-    async loadURL(url) { this.url = url; }
+    async loadURL(url) { this.url = this.webContents.mainFrame.url = url; }
   }
-  let bridgeCallbacks, manual, install;
+  const handlers = new Map();
+  let bridgeCallbacks, install;
   const fake = {
     electron: {
-      app, BrowserWindow: Window, ipcMain: { handle() {}, on() {} },
-      Menu: { buildFromTemplate: value => value, setApplicationMenu(value) {
-        manual = value[0].submenu.find(item => item.accelerator === 'CmdOrCtrl+Shift+U');
-      } },
+      app, BrowserWindow: Window, ipcMain: { handle(name, handler) { handlers.set(name, handler); }, on() {} },
+      Menu: { buildFromTemplate: value => value, setApplicationMenu() {} },
       session: { defaultSession: {
         setPermissionCheckHandler() {}, setPermissionRequestHandler() {}, webRequest: { onBeforeRequest() {} },
       } },
@@ -261,9 +303,11 @@ test('cold desktop waits for the ready bridge and first displayed product page b
     './update-ui.cjs': {
       createUpdateUi({ startInstaller }) {
         install = startInstaller;
-        return { check: async (manual) => { effects.push(manual ? 'manual' : 'automatic'); } };
+        return {
+          status: () => 'snapshot', check: async () => { effects.push('manual'); },
+          install: async () => { effects.push('install'); },
+        };
       },
-      updateStateLabel: () => '',
     },
     './update-windows.cjs': {
       async prepareInstaller() { effects.push('prepared'); return { abort() {}, async arm() {} }; },
@@ -274,30 +318,35 @@ test('cold desktop waits for the ready bridge and first displayed product page b
   const run = vm.runInNewContext('(function(require, __dirname) {\n' + source + '\n})', { process, console });
   run(module => Object.hasOwn(fake, module) ? fake[module] : require(module), path.dirname(__dirname));
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(manual.enabled, false);
-  manual.click();
+  const trusted = { sender: window.webContents, senderFrame: window.webContents.mainFrame };
+  const check = handlers.get('dara:update-check');
+  assert.throws(() => check(trusted), { message: 'handoff' });
   await assert.rejects(install({}), { message: 'handoff' });
   assert.deepEqual(effects, []);
 
-  // A failed boot produces a manual check path. The later bridge ready event
-  // alone still must not trigger the first automatic check.
   bridgeCallbacks.onClose('services');
   window.emit('ready-to-show');
   window.webContents.emit('did-finish-load');
-  assert.equal(manual.enabled, true);
-  manual.click();
-  assert.deepEqual(effects, ['shown', 'manual']);
+  assert.throws(() => check(trusted), { message: 'handoff' });
+  assert.deepEqual(effects, ['shown']);
   assert.match(window.url, /^data:text/);
   const retry = { url: 'dara-desktop-action://retry/', preventDefault() {}, isMainFrame: true };
   window.webContents.emit('will-frame-navigate', retry);
   bridgeCallbacks.onReady(origin);
-  assert.equal(manual.enabled, false);
-  assert.deepEqual(effects, ['shown', 'manual']);
+  assert.throws(() => check(trusted), { message: 'handoff' });
+  assert.deepEqual(effects, ['shown']);
   window.webContents.emit('did-finish-load');
-  assert.equal(manual.enabled, true);
-  assert.deepEqual(effects, ['shown', 'manual', 'automatic']);
   window.webContents.emit('did-finish-load');
-  assert.equal(effects.filter(item => item === 'automatic').length, 1);
+  assert.deepEqual(effects, ['shown']);
+  assert.equal(handlers.get('dara:update-status')(trusted), 'snapshot');
+  const child = { ...trusted, senderFrame: { url: origin } };
+  const untrusted = { mainFrame: { url: origin } };
+  assert.throws(() => check(child), { message: 'handoff' });
+  assert.throws(() => check({ sender: untrusted, senderFrame: untrusted.mainFrame }), { message: 'handoff' });
+  assert.throws(() => handlers.get('dara:update-install')(trusted, 'renderer-input'), { message: 'handoff' });
+  await check(trusted);
+  await handlers.get('dara:update-install')(trusted);
+  assert.deepEqual(effects, ['shown', 'manual', 'install']);
 });
 
 test('Windows private stage and native handoff pin the own process and retain locked bytes before approval', {

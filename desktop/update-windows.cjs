@@ -83,7 +83,12 @@ function expectLine(child, expected) {
   });
 }
 
-async function prepareInstaller(download) {
+async function prepareInstaller(download, restart) {
+  const installation = restart ? {
+    DARA_UPDATE_VERSION: download.version,
+    DARA_UPDATE_CURRENT: restart.currentVersion,
+    DARA_UPDATE_RESTART_ARGS: JSON.stringify(restart.launch),
+  } : {};
   const { powershell, args, options } = await helper('relay', {
     DARA_UPDATE_STAGE: download.directory,
     DARA_UPDATE_FILE: download.file,
@@ -92,6 +97,7 @@ async function prepareInstaller(download) {
     DARA_UPDATE_EXPIRES: String(download.expires),
     DARA_UPDATE_APP: process.execPath,
     DARA_UPDATE_PID: String(process.pid),
+    ...installation,
   });
   // Windows PowerShell needs a native child to survive libuv killing its
   // direct child at app exit. The relay preserves the private pipe handshake.
