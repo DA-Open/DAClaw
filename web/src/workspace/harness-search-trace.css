@@ -1,0 +1,68 @@
+.dara-search-trace {
+  margin: 0 0 8px;
+  color: var(--dara-muted);
+  font-size: 13px;
+  min-width: 0;
+  max-width: 460px;
+  line-height: 1.5;
+}
+.dara-search-toggle {
+  display: inline-flex;
+  align-items: center;
+  text-align: start;
+  gap: 7px;
+  padding-block: 4px;
+  border-radius: 6px;
+}
+.dara-search-toggle:is(:hover, :focus-visible), .dara-search-sources a:hover span { color: var(--dara-accent); }
+.dara-search-toggle[aria-expanded="true"] svg:last-child { transform: rotate(180deg); }
+.dara-search-spinner { color: var(--dara-accent); }
+@media (prefers-reduced-motion: no-preference) {
+  .dara-search-spinner { animation: dara-search-spin 1.35s linear infinite; }
+}
+@keyframes dara-search-spin { to { transform: rotate(360deg); } }
+.dara-search-details:not([hidden]) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  margin: 5px 0 10px;
+  padding: 2px;
+  gap: 7px;
+  max-height: min(385px, 45dvh);
+  overflow-y: auto;
+  scrollbar-width: thin;
+  overflow-wrap: anywhere;
+}
+.dara-search-goal { color: var(--dara-ink); line-height: 1.55; }
+.dara-search-step { display: flex; align-items: center; gap: 8px; font-weight: 550; }
+.dara-search-details :is(ul, ol) {
+  margin: 0 0 0 7px;
+  padding: 0 0 0 15px;
+  border-inline-start: 1px solid var(--dara-line);
+  list-style: none;
+}
+.dara-search-queries { display: flex; flex-wrap: wrap; gap: 5px; }
+.dara-search-queries li {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  border-radius: 9px;
+  background: var(--dara-side);
+  font-size: 12px;
+  max-width: 100%;
+}
+.dara-search-sources li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 10px; padding: 4px 2px; }
+.dara-search-sources a { min-width: 0; width: fit-content; max-width: 100%; color: var(--dara-ink); text-decoration: none; }
+.dara-search-sources a span { display: flex; gap: 4px; align-items: center; font-weight: 550; }
+.dara-search-sources a svg { color: var(--dara-muted); flex: none; }
+.dara-search-sources a small { color: var(--dara-muted); font-size: 12px; }
+.dara-search-source-state {
+  font-size: 12px;
+  white-space: nowrap;
+  border-radius: 6px;
+  padding: 2px 6px;
+  background: var(--dara-side);
+}
+.dara-search-source-state[data-status="reading"] { color: var(--dara-accent); }
+.dara-search-source-state[data-status="failed"] { color: var(--dara-error); }
+.dara-search-details .dara-task-details { justify-self: start; margin: 0; }

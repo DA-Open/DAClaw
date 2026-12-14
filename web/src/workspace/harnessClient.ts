@@ -25,7 +25,13 @@ export type ProjectUpload = { file: File; source?: string; request: string; fore
 export type UploadedAttachment = { id: string; revision?: number | null };
 export type Status = "queued" | "running" | "waiting" | "cancelling" | "cancelled" | "failed" | "succeeded" | "unavailable" | "waiting_local" | "expired" | "revoked";
 export type MessageInput = { id: string; name: string; media: "table" | "image"; revision?: number };
+export type SearchTrace = {
+  phase: "searching" | "reading" | "summarizing" | "complete" | "failed";
+  queries: string[];
+  sources: { url: string; title: string; status: "found" | "reading" | "read" | "snapshot" | "failed" }[];
+};
 export type Message = WorkspaceMessageFields & {
+  search_trace?: SearchTrace;
   fixed_job?: FixedJob;
   inputs?: MessageInput[];
   reused_from_message_id?: string;

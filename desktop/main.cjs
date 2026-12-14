@@ -1,10 +1,10 @@
 'use strict';
 
 const path = require('node:path');
-const { app, BrowserWindow, ipcMain, Menu, Notification, safeStorage, session } = require('electron');
+const { app, BrowserWindow, ipcMain, Menu, Notification, safeStorage, session, shell } = require('electron');
 const { startBridge } = require('./bridge.cjs');
 const { credentialStore, rememberBinding } = require('./credentials.cjs');
-const { chatRoute, localOriginFor, parseChatRoute, trustedAppPage } = require('./contract.cjs');
+const { externalPage, chatRoute, localOriginFor, parseChatRoute, trustedAppPage } = require('./contract.cjs');
 const { desktopLaunch, localRequestHeaders } = require('./local-runtime.cjs');
 const { createUpdater, loadUpdateSettings, releasePin, UpdateError } = require('./updates.cjs');
 const { createUpdateUi } = require('./update-ui.cjs');
@@ -240,6 +240,11 @@ const isLocalTopFrame = (event) => (
   origin && !quitting && event.senderFrame && event.senderFrame === event.sender.mainFrame
   && trustedAppPage(event.senderFrame.url, origin) && BrowserWindow.fromWebContents(event.sender)
 );
+ipcMain.on('dara:open-public-link', (event, href) => {
+  if (!isLocalTopFrame(event)) return;
+  const url = externalPage(href);
+  if (url) void shell.openExternal(url).catch(() => {});
+});
 for (const method of ['status', 'check', 'install', 'dismiss']) {
   ipcMain.handle('dara:update-' + method, (event, ...args) => {
     if (args.length || !window || event.sender !== window.webContents || !isLocalTopFrame(event)

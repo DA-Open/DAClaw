@@ -33,6 +33,7 @@ import { LocalEvidenceComposer, WorkspaceComposer, WorkspaceMessageDetails } fro
 import { useProjectLocalFolder } from "./useLocalEvidenceFolder";
 import type { WorkspaceBinding, WorkspaceWaitReceipt } from "./workspaceEvidenceApi";
 import { HarnessMessageRecovery } from "./HarnessMessageRecovery";
+import { HarnessSearchTrace } from "./HarnessSearchTrace";
 import { HarnessProjectFiles } from "./HarnessProjectFiles";
 import { HarnessProjectMenu, HarnessProjectSettings } from "./HarnessProjectMenu";
 import { HarnessLocalFolderDiscovery, type DiscoveryHandoff } from "./HarnessLocalFolderDiscovery";
@@ -460,6 +461,8 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   const workflowInputs = useMemo(() => new Set(items.flatMap(item =>
     item.kind === "user" && item.mode === "transform" && item.workflow_id ? [item.workflow_id] : [])), [items]);
   const timelineTasks = useMemo(() => new Set(items.flatMap(item => item.task_id ? [item.task_id] : [])), [items]);
+  const searchQuestions = useMemo(() => new Set(items.flatMap(item =>
+    item.kind === "assistant" && item.search_trace && item.reply_to ? [item.reply_to] : [])), [items]);
   const replyTarget = parent && active ? byId.get(parent) : undefined;
 
   useLayoutEffect(() => {
@@ -509,7 +512,8 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
         !capabilities.device_revision && !capabilities.device_fixed_jobs)) return null;
     return <HarnessMessageRecovery key={active.id + "/" + message.id} client={client}
       conversationId={active.id} message={message} projectId={active.project_id}
-      canRecover={capabilities.dialogue_recovery === 1} canExport={capabilities.device_export === 1}
+      canRecover={capabilities.dialogue_recovery === 1 && !message.search_trace && !searchQuestions.has(message.id)}
+      canExport={capabilities.device_export === 1}
       canLocalReport={canSaveInLocalFolder}
       canLocalCsv={canSaveInLocalFolder && capabilities.local_csv_export === 1}
       canRevise={capabilities.device_revision === 1} canFixedJobs={capabilities.device_fixed_jobs === 1}
@@ -1688,27 +1692,38 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
             const dataTurn = user?.mode === "analysis" || user?.mode === "transform";
             const combinedPrep = user?.mode === "transform" && !!user.workflow_id;
             const finished = dataTurn && item.status === "succeeded" && !combinedPrep;
-            const answer = combinedPrep ? undefined : item.text;
+            const trace = !dataTurn && item.status !== "unavailable" && item.status !== "revoked" && item.status !== "expired"
+              ? item.search_trace : undefined;
+            const searchEnded = item.status === "cancelled" || item.status === "failed" || item.status === "succeeded"
+              ? item.status : undefined;
+            const answer = combinedPrep || (trace && item.status !== "succeeded") ? undefined : item.text;
+            const renderText = (value: string) => <Suspense fallback={trace ? null : <p>{value}</p>}>
+              <HarnessAnswerMarkdown text={value} dark={dark} search={!!trace} />
+            </Suspense>;
             const workflowEnded = flow?.phase === "failed" || flow?.phase === "cancelled";
             const workflowIssue = flow?.analysis_error ?? flow?.transform_error;
             const needsAction = (status?: string) => !!status && ["failed", "waiting", "cancelling", "cancelled"].includes(status);
             const detailTask = flow && needsAction(flow.analysis_status) ? flow.analysis_task_id
               : flow && needsAction(flow.transform_status) ? flow.transform_task_id
               : !dataTurn || needsAction(item.status) ? item.task_id : undefined;
-            return <section className={turnClass} key={item.id} {...anchorProps}><div className={answer ? "dara-assistant dara-assistant-markdown" : "dara-assistant"}>
+            const taskButton = detailTask && <button type="button" className="dara-task-details" onClick={() => setTaskId(detailTask)}>任务详情</button>;
+            return <section className={turnClass} key={item.id} {...anchorProps}><div className={answer || trace ? "dara-assistant dara-assistant-markdown" : "dara-assistant"}>
               <div className="dara-assistant-mark">{id === "dara" ? <DaraOutline /> : <Sparkles size={17} />}</div><div className="dara-answer"><strong>{id === "dara" ? partnerName : "DaraOS"}</strong>
                 {flow && !finished && <p role="status">
                   整理（DE）· {statuses[flow.transform_status] ?? flow.transform_status} → 分析（DA）· {flow.analysis_status
                     ? statuses[flow.analysis_status] ?? flow.analysis_status : workflowEnded ? "未开始" : "等待整理"}
                 </p>}
-                {answer ? <Suspense fallback={<p>{answer}</p>}><HarnessAnswerMarkdown text={answer} dark={dark} /></Suspense> : !flow && !finished && !(item.workspace_wait && !item.task_id) && <p role="status">
+                {trace && <HarnessSearchTrace key={searchEnded ? "result" : "live"} trace={trace} ended={searchEnded}>
+                  {taskButton}
+                </HarnessSearchTrace>}
+                {answer ? renderText(answer) : !trace && !flow && !finished && !(item.workspace_wait && !item.task_id) && <p role="status">
                   {statuses[item.status ?? "queued"] ?? item.status}{item.queue_position ? ` · 排队第 ${item.queue_position} 位` : ""}
                 </p>}
                 {active && <WorkspaceMessageDetails key={active.id + "/" + item.id + "/" + accessVersion}
                   client={client} conversationId={active.id} message={item}
                   localProject={localEvidenceFolder && capabilities.local_workspace_wait_resume === 1 ? active.project_id : undefined}
                   onRefresh={refreshAfterWorkspaceWait} />}
-                {!finished && item.progress && <p role="status">
+                {!trace && !finished && item.progress && <p role="status">
                   {item.progress.status === "running" ? "当前步骤" : "最近步骤"} · {item.progress.label} ·
                   {" "}{statuses[item.progress.status] ?? (item.progress.status === "needs_approval" ? "等待审批" : "等待确认")}
                 </p>}
@@ -1729,9 +1744,10 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
                     {restartingWorkflow === flow.id ? "正在提交…" : "用原表重跑"}
                   </button>}
                 </>}
-                {active && !combinedPrep && <HarnessArtifacts client={client} conversation={active} message={item} mode={user?.mode} flow={flow?.analysis_task_id === item.task_id ? flow : undefined} />}
+                {active && !combinedPrep && <HarnessArtifacts client={client} conversation={active} message={item} mode={user?.mode}
+                  renderFullText={trace ? renderText : undefined} flow={flow?.analysis_task_id === item.task_id ? flow : undefined} />}
                 {recoveryControl(item, true)}
-                {detailTask && <button type="button" className="dara-task-details" onClick={() => setTaskId(detailTask)}>任务详情</button>}
+                {!trace && taskButton}
               </div>
               {item.status === "succeeded" && <MessageActions value={item.reaction ?? undefined} onReact={emoji => { void react(item, emoji); }}
                 onReply={() => pickReply(item)} onCopy={!combinedPrep && (answer || item.full_text_url) ? async () => {

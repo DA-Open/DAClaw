@@ -942,6 +942,8 @@ and new worker committing); removing the row locks makes those tests fail.
 
 On a time-sensitive public question in an ordinary or Dara chat, the runner can perform a bounded search through the same audited gateway before the first model response. A short follow-up can reuse a recent public topic in that conversation. Ask to stay offline to opt out. Do not include private information in public queries. The mainland index lookup uses fixed public sources for the Shanghai Composite, Shenzhen Component and ChiNext. It distinguishes the trading day and observation time from the retrieval time. Observations can be delayed.
 
+For general topics the runner tries a bounded set of complementary queries, then reads up to three distinct publisher domains before synthesis. The model can request an additional permitted facet. Messages expose an optional `search_trace` with a phase, public queries and source links reconstructed from the action history. Search hits, read pages, structured snapshots and unavailable pages have distinct states. Only a finished answer appears as the final response. Web opens HTTPS citations in a separate tab. Desktop passes explicitly clicked public HTTPS references to the system browser.
+
 Paste a screenshot in the composer or choose a PNG, JPEG or WebP up to 4 MiB. The preview stays local until you send. Desktop enables image input for active personal models by default. On hosted instances set `DARAOS_HARNESS_VISION_ENABLED=1` on the API and worker and select a model that supports image inputs.
 
 ## Feishu private messaging

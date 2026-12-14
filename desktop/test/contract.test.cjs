@@ -76,3 +76,12 @@ test('an actual dialogue reply suffix retains a safe same-origin deep link', () 
   assert.equal(chatRoute({ conversationId: 'conv_1', messageId: 'msg_1:other' }), null);
   assert.equal(parseChatRoute(target + '&next=outside'), null);
 });
+
+test('external references open only public HTTPS browser destinations', () => {
+  const { externalPage } = require('../contract.cjs');
+  assert.equal(externalPage('https://example.org/path?q=1#item'), 'https://example.org/path?q=1#item');
+  for (const url of ['http://example.org', 'javascript:void(0)', 'file:///a', 'https://a:pwd@example.org/',
+    'https://127.0.0.1', 'https://[::1]/', 'https://app.local', 'https://x.test:3040/', 'https://bad.test\\host']) {
+    assert.equal(externalPage(url), null);
+  }
+});

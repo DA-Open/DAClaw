@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Download } from "lucide-react";
 import { Dialog } from "./components";
 import { HarnessTransformRegistration } from "./HarnessTransformRegistration";
@@ -68,7 +68,8 @@ function saveFile(file: FileView) {
   setTimeout(() => URL.revokeObjectURL(anchor.href), 30000);
 }
 
-export function HarnessArtifacts({ client, conversation, message, flow, mode }: {
+export function HarnessArtifacts({ client, conversation, message, flow, mode, renderFullText }: {
+  renderFullText?: (text: string) => ReactNode;
   client: HarnessClient; conversation: Conversation; message: Message; flow?: Flow; mode?: Message["mode"];
 }) {
   const [artifacts, setArtifacts] = useState<Artifacts>();
@@ -167,7 +168,7 @@ export function HarnessArtifacts({ client, conversation, message, flow, mode }: 
     {preview && <Dialog title={preview.title} className="dara-data-preview" close={() => setPreview(undefined)}>
       {preview.type === "html" && <iframe sandbox={preview.scripts ? "allow-scripts" : ""} referrerPolicy="no-referrer"
         title={preview.title} srcDoc={preview.document} />}
-      {preview.type === "text" && <pre>{preview.value}</pre>}
+      {preview.type === "text" && (renderFullText?.(preview.value) ?? <pre>{preview.value}</pre>)}
       {preview.type === "evidence" && <ResultEvidence value={preview.value} />}
     </Dialog>}
   </section>;

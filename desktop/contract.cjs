@@ -90,4 +90,16 @@ function readConfig(file) {
   return config;
 }
 
-module.exports = { chatRoute, localOriginFor, loopbackOrigin, parseChatRoute, parseLaunchArgs, parseReadiness, readConfig, trustedAppPage };
+function externalPage(value) {
+  if (typeof value !== 'string' || value.length > 4096 || !/^https:\/\//i.test(value) || /[\s\\]/.test(value)) return null;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== 'https:' || url.username || url.password || url.port ||
+        !url.hostname.includes('.') || /(^|\.)localhost\.?$|(^|\.)local\.?$|^[\d.]+$/i.test(url.hostname)) return null;
+    return url.href;
+  } catch {
+    return null;
+  }
+}
+
+module.exports = { externalPage, chatRoute, localOriginFor, loopbackOrigin, parseChatRoute, parseLaunchArgs, parseReadiness, readConfig, trustedAppPage };

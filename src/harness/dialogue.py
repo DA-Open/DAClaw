@@ -13,6 +13,7 @@ from .contracts import (
     canonical_json,
 )
 from .personal.analysis_types import VERSION_SOURCE
+from .personal.search_trace import search_revision, search_trace
 from .personal.transform_types import FIXED_JOB_CAPABILITY, FOREGROUND_TRANSFORMS
 from .order_refunds_recipe import ANALYSIS_CAPABILITY as ORDER_REFUND_ANALYSIS
 from .personal.dialogue_memory import observations_available
@@ -796,6 +797,11 @@ class Dialogue:
                         and not task.status.terminal and task.status != TaskStatus.QUEUED):
                     # Keep the timeline revision sensitive to visible tool changes within one running phase.
                     projection = canonical_json({"status": task.status.value, "progress": await self.display_progress(task)})
+                if (projection != UNAVAILABLE and task.capability_ref in CHAT_CAPABILITIES
+                        and not task.status.terminal and task.status != TaskStatus.QUEUED):
+                    # Keep running chat rows eligible for polling as actions change within one status.
+                    projection = canonical_json({"status": task.status.value,
+                                                 "search": await search_revision(self.repos, task)})
             changed.append((row, projection))
         await self.store.refresh(actor, conversation["id"], changed, notices, self.clock())
 
@@ -1029,6 +1035,10 @@ class Dialogue:
                     assistant["progress"] = progress
         else:
             assistant["result_ref"] = task.result_ref
+            if task.capability_ref in CHAT_CAPABILITIES and (not task.status.terminal or task.usage.tool_calls):
+                trace = await search_trace(self, actor, conversation, row, task)
+                if trace:
+                    assistant["search_trace"] = trace
         if task.status is TaskStatus.SUCCEEDED:
             assistant["reaction"] = row["body"].get("reaction")
         if evidence_sources is not None:
@@ -1210,7 +1220,7 @@ class Dialogue:
                 brief["kind"] = PUBLIC_WEB_CHECK_KIND
                 brief["content"] += "\n\nUse the server's public verification receipt for this request. " + canonical_json(
                     {"public_topic": plan.topic, "date": plan.date, "timezone": plan.timezone,
-                     "requested_session": plan.session})
+                     "requested_session": plan.session, "intent": plan.intent})
         messages = [system, brief]
         if snapshot_id:
             snapshot = await self.workspace_pages.read(actor, conversation, snapshot_id, task.id)

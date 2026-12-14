@@ -54,6 +54,53 @@ def _dated_candidates(day, hits, market):
         yield hit
 
 
+def _index_terms(query):
+    """FreeSerp tends to match the last generic phrase. Keep the subject and one facet."""
+    stem = re.sub(r"^\d{4}-\d{2}-\d{2} ", "", query)
+    stem = re.sub(r"^(?:(?:比较|对比)(?:一下)?|最近|近期|请问|目前)", "", stem)
+    if "交易所 " in query or "市场行情 " in query:
+        return query, ""
+    for suffix, facet in (
+        ("气象台 逐小时预报", "天气预报"), ("气象预警 交通出行", "气象预警"),
+        ("官网 开放时间 预约门票", "开放时间"), ("交通 到达 游览须知", "预约"),
+        ("官方发布 原文 生效时间", "最新"), ("背景 解读 独立报道", "新闻"),
+        ("近期论文 原文", "论文"), ("综述 研究进展", "综述"),
+        ("官方规格 发布说明", "releases"), ("对比评测 基准", "对比"),
+        ("官方资料", "官网"), ("独立资料 事实核对", "介绍"),
+        ("official sources", "official"), ("independent evidence", "guide"),
+    ):
+        if not stem.endswith(" " + suffix):
+            continue
+        subject = stem[:-(len(suffix)+1)].removesuffix(" 近期").removesuffix(" recent").strip()
+        subject = re.split(r"有什么|有哪些|如何|怎么选|怎么样|适合|开放时间|门票|预约|游览|(?:的)?天气|气象预警|逐小时预报|"
+                           r"最近|目前|最新|研究进展|版本|技术产品", subject)[0].strip(" 的")
+        if len(subject) < 2:
+            break
+        pair = re.split(r"\s*(?:与|和|以及|\bvs\.?\b|\band\b)\s*", subject, flags=re.I)
+        if len(pair) == 2 and all(re.fullmatch(r"[a-zA-Z][\w.+-]{1,28}", x) for x in pair):
+            product = pair[0 if facet in {"官网", "releases", "official"} else 1]
+            return product + " releases", product
+        if facet in {"开放时间", "预约"}:
+            # Place names often include a city qualifier. Keep it for booking, use the
+            # attraction name for an independent hours query.
+            attraction = re.sub(r"^(?:北京|上海|广州|深圳|南京|杭州|西安|重庆|成都)市?(?=.{2})", "", subject)
+            return (attraction + facet if facet == "开放时间" else subject + " " + facet), attraction
+        if facet in {"天气预报", "气象预警", "论文", "综述", "新闻"}:
+            return subject + facet, subject
+        return f"{subject} {facet}", subject
+    return query, ""
+
+
+def _relevant(hit, subject):
+    if not subject:
+        return True
+    content = (hit["title"] + " " + hit["snippet"] + " " + hit["url"]).casefold()
+    words = set(_topic_terms(subject)) - _COMMON
+    if re.search("博彩|彩票|百家乐|娱乐城|棋牌|捕鱼游戏", hit["title"]):
+        return False
+    return not words or sum(term in content for term in words) >= max(1, (len(words) + 1) // 2)
+
+
 def _rank(query, hits, limit):
     if re.match(r"^\d{4}-\d\d-\d\d ", query):
         market = query.endswith(("交易所 开盘", "交易所 收盘", "市场行情 开盘", "市场行情 收盘", "市场行情 实时"))
@@ -66,7 +113,11 @@ def _rank(query, hits, limit):
         snippet = hit["snippet"].casefold()
         labels = httpx.URL(hit["url"]).host.lower().split(".")[:-1]
         name = max((len(term) for term in terms if len(term) >= 4 and term.isascii() and term in labels), default=0)
-        return sum(3 * (term in title) + (term in snippet) for term in terms) + 2 * name
+        host = httpx.URL(hit["url"]).host.lower()
+        grounded = host.endswith((".gov.cn", ".gov", ".edu.cn", ".ac.cn", ".edu", ".gov.uk"))
+        trusted = host in {"www.weather.com.cn", "weather.cma.cn", "www.cma.gov.cn", "www.nmc.cn"}
+        matches = sum(3 * (term in title) + (term in snippet) for term in terms)
+        return matches + 2 * name + (4 if matches and (grounded or trusted) else 0)
     ranked = sorted(((score(hit), hit) for hit in hits), key=lambda entry: entry[0], reverse=True)
     return [hit for score_value, hit in ranked if score_value > 0 and 5 * score_value >= 3 * ranked[0][0]][:limit]
 
@@ -130,8 +181,9 @@ async def search_web(topic, *, limit=5):
     if quotes := await index_evidence(query):
         return {"provider": "公开指数行情", "results": quotes[:limit]}
     tavily_key = os.getenv("TAVILY_API_KEY", "").strip()
+    request_terms, subject = (query, "") if tavily_key else _index_terms(query)
     target = _TAVILY_SEARCH if tavily_key else _PUBLIC_INDEX.copy_merge_params(
-        {"index": "web", "q": query, "size": 2 * limit})
+        {"index": "web", "q": request_terms, "size": 2 * limit})
     try:
         async with asyncio.timeout(22):
             async with _LOCK:
@@ -145,7 +197,11 @@ async def search_web(topic, *, limit=5):
         if isinstance(error, ConnectionError):
             raise
         raise ConnectionError("暂时无法连接网页搜索服务，请稍后重试。") from None
-    return {"provider": "Tavily" if tavily_key else "FreeSerp", "results": _rank(query, _normalize(raw), limit)}
+    hits = [hit for hit in _normalize(raw) if _relevant(hit, subject)]
+    if subject and re.match(r"^\d{4}-\d\d-\d\d ", query):
+        hits = list(_dated_candidates(query[:10], hits, False))
+    return {"provider": "Tavily" if tavily_key else "FreeSerp", "executed_query": request_terms,
+            "results": _rank(query if not subject else request_terms, hits, limit)}
 
 
 def safe_markdown_source(result):

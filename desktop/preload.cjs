@@ -3,6 +3,16 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 if (process.isMainFrame) {
+  // Keep popups denied. Only a real click in the top-level app may open an external browser.
+  const follow = (event) => {
+    if (!event.isTrusted || event.defaultPrevented || event.button > 1) return;
+    const anchor = event.target.closest?.('a[href][target="_blank"]');
+    if (!anchor || anchor.protocol !== 'https:' || anchor.hasAttribute('download')) return;
+    event.preventDefault();
+    ipcRenderer.send('dara:open-public-link', anchor.href);
+  };
+  window.addEventListener('click', follow, true);
+  window.addEventListener('auxclick', follow, true);
   contextBridge.exposeInMainWorld('daraDesktop', {
     credentialIsolation: process.argv.includes('--dara-credential-isolation'),
     macOS: process.platform === 'darwin',
