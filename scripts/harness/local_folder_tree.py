@@ -8,6 +8,8 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import subprocess
+import sys
 
 from fastapi import Query, Request
 from fastapi.responses import JSONResponse
@@ -76,6 +78,11 @@ def read_preview(root, path, *, expected_root):
 
 def _windows_open_folder(path):
     os.startfile(path, "explore")
+
+
+def _mac_open_folder(path):
+    subprocess.run(["/usr/bin/open", "-R", str(path)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL, check=True, timeout=5)
 
 
 class FolderTree:
@@ -257,7 +264,7 @@ class FolderTree:
 
     async def reveal(self, project_id):
         if self.opener is None:
-            raise InvalidTransition("当前平台不提供资源管理器定位。")
+            raise InvalidTransition("当前平台不提供本机文件夹定位。")
         grant, epoch, local = await self._start(project_id)
         async with self.session.lock:
             if epoch != await self.session.require_live():
@@ -267,8 +274,8 @@ class FolderTree:
                 raise InvalidTransition("项目文件夹授权已变化，请刷新文件区。")
             try:
                 await asyncio.to_thread(reveal_workspace_directory, local.path, expected_root=local.identity, opener=self.opener)
-            except (OSError, WorkspaceReadError):
-                raise InvalidTransition("找不到已授权的本机目录。") from None
+            except (OSError, subprocess.SubprocessError, WorkspaceReadError):
+                raise InvalidTransition("找不到或无法打开已授权的本机目录。") from None
         return {"opened": True}
 
     def _recent_db(self, db):
@@ -307,7 +314,12 @@ class FolderTree:
 
 
 def install_folder_tree(app, *, system, owner, session, state_path, available, reveal, grant=None):
-    opener = reveal if reveal is not None else (_windows_open_folder if os.name == "nt" else None)
+    opener = reveal
+    if opener is None:
+        if os.name == "nt":
+            opener = _windows_open_folder
+        elif sys.platform == "darwin":
+            opener = _mac_open_folder
     tree = FolderTree(system, owner, session, state_path, opener, grant=grant)
 
     def authorize(request):

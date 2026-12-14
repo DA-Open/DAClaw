@@ -6,7 +6,9 @@ from dataclasses import replace
 from datetime import timedelta
 import json
 import mimetypes
+import os
 from secrets import token_urlsafe
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -15,6 +17,7 @@ import uvicorn
 from harness.api.app import create_app
 from harness.api.auth import TokenAuth, token_digest
 from harness.contracts import utcnow
+from scripts.harness import local_folder_tree
 from scripts.harness.desktop_local_runtime import _managed_browser
 from scripts.harness.remote_folder_bridge import create_bridge
 
@@ -77,7 +80,13 @@ def build_files(tmp_path):
     return web, folder
 
 
-async def test_managed_desktop_keeps_the_authenticated_native_folder_bridge(repos, tmp_path):
+async def test_managed_desktop_keeps_the_authenticated_native_folder_bridge(repos, tmp_path, monkeypatch):
+    revealed = []
+    if os.name != "nt":
+        monkeypatch.setattr(local_folder_tree, "sys", SimpleNamespace(platform="darwin"))
+        monkeypatch.setattr(local_folder_tree, "_mac_open_folder", revealed.append)
+        monkeypatch.setenv("DARA_ENABLE_LOCAL_FOLDER_WRITES", "1")
+        monkeypatch.setenv("DARA_ENABLE_LOCAL_FOLDER_REPORT_EXPORTS", "1")
     system = _system(tmp_path, repos, Clock(utcnow()))
     system.config = replace(system.config, remote_local_folders=True)
     auth, tokens = credentials()
@@ -97,8 +106,19 @@ async def test_managed_desktop_keeps_the_authenticated_native_folder_bridge(repo
                     await _connect(desktop)
                     selection = await _selection(desktop)
                     opened = await _json_ok(_open(desktop, selection, "managed-folder"))
-                    path = "/projects/" + opened["project"]["id"] + "/local-folder/preview?path=测试.md"
+                    base = "/projects/" + opened["project"]["id"] + "/local-folder"
+                    path = base + "/preview?path=测试.md"
                     assert (await _json_ok(desktop.get(path)))["text"] == "local-only-synthetic-text"
+                    if os.name != "nt":
+                        view = await _json_ok(desktop.get(base))
+                        assert view["can_reveal"] is True and not view.get("can_request_write")
+                        assert not any(view.get(key) for key in
+                                       ("can_request_move", "can_request_recycle", "can_request_revision"))
+                        assert (await _json_ok(desktop.post(base + "/reveal", json={})))["opened"] is True
+                        assert revealed == [folder]
+                        caps = await _json_ok(desktop.get("/dialogue/skills"))
+                        assert "local_csv_export" not in caps
+                        assert (await desktop.post(base + "/writes/access", json={})).status_code == 404
                     pairing = "/me/browser-pairing"
                     code = (await _json_ok(desktop.post(pairing + "/code")))["code"]
                     granted = await paired.post("/api/harness" + pairing, json={"code": code})

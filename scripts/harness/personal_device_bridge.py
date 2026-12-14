@@ -1,4 +1,4 @@
-"""Opt-in Windows integration for the single-user loopback web service."""
+"""Native folder selection for the single-user loopback web service."""
 import asyncio
 from hashlib import sha256
 from pathlib import Path
@@ -26,9 +26,36 @@ class DirectoryChoice(BaseModel):
     validate_alias = field_validator("alias")(device_label)
 
 
+_MAC_PICK_FOLDER = """
+try
+    return POSIX path of (choose folder with prompt "DaraOS · 选择要授权给当前项目的文件夹")
+on error errMessage number errNumber
+    if errNumber is -128 then return ""
+    error errMessage number errNumber
+end try
+"""
+
+
+def _mac_selected_path(path: Path) -> Path:
+    # macOS exposes /tmp and /var as aliases for system-owned /private paths.
+    # Normalize only these OS aliases before the normal no-follow root check.
+    if path.anchor == "/" and len(path.parts) > 1 and path.parts[1] in {"tmp", "var"}:
+        alias = Path("/") / path.parts[1]
+        real = Path("/private") / alias.name
+        if alias.is_symlink() and alias.readlink() in {real, real.relative_to("/")}:
+            return real.joinpath(*path.parts[2:])
+    return path
+
+
 def pick_folder():
-    # The native chooser must run in the interactive Windows session. Never take
-    # a filesystem path from the browser or return one in an API response.
+    # Never take a path from the browser or return one in an API response.
+    if sys.platform == "darwin":
+        result = subprocess.run(["/usr/bin/osascript", "-e", _MAC_PICK_FOLDER], stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=90, check=True)
+        selected = result.stdout.decode("utf-8").removesuffix("\n")
+        return _mac_selected_path(Path(selected)) if selected else None
+
+    # Windows and existing development environments use the Tk picker.
     program = """
 import tkinter as tk
 from tkinter import filedialog

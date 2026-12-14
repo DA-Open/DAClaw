@@ -11,6 +11,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -142,8 +143,11 @@ async def _database(bin_dir: Path, folder: Path, password: str, stop: asyncio.Ev
     with _listener() as reservation:
         port = reservation.getsockname()[1]
     dsn = f"postgresql://{_DB_USER}:{password}@{_HOST}:{port}/postgres"
-    postgres = await _native(bin_dir, "postgres", "-D", data, "-h", _HOST, "-p", port,
-                             "-c", "log_min_messages=panic")
+    arguments = ["-D", data, "-h", _HOST, "-p", port, "-c", "log_min_messages=panic"]
+    if sys.platform == "darwin":
+        # The desktop uses only loopback TCP. Avoid a socket in macOS's shared /tmp.
+        arguments.extend(("-c", "unix_socket_directories="))
+    postgres = await _native(bin_dir, "postgres", *arguments)
     try:
         async with asyncio.timeout(30):
             while not stop.is_set():
@@ -324,6 +328,11 @@ async def _running(dsn, postgres, folder, web_dist, identity, token, nonce, stop
 
 async def _run(args, nonce, token):
     stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    if sys.platform == "darwin":
+        # Electron normally closes stdin. Its fallback SIGTERM must also drain
+        # the API and stop the bundled postmaster via the database context.
+        loop.add_signal_handler(signal.SIGTERM, stop.set)
     watch_shell = asyncio.create_task(_watch_shell(stop))
     folder = args.state_dir
     try:
@@ -351,6 +360,8 @@ async def _run(args, nonce, token):
     finally:
         watch_shell.cancel()
         await asyncio.gather(watch_shell, return_exceptions=True)
+        if sys.platform == "darwin":
+            loop.remove_signal_handler(signal.SIGTERM)
 
 
 def main():
@@ -367,8 +378,9 @@ def main():
     # Runtime output is limited to the readiness proof and non-sensitive phases.
     logging.disable(logging.CRITICAL)
     # In managed mode these routes remain subject to explicit project and per-operation approval.
-    for suffix in ("WRITES", "MOVES", "RECYCLE", "REVISIONS", "REPORT_EXPORTS"):
-        os.environ["DARA_ENABLE_LOCAL_FOLDER_" + suffix] = "1"
+    if os.name == "nt":
+        for suffix in ("WRITES", "MOVES", "RECYCLE", "REVISIONS", "REPORT_EXPORTS"):
+            os.environ["DARA_ENABLE_LOCAL_FOLDER_" + suffix] = "1"
     os.environ["DARAOS_HARNESS_ORDER_REFUNDS"] = "1"
     try:
         own_windows_process_tree()

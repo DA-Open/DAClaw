@@ -11,6 +11,7 @@ export type DesktopUpdates = {
 type DesktopBridge = {
   credentialIsolation: boolean;
   managedLocal?: boolean;
+  macOS?: boolean;
   updates?: DesktopUpdates;
   capabilities(): Promise<{ remember: boolean; notifications: boolean }>;
   login(token: string, remember: boolean): Promise<boolean>;

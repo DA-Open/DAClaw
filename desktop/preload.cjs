@@ -5,6 +5,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 if (process.isMainFrame) {
   contextBridge.exposeInMainWorld('daraDesktop', {
     credentialIsolation: process.argv.includes('--dara-credential-isolation'),
+    macOS: process.platform === 'darwin',
     managedLocal: process.argv.includes('--dara-managed-local'),
     capabilities: () => ipcRenderer.invoke('dara:desktop-capabilities'),
     login: (token, remember) => ipcRenderer.invoke('dara:session-login', token, remember),

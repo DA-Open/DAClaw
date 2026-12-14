@@ -9,7 +9,7 @@ test('installed launch uses only its payload and private Windows state', () => {
   const root = path.resolve('payload');
   const localAppData = path.resolve('user');
   const desktop = {
-    packaged: true,
+    packaged: true, platform: 'win32',
     executable: path.join(root, 'shell', 'DaraOS.exe'),
     localAppData,
     environment: { SYSTEMROOT: path.resolve('windows'), DARAOS_HARNESS_DATABASE_DSN: 'external',
@@ -54,4 +54,27 @@ test('only the active application top frame gets the managed account credential'
     assert.equal(localRequestHeaders({ ...details, ...changed }, origin, token, frame), undefined);
   }
   assert.equal(localRequestHeaders(details, origin, undefined, frame), undefined);
+});
+
+test('Mac launch uses movable app resources and private Application Support state', () => {
+  const appData = path.resolve('用户', 'Library', 'Application Support');
+  const resourcesPath = path.resolve('移动 后', 'DaraOS.app', 'Contents', 'Resources');
+  const root = path.join(resourcesPath, 'dara');
+  const options = { platform: 'darwin', packaged: true, localAppData: appData, resourcesPath,
+    environment: { HOME: path.resolve('用户'), TMPDIR: '/tmp', PATH: '/unsafe', PYTHONPATH: '/other',
+      DARAOS_HARNESS_DATABASE_DSN: 'external', OPENAI_API_KEY: 'ambient' } };
+  const { config } = desktopLaunch([], options);
+  assert.equal(config.python.executable, path.join(root, 'runtime', 'python', 'bin', 'python3.13'));
+  assert.equal(config.python.cwd, path.join(root, 'app'));
+  assert.equal(config.userData, path.join(appData, 'DaraOS-Desktop', 'profile'));
+  assert.deepEqual(config.python.argv.slice(-6), [
+    '--postgres-dir', path.join(root, 'runtime', 'postgresql'),
+    '--state-dir', path.join(appData, 'DaraOS-Desktop', 'runtime'),
+    '--web-dist', path.join(root, 'web-dist'),
+  ]);
+  assert.equal(config.python.env.HOME, options.environment.HOME);
+  assert.equal(config.python.env.PATH, '/usr/bin:/bin:/usr/sbin:/sbin');
+  assert.equal(config.python.env.OPENAI_API_KEY, undefined);
+  assert.equal(config.python.env.DARAOS_HARNESS_DATABASE_DSN, undefined);
+  assert.throws(() => desktopLaunch([], { ...options, resourcesPath: 'relative' }));
 });

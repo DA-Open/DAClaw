@@ -97,6 +97,7 @@ function DesktopBuildSettings({ updates }: { updates: DesktopUpdates }) {
   return <SettingsGroup title="DaraOS 桌面版本">
     <SettingsRow title="当前安装版本" controls={<strong>{state?.currentVersion ?? currentBuild?.version ?? "未知"}</strong>} />
     <BuildDetails build={currentBuild} />
+    {desktopBridge?.macOS ? <SettingsRow title="桌面更新" description="Mac 试用版需手动替换应用，项目和对话保留在本机。" controls={<span>手动更新</span>} /> :
     <SettingsRow title="桌面更新" description={<span role="status">{label}</span>}
       controls={<button type="button" disabled={busy} onClick={() => void act("check")}>检查更新</button>}>
       {offered && <>
@@ -108,7 +109,7 @@ function DesktopBuildSettings({ updates }: { updates: DesktopUpdates }) {
           <button type="button" disabled={busy} onClick={() => void act("dismiss")}>暂不更新</button>
         </div>
       </>}
-    </SettingsRow>
+    </SettingsRow>}
   </SettingsGroup>;
 }
 

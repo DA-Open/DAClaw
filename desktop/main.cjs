@@ -39,7 +39,8 @@ let config;
 try {
   ({ invocation, config } = desktopLaunch(launch, {
     packaged: app.isPackaged, executable: process.execPath,
-    localAppData: process.env.LOCALAPPDATA, environment: process.env,
+    localAppData: process.platform === 'darwin' ? app.getPath('appData') : process.env.LOCALAPPDATA,
+    resourcesPath: process.resourcesPath, environment: process.env,
   }));
   app.setPath('userData', config.userData);
 } catch {
@@ -67,7 +68,7 @@ const notices = new Map();
 const remembered = new Set();
 const credentials = credentialStore(config, safeStorage);
 const isolation = process.platform === 'win32' && Boolean(rememberBinding(config));
-const updateSettings = loadUpdateSettings(__dirname, app.getVersion(), app.isPackaged);
+const updateSettings = loadUpdateSettings(__dirname, app.getVersion(), app.isPackaged && process.platform === 'win32');
 const updatePin = updateSettings.trust ? releasePin(config.userData, updateSettings.trust) : undefined;
 const updateUi = createUpdateUi({
   updater: createUpdater(updateSettings, { makeStage: () => makeUpdateStage(config.userData), pin: updatePin }),
@@ -106,7 +107,7 @@ function focusWindow() {
 }
 
 function setDesktopMenu() {
-  Menu.setApplicationMenu(Menu.buildFromTemplate([{ label: 'DaraOS', submenu: [
+  const template = [{ label: 'DaraOS', submenu: [
     { label: '重新连接', accelerator: 'CmdOrCtrl+R', click: () => {
       if (origin) {
         if (window.webContents.getURL() === diagnosticUrl) activateRoute('/');
@@ -115,7 +116,11 @@ function setDesktopMenu() {
     } },
     { type: 'separator' },
     { role: 'quit', label: '退出' },
-  ] }]));
+  ] }];
+  if (process.platform === 'darwin') {
+    template.push({ role: 'editMenu', label: '编辑' }, { role: 'windowMenu', label: '窗口' });
+  }
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
 function canCheckForUpdate() {
@@ -295,7 +300,7 @@ app.on('second-instance', (_event, _argv, _cwd, data) => {
 });
 
 app.whenReady().then(() => {
-  app.setAppUserModelId(config.managedLocal ? 'org.daopen.daraos.desktop' : 'com.daraos.desktop');
+  if (process.platform === 'win32') app.setAppUserModelId(config.managedLocal ? 'org.daopen.daraos.desktop' : 'com.daraos.desktop');
   const allowedWebPermission = (permission, requestingUrl) => (
     permission === 'clipboard-sanitized-write' && localOriginFor(requestingUrl, origin)
   );
@@ -366,3 +371,8 @@ app.on('before-quit', (event) => {
     app.quit();
   });
 });
+
+if (process.platform === 'darwin') {
+  process.on('SIGTERM', () => app.quit());
+  app.on('activate', focusWindow);
+}

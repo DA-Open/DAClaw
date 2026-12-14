@@ -7,7 +7,7 @@ const { localOriginFor, parseLaunchArgs, readConfig, trustedAppPage } = require(
 
 const systemEnvironment = ['SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP', 'LOCALAPPDATA', 'USERPROFILE'];
 
-function desktopLaunch(args, { packaged, executable, localAppData, environment }) {
+function desktopLaunch(args, { packaged, executable, localAppData, environment, platform = process.platform, resourcesPath }) {
   if (!packaged || args.some((arg) => arg === '--config' || arg.startsWith('--config='))) {
     const invocation = parseLaunchArgs(args);
     return { invocation, config: readConfig(invocation.file) };
@@ -19,17 +19,21 @@ function desktopLaunch(args, { packaged, executable, localAppData, environment }
   if (override !== undefined && (!values.hidden || !path.isAbsolute(override))) {
     throw new Error('隔离测试状态目录必须是绝对路径，并配合 --hidden 使用。');
   }
-  if (!path.isAbsolute(localAppData || '')) throw new Error('没有可用的 Windows 用户数据目录。');
-  const root = path.dirname(path.dirname(executable));
+  const mac = platform === 'darwin';
+  if (!path.isAbsolute(localAppData || '') || (mac && !path.isAbsolute(resourcesPath || ''))) {
+    throw new Error('没有可用的应用资源或用户数据目录。');
+  }
+  const root = mac ? path.join(resourcesPath, 'dara') : path.dirname(path.dirname(executable));
   const folder = override ? path.resolve(override) : path.join(localAppData, 'DaraOS-Desktop');
   const appRoot = path.join(root, 'app');
-  const python = path.join(root, 'runtime', 'python', 'python.exe');
+  const python = path.join(root, 'runtime', 'python', mac ? 'bin/python3.13' : 'python.exe');
   const userData = path.join(folder, 'profile');
   const env = {};
-  for (const name of systemEnvironment) {
+  for (const name of mac ? ['HOME', 'TMPDIR', 'USER', 'LOGNAME'] : systemEnvironment) {
     if (environment[name]) env[name] = environment[name];
   }
-  env.PATH = [path.dirname(python), path.join(environment.SYSTEMROOT || 'C:\\Windows', 'System32')].join(path.delimiter);
+  if (mac) env.LANG = 'en_US.UTF-8';
+  env.PATH = mac ? '/usr/bin:/bin:/usr/sbin:/sbin' : [path.dirname(python), path.join(environment.SYSTEMROOT || 'C:\\Windows', 'System32')].join(path.delimiter);
   env.PYTHONPATH = [path.join(appRoot, 'src'), appRoot].join(path.delimiter);
   env.PYTHONNOUSERSITE = '1';
   env.PYTHONDONTWRITEBYTECODE = '1';
@@ -45,7 +49,7 @@ function desktopLaunch(args, { packaged, executable, localAppData, environment }
         '--web-dist', path.join(root, 'web-dist'),
       ] },
       userData,
-      icon: path.join(root, 'DaraOS.ico'),
+      icon: mac ? undefined : path.join(root, 'DaraOS.ico'),
       hidden: Boolean(values.hidden),
       notifications: false,
     },

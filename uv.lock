@@ -1040,6 +1040,10 @@ harness = [
     { name = "sqlalchemy", extra = ["asyncio"] },
     { name = "uvicorn", extra = ["standard"] },
 ]
+harness-macos = [
+    { name = "pandas", marker = "sys_platform == 'darwin'" },
+    { name = "tzdata", marker = "sys_platform == 'darwin'" },
+]
 harness-windows = [
     { name = "pandas", marker = "sys_platform == 'win32'" },
     { name = "tzdata", marker = "sys_platform == 'win32'" },
@@ -1193,6 +1197,7 @@ requires-dist = [
     { name = "openai", specifier = ">=2.21.0,<3" },
     { name = "openpyxl", marker = "extra == 'data'", specifier = ">=3.1.0,<4" },
     { name = "openpyxl", marker = "extra == 'harness'", specifier = ">=3.1.0,<4" },
+    { name = "pandas", marker = "sys_platform == 'darwin' and extra == 'harness-macos'", specifier = ">=1.5.0,<3" },
     { name = "pandas", marker = "sys_platform == 'win32' and extra == 'harness-windows'", specifier = ">=1.5.0,<3" },
     { name = "pandas", marker = "extra == 'data'", specifier = ">=1.5.0,<3" },
     { name = "parallel-web", specifier = ">=0.4.2,<1" },
@@ -1230,6 +1235,7 @@ requires-dist = [
     { name = "sqlalchemy", extras = ["asyncio"], marker = "extra == 'harness'", specifier = ">=2.0,<2.1" },
     { name = "tenacity", specifier = ">=9.1.4,<10" },
     { name = "tinker", marker = "extra == 'rl'", git = "https://github.com/thinking-machines-lab/tinker.git?rev=30517b667f18a3dfb7ef33fb56cf686d5820ba2b" },
+    { name = "tzdata", marker = "sys_platform == 'darwin' and extra == 'harness-macos'", specifier = ">=2025.3" },
     { name = "tzdata", marker = "sys_platform == 'win32' and extra == 'harness-windows'", specifier = ">=2025.3" },
     { name = "uvicorn", extras = ["standard"], marker = "extra == 'harness'", specifier = ">=0.24.0,<1" },
     { name = "uvicorn", extras = ["standard"], marker = "extra == 'rl'", specifier = ">=0.24.0,<1" },
@@ -1237,7 +1243,7 @@ requires-dist = [
     { name = "wandb", marker = "extra == 'rl'", specifier = ">=0.15.0,<1" },
     { name = "yc-bench", marker = "python_full_version >= '3.12' and extra == 'yc-bench'", git = "https://github.com/collinear-ai/yc-bench.git?rev=bfb0c88062450f46341bd9a5298903fc2e952a5c" },
 ]
-provides-extras = ["modal", "daytona", "dev", "messaging", "cron", "slack", "matrix", "cli", "tts-premium", "voice", "pty", "honcho", "mcp", "homeassistant", "sms", "acp", "mistral", "bedrock", "termux", "dingtalk", "feishu", "web", "harness", "harness-windows", "data", "rl", "yc-bench", "all"]
+provides-extras = ["modal", "daytona", "dev", "messaging", "cron", "slack", "matrix", "cli", "tts-premium", "voice", "pty", "honcho", "mcp", "homeassistant", "sms", "acp", "mistral", "bedrock", "termux", "dingtalk", "feishu", "web", "harness", "harness-macos", "harness-windows", "data", "rl", "yc-bench", "all"]
 
 [[package]]
 name = "datasets"
