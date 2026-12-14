@@ -21,6 +21,8 @@ AppPublisher=DA-Open
 DefaultDirName={localappdata}\Programs\DaraOS Desktop
 DefaultGroupName=DaraOS Desktop
 DisableProgramGroupPage=yes
+; Inno restores a previous /NOICONS choice only when this is enabled.
+AllowNoIcons=yes
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
