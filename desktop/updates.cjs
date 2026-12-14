@@ -10,6 +10,8 @@ const { Transform } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
 
 const maxManifest = 16 * 1024;
+const githubFeed = 'https://raw.githubusercontent.com/DA-Open/DAClaw/daraos-updates/';
+const githubInstaller = 'https://github.com/DA-Open/DAClaw/releases/download/daraos-v';
 const maxAsset = 512 * 1024 * 1024;
 const maxValidity = 30 * 24 * 60 * 60 * 1000;
 const clockTolerance = 5 * 60 * 1000;
@@ -169,15 +171,34 @@ function signedRelease(bytes, signed, settings, now) {
   return value;
 }
 
-async function readResponse(url, seconds, consume) {
+async function readResponse(url, seconds, consume, githubAsset = false) {
   const protocol = url.protocol === 'https:' ? https : http;
   try {
     return await new Promise((resolve, reject) => {
       const request = protocol.get(url, {
         agent: false,
         signal: AbortSignal.timeout(seconds * 1000),
-        headers: { 'Accept-Encoding': 'identity' },
+        headers: { 'Accept-Encoding': 'identity', 'User-Agent': 'DaraOS-Update' },
       }, (response) => {
+        // GitHub redirects each public asset to a short-lived CDN URL. Other
+        // feeds and the signed channel must still return the bytes directly.
+        if (url.href === githubFeed + 'stable.json' && response.statusCode === 404) {
+          response.destroy();
+          resolve(null);
+          return;
+        }
+        if (githubAsset && response.statusCode === 302 && response.headers.location) {
+          response.destroy();
+          try {
+            const target = new URL(response.headers.location);
+            requireUpdate(['https://release-assets.githubusercontent.com', 'https://objects.githubusercontent.com']
+              .includes(target.origin) && !target.username && !target.password && !target.hash, 'network');
+            resolve(readResponse(target, seconds, consume));
+          } catch {
+            reject(new UpdateError('network'));
+          }
+          return;
+        }
         if (response.statusCode !== 200
           || (response.headers['content-encoding'] ?? 'identity') !== 'identity') {
           response.destroy();
@@ -195,8 +216,8 @@ async function readResponse(url, seconds, consume) {
   }
 }
 
-function fetchBytes(feed, name, upperBound) {
-  return readResponse(new URL(name, feed), 15, async (response) => {
+function fetchBytes(url, upperBound) {
+  return readResponse(url, 15, async (response) => {
     const length = response.headers['content-length'];
     requireUpdate(length === undefined || Number(length) <= upperBound, 'manifest');
     let size = 0;
@@ -208,6 +229,29 @@ function fetchBytes(feed, name, upperBound) {
     }
     return Buffer.concat(chunks, size);
   });
+}
+
+async function channelRelease(settings, now) {
+  const feed = settings.trust.url;
+  if (feed.href !== githubFeed) {
+    const [raw, signature] = await Promise.all([
+      fetchBytes(new URL('release-manifest.json', feed), maxManifest),
+      fetchBytes(new URL('release-manifest.sig', feed), 128),
+    ]);
+    return { ...signedRelease(raw, signature, settings, now()), feed };
+  }
+  // One file keeps the manifest and signature atomic even with CDN caching.
+  // Derive the asset path only from the signed version, never from a redirect
+  // or repository-supplied base URL.
+  const bytes = await fetchBytes(new URL('stable.json', feed), 2 * maxManifest);
+  if (bytes === null) return null;
+  const envelope = parseJson(bytes, 'manifest');
+  requireUpdate(objectShape(envelope, ['manifest', 'signature'])
+    && typeof envelope.manifest === 'string' && typeof envelope.signature === 'string'
+    && Buffer.byteLength(envelope.manifest) <= maxManifest && envelope.signature.length <= 128, 'manifest');
+  const release = signedRelease(Buffer.from(envelope.manifest), Buffer.from(envelope.signature), settings, now());
+  requireUpdate(release.asset.name === 'DaraOS-Setup.exe', 'manifest');
+  return { ...release, feed: new URL(githubInstaller + release.version + '/'), github: true };
 }
 
 function releasePin(profile, trust) {
@@ -253,12 +297,11 @@ function createUpdater(settings, { clock = Date.now, makeStage, pin } = {}) {
       lastVersion = prior.version;
       lastDigest = prior.stamp;
     }
-    const feed = settings.trust.url;
-    const [raw, signature] = await Promise.all([
-      fetchBytes(feed, 'release-manifest.json', maxManifest),
-      fetchBytes(feed, 'release-manifest.sig', 128),
-    ]);
-    const manifest = signedRelease(raw, signature, settings, clock());
+    const manifest = await channelRelease(settings, clock);
+    if (!manifest) {
+      requireUpdate(!prior && lastVersion === settings.currentVersion, 'network');
+      return { status: 'empty', currentVersion: settings.currentVersion };
+    }
     const order = compareVersion(manifest.version, lastVersion);
     const stamp = [manifest.commit, manifest.asset.sha256, manifest.asset.bytes, manifest.asset.name].join(':');
     requireUpdate(order >= 0 && (order > 0 || (manifest.version === settings.currentVersion
@@ -294,7 +337,7 @@ function createUpdater(settings, { clock = Date.now, makeStage, pin } = {}) {
     try {
       const hash = createHash('sha256');
       let size = 0;
-      await readResponse(new URL(release.asset.name, settings.trust.url), 600, async (response) => {
+      await readResponse(new URL(release.asset.name, release.feed), 600, async (response) => {
         const length = response.headers['content-length'];
         requireUpdate(length === undefined || Number(length) === release.asset.bytes, 'integrity');
         const count = new Transform({
@@ -309,7 +352,7 @@ function createUpdater(settings, { clock = Date.now, makeStage, pin } = {}) {
           },
         });
         await pipeline(response, count, fs.createWriteStream(file, { flags: 'wx', mode: 0o600 }));
-      });
+      }, release.github);
       requireUpdate(size === release.asset.bytes
         && timingSafeEqual(hash.digest(), Buffer.from(release.asset.sha256, 'hex')), 'integrity');
       assertFresh(release, clock());
@@ -347,4 +390,4 @@ async function hasDigest(stage) {
   }
 }
 
-module.exports = { UpdateError, createUpdater, loadUpdateSettings, releasePin, updateTrustFile };
+module.exports = { UpdateError, createUpdater, loadUpdateSettings, releasePin, updateTrustFile, githubFeed };

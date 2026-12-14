@@ -38,18 +38,30 @@ if ($Offline) { $npmOptions += '--offline' }
 $npm = if ($IsWindows) { 'npm.cmd' } else { 'npm' }
 
 New-Item -ItemType Directory -Path $outputRoot,$work,$source | Out-Null
-git -C $repo archive --format=tar -o $sourceTar $sha -- web src/harness/storage/migrations/versions docker/harness/nginx.conf
+$archivePaths = @('web','src/harness/storage/migrations/versions','docker/harness/nginx.conf')
+if (git -C $repo ls-tree --name-only $sha -- packaging/release/github-update.json) {
+    $archivePaths += 'packaging/release/github-update.json'
+}
+git -C $repo archive --format=tar -o $sourceTar $sha -- @archivePaths
 if ($LASTEXITCODE -ne 0) { throw 'Could not archive the fixed Web source.' }
 & tar -xf $sourceTar -C $source
 if ($LASTEXITCODE -ne 0) { throw 'Could not extract the fixed Web source.' }
 
 Push-Location (Join-Path $source 'web')
+$previousVersion = $env:VITE_DARA_RELEASE_VERSION
+$previousCommit = $env:VITE_DARA_RELEASE_COMMIT
 try {
     & $npm ci @npmOptions
     if ($LASTEXITCODE -ne 0) { throw 'npm ci failed for Web.' }
+    $env:VITE_DARA_RELEASE_VERSION = $Version
+    $env:VITE_DARA_RELEASE_COMMIT = $sha
     & $npm run build -- --outDir $webDist
     if ($LASTEXITCODE -ne 0) { throw 'Could not build the personal Web app.' }
-} finally { Pop-Location }
+} finally {
+    $env:VITE_DARA_RELEASE_VERSION = $previousVersion
+    $env:VITE_DARA_RELEASE_COMMIT = $previousCommit
+    Pop-Location
+}
 & node $assetTool create $source $Version $sha $webDist $webManifest
 if ($LASTEXITCODE -ne 0) { throw 'Could not record Web artifact integrity.' }
 & node $assetTool web-proxy $source $Version $sha $webProxy
@@ -102,6 +114,9 @@ if (!$WebOnly) {
         PythonRuntime = $PythonRuntime; PostgresRuntime = $PostgresRuntime
         VcRuntime = $VcRuntime; InnoCompiler = $InnoCompiler; Offline = $Offline
     }
+    if (!$UpdateConfigFile -and ($archivePaths -contains 'packaging/release/github-update.json')) {
+        $UpdateConfigFile = Join-Path $source 'packaging/release/github-update.json'
+    }
     if ($UpdateConfigFile) { $arguments.UpdateConfigFile = $UpdateConfigFile }
     & (Join-Path $repo 'packaging/windows/build-daraos-desktop.ps1') @arguments
     $installer = Get-Content -LiteralPath (Join-Path $windows 'installer.json') -Raw | ConvertFrom-Json
@@ -111,6 +126,10 @@ if (!$WebOnly) {
     }
     $result.windows = ArtifactInfo (Join-Path $outputRoot 'DaraOS-Setup.exe')
     $result.windows.authenticode = $installer.signature
+    if ($UpdateConfigFile) {
+        $embedded = Join-Path $windows 'payload/shell/resources/app/update-config.json'
+        $result.windows.update_config_sha256 = (Get-FileHash -LiteralPath $embedded -Algorithm SHA256).Hash.ToLowerInvariant()
+    }
 }
 $result | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $outputRoot 'release-artifacts.json') -Encoding utf8
 if ($WebPublishDirectory) {
