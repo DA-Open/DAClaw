@@ -41,8 +41,8 @@ export function createFeishuPreview(client: HarnessClient, cid: string, text: st
 
 type HistoryRead = { scope: object; page?: SendPage; error?: boolean };
 
-export function useFeishuHistory(client: HarnessClient, cid: string | undefined, refresh: number) {
-  const scope = useMemo(() => ({ client, cid }), [client, cid]);
+export function useFeishuHistory(client: HarnessClient, cid: string | undefined, refresh: number, historyVersion = 0) {
+  const scope = useMemo(() => ({ client, cid, historyVersion }), [client, cid, historyVersion]);
   const [paging, setPaging] = useState<{ scope: object; cursor?: string }>();
   const before = paging?.scope === scope ? paging.cursor : undefined;
   const query = useMemo(() => ({ scope, before }), [scope, before]);

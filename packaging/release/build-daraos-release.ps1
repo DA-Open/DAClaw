@@ -38,7 +38,8 @@ if ($Offline) { $npmOptions += '--offline' }
 $npm = if ($IsWindows) { 'npm.cmd' } else { 'npm' }
 
 New-Item -ItemType Directory -Path $outputRoot,$work,$source | Out-Null
-$archivePaths = @('web','src/harness/storage/migrations/versions','docker/harness/nginx.conf')
+$archivePaths = @('web','src/harness/storage/migrations/versions','docker/harness/nginx.conf',
+    'src/harness/api', 'scripts/harness', 'packaging/release/api-surfaces.txt')
 if (git -C $repo ls-tree --name-only $sha -- packaging/release/github-update.json) {
     $archivePaths += 'packaging/release/github-update.json'
 }
@@ -46,6 +47,9 @@ git -C $repo archive --format=tar -o $sourceTar $sha -- @archivePaths
 if ($LASTEXITCODE -ne 0) { throw 'Could not archive the fixed Web source.' }
 & tar -xf $sourceTar -C $source
 if ($LASTEXITCODE -ne 0) { throw 'Could not extract the fixed Web source.' }
+
+& python -I (Join-Path $PSScriptRoot 'check_surfaces.py') $source
+if ($LASTEXITCODE -ne 0) { throw 'Resolve the API surface inventory before packaging.' }
 
 Push-Location (Join-Path $source 'web')
 $previousVersion = $env:VITE_DARA_RELEASE_VERSION

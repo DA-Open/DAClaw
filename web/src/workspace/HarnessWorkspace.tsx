@@ -65,7 +65,7 @@ type OutgoingMessage = {
   after?: number;
   receipt?: SendReceipt;
 };
-type SendRetry = { request: string; cid?: string; creationUncertain?: boolean };
+type SendRetry = { request: string; draft: string; cid?: string; creationUncertain?: boolean };
 
 function replacesOutgoing(item: OutgoingMessage, message: Message) {
   if (message.kind !== "user") return false;
@@ -271,6 +271,12 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   const [hits, setHits] = useState<Page<{user: Message; reply: Message}>>();
   const [searched, setSearched] = useState("");
   const [dara, setDara] = useState<Conversation>();
+  const [clearDecision, setClearDecision] = useState<{ cid: string; visit: number; error?: string }>();
+  const [clearingDara, setClearingDara] = useState<string>();
+  const [daraHistoryVersion, setDaraHistoryVersion] = useState(0);
+  const [clearedDara, setClearedDara] = useState<string>();
+  const clearRequest = useRef<string>(undefined);
+  const daraReadVersion = useRef(0);
   const [recent, setRecent] = useState<Page<Conversation>>({ items: [] });
   const [projects, setProjects] = useState<Page<Project>>({ items: [] });
   const [project, setProject] = useState<string>();
@@ -353,6 +359,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   }>();
   const [timelineRefresh, setTimelineRefresh] = useState(0);
   const refreshTimeline = useRef<() => void>(undefined);
+  const timelineRead = useRef<{ cid: string; stop: () => void }>(undefined);
   const evidenceVisible = useRef(false);
   const [sending, setSending] = useState(false);
   const sendingNow = useRef(false);
@@ -379,8 +386,11 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   const seenCursor = useRef<string | undefined>(undefined);
   const currentConversation = selectedConversation(id, dara);
   const anchor = messageAnchor(location.pathname, location.search);
-  const historical = useHistoricalMessage(client, currentConversation, anchor);
+  const historical = useHistoricalMessage(client, currentConversation, anchor,
+    currentConversation && currentConversation === dara?.id ? daraHistoryVersion : 0);
   const waitingForDara = id === "dara" && !currentConversation;
+  const daraPage = id === "dara" && dara?.kind === "dara" && !research && !workspaceEntry;
+  const clearingCurrent = clearingDara !== undefined && clearingDara === currentConversation;
   const active = anchor ? historical.conversation : conversation?.id === currentConversation ? conversation : undefined;
   const maxPages = currentConversation === historyLimit.id ? historyLimit.pages : 1;
   const activeProject = id ? active?.project_id : project;
@@ -393,15 +403,18 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   const localEvidenceFolder = projectFolder?.status === "available";
   const canSaveInLocalFolder = localFolderTree && localEvidenceFolder && projectFolder.can_request_write === true;
   const draftKey = id ? "chat:" + id : "new:" + (project ?? "");
-  const canOpenFeishu = feishuChatEnabled && !anchor && (!id || !!active);
+  const showFeishuHistory = feishuChatEnabled && !anchor && (!id || !!active);
+  const canOpenFeishu = showFeishuHistory && !clearingCurrent;
   const visibleFeishuDraft = canOpenFeishu && feishuDraft?.scope === draftKey ? feishuDraft : undefined;
-  const feishuHistory = useFeishuHistory(client, canOpenFeishu ? active?.id : undefined, feishuRefresh);
+  const feishuHistory = useFeishuHistory(client, showFeishuHistory ? active?.id : undefined, feishuRefresh,
+    active?.kind === "dara" ? daraHistoryVersion : 0);
   const workspaceBinding = capabilities.workspace_wait === 1 && workspaceInput?.draft === draftKey &&
     workspaceInput.binding.project_id === activeProject ? workspaceInput.binding : undefined;
   const text = drafts[draftKey] ?? "";
   const [visiting, setVisiting] = useState({ locationKey: location.key, visit: 0 });
   const visit = visiting.locationKey === location.key ? visiting.visit : visiting.visit + 1;
   if (visit !== visiting.visit) setVisiting({ locationKey: location.key, visit });
+  const visibleClear = daraPage && clearDecision?.cid === dara?.id && clearDecision?.visit === visit ? clearDecision : undefined;
   const currentDraft = useRef(draftKey);
   const currentVisit = useRef(visit);
   const partnerName = legacyPartnerName && (!dara || dara.title === "你的 Dara")
@@ -436,7 +449,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   const quoteMessage = quote ? textQuoteMessage(text.trim(), quote.file) : "";
   const quoteTooLong = Boolean(quote && countMessageCharacters(quoteMessage) > textQuoteLimit);
   const workspaceBlocked = sending || conflictingInputs || !!quote;
-  const canSend = !!text.trim() && !evidencePaths && !sending && readingQuote !== quoteScope && !waitingForDara && !waitingOnDevice &&
+  const canSend = !!text.trim() && !evidencePaths && !sending && !clearingCurrent && readingQuote !== quoteScope && !waitingForDara && !waitingOnDevice &&
     (quote ? !quoteBlocked && !quoteTooLong && !quote.attempt :
       workspaceBinding ? !workspaceBlocked : (!skillId || !!selectedSkill?.enabled) &&
         (!sourceKind || !!selection?.length) && (sourceKind !== "table" || (selection?.length ?? 0) <= tableLimit));
@@ -550,9 +563,14 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   const refreshNavigation = useCallback(async (signal?: AbortSignal) => {
     const parameters = new URLSearchParams({ limit: "40" });
     if (project) parameters.set("project_id", project);
+    const version = daraReadVersion.current;
     const results = await Promise.allSettled([
-      client.get<Conversation>("/conversations/dara", signal).then(setDara),
-      client.get<Page<Conversation>>("/conversations?" + parameters, signal).then(setRecent),
+      client.get<Conversation>("/conversations/dara", signal).then(value => {
+        if (version === daraReadVersion.current && !signal?.aborted) setDara(value);
+      }),
+      client.get<Page<Conversation>>("/conversations?" + parameters, signal).then(value => {
+        if (version === daraReadVersion.current && !signal?.aborted) setRecent(value);
+      }),
       client.get<Page<Project>>("/projects?limit=40", signal).then(setProjects),
     ]);
     const failed = results.find(result => result.status === "rejected");
@@ -600,6 +618,8 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
     }
     const abort = new AbortController();
     const signal = abort.signal;
+    const read = { cid: currentConversation, stop: () => abort.abort() };
+    timelineRead.current = read;
     let timer = 0;
     let initial = true;
     let cursor: string | undefined;
@@ -616,6 +636,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
         // Full reads also reproject completed device-backed replies after external revocation.
         if (cursor && evidenceVisible.current && Date.now() - lastFullRead >= 12000) cursor = undefined;
         const next = await client.get<Timeline>(messagePath(id) + "?limit=30" + (cursor ? "&after=" + pathId(cursor) : ""), signal);
+        if (signal.aborted) return;
         if (next.reset) {
           cursor = undefined; setTimeline({ items: [] }); setFlows({}); return;
         }
@@ -685,6 +706,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
     void load();
     return () => {
       refreshTimeline.current = undefined;
+      if (timelineRead.current === read) timelineRead.current = undefined;
       abort.abort();
       window.clearTimeout(timer);
     };
@@ -694,7 +716,10 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
     const abort = new AbortController();
     const timer = window.setInterval(() => {
       if (document.hidden) return;
-      void client.get<Conversation>("/conversations/dara", abort.signal).then(setDara).catch(() => {});
+      const version = daraReadVersion.current;
+      void client.get<Conversation>("/conversations/dara", abort.signal).then(value => {
+        if (version === daraReadVersion.current && !abort.signal.aborted) setDara(value);
+      }).catch(() => {});
     }, 6500);
     return () => { abort.abort(); window.clearInterval(timer); };
   }, [client]);
@@ -703,11 +728,16 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
     if (anchor || research || id !== "dara" || drawer || !active || !dara?.new_reminders || !timeline.after ||
         seenCursor.current === timeline.after) return;
     const cursor = timeline.after;
+    const version = daraReadVersion.current;
     seenCursor.current = cursor;
     // The browse cursor clears the navigation badge. Opening the detail is a separate read receipt.
     void client.write<{ new_reminders: number }>(convPath(active.id) + "/browse", "PUT", { cursor })
-      .then(value => setDara(current => current ? { ...current, ...value } : current))
-      .catch(() => { if (seenCursor.current === cursor) seenCursor.current = undefined; });
+      .then(value => {
+        if (version === daraReadVersion.current) setDara(current => current ? { ...current, ...value } : current);
+      })
+      .catch(() => {
+        if (version === daraReadVersion.current && seenCursor.current === cursor) seenCursor.current = undefined;
+      });
   }, [active, client, dara, drawer, id, research, timeline.after, anchor]);
 
   useEffect(() => {
@@ -756,6 +786,63 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
     setDara(current => current ? { ...current, title: renamed.title } : renamed);
     setLegacyPartnerName("");
     try { localStorage.removeItem("dara-partner:" + session.id); } catch { /* The Harness title is already saved. */ }
+  }
+
+  async function clearDaraHistory() {
+    if (!visibleClear || visibleClear.visit !== currentVisit.current || clearRequest.current ||
+      sending || sendingNow.current || quoteSend.current || feishuRequest.current) return;
+    const { cid } = visibleClear;
+    clearRequest.current = cid;
+    setClearingDara(cid);
+    setClearDecision({ ...visibleClear, error: undefined });
+    try {
+      const result = await client.write<{ cleared: boolean }>(convPath(cid) + "/clear", "POST");
+      if (result?.cleared !== true) throw new Error("Missing clear receipt");
+
+      // A read that started before the clear can finish after the receipt.
+      daraReadVersion.current += 1;
+      setDaraHistoryVersion(daraReadVersion.current);
+      if (timelineRead.current?.cid === cid) timelineRead.current.stop();
+      seenCursor.current = undefined;
+      setDara(current => current?.id === cid ? { ...current, new_reminders: 0 } : current);
+      setNavigationAttempt(value => value + 1);
+      const belongsToDara = (draft: string) => draft === "chat:dara" || draft === "chat:" + cid;
+      setOutgoing(current => current.filter(item => item.cid !== cid && !belongsToDara(item.draft)));
+      for (const [fingerprint, retry] of failedSends.current) {
+        if (retry.cid === cid || belongsToDara(retry.draft)) failedSends.current.delete(fingerprint);
+      }
+      if (feishuRetry.current && belongsToDara(feishuRetry.current.scope)) feishuRetry.current = undefined;
+      setFeishuDraft(current => current && belongsToDara(current.scope) ? undefined : current);
+      setClearedDara(cid);
+      setClearDecision(undefined);
+
+      // Only change the open view if it is still the affected conversation.
+      if (currentVisit.current !== -1 && belongsToDara(currentDraft.current)) {
+        setTimeline({ items: [] });
+        setFlows({});
+        setHistoryLimit({ id: cid, pages: 1 });
+        setTimelineRefresh(value => value + 1);
+        setConnectionIssue("");
+        setError("");
+        setParent(undefined);
+        setReuseChoice(undefined);
+        setSearchOpen(false);
+        setHits(undefined);
+        setReminder(undefined);
+        setTaskId(undefined);
+        setQuoteDraft(current => current?.attempt ? { ...current, attempt: undefined } : current);
+        follow.current = true;
+        if (new URLSearchParams(window.location.search).has("message")) navigate("/chat/dara", { replace: true });
+      }
+    } catch (problem) {
+      setClearDecision(current => current?.cid === cid && current.visit === visibleClear.visit ? {
+        ...current, error: problem instanceof HarnessError && [400, 401, 403, 404, 409, 422].includes(problem.status)
+          ? problem.message : "未收到清空确认，请先核对历史是否已清空，再决定是否重试。",
+      } : current);
+    } finally {
+      clearRequest.current = undefined;
+      setClearingDara(undefined);
+    }
   }
 
   function closeDirectory() {
@@ -924,7 +1011,8 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   }
 
   async function sendTextQuote() {
-    if (!quote || quoteBlocked || sending || quoteSend.current || (!quote.attempt && (quote.dialog !== "send" || !canSend))) return;
+    if (!quote || quoteBlocked || sending || quoteSend.current || (clearRequest.current && clearRequest.current === currentConversation)
+      || (!quote.attempt && (quote.dialog !== "send" || !canSend))) return;
     const request = new AbortController();
     quoteSend.current = request;
     const signal = AbortSignal.any([request.signal, AbortSignal.timeout(60000)]);
@@ -994,7 +1082,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
 
   async function send(event?: FormEvent, reuseReply?: string) {
     event?.preventDefault();
-    if (!canSend || sendingNow.current) return;
+    if (!canSend || sendingNow.current || (clearRequest.current && clearRequest.current === currentConversation)) return;
     if (quote) {
       if (!reuseReply) setQuoteDraft({ ...quote, dialog: "send" });
       return;
@@ -1015,7 +1103,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
     const question = text.trim();
     const fingerprint = JSON.stringify([draftKey, text, parent, reuseReply, skillId, workspaceBinding?.id,
       selection?.map(item => [item.id, "sourceId" in item ? item.revision : undefined])]);
-    const operation = failedSends.current.get(fingerprint) ?? { request: key() };
+    const operation = failedSends.current.get(fingerprint) ?? { request: key(), draft: draftKey };
     if (operation.creationUncertain) {
       setError("尚未确认新对话是否已创建。请从最近对话打开后再发送。");
       void refreshNavigation().catch(() => {});
@@ -1171,7 +1259,8 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   }
 
   async function submitFeishuPreview(value: string, original?: string) {
-    if (!canOpenFeishu || !value.trim() || (feishuRequest.current && !feishuRequest.current.signal.aborted)) return;
+    if (!canOpenFeishu || !value.trim() || (clearRequest.current && clearRequest.current === currentConversation) ||
+      (feishuRequest.current && !feishuRequest.current.signal.aborted)) return;
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]);
     feishuRequest.current = controller;
@@ -1223,11 +1312,18 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
     }
   }
 
+  function isCurrentMessageView(version: number) {
+    return currentVisit.current === visit && (active?.kind !== "dara" || daraReadVersion.current === version);
+  }
+
   async function retryMessage(item: Message) {
     if (!active || !item.reply_to) return;
+    const version = daraReadVersion.current;
     try {
       await client.write(messagePath(active.id) + "/" + pathId(item.reply_to) + "/retry", "POST", undefined, key());
-    } catch (error) { setError(String(error)); }
+    } catch (error) {
+      if (isCurrentMessageView(version)) setError(String(error));
+    }
   }
 
   function chooseSkill(skill: ComposerSkillId) {
@@ -1270,23 +1366,31 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   async function searchMessages(more = false) {
     if (!active || !searchText.trim()) return;
     const query = new URLSearchParams({q: searchText.trim()});
+    const version = daraReadVersion.current;
     if (more && hits?.before) query.set("before", hits.before);
     try {
       const page = await client.get<Page<{user: Message; reply: Message}>>(convPath(active.id) + "/search?" + query);
+      if (!isCurrentMessageView(version)) return;
       setHits(previous => more ? {...page, items: [...(previous?.items || []), ...page.items]} : page);
       setSearched(searchText.trim());
-    } catch (e) {setError(String(e)); setSearchOpen(false);}
+    } catch (e) {
+      if (isCurrentMessageView(version)) { setError(String(e)); setSearchOpen(false); }
+    }
   }
 
   async function react(item: Message, emoji: string | undefined) {
     if (!active) return;
+    const version = daraReadVersion.current;
     setError("");
     try {
       const result = await client.write<{ reaction: string | null; version: number }>(
         messagePath(active.id) + "/" + pathId(item.id) + "/reaction", "PUT", { emoji: emoji ?? null });
+      if (!isCurrentMessageView(version)) return;
       setTimeline(current => ({ ...current, items: current.items.map(row => row.id === item.id && row.version <= result.version
         ? { ...row, ...result } : row) }));
-    } catch (error) { setError(String(error)); }
+    } catch (error) {
+      if (isCurrentMessageView(version)) setError(String(error));
+    }
   }
 
   const openSkills = () => {
@@ -1472,6 +1576,11 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
       <header className="dara-topbar">
         <div className="dara-topbar-group">
           {active && !research && !attention && !scheduled && <button className="dara-chip" onClick={() => {setHits(undefined); setSearchText(""); setSearched(""); setSearchOpen(true);}}>搜索对话</button>}
+          {daraPage && <button type="button" className="dara-chip" disabled={sending || clearingCurrent}
+            onClick={() => {
+              setClearedDara(undefined);
+              setClearDecision({ cid: dara.id, visit });
+            }}>清空历史</button>}
           <button type="button" className="dara-icon dara-mobile-opener" aria-label="打开侧栏" onClick={() => setDrawer(true)}><Menu size={22} /></button>
           <button type="button" className="dara-icon dara-desktop-sidebar-toggle" aria-label={collapsed ? "展开侧栏" : "收起侧栏"}
             onClick={() => { setCollapsed(!collapsed); setPeek(undefined); }}>{collapsed ? <PanelLeftOpen /> : <PanelLeftClose />}</button>
@@ -1498,6 +1607,10 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
       {navigationIssue && <div className="dara-save-warning" role="status">{navigationIssue}<button type="button"
         onClick={() => setNavigationAttempt(value => value + 1)}>重试加载侧栏</button></div>}
       {connectionIssue && id && !anchor && <div className="dara-save-warning" role="alert">正在重新连接 · {connectionIssue}</div>}
+      {daraPage && clearedDara === dara.id && <div className="dara-save-warning" role="status">
+        对话历史已清空，可以继续发言。
+        <button type="button" onClick={() => setClearedDara(undefined)}>关闭</button>
+      </div>}
       {scheduled ? <HarnessScheduledTasks client={client} openMessage={message => go(daraMessagePath(message))} /> :
         attention ? <HarnessAttentionPage client={client} dara={dara?.id} /> : research ? <ResearchPage account={session.id} client={client} /> : <>
         {id === "dara" && <div className={items.length || unreconciled.length ? "dara-harness-portrait" : "dara-harness-portrait is-empty"}>
@@ -1608,7 +1721,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
               <small role="status">{item.status === "sending" ? "正在发送…" : item.status === "accepted" ? "已提交" : "未确认受理"}</small>
             </div>
           </section>)}
-          {canOpenFeishu && <FeishuSendHistory history={feishuHistory}
+          {showFeishuHistory && <FeishuSendHistory history={feishuHistory}
             inspect={record => setFeishuDraft({ scope: draftKey, text: record.text, record })} />}
         </div></div>}
         <div className={id ? "dara-thread-composer" : "dara-home"}><div className={id ? "" : "dara-home-inner"}>
@@ -1758,6 +1871,20 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
           </>}
         </div>
       </Dialog>}
+    {visibleClear && <Dialog title="清空「你的 Dara」对话历史"
+      close={() => { if (!clearRequest.current) setClearDecision(undefined); }}>
+      <div className="dara-harness-settings-body">
+        <p>清空后无法从对话中恢复。已保存的长期记忆会保留，尚未保存的相关记忆建议可能失效。</p>
+        {visibleClear.error && <p className="dara-danger-text" role="alert">{visibleClear.error}</p>}
+        {clearingCurrent && <p role="status">正在清空对话历史…</p>}
+        <div className="dara-recent-rename-actions">
+          <button type="button" className="dara-secondary" autoFocus disabled={clearingCurrent}
+            onClick={() => setClearDecision(undefined)}>取消</button>
+          <button type="button" className="dara-secondary dara-danger-text" disabled={clearingCurrent || sending}
+            onClick={() => void clearDaraHistory()}>确认清空</button>
+        </div>
+      </div>
+    </Dialog>}
     {recentDecision && <Dialog title={recentDecision.action === "rename" ? "重命名对话" : "永久删除对话"}
       close={() => { if (!recentActionBusy) setRecentDecision(undefined); }}>
       <form className="dara-harness-settings-body dara-recent-rename" onSubmit={event => { void submitRecentDecision(event); }}>

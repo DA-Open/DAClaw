@@ -15,14 +15,15 @@ type Located = { key: string; conversation?: Conversation; result?: Timeline; er
 const recheckMs = 12000;
 const missing = "这条消息已清除、删除或不再可访问。";
 
-export function useHistoricalMessage(client: HarnessClient, conversation: string | undefined, anchor: string | undefined) {
+export function useHistoricalMessage(client: HarnessClient, conversation: string | undefined, anchor: string | undefined,
+  historyVersion = 0) {
   const [view, setView] = useState<Located>();
   const [revision, setRevision] = useState(0);
   const [loading, setLoading] = useState(false);
   const paging = useRef<AbortController | undefined>(undefined);
   const expandedView = useRef(view);
   useEffect(() => { expandedView.current = view; }, [view]);
-  const key = anchor && conversation ? conversation + "/" + anchor : undefined;
+  const key = anchor && conversation ? conversation + "/" + anchor + "/" + historyVersion : undefined;
   const current = view?.key === key ? view : undefined;
 
   useEffect(() => {

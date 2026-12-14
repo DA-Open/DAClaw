@@ -37,3 +37,9 @@ node packaging/release/publish-web.cjs rollback <site-directory>
 The helper verifies the static asset hashes before activating a version. It keeps the previous release and atomically selects a version in `current-nginx.conf`; restarting or reloading a server is the operator's separate action. Instead of staging afterwards, pass `-WebPublishDirectory` to the build script, and use `-WebServingDirectory` if Nginx sees the folder under a different mount path.
 
 `api_compat` identifies the expected Harness API family. `pg_schema` identifies the source's migration head. Check that the restored Web release is compatible with the running API before reloading Nginx. The static site does not alter the database. Desktop installer and signed update-feed distribution are separate operations.
+
+## API surface review before packaging
+
+Both builds run `python -I packaging/release/check_surfaces.py` against the archived revision (Python 3.10+ standard library). For a new or removed route, update `api-surfaces.txt` with the intended audience. Check the proxy allowlist, workspace entry point, unavailable-state behavior, and a browser test for user-facing changes. Keep device calls and operator controls scoped to their own clients.
+
+The check compares decorated routes by module, method and path expression and checks workspace references for advertised feature flags. It cannot verify the resolved value of a path constant, runtime permissions or button behavior. Exercise the relevant flow against an isolated API before rollout.
