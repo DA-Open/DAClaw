@@ -55,9 +55,11 @@ class Step:
 
 
 def _page_scope(step: Step) -> tuple[str, dict]:
+    page = step.observation.page
+    assert page is not None
     arguments = {name: value for name, value in step.action.arguments.items()
                  if name not in {"page_index", "page_limit", "page_count"}}
-    return canonical_hash([step.action.name, arguments, step.observation.page.size]), arguments
+    return canonical_hash([step.action.name, arguments, page.size]), arguments
 
 
 def page_checklist(history: tuple[Step, ...]) -> list[dict]:
@@ -70,9 +72,17 @@ def page_checklist(history: tuple[Step, ...]) -> list[dict]:
         key, arguments = _page_scope(step)
         _, _, pages = streams.setdefault(key, (Action(step.action.name, arguments), page.size, {}))
         first = page.index if page.first_index is None else page.first_index
+        for index, previous in tuple(pages.items()):
+            if index < first and previous.next_index is None:
+                del pages[index]
         for index in range(first, page.index):
             pages[index] = Page(index, page.size, index + 1)
         pages[page.index] = page
+        # A newly read end invalidates later offsets from an older collection.
+        if page.next_index is None:
+            for index in tuple(pages):
+                if index > page.index:
+                    del pages[index]
     checklist = []
     for action, size, pages in streams.values():
         index = 0
@@ -111,21 +121,35 @@ class GoalLedger:
     def accepts(self, action: Action) -> bool:
         return action.goal is None or action.goal in self._goals
 
-    def snapshot(self, history: tuple[Step, ...]) -> list[dict]:
-        result = []
+    def _scan_pages(self, history: tuple[Step, ...], key: str) -> list[dict]:
         owners = {}
         for step in history:
             if step.action.goal and step.observation.page is not None:
                 owners.setdefault(_page_scope(step)[0], set()).add(step.action.goal)
+        return page_checklist(tuple(
+            step for step in history if step.action.goal == key or (
+                step.action.goal is None and step.observation.page is not None
+                and owners.get(_page_scope(step)[0]) == {key}
+            )
+        ))
+
+    def continuation(self, history: tuple[Step, ...], key: str) -> Action:
+        """Resume the one pending observed query on the specified scan goal."""
+        if self._goals.get(key, (None, None))[1] != "scan":
+            raise ValueError("select a declared scan goal")
+        pending = [page for page in self._scan_pages(history, key) if page["next_page_to_check"] is not None]
+        if len(pending) != 1:
+            raise ValueError("a unique incomplete query is required")
+        page = pending[0]
+        return Action(page["name"], {**page["arguments"], "page_limit": page["page_limit"],
+                                     "page_index": page["next_page_to_check"]}, key)
+
+    def snapshot(self, history: tuple[Step, ...]) -> list[dict]:
+        result = []
         for key, (label, proof) in self._goals.items():
             steps = tuple(step for step in history if step.action.goal == key)
             if proof == "scan":
-                pages = page_checklist(tuple(
-                    step for step in history if step.action.goal == key or (
-                        step.action.goal is None and step.observation.page is not None
-                        and owners.get(_page_scope(step)[0]) == {key}
-                    )
-                ))
+                pages = self._scan_pages(history, key)
                 observed = bool(pages) and all(page["next_page_to_check"] is None for page in pages)
             elif proof == "write":
                 observed = any(step.observation.verified_write for step in steps)
@@ -173,7 +197,8 @@ class ClosingBudget:
 
 
 def decision_prompt(goal: str, history: tuple[Step, ...], *, ledger: GoalLedger | None = None,
-                    closing: bool = False, calls_left: int | None = None) -> str:
+                    closing: bool = False, calls_left: int | None = None,
+                    closing_actions: str = "completion or partial-work action", worker_summary: bool = False) -> str:
     """Repeat the active goal even if older chat messages were compacted."""
     message = goal
     if ledger is not None:
@@ -181,7 +206,7 @@ def decision_prompt(goal: str, history: tuple[Step, ...], *, ledger: GoalLedger 
     if calls_left is not None:
         message += f"\nRemaining model calls: {calls_left}."
     if closing:
-        message += "\nClosing turn. Return a completion or partial-work action only. No new reads or writes."
+        message += f"\nClosing turn. Return {closing_actions} only. No new reads or writes."
     if history:
         recent = []
         for step in history[-5:-1]:
@@ -213,12 +238,14 @@ def decision_prompt(goal: str, history: tuple[Step, ...], *, ledger: GoalLedger 
             if selected:
                 message += heading + json.dumps(selected, ensure_ascii=False)
     message += '\n根据目标和已执行的操作选择下一步。只返回一个 JSON 对象 {"name":"...", "arguments":{}}。'
+    if worker_summary:
+        message += ' If using submit_result, put only that exact JSON object in summary. Do not describe it.'
     if len(message) > 8000:
         raise ValueError("observation exceeds product turn size")
     return message
 
 
-def decode_action(text: str, *, planned: bool = False) -> Action:
+def decode_action(text: str, *, planned: bool = False, worker_summary: bool = False) -> Action:
     if len(text) > 8000:
         raise ValueError("action too large")
     text = text.strip()
@@ -226,6 +253,14 @@ def decode_action(text: str, *, planned: bool = False) -> Action:
         fenced = re.fullmatch(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```", text, re.DOTALL | re.IGNORECASE)
         if fenced:
             text = fenced[1]
+    if worker_summary and not (text.startswith("{") and text.endswith("}")):
+        start, end = text.find("{"), text.rfind("}")
+        if 0 <= start < end:
+            # A Worker may add a short explanation around its action. The entire
+            # object span must still parse as one strict action, with no second object.
+            wrapper = text[:start] + text[end + 1:]
+            if len(wrapper) <= 512 and not any(char in wrapper for char in "[]`{}"):
+                text = text[start:end + 1]
 
     def unique(pairs):
         values = dict(pairs)

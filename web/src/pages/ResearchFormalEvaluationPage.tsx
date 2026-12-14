@@ -20,6 +20,7 @@ type Benchmark = Card & { group: Group; max_model_calls: number; mode: Mode; inp
 type Catalog = {
   enabled: boolean; reason: string | null; mode: "formal"; model?: string; reasoning_effort?: string;
   max_model_calls?: number; cards: Card[]; benchmarks?: Benchmark[];
+  run_limit?: number; runs_remaining?: number;
 };
 type Assessment = {
   kind: "task" | "component" | "human" | "pending";
@@ -45,6 +46,7 @@ type Receipt = {
   recalc_method: string | null;
 };
 type Run = EvaluationRun & { suite: string; result: Receipt | null };
+type Blocker = "account" | "environment" | "materials" | "quota" | "connection";
 
 const copy = {
   zh: {
@@ -57,13 +59,25 @@ const copy = {
     ready: "可运行", blocked: "不可运行", task: "单题", purpose: "运行用途",
     callsLimit: (limit: number) => `最多 ${limit} 次模型请求`,
     configuredModel: "服务配置的模型",
-    paidNote: "付费请求需确认，具体调用上限见各项基准。",
+    paidNote: "每次运行都需确认，模型调用上限见各项基准。",
     noModel: "本次运行的模型请求上限为 0。",
     confirmNoModel: "确认运行", sampleReady: "样本已生成，尚未评分。", inspectionReady: "材料检查已完成，尚未评分。",
     risk: (model: string, limit: number) => `每次最多发起 ${limit} 次 ${model} 付费模型请求。取消或执行失败时，已发出的请求仍可能计费。`,
     tasks: "评测任务", notConnected: "请连接 Harness 服务后运行正式评测。", loading: "正在加载评测任务…",
     unavailable: "正式评测服务暂不可用。", unauthorized: "当前账号未获正式评测授权。",
-    disabled: "当前环境未启用正式评测。", cardDisabled: "当前环境不可用。", retry: "重试",
+    disabled: "当前环境未启用正式评测。", cardDisabled: "当前环境不可用。",
+    refreshCatalog: "刷新可用状态", viewReceipt: "查看当前回执",
+    quota: (remaining: number, limit?: number) => limit === undefined
+      ? `本部署累计剩余 ${remaining} 次` : `本部署累计剩余 ${remaining} / ${limit} 次`,
+    limitOnly: (limit: number) => `本部署累计上限 ${limit} 次`,
+    quotaUsed: "此部署的正式评测额度已用完。",
+    blockers: {
+      environment: ["需要配置评测服务", "请联系部署管理员启用正式评测并核对运行环境，配置后刷新可用状态。"],
+      account: ["当前账号缺少权限", "请联系部署管理员为当前账号开通正式评测权限，或使用已获授权的账号登录。"],
+      materials: ["题库材料尚未就绪", "请联系部署管理员补齐经授权的题面、数据或评分材料，完成后刷新可用状态。"],
+      quota: ["正式评测额度不足", "请联系部署管理员核对累计上限，调整后刷新可用状态。"],
+      connection: ["暂时读不到评测目录", "请检查 Harness 服务连接，恢复后刷新可用状态。"],
+    },
     start: "提交正式评测", submitting: "正在提交…", confirm: "确认付费运行", back: "返回",
     history: "正式评测历史", refresh: "刷新正式评测历史", historyLoading: "正在加载运行历史…",
     empty: "暂无正式评测记录。", receipt: "正式评测回执", waiting: "正在等待运行回执。", reading: "正在读取运行回执…",
@@ -89,13 +103,25 @@ const copy = {
     ready: "Can run", blocked: "Cannot run", task: "Task", purpose: "Run purpose",
     callsLimit: (limit: number) => `Up to ${limit} model requests`,
     configuredModel: "the configured model",
-    paidNote: "Paid requests require confirmation. Check each benchmark for its request limit.",
+    paidNote: "Each run requires confirmation. Check the model request limit for each benchmark.",
     noModel: "This run has a limit of 0 model requests.",
     confirmNoModel: "Confirm run", sampleReady: "Sample generated. No score is available.", inspectionReady: "Input inspection completed. No score is available.",
     risk: (model: string, limit: number) => `Each run can make up to ${limit} paid ${model} requests. Requests already sent may incur charges after cancellation or failure.`,
     tasks: "Benchmark tasks", notConnected: "Connect to a Harness service to run formal evaluations.", loading: "Loading benchmark tasks…",
     unavailable: "The formal evaluation service is temporarily unavailable.", unauthorized: "This account is not authorized for formal evaluation.",
-    disabled: "Formal evaluation is disabled in this environment.", cardDisabled: "Unavailable in this environment.", retry: "Retry",
+    disabled: "Formal evaluation is disabled in this environment.", cardDisabled: "Unavailable in this environment.",
+    refreshCatalog: "Refresh availability", viewReceipt: "View current receipt",
+    quota: (remaining: number, limit?: number) => limit === undefined
+      ? `${remaining} submissions left for this deployment` : `${remaining} of ${limit} submissions left for this deployment`,
+    limitOnly: (limit: number) => `Deployment limit: ${limit} submissions`,
+    quotaUsed: "This deployment has used its formal evaluation allowance.",
+    blockers: {
+      environment: ["Evaluation service needs setup", "Ask your deployment administrator to enable formal evaluation and check its runtime, then refresh availability."],
+      account: ["Account access required", "Ask your deployment administrator to grant access, or sign in with an authorized account."],
+      materials: ["Benchmark inputs needed", "Ask your deployment administrator to add the authorized tasks, data or scoring materials, then refresh availability."],
+      quota: ["Formal evaluation allowance reached", "Ask your deployment administrator to review the cumulative limit, then refresh availability."],
+      connection: ["Could not load the evaluation catalog", "Check the Harness connection, then refresh availability."],
+    },
     start: "Submit formal evaluation", submitting: "Submitting…", confirm: "Confirm paid run", back: "Back",
     history: "Formal evaluation history", refresh: "Refresh formal evaluation history", historyLoading: "Loading run history…",
     empty: "There are no formal evaluation runs for this account.", receipt: "Formal evaluation receipt",
@@ -127,6 +153,23 @@ function catalogBenchmarks(catalog: Catalog): Benchmark[] {
   });
 }
 
+function blockerForReason(reason: string): "account" | "materials" | "environment" {
+  // Older servers provide only a localized reason. Account access and access to benchmark inputs are separate.
+  if (/(?:账号|账户|account).{0,18}(?:未获.{0,8}授权|无权|没有权限|not authorized|does not have access|unauthorized)/i.test(reason)) return "account";
+  if (/输入材料|评测数据|题库材料|评分素材|授权的.{0,24}题目|(?:missing|requires?) (?:benchmark|task|scoring|authorized) (?:inputs?|materials?|data|tasks?)/i.test(reason)) {
+    return "materials";
+  }
+  return "environment";
+}
+
+function reasonText(value?: string | null) {
+  return value?.trim().replace(/[。.!！]+$/, "") ?? "";
+}
+
+function reportedCount(value?: number) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
 function storageKey(account: string, suite: string) {
   return `dara-formal-pending:${encodeURIComponent(account)}:${encodeURIComponent(suite)}`;
 }
@@ -148,8 +191,11 @@ function saveRequest(account: string, suite: string, idempotency?: string) {
 export default function ResearchFormalEvaluationPage({ account, client }: { account: string; client?: HarnessClient }) {
   const { locale } = useI18n();
   const t = copy[locale];
-  const [catalog, setCatalog] = useState<Catalog>();
-  const [catalogError, setCatalogError] = useState("");
+  const [catalogRead, setCatalogRead] = useState(0);
+  const [snapshot, setSnapshot] = useState<{
+    client: HarnessClient; catalogRead: number; reload: number; value?: Catalog; error?: "account" | "connection";
+  }>();
+  const refreshCatalog = () => setCatalogRead(value => value + 1);
   const [group, setGroup] = useState<Group | "all">("all");
   const [chosen, setChosen] = useState<string>();
   const [confirming, setConfirming] = useState<string>();
@@ -168,19 +214,49 @@ export default function ResearchFormalEvaluationPage({ account, client }: { acco
     const { signal } = controller;
     void client.get<Catalog>(formalEvaluationPath + "/catalog", signal).then(value => {
       if (signal.aborted) return;
-      if (value.mode !== "formal") throw new Error(t.unavailable);
-      setCatalog(value);
-      setCatalogError("");
+      if (value.mode !== "formal") throw new Error("unexpected catalog");
+      setSnapshot({ client, catalogRead, reload, value });
     }).catch(error => {
-      if (!signal.aborted) setCatalogError(error instanceof HarnessError && error.status === 403 ? t.unauthorized : t.unavailable);
+      if (!signal.aborted) setSnapshot(previous => ({
+        client, catalogRead, reload, value: previous?.client === client ? previous.value : undefined,
+        error: error instanceof HarnessError && error.status === 403 ? "account" : "connection",
+      }));
     });
     return () => controller.abort();
-  }, [client, reload, t.unavailable, t.unauthorized]);
+  }, [client, catalogRead, reload]);
+
+  const currentCatalog = snapshot?.client === client ? snapshot : undefined;
+  const checking = Boolean(client && (currentCatalog?.catalogRead !== catalogRead || currentCatalog?.reload !== reload));
+  const catalog = currentCatalog?.value;
+  const catalogError = currentCatalog?.error;
+  const remaining = reportedCount(catalog?.runs_remaining);
+  const limit = reportedCount(catalog?.run_limit);
 
   const cards = catalog && catalogBenchmarks(catalog);
   const visibleCards = cards?.filter(card => group === "all" || card.group === group);
   const modelInfo = [catalog?.model || t.configuredModel, catalog?.reasoning_effort].filter(Boolean).join(" · ");
-  const ready = Boolean(client && catalog?.enabled && !catalogError);
+  const ready = Boolean(client && catalog?.enabled && remaining !== 0 && !catalogError && !checking);
+  const globalReason = catalog?.reason?.trim() || "";
+  const firstReason = cards?.[0]?.reason;
+  const commonReason = firstReason && cards?.every(card => !card.available && reasonText(card.reason) === reasonText(firstReason))
+    ? firstReason : "";
+  let blocker: Blocker | undefined;
+  let availabilityReason = "";
+  if (!checking && catalogError) {
+    blocker = catalogError;
+    availabilityReason = catalogError === "account" ? t.unauthorized : t.unavailable;
+  } else if (!checking && catalog && !ready) {
+    const dependencySummary = !globalReason || globalReason === "正式评测依赖尚未就绪。";
+    availabilityReason = (dependencySummary ? commonReason || globalReason : globalReason) || t.disabled;
+    if (remaining === 0) {
+      blocker = "quota";
+      availabilityReason = globalReason || t.quotaUsed;
+    } else {
+      const onlyMissingInputs = cards?.length && cards.every(card => blockerForReason(card.reason ?? "") === "materials");
+      blocker = dependencySummary && onlyMissingInputs ? "materials" : blockerForReason(availabilityReason);
+    }
+  }
+  const sharedReason = reasonText(availabilityReason);
   const picked = visibleCards?.find(card => card.id === chosen && card.available);
   const confirmation = cards?.find(card => card.id === confirming && card.available);
   const label = (suite: string) => cards?.find(card => card.id === suite)?.label
@@ -206,12 +282,14 @@ export default function ResearchFormalEvaluationPage({ account, client }: { acco
       saveRequest(account, suite);
       setChosen(undefined);
       record(run, true);
+      if (remaining !== undefined) refreshCatalog();
     } catch (error) {
       if (controller.signal.aborted) return;
       if (error instanceof HarnessError && error.status === 409) {
         pending.current.delete(suite);
         saveRequest(account, suite);
       }
+      if (error instanceof HarnessError && (error.status === 403 || error.status === 409 || error.status === 429)) refreshCatalog();
       setActionError(evaluationError(error, t.unavailable));
     } finally {
       if (action.current === controller) {
@@ -263,14 +341,22 @@ export default function ResearchFormalEvaluationPage({ account, client }: { acco
     </header>
     <div className="dara-evaluation-grid dara-formal-grid">
       <section className="dara-evaluation-panel" aria-labelledby="dara-formal-tasks">
-        <h2 id="dara-formal-tasks">{t.tasks}</h2>
+        <div className="dara-evaluation-header">
+          <h2 id="dara-formal-tasks">{t.tasks}</h2>
+          {client && <button type="button" className="dara-evaluation-button" disabled={checking}
+            onClick={refreshCatalog}><RefreshCw size={15} aria-hidden="true" />{t.refreshCatalog}</button>}
+        </div>
         {ready && <p className="dara-evaluation-risk"><TriangleAlert size={16} aria-hidden="true" />{t.paidNote}</p>}
         {!client && <p role="status">{t.notConnected}</p>}
-        {client && catalogError && <p role="alert">{catalogError}{" "}
-          <button type="button" className="dara-evaluation-link" onClick={refresh}>{t.retry}</button>
-        </p>}
-        {client && !catalog && !catalogError && <p role="status">{t.loading}</p>}
-        {catalog && !catalog.enabled && !catalogError && <p role="status">{catalog.reason ?? t.disabled}</p>}
+        {checking && <p role="status">{t.loading}</p>}
+        {blocker && <section className="dara-formal-check" aria-label={t.blockers[blocker][0]} role={catalogError ? "alert" : "status"}>
+          <strong>{t.blockers[blocker][0]}</strong>
+          <p>{availabilityReason}</p>
+          <p>{t.blockers[blocker][1]}</p>
+        </section>}
+        {!checking && !catalogError && (remaining !== undefined
+          ? <p className="dara-formal-quota">{t.quota(remaining, limit)}</p>
+          : limit !== undefined && <p className="dara-formal-quota">{t.limitOnly(limit)}</p>)}
         {catalog?.benchmarks && cards && visibleCards && <div className="dara-formal-filter">
           <label>{t.group}<select value={group} onChange={event => {
             setGroup(event.target.value as Group | "all");
@@ -285,8 +371,11 @@ export default function ResearchFormalEvaluationPage({ account, client }: { acco
         {!!visibleCards?.length && <div key={group} className="dara-evaluation-cards dara-formal-cards" role="radiogroup" aria-label={t.tasks}>
           {visibleCards.map(card => {
             const canRun = ready && card.available;
+            const reason = card.reason?.trim();
+            const showReason = !checking && !catalogError && !card.available
+              && (reason ? reasonText(reason) !== sharedReason : ready);
             return <label className="dara-evaluation-card dara-formal-card" key={card.id}>
-              <input type="radio" name="dara-formal-suite" checked={chosen === card.id} onChange={() => setChosen(card.id)}
+              <input type="radio" name="dara-formal-suite" checked={canRun && chosen === card.id} onChange={() => setChosen(card.id)}
                 disabled={!canRun || Boolean(busy)} />
               <span className="dara-formal-card-body">
                 <span className="dara-formal-card-head"><strong>{card.label}</strong>
@@ -297,7 +386,7 @@ export default function ResearchFormalEvaluationPage({ account, client }: { acco
                 <small className="dara-formal-card-meta">
                   <span>{t.inputs[card.inputs]}</span><span>{t.callsLimit(card.max_model_calls)}</span>
                 </small>
-                {!card.available && <small className="dara-formal-reason">{card.reason || t.cardDisabled}</small>}
+                {showReason && <small className="dara-formal-reason">{reason || t.cardDisabled}</small>}
               </span>
             </label>;
           })}
@@ -307,9 +396,10 @@ export default function ResearchFormalEvaluationPage({ account, client }: { acco
             onClick={() => { if (ready && picked && !busy) setConfirming(picked.id); }}>
             <Play size={14} aria-hidden="true" />{busy === "submit" ? t.submitting : t.start}
           </button>
-          {picked && <small>{picked.label} · {t.callsLimit(picked.max_model_calls)}</small>}
+          {ready && picked && <small>{picked.label} · {t.callsLimit(picked.max_model_calls)}</small>}
+          {selected && <a className="dara-evaluation-link" href="#dara-formal-receipt">{t.viewReceipt}</a>}
         </div>
-        {actionError && <p className="dara-evaluation-error" role="alert">{actionError}</p>}
+        {actionError && reasonText(actionError) !== sharedReason && <p className="dara-evaluation-error" role="alert">{actionError}</p>}
       </section>
       <div className="dara-evaluation-runs">
         <section className="dara-evaluation-panel" aria-labelledby="dara-formal-history">

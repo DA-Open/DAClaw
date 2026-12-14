@@ -192,7 +192,7 @@ def _restricted_func(answer):
     return scope["task_func"]
 
 
-def _grade_datasci(root, case_id, answer):
+def _datasci_metric(root, case_id):
     if case_id != DATA_SCI_CASE:
         raise ValueError("no approved code-task evaluator")
     import yaml
@@ -200,7 +200,14 @@ def _grade_datasci(root, case_id, answer):
     source = root / "source.zip"
     _check_sha(source, "datascibench")
     with ZipFile(source) as archive:
-        metric = yaml.safe_load(_archive_member(archive, f"metric/{case_id}/metric.yaml"))
+        return yaml.safe_load(_archive_member(archive, f"metric/{case_id}/metric.yaml"))
+
+
+def _grade_datasci(root, case_id, answer):
+    return _measure_function(_datasci_metric(root, case_id), answer)
+
+
+def _measure_function(metric, answer):
     try:
         candidate = _restricted_func(answer)
     except (ValueError, SyntaxError) as error:

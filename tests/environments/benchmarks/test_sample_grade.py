@@ -36,3 +36,5 @@ def test_verification_history_and_simulation_stop(tmp_path, as_list):
     assert _failure_code(tmp_path, 5, 5) == "report_numbers"
     target.write_text(json.dumps({"stop_reason": "awaiting_simulator"}))
     assert _failure_code(tmp_path, 5, 5) == "awaiting_simulator"
+    target.write_text(json.dumps({"stop_reason": "closed_without_submission"}))
+    assert _failure_code(tmp_path, 9, 12) == "closed_without_submission"

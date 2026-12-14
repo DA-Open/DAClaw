@@ -13,8 +13,20 @@ from .product import formal_config, write_json
 
 PARE_FORMAT = ('This is a simulator turn. Return one action in the specified format only. '
                'Use the exact available action name and its parameter schema. '
+               'Use named fields in action_input. For an action with no parameters, pass exactly {}. '
                'Do not answer in prose. Example format with placeholders:\n'
                'Action: {"action":"<name>","action_input":{}}')
+
+PARE_ROLE_POLICY = {
+    "observe": ("Use new simulator observations to decide whether a fresh intervention is warranted. "
+                "Avoid repeating an unanswered or settled proposal on the same evidence. When nothing "
+                "requires action, use the available wait action."),
+    "execute": ("Use the user's authorization and the latest tool receipts to identify what remains. "
+                "Act on unfinished authorized work first. After a write, use the most direct available "
+                "read-back when its receipt leaves the effect uncertain. Avoid repeating a confirmed action "
+                "or retrying an unchanged invalid action. When the approved goal is verified or genuinely "
+                "blocked, close the current turn using an available native action."),
+}
 
 
 async def execute(args):
@@ -43,15 +55,18 @@ async def execute(args):
     models = {}
     if args.dataset == "pare":
         report["format_reminder"] = PARE_FORMAT
+        report["pare_role_policy"] = PARE_ROLE_POLICY
         report["pare_execute_iterations"] = execute_iterations
     try:
         async with AsyncExitStack() as stack:
             for role in roles:
                 models[role] = await stack.enter_async_context(formal_model(args.max_calls))
             factory = tau.dara_decider if args.dataset == "tau2" else proactive.dara_text
+            budget_denied = set()
 
             def guard(role):
                 if role not in models or sum(len(m.calls) for m in models.values()) >= args.max_calls:
+                    budget_denied.add(role)
                     raise ModelError("combined model call budget exhausted")
 
             deliver = await stack.enter_async_context(native_worker(
@@ -60,28 +75,38 @@ async def execute(args):
             def callback(role):
                 decide = factory(models[role])
 
-                async def choose(view):
-                    if view.get("role") != role:
-                        raise ValueError("native role mismatch")
+                def check_budget():
                     try:
                         guard(role)
                     except ModelError as exc:
-                        raise ValueError(exc.message) from None
+                        raise proactive.NativeBudgetExhausted(exc.message) from None
+
+                async def choose(view):
+                    if view.get("role") != role:
+                        raise ValueError("native role mismatch")
+                    check_budget()
                     if args.dataset == "pare":
-                        # Same grammar for independent users and evaluated roles.
                         # Keep it in the instruction prefix, after native role policy.
                         messages = view["messages"]
                         index = next((i for i, item in enumerate(messages) if item["role"] != "system"), len(messages))
-                        view = dict(view, messages=[*messages[:index], {"role": "system", "content": PARE_FORMAT},
-                                                    *messages[index:]])
+                        policy = PARE_ROLE_POLICY.get(role)
+                        instruction = f"{PARE_FORMAT}\n{policy}" if policy else PARE_FORMAT
+                        view = dict(view, messages=[*messages[:index],
+                                                    {"role": "system", "content": instruction}, *messages[index:]])
                     if role in worker_roles:
-                        return await deliver(role, view, decide)
+                        budget_denied.discard(role)
+                        try:
+                            return await deliver(role, view, decide)
+                        except RuntimeError:
+                            if args.dataset != "tau2" and role in budget_denied:
+                                raise proactive.NativeBudgetExhausted("combined model call budget exhausted") from None
+                            raise
                     try:
                         return await decide(view)
                     except ModelError as error:
                         if args.dataset != "pare" or role != "user" or not error.retryable or quota_exhausted(error):
                             raise
-                        guard(role)
+                        check_budget()
                         report["native_retries"].append({"role": role, "http_status": error.status_code,
                                                          "responded": error.details.get("responded")})
                         return await decide(view)

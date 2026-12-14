@@ -17,6 +17,13 @@ _READ_OPS = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_RECURSIV
 _READ_PRAGMAS = {"table_info", "table_xinfo", "index_list", "index_info", "index_xinfo", "foreign_key_list"}
 
 
+class _BudgetStop(BaseException):
+    """Leave upstream model-error retries when the parent stops authorizing calls."""
+
+    def __init__(self, role):
+        self.role = role
+
+
 def _no_network(*args, **kwargs):
     raise RuntimeError("native benchmark subprocess cannot use the network")
 
@@ -24,6 +31,11 @@ def _no_network(*args, **kwargs):
 def _write(path, data):
     with path.open("x", encoding="utf-8") as stream:
         json.dump(data, stream, ensure_ascii=False, allow_nan=False, indent=2)
+
+
+def _digest(value, *, encoder=None):
+    encoded = json.dumps(value, sort_keys=True, ensure_ascii=False, cls=encoder)
+    return sha256(encoded.encode("utf-8")).hexdigest()
 
 
 def _request(wire, role, messages, *, stops=()):
@@ -43,7 +55,10 @@ def _request(wire, role, messages, *, stops=()):
     incoming = sys.stdin.readline(_MAX_WIRE + 1)
     if not incoming or len(incoming) > _MAX_WIRE:
         raise ValueError("missing or oversized injected model response")
-    text = json.loads(incoming)["text"]
+    reply = json.loads(incoming)
+    if reply == {"stop": "model_call_budget"}:
+        raise _BudgetStop(role)
+    text = reply["text"]
     for stop in stops:
         if stop:
             text = text.split(stop, 1)[0]
@@ -64,6 +79,20 @@ def _readonly_sql(action, arg1, arg2, dbname, origin):
 def _changed_app_states(initial, terminal):
     before = {app["name"]: app["app_state"] for app in initial}
     return sorted(name for name in before.keys() & terminal.keys() if before[name] != terminal[name])
+
+
+def _halo_checkpoints(checkpoints):
+    rows = []
+    for index, checkpoint in enumerate(checkpoints):
+        agent = checkpoint["agent"]
+        execution = agent.get("execution_result")
+        inspections = agent.get("inspection_trace", [])
+        rows.append({
+            "checkpoint_index": index, "decision": agent["decision"], "action_intensity": agent["action_intensity"],
+            "inspection_sha256": _digest(inspections) if inspections else None,
+            "execution_sha256": _digest(execution) if execution is not None else None,
+        })
+    return rows
 
 
 def _halo(args, wire):
@@ -125,11 +154,16 @@ def _halo(args, wire):
     complete = [checkpoint for checkpoint in result["checkpoints"] if checkpoint["agent"]["decision"] == "final"]
     if len(complete) != len(review) or len(result["checkpoints"]) != len(item["scenario"]["events"]):
         raise ValueError("HALO execution and annotation evidence do not match its checkpoints")
+    evidence = args.out / "review-evidence.json"
+    _write(evidence, {"arena_run_sha256": sha256((args.out / "arena-run.json").read_bytes()).hexdigest(),
+                      "input_fingerprint": result["input_fingerprint"],
+                      "checkpoints": _halo_checkpoints(result["checkpoints"]), "human_score": None})
     return {"status": "ready_for_human_review" if len(complete) == len(result["checkpoints"]) else "incomplete",
             "checkpoint_count": len(result["checkpoints"]), "completed_checkpoints": len(complete),
             "inspections": result["totals"]["intermediate_round_count"],
             "verified_actions": sum(row["agent"].get("execution_result") is not None for row in complete),
-            "input_fingerprint": result["input_fingerprint"], "human_score": None}
+            "input_fingerprint": result["input_fingerprint"], "human_score": None,
+            "review_evidence": evidence.name, "review_evidence_sha256": sha256(evidence.read_bytes()).hexdigest()}
 
 
 def _pare(args, wire):
@@ -172,6 +206,25 @@ def _pare(args, wire):
             return InjectedEngine(role)
 
     class ReceiptRunner(TwoAgentScenarioRunner):
+        def _run_with_two_agents(self, scenario_id, scenario, env, *args, **kwargs):
+            def app_state_hashes():
+                return {app.name: _digest(app.get_state(), encoder=EnumEncoder) for app in scenario.apps}
+
+            initial = app_state_hashes()
+            try:
+                return super()._run_with_two_agents(scenario_id, scenario, env, *args, **kwargs)
+            except _BudgetStop as exc:
+                try:
+                    current = app_state_hashes()
+                    mode, turn = env._get_proactive_context()
+                    _write(budget_stop, {"reason": "model_call_budget", "next_role": exc.role,
+                                         "turn_index": turn, "proactive_mode": mode,
+                                         "changed_apps": sorted(name for name in current if initial.get(name) != current[name]),
+                                         "app_state_sha256": current})
+                finally:
+                    env.stop()
+                raise
+
         def _export_pare_trace(self, env, scenario, *args, **kwargs):
             path = super()._export_pare_trace(env, scenario, *args, **kwargs)
             if path:
@@ -190,6 +243,7 @@ def _pare(args, wire):
     environment = args.out / "environment"
     environment.mkdir()
     terminal = args.out / "terminal-state.json"
+    budget_stop = args.out / "budget-stop.json"
     config = ScenarioRunnerConfig(
         user_engine_config=LLMEngineConfig(model_name="user"),
         observe_engine_config=LLMEngineConfig(model_name="observe"),
@@ -199,7 +253,11 @@ def _pare(args, wire):
     )
     runner = ReceiptRunner(user_agent_builder=UserAgentBuilder(InjectedBuilder()),
                            proactive_agent_builder=ProactiveAgentBuilder(InjectedBuilder()))
-    result = runner.run(config, scenario)
+    try:
+        result = runner.run(config, scenario)
+    except _BudgetStop as exc:
+        return {"status": "budget_exhausted", "next_role": exc.role, "native_task_success": None,
+                "budget_stop": budget_stop.name, "budget_stop_sha256": sha256(budget_stop.read_bytes()).hexdigest()}
     if protocol_errors:
         raise RuntimeError("PARE role bridge failed") from protocol_errors[0]
     if result.exception is not None:
@@ -245,7 +303,10 @@ def main():
     socket.socket.connect = socket.socket.connect_ex = socket.create_connection = socket.getaddrinfo = _no_network
     os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "true"
     sys.path.insert(0, str(args.source))
-    result = _pare(args, wire) if args.dataset == "pare" else _halo(args, wire)
+    try:
+        result = _pare(args, wire) if args.dataset == "pare" else _halo(args, wire)
+    except _BudgetStop as exc:
+        result = {"status": "budget_exhausted", "next_role": exc.role, "human_score": None}
     _write(args.out / "native.json", result)
 
 

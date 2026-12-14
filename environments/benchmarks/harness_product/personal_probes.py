@@ -36,7 +36,10 @@ def _save(path, value):
 
 
 def _visible(turn):
-    return {"prompt": turn.prompt, "facts": turn.facts}
+    value = {"prompt": turn.prompt, "facts": turn.facts}
+    if turn.fact_times:
+        value["fact_times"] = [time.isoformat() for time in turn.fact_times]
+    return value
 
 
 def _input_digest(turn):
@@ -75,6 +78,11 @@ def _grounded_turn(dataset, turn):
                        "Use multiple=true to look across them, and read the relevant results before answering. "
                        "When the first search is too broad, try a more specific search. "
                        "Separate well-supported findings from anything the records do not establish.")
+        if dataset == "personamem-v3":
+            prompt += (" For a recommendation, use relevant evidence to change an actual option or condition in the answer, "
+                       "rather than merely listing unrelated interests. If the request concerns another person, "
+                       "use my established decision criteria where relevant but do not attribute my tastes to them. "
+                       "Say when the saved evidence does not support personalization.")
     if len(prompt) > 8000:
         raise ValueError("grounded user message exceeds normal dialogue input limit")
     return replace(turn, prompt=prompt)
@@ -106,10 +114,37 @@ async def _fact_search_trace(system, task_id):
             for _, result in catalogs]
 
 
+def _literal_phrases(text):
+    words = re.findall(r"[a-z][a-z0-9]{2,}", text.casefold())
+    return {tuple(words[i:i + 4]) for i in range(len(words) - 3)
+            if sum(word not in _INDEX_COMMON for word in words[i:i + 4]) >= 3}
+
+
+async def _memory_read_trace(system, task_id, reply):
+    actions = await system.repos.actions.list_for_task(task_id)
+    actor = Actor(actor_id=ACTOR, scope_id=SCOPE)
+    reply_phrases = _literal_phrases(reply)
+    trace = {}
+    for tool in ("dialogue.read_fact", "dialogue.read_preference"):
+        receipts = await successful_tool_results(actions, system.artifacts, actor, task_id, tool)
+        excerpts = {}
+        for _, result in receipts:
+            data = json.loads(result.summary)
+            if data.get("ref") and isinstance(data.get("text"), str):
+                excerpts.setdefault(data["ref"], []).append(data["text"])
+        trace[tool] = {"successful_reads": len(receipts), "distinct_refs": len(excerpts),
+                       "reply_literal_overlap_refs": sum(any(reply_phrases & _literal_phrases(text) for text in pages)
+                                                         for pages in excerpts.values())}
+    return trace
+
+
 async def _turn(out, turn, model, cap, *, source_tags=False, ingest_only=False):
     with TemporaryDirectory(prefix="runtime-", dir=out) as temporary:
         # Preserve ordering without moving the question across its time cut.
-        now = turn.clock - timedelta(microseconds=len(turn.facts))
+        if turn.fact_times and (len(turn.fact_times) != len(turn.facts)
+                or tuple(sorted(turn.fact_times)) != turn.fact_times or turn.fact_times[-1] >= turn.clock):
+            raise ValueError("source memory times must be aligned, ordered and strictly prior")
+        now = turn.fact_times[0] if turn.fact_times else turn.clock - timedelta(microseconds=len(turn.facts))
 
         def clock():
             return now
@@ -121,12 +156,16 @@ async def _turn(out, turn, model, cap, *, source_tags=False, ingest_only=False):
             (await api.patch("/me", json={"use_memory": True})).raise_for_status()
             start = perf_counter()
             written = 0
-            for title, body in turn.facts:
+            for index, (title, body) in enumerate(turn.facts):
+                if turn.fact_times:
+                    now = turn.fact_times[index]
                 tags = _source_terms(body) if source_tags else []
                 (await api.post("/memories", json={"kind": "fact", "text": body,
                                                    "summary": title, "tags": tags})).raise_for_status()
                 written += 1
-                now += timedelta(microseconds=1)
+                if not turn.fact_times:
+                    now += timedelta(microseconds=1)
+            now = turn.clock
             if written != len(turn.facts):
                 raise RuntimeError("imported fact count changed after the plan was frozen")
             import_seconds = round(perf_counter() - start, 3)
@@ -136,8 +175,9 @@ async def _turn(out, turn, model, cap, *, source_tags=False, ingest_only=False):
             cid = await new_conversation(api, "Public evaluation dialogue")
             result = await product_turn(system, api, cid, turn.prompt, "public-probe-" + turn.name)
             searches = await _fact_search_trace(system, result["task"]["id"])
+            reads = await _memory_read_trace(system, result["task"]["id"], result["reply"].get("text") or "")
             return {"turn": turn.name, "fact_records": written, "routes": dict(Counter(routes)),
-                    "import_seconds": import_seconds, "fact_searches": searches, **result}
+                    "import_seconds": import_seconds, "fact_searches": searches, "memory_reads": reads, **result}
 
 
 def _asks_for_identifier(text):

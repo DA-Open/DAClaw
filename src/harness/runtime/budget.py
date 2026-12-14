@@ -35,7 +35,16 @@ ANALYSIS_DELIVERY_TEXT = (
     "number. Batch independent artifact and chart calls. In a requested HTML brief, use query tables "
     "or chart references for measured values and use number_refs for quoted current amounts in prose. "
     "Submit as soon as the requested artifacts are ready, leaving time to correct validation errors. "
-    "Use a short status and the actual artifact and evidence references."
+    "Use a short status and the actual artifact and evidence references. "
+    "For entity totals with aliases, reconcile observed names before ranking and check for double counting."
+)
+
+ENTITY_REVIEW_TEXT = (
+    "If the requested total or ranking is by entity, verify that keys and names have the right grain. "
+    "Use available source identifiers and context to check plausible aliases. Compare exact-label totals with totals "
+    "after defensible normalization when it can change the answer. When feasible, calculate both rankings and join "
+    "audit counts in one query. Keep ambiguous matches separate, count each transaction once, and disclose the "
+    "merge rule or unresolved ambiguity in Evidence. Avoid repeating diagnostics once they support a conclusion."
 )
 
 # Output tokens a call needs at least to be worth making when the token
@@ -151,7 +160,8 @@ class BudgetReminders:
         return remaining.tool_calls <= 0
 
     def check(self, remaining: RemainingBudget, limits: Limits, state: ReminderState, *,
-              analysis_delivery_due: bool = False, token_wrap_up: bool = False) -> Reminder | None:
+              analysis_delivery_due: bool = False, token_wrap_up: bool = False,
+              token_last_tool_turn: bool = False) -> Reminder | None:
         """Switches: ``enabled`` turns the percentage tiers on, ``final_turn``
         the last-tool-turn notice. The wrap-up notice is sent whenever the
         runner restricts the turn to submission."""
@@ -162,20 +172,31 @@ class BudgetReminders:
                 crossed.append(ANALYSIS_DELIVERY)
         if token_wrap_up or self.is_wrap_up(remaining):
             crossed.append("wrap_up")
-        elif self.config.final_turn and self._is_last_tool_turn(remaining):
+        elif self.config.final_turn and (self._is_last_tool_turn(remaining) or token_last_tool_turn):
             crossed.append("last_tool_turn")
         new = [t for t in crossed if t not in state.sent]
         if not new:
             return None
         order = self.tier_names()
         tightest = max(new, key=order.index)
-        text = self.text(tightest, remaining, limits)
+        provisional_last_tool_turn = (tightest == "last_tool_turn" and token_last_tool_turn
+                                      and not self._is_last_tool_turn(remaining))
+        if provisional_last_tool_turn:
+            text = (f"{REMINDER_PREFIX} {describe(remaining, limits)}. This may be the last affordable work-tool turn. "
+                    "If the evidence is sufficient, write the analysis artifact now and finish requested renders. "
+                    "Keep the next model call for submission. Use a single consolidated query only if an essential "
+                    "check is still missing.")
+        else:
+            text = self.text(tightest, remaining, limits)
         if ANALYSIS_DELIVERY in new and tightest != "wrap_up":
             text += " " + ANALYSIS_DELIVERY_TEXT
         # Every tier up to the tightest counts as sent, so a looser one is
         # never sent after a tighter one.
         state.sent.update(order[: order.index(tightest) + 1])
-        return Reminder(tightest, text)
+        # If both analysis notices are first due together, record the delivery
+        # reminder with its estimated cutoff. A fixed last-tool turn remains distinct.
+        tier = ANALYSIS_DELIVERY if provisional_last_tool_turn and ANALYSIS_DELIVERY in new else tightest
+        return Reminder(tier, text)
 
     def _is_last_tool_turn(self, remaining: RemainingBudget) -> bool:
         reserve = self.config.reserve_model_calls

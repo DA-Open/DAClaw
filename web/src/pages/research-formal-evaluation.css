@@ -41,6 +41,19 @@
 .dara-formal-card-meta span + span::before { content: "·"; margin-inline-end: 7px; }
 .dara-formal-card .dara-formal-reason { border-inline-start: 2px solid var(--dara-line); padding-inline-start: 7px; }
 
+.dara-formal-check {
+  min-width: 0;
+  padding: 10px 12px;
+  border-inline-start: 2px solid var(--dara-accent);
+  border-radius: 6px;
+  background: var(--dara-side);
+  overflow-wrap: anywhere;
+}
+.dara-formal-check strong { font-size: 14px; }
+.dara-formal-check p { margin: 3px 0 0; }
+.dara-formal-check p:first-of-type { color: var(--dara-ink); }
+.dara-formal-quota { justify-self: start; margin: 0; padding: 3px 8px; border-radius: 6px; background: var(--dara-side); }
+
 .dara-formal-start {
   padding-top: 4px;
   overflow-wrap: anywhere;

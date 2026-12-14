@@ -164,8 +164,9 @@ def _failure_code(out, calls, limit):
         evidence = read(out / file)
         if not isinstance(evidence, dict):
             continue
-        if evidence.get("stop_reason") == "awaiting_simulator":
-            return "awaiting_simulator"
+        if evidence.get("stop_reason") in ("awaiting_simulator", "format_recovery_exhausted",
+                                           "goals_pending", "dispatch_failed", "closed_without_submission"):
+            return evidence["stop_reason"]
         attempts = evidence.get("model_calls")
         if (isinstance(attempts, list) and attempts and isinstance(attempts[-1], dict)
                 and attempts[-1].get("retryable_error") is True):

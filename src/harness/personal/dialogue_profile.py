@@ -215,6 +215,15 @@ class PreferenceCompactor:
 _PREFERENCE_CANDIDATES = 40
 _RECENT_PREFERENCES = 12
 _PIN_FRESHNESS = timedelta(days=30)
+_ADVICE_ORDER = 60
+_ENGLISH_MEMORY_OPT_OUT = re.compile(
+    r"\b(?:do not|don['’]t|never)\s+(?:use|read|consult|refer to)\s+"
+    r"(?:(?:my|any|saved|personal)\s+){0,3}(?:memories|memory|preferences)\b", re.I,
+)
+
+
+def memory_opt_out(goal):
+    return bool(_NO_MEMORY.search(goal) or _ENGLISH_MEMORY_OPT_OUT.search(goal))
 
 
 def _topic_matches(record, query):
@@ -241,7 +250,7 @@ def _preference_rank(record, query, now):
 
 async def prompt_preferences(dialogue, actor, goal, *, project=False):
     profile = await dialogue.store.profile(actor)
-    if not profile["use_memory"] or _NO_MEMORY.search(goal):
+    if not profile["use_memory"] or memory_opt_out(goal):
         dialogue.preference_compactor.prune(actor)
         return {}
     service = dialogue.delivery.memory
@@ -268,7 +277,9 @@ async def prompt_preferences(dialogue, actor, goal, *, project=False):
             continue
         rank = _preference_rank(record, query, now)
         if priority:
-            rank = (60 if topic == "weather" else priority, True, False, record.updated_at, record.id)
+            # A topical, confirmed correction is ordered by freshness before
+            # wording overlap. Different rules remain visible for comparison.
+            rank = (_ADVICE_ORDER, True, False, record.updated_at, record.id)
         if rank[0]:
             topical.append((rank, record))
         elif index < _RECENT_PREFERENCES and not project:
@@ -300,16 +311,18 @@ async def prompt_preferences(dialogue, actor, goal, *, project=False):
         report_dimensions.add(semantics["dimension"])
         result[record.id] = compact
         active.add((record.id, record.version, record.content_ref))
-    if (topic or any(rank[0] >= 60 for rank, _ in topical)) and global_rules:
+    if (topic or any(rank[0] >= _ADVICE_ORDER for rank, _ in topical)) and global_rules:
         topical = sorted(topical, key=lambda row: row[0], reverse=True)[:3]
     ordinary = [*(topical or ([] if topic or not advice_allowed(goal) else fallback)), *global_rules]
-    for _, record in sorted(ordinary, key=lambda item: item[0], reverse=True):
+    for rank, record in sorted(ordinary, key=lambda item: item[0], reverse=True):
         if len(result) - len(report_dimensions) >= 4 or remaining < 100:
             break
         try:
             compact = await dialogue.preference_compactor.get(dialogue, actor, record, min(600, remaining))
         except NotFound:
             continue
+        if rank[0] >= _ADVICE_ORDER:
+            compact = compact | {"record_updated_at": record.updated_at.isoformat()}
         result[record.id] = compact
         active.add((record.id, record.version, record.content_ref))
         remaining -= len(compact["text"])

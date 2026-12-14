@@ -71,13 +71,18 @@ async def export_table(api, task, out):
         if next(rows, None) != columns:
             raise TableExportUnavailable("CSV header differs from the verified query")
         count = 0
+        blank_counts = [0] * len(columns)
         for row in rows:
             if len(row) != len(columns):
                 raise TableExportUnavailable("CSV row width differs from the verified query")
             count += 1
+            for index, cell in enumerate(row):
+                if not cell.strip():
+                    blank_counts[index] += 1
         if count != row_count:
             raise TableExportUnavailable("CSV row count differs from the verified query")
     except (UnicodeDecodeError, csv.Error) as error:
         raise TableExportUnavailable("malformed query CSV artifact") from error
     (out / "output.csv").write_bytes(data)
-    return {"status": "exported", "query_ref": ref, "csv_ref": file_id, "rows": row_count, "sha256": digest(data)}
+    return {"status": "exported", "query_ref": ref, "csv_ref": file_id, "rows": row_count,
+            "columns": columns, "blank_counts": blank_counts, "sha256": digest(data)}

@@ -66,6 +66,26 @@ class ResearchEvaluations:
     def formal_catalog(self, actor):
         return self.formal.catalog(actor)
 
+    async def formal_availability(self, actor):
+        catalog = self.formal_catalog(actor)
+        if not catalog["enabled"] or not self.formal.authorized(actor):
+            return catalog
+        # Match the deployment-wide cumulative count used by _enqueue. This is
+        # a read-only estimate. Admission still rechecks under the queue lock.
+        limit = self.formal.limit()
+        async with self.store.transaction() as tx:
+            used = len(await tx.rows(_FORMAL_TABLE, {}, limit=limit))
+        catalog = dict(catalog, run_limit=limit, runs_remaining=max(0, limit - used))
+        if used >= limit:
+            reason = "此部署的正式评测额度已用完。"
+            catalog.update(enabled=False, reason=reason)
+            for group in ("cards", "benchmarks"):
+                if group in catalog:
+                    catalog[group] = [
+                        dict(card, available=False, reason=card.get("reason") or reason) for card in catalog[group]
+                    ]
+        return catalog
+
     async def create(self, actor, cases, key):
         # Treat the selection as a set, with stable order for idempotency and execution.
         selected = set(cases)

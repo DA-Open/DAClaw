@@ -2,6 +2,8 @@
 
 # A component grade must never change the whole-task verdict.
 GRADERS = {
+    "personamem-v3": ("component", "PersonaMem-v3 · 目标召回", "仅核对推荐目标召回，未运行外部语义裁判。"),
+    "datascibench": ("component", "DataSciBench · 函数测试", "核对该题 10 个上游测试和 2 项指标，未计算全套成绩。"),
     "memoryagentbench": ("task", "MemoryAgentBench · substring_exact_match", "仅此检索题。"),
     "longmemeval-v2": ("component", "历史文本问答", "只核对文本答案，未评截图理解。"),
     "agentabstain": ("component", "笔记读取与澄清", "检查配对回答，未验证完整 MCP 操作。"),
@@ -30,6 +32,10 @@ PENDING = {
 }
 
 FAILURES = {
+    "closed_without_submission": "执行已提前结束，未提交可核验的结果，未评分。",
+    "format_recovery_exhausted": "连续返回的动作不符合工具格式，已停止纠正。未核实任务终态。",
+    "goals_pending": "仍有目标没有完成凭据，已保留本次进度。",
+    "dispatch_failed": "模拟器未确认本次操作，未计为已执行。",
     "delivery_error": "未生成可独立核对的交付文件，未评分。",
     "budget_exhausted": "本次执行已用完预算，未取得可验证的提交。",
     "result_schema": "交付结构不符合任务要求，未评分。",
@@ -50,7 +56,10 @@ def pending(suite):
 
 def project(result, assessment):
     suite = result["suite"]
-    if (not isinstance(assessment, dict) or set(assessment) != {"suite", "task", "submission_sha256", "passed"}
+    fields = {"suite", "task", "submission_sha256", "passed"}
+    if suite == "personamem-v3":
+        fields.add("targets")
+    if (not isinstance(assessment, dict) or set(assessment) != fields
             or any(assessment[k] != result[k] for k in ("suite", "task", "submission_sha256"))
             or not result["submission_sha256"]):
         raise ValueError("unbound assessment")
@@ -60,6 +69,13 @@ def project(result, assessment):
     if type(passed) is not bool or suite not in GRADERS:
         raise ValueError("invalid assessment")
     kind, label, detail = GRADERS[suite]
+    if suite == "personamem-v3":
+        targets = assessment["targets"]
+        if (not isinstance(targets, list) or len(targets) != 2 or not all(type(n) is int for n in targets)
+                or not 0 <= targets[0] <= targets[1] <= 1000 or not targets[1]
+                or passed != (targets[0] == targets[1])):
+            raise ValueError("inconsistent target recall")
+        detail = f"命中 {targets[0]}/{targets[1]} 个推荐目标。仅全命中算组件通过，未运行外部语义裁判。"
     outcome = "passed" if passed else "failed"
     result["assessment"] = dict(kind=kind, outcome=outcome, label=label, detail=detail)
     if kind == "task":

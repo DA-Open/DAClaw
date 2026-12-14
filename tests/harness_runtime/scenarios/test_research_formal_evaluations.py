@@ -61,6 +61,20 @@ async def request(api, key, suite="appworld", **overrides):
     return await api.post(FORMAL + "/runs", headers={"Idempotency-Key": key}, json=body)
 
 
+async def test_catalog_reflects_paid_limit_without_disclosing_peer_activity(repos, tmp_path):
+    system, _, runner = wired(tmp_path, repos)
+    runner.cap = 1
+    async with system.lifespan(), clients(system) as (api, peer, _):
+        before = (await api.get(FORMAL + "/catalog")).json()
+        assert before["run_limit"] == before["runs_remaining"] == 1
+        first = (await request(api, "only")).raise_for_status().json()
+        after = (await api.get(FORMAL + "/catalog")).json()
+        assert after["runs_remaining"] == 0 and not after["enabled"]
+        assert all(not card["available"] for card in after["cards"])
+        assert (await request(api, "only")).json()["id"] == first["id"]
+        assert "runs_remaining" not in (await peer.get(FORMAL + "/catalog")).json()
+
+
 async def test_explicit_optin_and_legacy_modes_are_separate(repos, tmp_path):
     system, offline, runner = wired(tmp_path, repos)
     runner.enabled = False

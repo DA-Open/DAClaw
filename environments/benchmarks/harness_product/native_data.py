@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 from harness.contracts import Limits
+from harness.runtime.budget import ENTITY_REVIEW_TEXT
 from harness.runtime.models import ScriptedModelAdapter, result_step, tool_step
 
 from .demo import tool_text
@@ -122,7 +123,7 @@ async def _project(runtime, model, prompt, files, binding, *, limits=LIMITS, que
         binding.extend(sources_by_name[name] for name, _ in files)
         conversation = (await api.post("/conversations", json={"project_id": project["id"]})).raise_for_status().json()
         endpoint = f"/conversations/{conversation['id']}/messages"
-        request = {"mode": "analysis", "text": prompt, "source_ids": [item["id"] for item in binding]}
+        request = {"mode": "analysis", "text": _with_entity_review(prompt), "source_ids": [item["id"] for item in binding]}
         receipt = (await api.post(endpoint, json=request, headers={"Idempotency-Key": "analysis"})).raise_for_status().json()
         report = await system.worker().run_once()
         if report is None or report.task_id != receipt["task_id"]:
@@ -158,6 +159,14 @@ async def _project(runtime, model, prompt, files, binding, *, limits=LIMITS, que
                 "model_calls": model.calls, "tool_results": tool_results, "answer": answer,
                 "operator_query_ref": query["query"] if query else None, "operator_query_csv": query_csv,
                 **({"query_component": component} if query_columns else {})}
+
+
+def _with_entity_review(prompt):
+    if (re.search(r"\b(?:duplicates?|duplicated|aliases?|variants?|multiple sources)\b", prompt, re.IGNORECASE)
+            and re.search(r"\b(?:total|sum|aggregate|ranking|highest|largest)\b", prompt, re.IGNORECASE)
+            and len(prompt) + len(ENTITY_REVIEW_TEXT) + 2 <= 8000):
+        return prompt + "\n\n" + ENTITY_REVIEW_TEXT
+    return prompt
 
 
 async def _query_component(api, results, columns, cited_queries=None):

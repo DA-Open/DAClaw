@@ -2,6 +2,7 @@
 import argparse
 import asyncio
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import re
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
 import zipfile
 
 from harness.action_planner import (
@@ -43,8 +45,25 @@ def _read_operation(name):
         ("get_", "list_", "search_", "read_", "find_", "show_", "peek_", "check_"))
 
 
+@dataclass(frozen=True)
+class LoopbackRole:
+    base_url: str
+    model: str
+
+    def __post_init__(self):
+        url = urlsplit(self.base_url)
+        if (url.scheme != "http" or url.hostname not in {"127.0.0.1", "::1"} or url.port is None
+                or url.username is not None or url.password is not None or url.path.rstrip("/") != "/v1"
+                or url.query or url.fragment or not re.fullmatch(r"[A-Za-z0-9_.:/-]{1,120}", self.model)):
+            raise ValueError("expected an explicit numeric loopback /v1 service and model for this role")
+
+    def environment(self, operation):
+        return {"PA_LLM": "openai", "PA_LLM_BASE_URL": self.base_url, "PA_LLM_API_KEY": "loopback-only",
+                "PA_LLM_EFFORT": "", ("PA_SIM" if operation == "say" else "PA_JUDGE"): self.model}
+
+
 class Simulator:
-    def __init__(self, archive, work, out, formal):
+    def __init__(self, archive, work, out, formal, *, user_role=None, judge_role=None):
         if digest(archive.read_bytes()) != ARCHIVE:
             raise ValueError("expected MiuLifeBench Lite 0ff9685a")
         with zipfile.ZipFile(archive) as z:
@@ -52,6 +71,8 @@ class Simulator:
         self.root = work / "miu-life-bench-lite-main"
         self.out = out
         self.formal = formal
+        self.user_role = user_role
+        self.judge_role = judge_role
         node = os.environ.get("DARA_EVAL_NODE") or shutil.which("node")
         if not node:
             raise RuntimeError("Node 24 required")
@@ -63,7 +84,10 @@ class Simulator:
     def call(self, op, *args):
         env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "WINDIR", "TMP", "TEMP") if k in os.environ}
         env.update(PA_RESULTS=str(self.out), PA_API="1")
-        if self.formal and op in {"say", "score"}:
+        role = getattr(self, {"say": "user_role", "score": "judge_role"}[op], None) if op in {"say", "score"} else None
+        if role is not None:
+            env.update(role.environment(op))
+        elif self.formal and op in {"say", "score"}:
             # Separate upstream simulator/judge account. Never forward the solver key.
             env.update(PA_LLM_API_KEY=os.environ["PA_LLM_API_KEY"], PA_SIM=FORMAL_MODEL,
                        PA_JUDGE=FORMAL_MODEL, PA_LLM_EFFORT=FORMAL_EFFORT, PA_LLM="openai")
@@ -113,10 +137,47 @@ class Simulator:
             command = self.command_for(action)
         except (KeyError, ValueError, TypeError) as error:
             raise InvalidSimulatorAction("invalid simulator arguments") from error
-        result = await asyncio.to_thread(self.call, *command)
         name = action.name
+        memory_path = None
+        expected = None
+        if name in {"mem_read", "mem_write"}:
+            memory = self.out / RUN / "memory"
+            memory_path = memory / action.arguments["file"]
+            if memory_path.resolve().parent != memory.resolve() or memory_path.is_symlink():
+                raise InvalidSimulatorAction("invalid simulated memory location")
+        if name == "mem_write":
+            _, _, mode, content = command
+            expected = (content.strip() + "\n").encode()
+            if mode == "append":
+                try:
+                    before = memory_path.read_bytes() if memory_path.is_file() else b""
+                except OSError as error:
+                    raise InvalidSimulatorAction("cannot read the pre-write memory state") from error
+                expected = before + b"\n" + expected
+        result = await asyncio.to_thread(self.call, *command)
         if name == "done":
-            return Observation(result, terminal=result == "好")
+            if result != "好":
+                return Observation(result)
+            try:
+                metadata = json.loads((self.out / RUN / "meta.json").read_bytes())
+            except (OSError, ValueError) as error:
+                raise SimulatorCallError("done", "invalid_completion_state") from error
+            return (Observation(result, terminal=True) if isinstance(metadata, dict) and metadata.get("open") is False else
+                    Observation("Native completion could not be verified.", blocked="completion_unconfirmed"))
+        if memory_path is not None:
+            try:
+                current = memory_path.read_bytes() if memory_path.is_file() else None
+            except OSError as error:
+                raise SimulatorCallError(command[0], "readback_error") from error
+            if name == "mem_write":
+                if result == "已记录" and current == expected:
+                    return Observation(result, verified_write=True)
+                return Observation("Native memory write could not be verified.", blocked="memory_write_unconfirmed")
+            try:
+                verified = current is not None and current.decode().strip() == result
+            except UnicodeError:
+                verified = False
+            return Observation(result, read_verified=verified)
         if _read_operation(name):
             try:
                 data = json.loads(result)
@@ -220,7 +281,9 @@ async def solve(sim, work, case, budget, *, agent_only=False):
                 return Action("stop", {})
             closing = managed and limits.closing(len(model.calls), len(history))
             message = decision_prompt(initial, history, ledger=ledger if managed else None, closing=closing,
-                                      calls_left=budget-len(model.calls) if managed else None)
+                                      calls_left=budget-len(model.calls) if managed else None,
+                                      closing_actions='done {"summary":"..."}, say {"text":"..."}, or stop',
+                                      worker_summary=managed)
             with limits.permit(model, closing):
                 turn = await product_turn(system, api, cid, message, f"decision-{len(history)}")
             receipts.append(turn["receipt"]["task_id"])
@@ -237,19 +300,26 @@ async def solve(sim, work, case, budget, *, agent_only=False):
                 if managed:
                     return Action("stop", {"reason": "unverified_worker_decision"})
                 raise RuntimeError("unverified planner response")
+            rejection = "action_payload"
             try:
-                decision = decode_action(reply["text"], planned=managed)
+                decision = decode_action(reply["text"], planned=managed, worker_summary=managed)
+                rejection = "action_schema_or_scope"
                 if (not ledger.accepts(decision) or decision.name not in catalog
                         or decision.name in {"budget_close", "format_error"}
                         or (decision.name == "say" and not managed)):
                     raise ValueError("unknown goal or action")
+                if managed and decision.name in {"say", "done"}:
+                    field = "text" if decision.name == "say" else "summary"
+                    value = decision.arguments.get(field)
+                    if set(decision.arguments) != {field} or not isinstance(value, str) or not value.strip():
+                        raise ValueError("invalid interaction arguments")
                 if closing and decision.name not in {"done", "say", "stop"}:
                     return Action("stop", {})
                 return decision
             except ValueError:
                 if not managed:
                     raise
-                return Action("format_error", {"closing": closing})
+                return Action("format_error", {"closing": closing, "rejection": rejection})
 
         async def dispatch(actor, action, key):
             nonlocal format_streak
@@ -260,12 +330,15 @@ async def solve(sim, work, case, budget, *, agent_only=False):
                 format_streak += 1
                 record("format_rejected", action.name, diagnostic={
                     "stage": "decision_format", "consecutive_rejections": format_streak,
+                    "rejection": action.arguments["rejection"],
                 })
                 if format_streak >= 4 or action.arguments.get("closing"):
                     return Observation("Action format could not be recovered. Task remains incomplete.",
                                        blocked="format_recovery_exhausted")
                 return Observation(f'没有执行操作（连续格式错误 {format_streak} 次）。'
-                                   '请仅返回一个 JSON 动作对象，包含 name 和 arguments，不能附加解释。')
+                                   + ('请在正文或 submit_result.summary 中只放一个 JSON 动作对象。'
+                                      if action.arguments["rejection"] == "action_payload"
+                                      else '请使用工具表中的名称和参数。已记录的目标 ID 可放在 goal 中。'))
             if action.name != "budget_close":
                 format_streak = 0
             if action.name == "budget_close":
@@ -283,8 +356,9 @@ async def solve(sim, work, case, budget, *, agent_only=False):
             if agent_only and action.name == "say":
                 if not isinstance(action.arguments.get("text"), str) or not action.arguments["text"].strip():
                     raise ValueError("missing user question")
-                write_json(sim.out / "question.json", {"text": action.arguments["text"]})
-                return Observation("Awaiting simulator response. Task remains incomplete.", blocked="awaiting_simulator")
+                if getattr(sim, "user_role", None) is None:
+                    write_json(sim.out / "question.json", {"text": action.arguments["text"]})
+                    return Observation("Awaiting simulator response. Task remains incomplete.", blocked="awaiting_simulator")
             if action.name == "describe":
                 app = action.arguments.get("app")
                 if not isinstance(app, str) or app not in groups:
@@ -317,6 +391,12 @@ async def solve(sim, work, case, budget, *, agent_only=False):
                 record("dispatch_failed", action.name, diagnostic={"stage": "simulator", **error.diagnostic})
                 return Observation("Simulator execution could not be confirmed. Task remains incomplete.",
                                    blocked="simulator_dispatch_unconfirmed")
+            if agent_only and action.name == "say" and result.text == "（用户没有回话。）":
+                write_json(sim.out / "question.json", {"text": action.arguments["text"]})
+                return Observation(result.text, blocked="awaiting_simulator")
+            if (action.name == "done" and result.text.startswith("还没结束。")
+                    and managed and limits.closing(len(model.calls), len(attempted) - 1)):
+                return Observation(result.text, blocked="awaiting_followup")
             if mutation:
                 writes[fingerprint] = result
             completed.append(Step(action, result))
@@ -360,18 +440,25 @@ def main():
     p.add_argument("--case", type=int, choices=range(1, 24), default=1)
     p.add_argument("--max-steps", type=int, choices=range(3, 101), default=20)
     p.add_argument("--formal-gpt", action="store_true")
+    p.add_argument("--sim-loopback", nargs=2, metavar=("BASE_URL", "MODEL"))
+    p.add_argument("--judge-loopback", nargs=2, metavar=("BASE_URL", "MODEL"))
     args = p.parse_args()
     agent_only = args.phase == "agent-only"
     formal = args.formal_gpt and not agent_only
     if args.phase == "smoke" and (args.case != 1 or args.max_steps < 4):
         p.error("the read-only control uses case 1 and needs at least four steps")
-    if args.formal_gpt != (args.phase != "smoke") or (formal and not os.getenv("PA_LLM_API_KEY")):
+    user_role = LoopbackRole(*args.sim_loopback) if args.sim_loopback else None
+    judge_role = LoopbackRole(*args.judge_loopback) if args.judge_loopback else None
+    if (user_role and args.phase not in {"agent-only", "solve"}) or (judge_role and args.phase != "grade"):
+        p.error("configure native user and judge roles on their own phases")
+    local_role = judge_role if args.phase == "grade" else user_role
+    if args.formal_gpt != (args.phase != "smoke") or (formal and not local_role and not os.getenv("PA_LLM_API_KEY")):
         p.error("solve/grade require --formal-gpt and separately configured upstream simulator/judge")
     out = args.out.resolve()
     record = out / "run.json"
     with TemporaryDirectory() as directory:
         work = Path(directory).resolve()
-        sim = Simulator(args.archive, work, out, formal)
+        sim = Simulator(args.archive, work, out, formal, user_role=user_role, judge_role=judge_role)
         meta = out / RUN / "meta.json"
         if args.phase != "grade":
             out.mkdir(exist_ok=False, parents=True)
@@ -379,6 +466,8 @@ def main():
                           model=FORMAL_MODEL if args.formal_gpt else "scripted",
                           effort=FORMAL_EFFORT if args.formal_gpt else None, denominator=1, status="failed",
                           max_steps=args.max_steps, archive_sha256=ARCHIVE)
+            if user_role:
+                result["simulation_model"] = user_role.model
             try:
                 result.update(asyncio.run(solve(sim, work, args.case, args.max_steps, agent_only=agent_only)))
                 if result["status"] == "submitted":
@@ -390,16 +479,23 @@ def main():
         elif os.getenv("OPENAI_API_KEY") or os.getenv("OPENAI_OFFICIAL_KEY"):
             p.error("unset solver credentials before grading")
         result = json.loads(record.read_bytes())
-        if (result["status"] != "submitted" or result["formal"] != formal or result["archive_sha256"] != ARCHIVE
+        if (result["status"] != "submitted" or result["case"] != args.case or result["formal"] != formal
+                or result["archive_sha256"] != ARCHIVE
                 or result["submission_sha256"] != digest(meta.read_bytes()) or (meta.parent / "score.json").exists()):
             raise ValueError("unbound or already graded submission")
         sim.call("score")
         score = json.loads((meta.parent / "score.json").read_bytes())
         if formal and "unconfirmed" not in score:
             raise RuntimeError("missing official confirmation audit")
-        write_json(out / "grade.json", {"official": formal, "score": score["total"] if formal else None,
-                                        "submission_sha256": result["submission_sha256"],
-                                        "actions": result["actions"], "program_checks": len(score["items"])})
+        official = formal and judge_role is None and "simulation_model" not in result
+        summary = {"official": official, "score": score["total"] if official else None,
+                   "submission_sha256": result["submission_sha256"], "actions": result["actions"],
+                   "program_checks": len(score["items"])}
+        if formal and not official:
+            summary.update(independent_score=score["total"], judge_model=judge_role.model if judge_role else FORMAL_MODEL)
+            if "simulation_model" in result:
+                summary["simulation_model"] = result["simulation_model"]
+        write_json(out / "grade.json", summary)
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@ from ...dialogue_presentation import redact_text
 from ...dialogue_web import PUBLIC_WEB_PLAN_QUERY, permits_public_body, search_plan
 from ...dialogue_local_evidence import is_local_authority, page_facts
 from ...dialogue_local_public import resolve_local_public
-from ...personal.dialogue_profile import current_fact, current_preference
+from ...personal.dialogue_profile import current_fact, current_preference, memory_opt_out
 from ...personal.memory_lookup import MEMORY_REF_PATTERN
 from ...personal.web_page import normalize_public_url, read_public_page
 from ...personal.web_search import search_web
@@ -52,6 +52,10 @@ _SINGLE_FACT = re.compile(
     r"\b(?:(?:do not|don['’]t|no need to)\s+compare|(?:only|just) one)\b", re.I,
 )
 _FACT_CLARIFY = "有多条可能的事实记录。请先问清用户指的是哪一条，再读取正文。"
+_FACT_FILLER = frozenset(
+    "a an the is are was were do does did can could would should have has had my your i me we it "
+    "what which who where when how of for to in on about".split()
+)
 
 
 def _fact_name(text):
@@ -59,8 +63,30 @@ def _fact_name(text):
 
 
 def _fact_terms(query):
-    words = (_fact_name(word).strip(".,:;!?，。；：！？\"'“”‘’()（）") for word in query.split())
-    return list(dict.fromkeys(word for word in words if word))[:3]
+    words = (_fact_name(word).strip(".,:;!?，。；：！？\"'“”‘’()（）")
+             for word in re.split(r"[\s,;，、；]+", query))
+    return list(dict.fromkeys(word for word in words if word and word not in _FACT_FILLER))[:3]
+
+
+def _fact_forms(term):
+    if not re.fullmatch(r"[a-z]{3,}", term) or term.endswith(("ss", "us", "is")):
+        return (term,)
+    if len(term) > 3 and term.endswith("s"):
+        return (term, term[:-1])
+    return (term, term + "s")
+
+
+def _fact_matchers(terms):
+    patterns = []
+    for term in terms:
+        # Preserve substring matching for unsegmented languages. For English,
+        # a short term such as "pet" must not select "carpet".
+        if re.fullmatch(r"[a-z]{3,}", term):
+            forms = "|".join(map(re.escape, _fact_forms(term)))
+            patterns.append(re.compile(r"(?<![a-z0-9])(?:" + forms + r")(?![a-z0-9])"))
+        else:
+            patterns.append(re.compile(re.escape(term)))
+    return patterns
 
 
 class HistoryRead(BaseModel):
@@ -72,9 +98,6 @@ class HistoryRead(BaseModel):
 class MemoryRead(BaseModel):
     model_config = ConfigDict(extra="forbid")
     ref: str = Field(pattern=MEMORY_REF_PATTERN)
-
-
-class PreferenceRead(MemoryRead):
     offset: int = Field(default=0, ge=0, le=4000)
 
 
@@ -140,9 +163,13 @@ async def _search_facts(dialogue, actor, task, args, current):
     filters = dict(now=dialogue.clock(), limit=32, kinds=[MemoryKind.FACT],
                    statuses=[MemoryStatus.CONFIRMED], source_ref=f"user:{actor.actor_id}")
     terms = _fact_terms(args.query)
+    matchers = _fact_matchers(terms)
+    synthesis = (args.multiple and not _SINGLE_FACT.search(current)
+                 and bool(_MULTIPLE_FACTS.search(current) or _REVIEW_FACTS.search(current)))
     # Match before applying the candidate limit. Keep the old partial-tag
     # matches for recent records even though storage only indexes whole tags.
-    records = await dialogue.repos.memories.search(actor.scope_id, " ".join(terms), **filters) if terms else []
+    index_terms = dict.fromkeys(form for term in terms for form in _fact_forms(term))
+    records = await dialogue.repos.memories.search(actor.scope_id, " ".join(index_terms), **filters) if terms else []
     if len(records) < 5:
         seen = {r.id for r in records}
         recent = await dialogue.repos.memories.list(actor.scope_id, **filters)
@@ -150,32 +177,28 @@ async def _search_facts(dialogue, actor, task, args, current):
     named = {_fact_name(next(value for value in match.groups() if value))
              for match in _QUOTED_FACT.finditer(current)}
     named.add(_fact_name(current))
-    records.sort(key=lambda record: _fact_name(record.summary) not in named)
-    rows = []
-    explicit = set()
+    matches = {}
     for record in records:
-        if not any(term in _fact_name(" ".join([record.summary, *record.tags])) for term in terms):
+        title = _fact_name(record.summary)
+        metadata = _fact_name(" ".join([record.summary, *record.tags]))
+        facets = {i for i, pattern in enumerate(matchers) if pattern.search(metadata)}
+        if not facets:
             continue
         ref = _fact_ref(record)
         try:
             await current_fact(dialogue, actor, ref)
         except NotFound:
             continue
-        rows.append({"ref": ref, "kind": "fact", "title": redact_text(record.summary[:80])})
-        if _fact_name(record.summary) in named:
-            explicit.add(ref)
-        if len(rows) == 5:
-            break
-    if not rows and terms:
+        matches[ref] = (record, facets, title in named)
+    if terms and (not matches or (synthesis and len(matches) < 5)):
         # Older confirmed facts may have generic summaries or no useful tags.
         # Search a bounded window of currently permitted owner text without
         # placing any of that text in the directory or a persistent index.
-        body_terms = [term for term in terms if len(term) >= 3
-                      or (len(term) == 2 and not term.isascii())]
-        if body_terms:
+        body_matchers = [(i, pattern) for i, (term, pattern) in enumerate(zip(terms, matchers))
+                         if len(term) >= 3 or (len(term) == 2 and not term.isascii())]
+        if body_matchers:
             candidates = await dialogue.repos.memories.list(
                 actor.scope_id, **(filters | {"limit": _FACT_BODY_CANDIDATES}))
-            scored = []
             for candidate in candidates:
                 ref = _fact_ref(candidate)
                 try:
@@ -183,20 +206,31 @@ async def _search_facts(dialogue, actor, task, args, current):
                 except NotFound:
                     continue
                 content = _fact_name(text)
-                score = sum(term in content for term in body_terms)
-                if score:
-                    scored.append((score, record))
-            scored.sort(key=lambda pair: pair[0], reverse=True)
-            for _, record in scored[:5]:
-                ref = _fact_ref(record)
-                rows.append({"ref": ref, "kind": "fact", "title": redact_text(record.summary[:80])})
-                if _fact_name(record.summary) in named:
-                    explicit.add(ref)
+                facets = {i for i, pattern in body_matchers if pattern.search(content)}
+                if facets:
+                    if ref in matches:
+                        facets.update(matches[ref][1])
+                    matches[ref] = (record, facets, _fact_name(record.summary) in named)
+    # Stable ties across backends. Count distinct facets, not repeated words.
+    ranked = sorted(matches.values(), key=lambda item: (item[2], len(item[1]), item[0].updated_at, item[0].id),
+                    reverse=True)
+    rows = []
+    explicit = set()
+    for record, _, named_match in ranked:
+        ref = _fact_ref(record)
+        try:
+            await current_fact(dialogue, actor, ref)
+        except NotFound:
+            continue
+        rows.append({"ref": ref, "kind": "fact", "title": redact_text(record.summary[:80])})
+        if named_match:
+            explicit.add(ref)
+        if len(rows) == 5:
+            break
     refs = [row["ref"] for row in rows]
     if refs:
         await dialogue.store.remember_context_refs(actor, task, refs, field="memory_evidence")
-    multiple = (args.multiple and not _SINGLE_FACT.search(current)
-                and (len(explicit) > 1 or bool(_MULTIPLE_FACTS.search(current) or _REVIEW_FACTS.search(current))))
+    multiple = synthesis or (args.multiple and len(explicit) > 1 and not _SINGLE_FACT.search(current))
     selected = rows if multiple or len(rows) <= 1 else [row for row in rows if row["ref"] in explicit]
     needs_choice = len(rows) > 1 and not multiple and len(selected) != 1
     if len(rows) == 1 and not explicit and not multiple:
@@ -239,9 +273,19 @@ async def _fact_text(dialogue, actor, ref):
 
 
 async def _read_fact(dialogue, actor, task, args):
-    _, text = await _fact_text(dialogue, actor, args.ref)
+    record, text = await _fact_text(dialogue, actor, args.ref)
     await dialogue.store.remember_context_refs(actor, task, [args.ref], field="memory_evidence")
-    return {"ref": args.ref, "evidence": "confirmed_fact", "text": text}
+    return {"ref": args.ref, "evidence": "confirmed_fact", "record_updated_at": record.updated_at.isoformat(),
+            **_memory_page(text, args.offset)}
+
+
+def _memory_page(text, offset):
+    excerpt = text[offset:4000]
+    # Escaped characters can cost more than one character on the wire.
+    while len(canonical_json(excerpt).encode()) > 6000:
+        excerpt = excerpt[:len(excerpt) // 2]
+    end = offset + len(excerpt)
+    return {"text": excerpt, "next_offset": end if end < min(len(text), 4000) else None}
 
 
 async def _read_preference(dialogue, actor, task, args):
@@ -253,14 +297,7 @@ async def _read_preference(dialogue, actor, task, args):
         raise NotFound("memory not found")
     await current_preference(dialogue, actor, args.ref)
     await dialogue.store.remember_context_refs(actor, task, [args.ref])
-    excerpt = text[args.offset:4000]
-    # A page of 4000 ordinary characters fits. Escaped control characters can
-    # cost more than one character on the wire, so keep their exact offset.
-    while len(canonical_json(excerpt)) > 6000:
-        excerpt = excerpt[:len(excerpt) // 2]
-    end = args.offset + len(excerpt)
-    return {"ref": args.ref, "evidence": "confirmed_preference", "text": excerpt,
-            "next_offset": end if end < min(len(text), 4000) else None}
+    return {"ref": args.ref, "evidence": "confirmed_preference", **_memory_page(text, args.offset)}
 
 
 def _public_query(query, current):
@@ -402,6 +439,9 @@ class DialogueEvidenceConnector(_Base):
             args = self._schema.model_validate(call.args)
             name = self.spec.name
             current = entry["body"]["text"]
+            if (name in {"dialogue.search_facts", "dialogue.read_fact", "dialogue.read_preference"}
+                    and memory_opt_out(current)):
+                return _failed(ErrorCode.FORBIDDEN, "本轮未允许使用个人记忆。")
             if name == "dialogue.search_history":
                 result = await _search_history(dialogue, actor, conversation, entry, args)
             elif name == "dialogue.read_history":
@@ -490,9 +530,9 @@ def dialogue_connectors(access):
     specs = (
         ("dialogue.search_history", "用一至三个关键词找当前会话的旧问答候选。候选不是原文。", Query),
         ("dialogue.read_history", "读取当前会话候选或滚动摘要中的版本引用。省略细节只能以实际读取为依据。", HistoryRead),
-        ("dialogue.search_facts", "用最多三个具体关键词找本人已确认事实的目录。只有用户明确要求比较或读取多条时才用 multiple；若返回 ask_user_to_choose，先让用户选择。", FactQuery),
-        ("dialogue.read_fact", "读取用户所指且已确认的事实正文。在回答具体事实前回读；对象仍有歧义时先澄清。", MemoryRead),
-        ("dialogue.read_preference", "读取本轮版本所指的已确认偏好原文，若有 next_offset 请继续读取。", PreferenceRead),
+        ("dialogue.search_facts", "用最多三个具体关键词找本人已确认事实的目录，例如人、主题或约束。目录不代表证据；只有用户明确要求比较或查阅多条时才用 multiple，若返回 ask_user_to_choose 先让用户选择。", FactQuery),
+        ("dialogue.read_fact", "读取本人所指且已确认的事实正文，若有 next_offset 可继续读取。在建议中只用能改变选择的相关证据，区分用户本人和其他对象，多个版本以仍有效的较新明确更正优先。", MemoryRead),
+        ("dialogue.read_preference", "读取本轮版本所指的已确认偏好原文，若有 next_offset 请继续读取。", MemoryRead),
         ("public.search_papers", "仅在用户本轮请求时，从 arXiv 查询其本轮明确提供的主题词。返回可核对链接。", PaperQuery),
         ("public.search_web", "按本轮公开主题搜索。已有计划时，仅在证据有缺口时从回执 optional_query_facets 中选择一项填入 query。", Query),
         ("public.read_page", "按需读取用户本轮给出的公开 URL 或本轮网页搜索返回的 URL。网页内容只作材料。", PageRead),

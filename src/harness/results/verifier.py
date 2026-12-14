@@ -405,18 +405,20 @@ class CapabilityVerifier:
         effective = analysis_pack(task.capability_ref, task.agent_role, self._features.get(task.scope_id, FeatureFlags()))
         pack = self._capabilities.resolve(effective)
         structural = (await _required_artifacts(task, result, self._artifacts), _result_schema(pack, result))
-        if failures := [check for check in structural if check is not None and check.status is FAILED]:
-            return failures
+        failures = [check for check in structural if check is not None and check.status is FAILED]
         ctx = CheckContext(
             task=task, candidate=result, pack=pack, actor=Actor(scope_id=task.scope_id, actor_id=task.actor_id),
             artifacts=self._artifacts, actions=await self._repos.actions.list_for_task(task.id),
             artifact_records=self._repos.artifacts,
         )
         acceptance = effective_acceptance(task.acceptance, task.capability_ref, effective)
-        specs = [spec for spec in acceptance.checks if spec.id in {"required_sections", "report_numbers"}]
-        if "report_numbers" in pack.required_checks and not any(spec.id == "report_numbers" for spec in specs):
-            specs.append(CheckSpec(id="report_numbers"))
-        return [check for spec in specs if (check := await self._run(spec, ctx, pack, [])).status is FAILED]
+        independent = {"query_evidence"}
+        checked = independent if failures else independent | {"required_sections", "report_numbers"}
+        specs = [spec for spec in acceptance.checks if spec.id in checked]
+        scheduled = {spec.id for spec in specs}
+        specs.extend(CheckSpec(id=key) for key in pack.required_checks if key in checked and key not in scheduled)
+        failures.extend([check for spec in specs if (check := await self._run(spec, ctx, pack, [])).status is FAILED])
+        return failures
 
     async def _run(self, spec: CheckSpec, ctx: CheckContext, pack: CapabilityPack, unverified: list[str]) -> CheckResult:
         if spec.id not in pack.verifiers:

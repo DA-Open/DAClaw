@@ -6,10 +6,13 @@ from dataclasses import replace
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import zipfile
+
+from harness.results.checkers.analysis_evidence import CSV_OUTPUT_PREFIX, CsvOutputSchema
 
 from .inputs import DATA_SUFFIXES, MAX_INPUT, Unsupported, identifier, normalize, required_text
 from .product import FORMAL_MODEL, digest, run_case, write_json
@@ -86,16 +89,41 @@ def prepare(root, suite, row):
     if suite == "dacomp-da":
         return normalize(suite, {"task_id": row["instance_id"], "question": row["instruction"],
                                  "files": [paths[0].name]}, paths[0].parent.resolve())
-    question = required_text(row["question"], "question") + (
+    public_question = required_text(row["question"], "question")
+    question = public_question + (
         "\nDeliver output.csv as the result of one final query. Select exactly that query's receipt in "
-        "submit_result.evidence. The verified receipt selects the CSV export."
+        "submit_result.evidence. The verified receipt selects the CSV export. If the evidence cannot support "
+        "the requested output, write the missing prerequisite in the analysis artifact and submit its actual artifact ID. "
+        "Use only successful supporting queries as evidence. Do not present a diagnostic query as the CSV deliverable."
         "\nThe project contains the following uploaded inputs: " + ", ".join(p.name for p in paths))
+    if schema := _public_csv_schema(public_question):
+        question += "\n" + CSV_OUTPUT_PREFIX + schema.model_dump_json()
     with TemporaryDirectory() as folder:
         for path in paths:
             (Path(folder) / path.name).write_bytes(path.read_bytes())
         case = normalize("dacomp-da", {"task_id": row["id"], "question": question,
                                       "files": [p.name for p in paths]}, Path(folder).resolve())
     return replace(case, export_csv=True)
+
+
+def _public_csv_schema(question):
+    """Project only an explicit ordered, quoted output list from the public instructions."""
+    name = r'"([^"\r\n]+)"'
+    sequence = r'(?:"[^"\r\n]+"(?:\s*,\s*(?:and\s+)?|\s+and\s+))*"[^"\r\n]+"'
+    match = re.search(r"\b(?:containing|with) (?:the )?(?:following )?columns\s*:?\s*(" + sequence + ")",
+                      question, flags=re.IGNORECASE)
+    if not match:
+        return None
+    suffix = question[match.end():].lstrip()
+    if (re.match(r"and\b", suffix, flags=re.IGNORECASE)
+            or (suffix.startswith(",") and not re.match(r"\s*(?:where|which)\b", suffix[1:], flags=re.IGNORECASE))):
+        return None  # Do not enforce a partial list when public names mix formats.
+    columns = re.findall(name, match[1])
+    if len(columns) > 128 or len(set(columns)) != len(columns) or not all(column.strip() for column in columns):
+        return None
+    nonempty = [column for column in columns if re.search(
+        r"\bcalculate (?:the )?" + re.escape(column) + r" for each\b", question, flags=re.IGNORECASE)]
+    return CsvOutputSchema(columns=columns, nonempty=nonempty)
 
 
 def metric(row):

@@ -13,7 +13,7 @@ from agent.data_agent.artifacts import ResultTable
 from pydantic import BaseModel, Field, ValidationError
 
 from ...contracts import CheckResult, HarnessError, ToolResult, VerificationStatus
-from .analysis_evidence import AnalysisEvidence, AnalysisEvidenceError, NumberReference, QueryTable, decimal
+from .analysis_evidence import AnalysisEvidence, AnalysisEvidenceError, CsvOutputSchema, NumberReference, QueryTable, decimal
 from .analysis_numbers import fill_numbers, verify_numbers
 
 ChartType = Literal["bar", "bar_horizontal", "line", "area", "pie", "scatter", "heatmap"]
@@ -81,7 +81,7 @@ def _number(value: str):
 
 def _result_table(query: QueryTable, *, chart: bool, projection: list[str] | None = None) -> ResultTable:
     names = projection if projection is not None else query.columns
-    if projection is not None and (len(set(names)) != len(names) or any(name not in query.columns for name in names)):
+    if len(set(names)) != len(names) or any(query.columns.count(name) != 1 for name in names):
         raise AnalysisEvidenceError("the requested render columns are not unique columns in this query")
     idx = [query.columns.index(name) for name in names] if projection is not None else range(len(names))
     numeric = set(query.record.series_numeric_columns)
@@ -111,12 +111,23 @@ async def _chart_inputs(evidence: AnalysisEvidence, request: ChartRequest) -> tu
     chart_type = request.chart_type or viz.select_chart_type(table)
     # Render numeric-looking text as a category or reject the shape. It cannot
     # silently become a measure when the executor identified it as SQL text.
-    measures = {name for name, role in viz._roles(table).items() if role == "measure"}
-    if not measures or not measures.issubset(query.record.series_numeric_columns):
+    roles = viz._roles(table)
+    measures = [name for name, role in roles.items() if role == "measure"]
+    if not measures or not set(measures).issubset(query.record.series_numeric_columns):
         raise AnalysisEvidenceError("chart series must come from numeric SQL columns")
-    if not viz.build_chart_option(table, chart_type=chart_type).get("series"):
-        raise AnalysisEvidenceError("the query shape cannot render this chart type; choose another type or projection")
-    evidence.use_columns(query.ref, sorted(measures))
+    if chart_type == "scatter" and len(measures) < 2:
+        raise AnalysisEvidenceError("scatter charts require two numeric output columns")
+    if chart_type == "heatmap":
+        categories = [name for name, role in roles.items() if role == "category"]
+        if len(categories) < 2:
+            raise AnalysisEvidenceError("heatmaps require two category output columns")
+        index = table.column_names.index(measures[0])
+        if any(row[index] is None for row in table.rows):
+            raise AnalysisEvidenceError("heatmap measure has missing cells; choose a chart that preserves missing values")
+    series = viz.build_chart_option(table, chart_type=chart_type).get("series", [])
+    if not any(any(point is not None for point in item.get("data", [])) for item in series):
+        raise AnalysisEvidenceError("the query produced no chartable points; choose another type or projection")
+    evidence.use_columns(query.ref, measures)
     title, subtitle, number_sources = await _chart_text(evidence, request)
     inputs = {"title": title, "result": table, "chart_type": chart_type, "provenance": query.record.sql}
     return inputs, list(dict.fromkeys([query.ref, *number_sources])), subtitle
@@ -315,8 +326,13 @@ async def report_numbers(spec, ctx, *, check_text=_current_text,
         metadata = await evidence.records.get(ctx.task.scope_id, analysis_ref)
         if metadata.task_id != ctx.task.id:
             raise AnalysisEvidenceError("analysis must be a Markdown artifact of this task")
+        csv_schema = CsvOutputSchema.from_goal(ctx.task.goal)
+        if csv_schema and len(set(ctx.candidate.evidence_refs)) != 1:
+            raise AnalysisEvidenceError("CSV output requires exactly one final result query as evidence")
         for index, ref in enumerate(ctx.candidate.evidence_refs):
-            await _number_location(f"evidence[{index}]", evidence.table(ref))
+            table = await _number_location(f"evidence[{index}]", evidence.table(ref))
+            if csv_schema:
+                csv_schema.verify(table)
         text, problem = await ctx.read_text("analysis")
         if text is None:
             raise AnalysisEvidenceError("the analysis Markdown is unavailable: " + problem)

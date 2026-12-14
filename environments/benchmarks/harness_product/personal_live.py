@@ -8,6 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from harness.contracts import Acceptance, ContextBundle, RemainingBudget
+from harness.proactive_progress import observation_key, terminal_state
 
 from .interactive_worker import native_context
 from .personal_p1 import _pinned_source
@@ -16,6 +17,10 @@ from .personal_p1 import _pinned_source
 _CHILD = Path(__file__).with_name("personal_live_native.py")
 _MAX_WIRE = 4 * 1024 * 1024
 _ROLES = {"pare": {"observe", "user", "execute"}, "halo": {"agent"}}
+
+
+class NativeBudgetExhausted(ValueError):
+    """Combined or simulator-side model budget denied the next request."""
 
 
 def _write(path, data):
@@ -32,18 +37,30 @@ async def _call(child, callbacks, audit, cap, counts):
         if (view.get("type") != "turn" or not isinstance(role, str) or role not in callbacks
                 or not isinstance(view.get("messages"), list)):
             raise RuntimeError("invalid or unexpected native model turn")
-        if sum(counts.values()) >= cap:
-            raise RuntimeError("model call cap exhausted")
-        counts[role] += 1
-        audit.write(json.dumps({"role": role, "number": counts[role],
-                                "request_sha256": sha256(line).hexdigest()}) + "\n")
-        audit.flush()
+        request = {"role": role, "number": counts[role] + 1, "request_sha256": sha256(line).hexdigest(),
+                   "observation_sha256": observation_key(role, view)}
         try:
+            if sum(counts.values()) >= cap:
+                raise NativeBudgetExhausted("native model callback cap exhausted")
+            counts[role] += 1
             reply = await callbacks[role](view)
+        except NativeBudgetExhausted:
+            request["outcome"] = "budget_stop"
+            audit.write(json.dumps(request) + "\n")
+            audit.flush()
+            child.stdin.write(b'{"stop":"model_call_budget"}\n')
+            await child.stdin.drain()
+            return await child.wait()
         except Exception as exc:
+            request["outcome"] = "callback_error"
+            audit.write(json.dumps(request) + "\n")
+            audit.flush()
             raise RuntimeError(f"{role} callback failed ({type(exc).__name__})") from exc
         if not isinstance(reply, str) or not reply.strip() or len(reply.encode("utf-8")) > _MAX_WIRE // 2:
             raise RuntimeError("expected a bounded nonempty text reply")
+        request["outcome"] = "reply"
+        audit.write(json.dumps(request) + "\n")
+        audit.flush()
         child.stdin.write(json.dumps({"text": reply}, ensure_ascii=False).encode("utf-8") + b"\n")
         await child.stdin.drain()
     return await child.wait()
@@ -107,12 +124,20 @@ async def run_live(dataset, data, out, *, case, callbacks, native_python=None, r
             row.update(json.loads(receipt.read_bytes()))
         except (ValueError, OSError, RuntimeError, TimeoutError) as exc:
             row["error"] = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
+        if dataset == "pare":
+            complete = row["status"] == "native_evaluated"
+            row["goal_progress"] = terminal_state(
+                ("native_trace", "terminal_state"),
+                {"native_trace": row.get("trace_sha256"), "terminal_state": row.get("terminal_state_sha256")},
+                rejected=complete and row["native_task_success"] is False,
+            )
         row["model_calls"] = dict(counts)
         _write(trial / "receipt.json", row)
         trials.append(row)
     result = {"dataset": dataset, "case": case, "source_snapshot": source.name,
               "official_score": None, "trials_requested": repeat,
-              "trials_failed": sum(row["status"] in {"failed", "incomplete"} for row in trials), "trials": trials}
+              "trials_failed": sum(row["status"] in {"failed", "incomplete", "budget_exhausted"} for row in trials),
+              "trials": trials}
     _write(out / "run.json", result)
     return result
 

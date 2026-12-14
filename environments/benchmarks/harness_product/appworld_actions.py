@@ -101,6 +101,7 @@ async def solve(root, out, split, task, budget, *, max_calls=None):
                     'For exact copies pass "content":{"ref":"rN"} using an observed content_ref. '
                     'A verified result means the file content was read back and matched. '
                     'For exhaustive requests follow next_page_to_check until exhausted. '
+                    'Resume a unique incomplete scan via continue_page with {"goal":"scan_id"} in arguments. '
                     'Use fields for wide paginated results so readable pages fit. '
                     'To submit, choose finish with {"answer":"..."} containing only the requested answer, '
                     'empty string for a completed action without a question.' + PLAN_INSTRUCTIONS)
@@ -116,7 +117,9 @@ async def solve(root, out, split, task, budget, *, max_calls=None):
                         trace.append(dict(name="stop", local=True, verified=False, adapter_calls=0))
                         return Action("stop", {})
                     closing = limits.closing(before, len(history))
-                    prompt = decision_prompt(goal, history, ledger=ledger, closing=closing, calls_left=max_calls-before)
+                    prompt = decision_prompt(goal, history, ledger=ledger, closing=closing, calls_left=max_calls-before,
+                                             closing_actions='finish {"answer":"..."} or stop {"summary":"..."}',
+                                             worker_summary=True)
                     with limits.permit(model, closing):
                         result = await product_turn(system, api, cid, prompt, f"step-{len(history)}")
                     row = dict(task_id=result["receipt"]["task_id"], verified=result["verified"],
@@ -132,7 +135,18 @@ async def solve(root, out, split, task, budget, *, max_calls=None):
                         summary["stop_reason"] = "model_budget_exhausted" if len(model.calls) >= max_calls else "unverified_decision"
                         raise RuntimeError("unverified decision")
                     try:
-                        action = decode_action(reply["text"], planned=True)
+                        action = decode_action(reply["text"], planned=True, worker_summary=True)
+                        if action.name == "continue_page":
+                            goal_id = action.arguments.get("goal")
+                            if closing or action.goal is not None or set(action.arguments) != {"goal"} or not isinstance(goal_id, str):
+                                raise ValueError("choose a single scan goal before closing")
+                            action = ledger.continuation(history, goal_id)
+                            if action.name in WRITES:
+                                raise ValueError("continuation must be read-only")
+                            row["continuation"] = True
+                        if action.name == "finish" and (set(action.arguments) != {"answer"}
+                                or not isinstance(action.arguments["answer"], str) or len(action.arguments["answer"]) > 2000):
+                            raise ValueError("finish requires a bounded answer string")
                         if (not ledger.accepts(action) or action.name not in actions
                                 or action.name in {"budget_close", "format_error"}):
                             raise ValueError("unknown goal or action")

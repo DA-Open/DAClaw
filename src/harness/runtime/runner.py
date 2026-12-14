@@ -269,8 +269,6 @@ class AgentRunner:
                 return stop
             remaining = RemainingBudget.for_task(task, self._clock())
             if remaining.model_calls <= 0 or remaining.total_tokens <= 0:
-                if run.analysis_rejected is not None:
-                    return await self._finish(task, run, run.analysis_rejected)
                 return self._exhausted(run, remaining)
             call = ToolCall(tool=PUBLIC_WEB_TOOL, args={"query": PUBLIC_WEB_PLAN_QUERY},
                             native_call_id=_PUBLIC_WEB_CALL_ID)
@@ -327,6 +325,8 @@ class AgentRunner:
                 return stop
             remaining = RemainingBudget.for_task(task, self._clock())
             if remaining.model_calls <= 0 or remaining.total_tokens <= 0:
+                if run.analysis_rejected is not None:
+                    return await self._finish(task, run, run.analysis_rejected)
                 return self._exhausted(run, remaining)
             if task.capability_ref == TRANSFORM_CAPABILITY and remaining.tool_calls <= 0:
                 actions = await self._repos.actions.list_for_task(task.id)
@@ -334,10 +334,11 @@ class AgentRunner:
                            and action.status is ActionStatus.SUCCEEDED for action in actions):
                     return self._failed(run, ErrorCode.BUDGET_EXHAUSTED,
                                         "tool budget exhausted before a transformation passed")
-            delivery_due, token_wrap_up = (False, False)
+            delivery_due, token_wrap_up, token_last_tool_turn = (False, False, False)
             if effective in VERSIONED_ANALYSIS:
-                delivery_due, token_wrap_up = self._analysis_budget(task, run, remaining, submission)
-            await self._remind(task, run, remaining, analysis_delivery_due=delivery_due, token_wrap_up=token_wrap_up)
+                delivery_due, token_wrap_up, token_last_tool_turn = self._analysis_budget(task, run, remaining, submission)
+            await self._remind(task, run, remaining, analysis_delivery_due=delivery_due, token_wrap_up=token_wrap_up,
+                               token_last_tool_turn=token_last_tool_turn)
             wrap_up = token_wrap_up or self._reminders.is_wrap_up(remaining)
             step = await self._call_model(task, run, remaining, wrap_up, submission)
             if run.verified_local_answer is not None:
@@ -404,8 +405,9 @@ class AgentRunner:
         )
 
     def _analysis_budget(self, task: Task, run: _Run, remaining: RemainingBudget,
-                         submission: ToolSpec) -> tuple[bool, bool]:
-        min_output = min(int(getattr(run.model, "max_output_tokens", 4096)), MIN_OUTPUT_TOKENS)
+                         submission: ToolSpec) -> tuple[bool, bool, bool]:
+        max_output = int(getattr(run.model, "max_output_tokens", 4096))
+        min_output = min(max_output, MIN_OUTPUT_TOKENS)
         wrap_notice = msg.user(self._reminders.text("wrap_up", remaining, task.limits), kind="budget_reminder")
         submit_cost = context_sizes.measure([*run.messages, wrap_notice], [submission]).est_tokens + min_output
         tool_cost = context_sizes.measure(run.messages, [*run.tools, submission]).est_tokens + min_output
@@ -419,12 +421,17 @@ class AgentRunner:
                 submission is msg.CURRENT_ANALYSIS_SUBMIT_RESULT_SPEC
                 and _analysis_submission_receipts(run.messages, task.acceptance.required_artifacts) is not None
             ))
-        return delivery_due, token_wrap_up
+        # The next tool result will make submission larger. Warn before using
+        # the last likely tool turn, while a checked artifact can still be written.
+        delivery_margin = min(max_output, 1536)
+        token_last_tool_turn = remaining.total_tokens < tool_cost + submit_cost + delivery_margin
+        return delivery_due, token_wrap_up, token_last_tool_turn
 
     async def _remind(self, task: Task, run: _Run, remaining: RemainingBudget, *,
-                      analysis_delivery_due: bool, token_wrap_up: bool) -> None:
+                      analysis_delivery_due: bool, token_wrap_up: bool, token_last_tool_turn: bool) -> None:
         reminder = self._reminders.check(remaining, task.limits, run.reminders,
-                                         analysis_delivery_due=analysis_delivery_due, token_wrap_up=token_wrap_up)
+                                         analysis_delivery_due=analysis_delivery_due, token_wrap_up=token_wrap_up,
+                                         token_last_tool_turn=token_last_tool_turn)
         if reminder is None:
             return
         run.messages.append(msg.user(reminder.text, kind="budget_reminder"))
@@ -832,9 +839,12 @@ class AgentRunner:
         failures = await preflight(step.candidate, task)
         if not failures:
             return False
+        artifacts, evidence = _analysis_receipt_ids(run.messages)
         details = "\n".join(f"- {check.id}: {check.detail[:300]}" for check in failures[:5])
         text = ("Submission preflight found problems. Correct these using this task's existing evidence and tool receipts. "
                 "Reuse valid outputs. Write a corrected artifact only when needed, then call submit_result alone.\n" + details)
+        if "analysis" not in step.candidate.artifact_refs and "analysis" in artifacts:
+            text += f"\nA successful Markdown write returned {artifacts['analysis']}; use artifacts.analysis if it answers the task."
         calls = run.messages[-1].get("tool_calls", [])
         feedback = (msg.tool_result(calls[0]["id"], msg.SUBMIT_RESULT, text, is_error=True) | {"kind": _ANALYSIS_PREFLIGHT}
                     if calls else msg.user(text, kind=_ANALYSIS_PREFLIGHT))
@@ -843,10 +853,14 @@ class AgentRunner:
         submit_cost = context_sizes.measure(messages, [submission]).est_tokens + min_output
         if submit_cost > remaining.total_tokens:
             return False
-        needs_artifact = any(check.id == "required_sections" or (
+        needs_tools = any(check.id == "required_sections" or (
             check.id == "report_numbers" and not check.detail.startswith(("summary:", "evidence["))
         ) for check in failures)
-        if needs_artifact:
+        needs_tools |= any(
+            (check.id == "required_artifacts" and not set(task.acceptance.required_artifacts).issubset(artifacts))
+            or (check.id == "query_evidence" and not evidence) for check in failures
+        )
+        if needs_tools:
             tool_cost = context_sizes.measure(messages, [*run.tools, submission]).est_tokens + min_output
             if self._reminders.is_wrap_up(remaining) or tool_cost + submit_cost > remaining.total_tokens:
                 return False
@@ -1077,6 +1091,15 @@ def _trim_resumed_history(
 
 def _analysis_submission_receipts(messages: list[dict[str, Any]], required: list[str]) -> dict[str, Any] | None:
     """Keep IDs from successful tool receipts available in a compact submission turn."""
+    artifacts, evidence = _analysis_receipt_ids(messages)
+    if not evidence or not {"analysis", *required}.issubset(artifacts):
+        return None
+    return msg.user("Submission only. Use the successful receipts already obtained for this task. "
+                    "Artifact IDs: " + canonical_json(artifacts) + ". Current query receipt IDs: "
+                    + canonical_json(list(dict.fromkeys(evidence))), kind="analysis_submission_receipts")
+
+
+def _analysis_receipt_ids(messages: list[dict[str, Any]]) -> tuple[dict[str, str], list[str]]:
     artifacts: dict[str, str] = {}
     evidence: list[str] = []
     for message in messages:
@@ -1097,11 +1120,7 @@ def _analysis_submission_receipts(messages: list[dict[str, Any]], required: list
                 evidence.append(ref)
             else:
                 artifacts[key] = ref
-    if not evidence or not {"analysis", *required}.issubset(artifacts):
-        return None
-    return msg.user("Submission only. Use the successful receipts already obtained for this task. "
-                    "Artifact IDs: " + canonical_json(artifacts) + ". Current query receipt IDs: "
-                    + canonical_json(list(dict.fromkeys(evidence))), kind="analysis_submission_receipts")
+    return artifacts, evidence
 
 
 def _logical_key(step: int, index: int) -> str:

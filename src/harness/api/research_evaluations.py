@@ -58,7 +58,7 @@ def routes(service):
     @router.get("/formal/catalog")
     async def formal_catalog(request: Request, response: Response):
         response.headers["Cache-Control"] = "private, no-store"
-        return service.formal_catalog(request.state.actor)
+        return await service.formal_availability(request.state.actor)
 
     @router.get("/formal/runs")
     async def list_formal_runs(request: Request, response: Response, limit: int = Query(30, ge=1, le=50)):

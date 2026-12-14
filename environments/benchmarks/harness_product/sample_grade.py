@@ -1,6 +1,7 @@
 """Credential-free assessment of one sealed workbench submission, never a leaderboard score."""
 import argparse
 import asyncio
+import csv
 from hashlib import sha256
 import json
 import os
@@ -66,7 +67,36 @@ def _native(suite, case, evidence):
     return row["native_task_success"]
 
 
-async def assess(suite, bank, artifact, dest):
+def _persona(folder, case, evidence, dest):
+    from .personal_m2_persona import export_replay
+    from .personal_probes import score_persona_saved
+
+    row, = evidence["runs"]
+    _require(evidence["case"] == case and evidence["dataset"] == "personamem-v3"
+             and evidence.get("query_indexed") is False and evidence["status"] == "delivered"
+             and row["verified"] is True and row["reply"]["text"].strip())
+    user, query = case.split("/", 1)
+    task = evidence["coverage"]["task_type"]
+    # Reconstruct the upstream input from the sealed answer, not the solver's CSV.
+    export_replay(dest, [dict(user_id=user, query_id=query, task=task,
+                              agent_response=row["reply"]["text"], status="ok")])
+    (dest / "result.json").write_text(json.dumps(evidence), encoding="utf-8")
+    result = score_persona_saved(folder, dest)
+    _require(result["exit_code"] == 0)
+    path, = (dest / "offline-official-replay").rglob("results.csv")
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        record, = csv.DictReader(stream)
+    _require(record["status"] == "ok" and record["query_id"] == query and record["user_id"] == user
+             and record["task_type"] == task and record["agent_response"] == row["reply"]["text"])
+    metrics = json.loads(record["metrics_json"])
+    n, recall = metrics["num_target"], metrics["target_match_recall"]
+    _require(type(n) is int and 0 < n <= 1000 and type(recall) in (float, int) and 0 <= recall <= 1)
+    hits = round(recall * n)
+    _require(abs(recall - hits / n) < 1e-6)
+    return [hits, n]
+
+
+async def assess(suite, bank, artifact, dest, metrics=None):
     case = SAMPLES[suite].task
     folder = bank / "official" / suite
     if suite == "agenticdatabench":
@@ -76,6 +106,14 @@ async def assess(suite, bank, artifact, dest):
         _require(type(value) in (float, int) and 0 <= value <= 1)
         return value == 1
     evidence = json.loads(artifact)
+    if suite == "personamem-v3":
+        targets = _persona(folder, case, evidence, dest)
+        if metrics is not None:
+            metrics["targets"] = targets
+        return targets[0] == targets[1]
+    if suite == "datascibench":
+        from .isolated_datasci import score
+        return score(folder, case, evidence)
     if suite == "memoryagentbench":
         return _memory_score(folder, case, evidence, dest)
     if suite in ("gaia2-cli", "tau2", "pare"):
@@ -125,10 +163,12 @@ async def main(root, output, suite):
     submission = (output / "sample" / _sample_artifact(suite)).read_bytes()
     fingerprint = sha256(submission).hexdigest()
     _require(info["submission_sha256"] == fingerprint)
+    metrics = {}
     with TemporaryDirectory() as workspace:
-        passed = await assess(suite, root, submission, Path(workspace))
+        passed = await assess(suite, root, submission, Path(workspace), metrics)
     _require(passed is None or type(passed) is bool)
     report = dict(suite=suite, task=info["task"], submission_sha256=fingerprint, trial_sha256=binding, passed=passed)
+    report.update(metrics)
     with (output / "assessment.json").open("x", encoding="utf-8") as fp:
         json.dump(report, fp, ensure_ascii=False)
 

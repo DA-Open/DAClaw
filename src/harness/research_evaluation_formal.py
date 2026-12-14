@@ -168,6 +168,43 @@ def _trial_digest(output):
     return sha256(output.name.encode() + b"\0" + _read(output / "sample.json", _JSON_LIMIT)).hexdigest()
 
 
+def _check_proactive_evidence(output, suite, receipt):
+    rows = receipt.get("trials")
+    if (receipt.get("dataset") != suite or receipt.get("case") != SAMPLES[suite].task
+            or not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict)
+            or rows[0].get("path") != "trial-000" or receipt.get("trials_failed") != 0):
+        raise ValueError("unbound proactive run")
+    row = rows[0]
+    trial = output / "sample/native/trial-000"
+
+    def checked(name, expected):
+        data = _read(trial / name, _ARTIFACT_LIMIT)
+        if sha256(data).hexdigest() != expected:
+            raise ValueError("proactive evidence digest mismatch")
+        return data
+
+    if suite == "pare":
+        # Both the oracle trace and actual end state must still be present.
+        path = Path("environment") / f"{SAMPLES[suite].task}_run_1.json"
+        if (Path(str(row.get("trace"))) != path or row.get("terminal_state") != "terminal-state.json"
+                or row.get("status") != "native_evaluated" or type(row.get("native_task_success")) is not bool):
+            raise ValueError("unverified terminal state")
+        checked(path, row.get("trace_sha256"))
+        checked("terminal-state.json", row.get("terminal_state_sha256"))
+        return
+    if row.get("status") != "ready_for_human_review" or row.get("review_evidence") != "review-evidence.json":
+        raise ValueError("missing human review evidence")
+    proof = _document(checked("review-evidence.json", row.get("review_evidence_sha256")))
+    checked("arena-run.json", proof.get("arena_run_sha256"))
+    checkpoints = proof.get("checkpoints")
+    if (proof.get("input_fingerprint") != row.get("input_fingerprint") or not isinstance(checkpoints, list)
+            or not checkpoints or len(checkpoints) != row.get("checkpoint_count")
+            or len(checkpoints) != row.get("completed_checkpoints") or any(
+                not isinstance(item, dict) or item.get("checkpoint_index") != index or item.get("decision") != "final"
+                for index, item in enumerate(checkpoints))):
+        raise ValueError("incomplete human review evidence")
+
+
 def _sample_receipt(output, suite, result):
     spec = SAMPLES[suite]
     info = _document(_read(output / "sample.json", _JSON_LIMIT))
@@ -191,6 +228,8 @@ def _sample_receipt(output, suite, result):
     fingerprint = sha256(evidence).hexdigest()
     if info.get("submission_sha256") != fingerprint:
         raise ValueError("sample digest mismatch")
+    if suite in ("pare", "halo"):
+        _check_proactive_evidence(output, suite, _document(evidence))
     result.update(submission_sha256=fingerprint)
     if suite == "dabstep":
         case = _document(evidence)
@@ -430,6 +469,8 @@ class FormalEvaluationRunner:
             raise ValueError("assessment predates grade")
         binding = _trial_digest(output)
         dependencies = {}
+        if suite == "datascibench" and self.environ.get("DARA_EVAL_DATASCI_RUNTIME") == "wsl-ubuntu-docker":
+            dependencies["DARA_EVAL_DATASCI_RUNTIME"] = "wsl-ubuntu-docker"
         if suite == "memoryagentbench":
             python = self.environ.get("DARA_EVAL_MAB_PYTHON")
             if python and Path(python).is_absolute() and _check_path(Path(python)):

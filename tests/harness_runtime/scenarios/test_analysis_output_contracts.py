@@ -1,0 +1,197 @@
+from io import BytesIO
+import json
+
+import pytest
+from openpyxl import Workbook, load_workbook
+from openpyxl.styles import Alignment, Font, PatternFill
+
+from environments.benchmarks.harness_product.data_suites import _public_csv_schema
+from environments.benchmarks.harness_product.native_data import _with_entity_review
+from harness.contracts import RunLane, TaskStatus, Usage
+from harness.runtime import context_sizes
+from harness.runtime.models import ScriptedModelAdapter, result_step, tool_step
+from harness.storage.memory import InMemoryRepositories
+from harness.tools.formula_workbook import formula_copy, open_formula_workbook, sheet_prompt
+
+from ..fakes import ACTOR
+from .test_data_analysis_end_to_end import query_refs, tool_texts, written_artifact
+from .test_delivery_feedback import api_client
+from .test_w5_da1_analysis import make_system, rendered_ref
+
+
+def test_public_output_schema_and_entity_review_use_user_request_only():
+    task = ('Calculate the Score for each eligible record. Save output.csv with one row per record, '
+            'containing columns "Record ID", "Score", and "Optional Notes".')
+    schema = _public_csv_schema(task)
+    assert schema.columns == ["Record ID", "Score", "Optional Notes"]
+    assert schema.nonempty == ["Score"]
+    assert _public_csv_schema("The input contains a column named score. Export the result.") is None
+    assert _public_csv_schema('Export a CSV containing columns "ID", score and note.') is None
+    aliases = "Rank locations by total revenue. Duplicate records from different sources can describe the same location."
+    assert "Keep ambiguous matches separate" in _with_entity_review(aliases)
+    assert _with_entity_review("Count imported rows by date.") == "Count imported rows by date."
+
+
+def test_formula_copy_preserves_styles_and_keeps_formula_cells_editable():
+    original = Workbook()
+    original.calculation.fullCalcOnLoad = False
+    sheet = original.active
+    sheet["A1"], sheet["A2"], sheet["B1"] = 2, 5, "Share"
+    target = sheet["B2"]
+    target.number_format = "0.0%"
+    target.font = Font(bold=True, color="00112233")
+    target.fill = PatternFill("solid", fgColor="00445566")
+    target.alignment = Alignment(horizontal="right")
+    sheet.column_dimensions["B"].width = 19
+    payload = BytesIO()
+    original.save(payload)
+    source_bytes = payload.getvalue()
+
+    with_source = open_formula_workbook(source_bytes)
+    assert 'B2="0.0%"' in sheet_prompt(with_source.active, "Compute the share in B2")
+    result = formula_copy(with_source, '{"edits":{"B2":"=A1/A2"}}')
+    copy = load_workbook(BytesIO(result))
+    assert copy.active["B2"].value == "=A1/A2"
+    assert copy.active["B2"]._style == target._style
+    assert copy.active.column_dimensions["B"].width == 19
+    assert copy.calculation.fullCalcOnLoad
+    assert load_workbook(BytesIO(source_bytes)).active["B2"].value is None
+
+
+async def run_analysis(tmp_path, source, script, *, goal, required, model_calls=10, total_tokens=100_000):
+    repos = InMemoryRepositories()
+    system = make_system(tmp_path, repos, ScriptedModelAdapter(script, max_output_tokens=12_000))
+    async with system.lifespan(), api_client(system) as api:
+        response = await api.post("/tasks", headers={"Idempotency-Key": "output-check"}, json={
+            "goal": goal, "capability_ref": "data_analysis@4", "prefer_background": True,
+            "limits": {"max_model_calls": model_calls, "max_total_tokens": total_tokens}, "input_refs": [f"file:{source}"],
+            "acceptance": {"required_artifacts": required, "checks": [
+                {"id": "query_evidence"}, {"id": "chart_provenance"}, {"id": "report_numbers"},
+            ]},
+        })
+        assert response.status_code == 202, response.text
+        task_id = response.json()["task_id"]
+        await system.worker(lanes=[RunLane.BACKGROUND]).run_once()
+        task = await system.tasks.get(ACTOR.scope_id, task_id)
+        verdicts = await repos.verifications.list_for_task(task_id)
+        assert len(verdicts) == 1, (task.error, task.usage)
+        terminal, = verdicts
+        outputs = {}
+        for check in terminal.checks:
+            if check.id in {"chart_provenance", "report_numbers"} and terminal.status == "passed":
+                for ref in check.evidence_refs:
+                    artifact = (await api.get(f"/artifacts/{ref}")).raise_for_status()
+                    if artifact.headers["content-type"].startswith("text/html"):
+                        outputs[check.id] = artifact.text
+        return task, terminal, outputs
+
+
+def analysis_artifact(ctx):
+    ref = query_refs(ctx)[-1]
+    return ("artifacts.write", {"name": "analysis", "media_type": "text/markdown", "content":
+                               f"## Question\nPrepare the table.\n## Answer\nThe query was run.\n## Evidence\n{ref}"})
+
+
+@pytest.mark.asyncio
+async def test_preflight_reports_missing_query_and_reuses_completed_write(tmp_path):
+    source = tmp_path / "records.csv"
+    source.write_text("item,score\nA,8\n", encoding="utf-8")
+    draft = ("artifacts.write", {"name": "analysis", "media_type": "text/markdown", "content":
+                                 "## Question\nPrepare the table.\n## Answer\nThe source table is available.\n## Evidence\nSee query receipt."})
+
+    def repair(ctx):
+        feedback, = [m["content"] for m in ctx.messages if m.get("kind") == "analysis_preflight"]
+        assert "the result cites no query evidence" in feedback
+        assert written_artifact(ctx) in feedback
+        return tool_step(("data.query", {"sql": "SELECT item, score FROM records"}))
+
+    script = [tool_step(("data.connect", {"path": str(source), "name": "records"})), tool_step(draft),
+              result_step("Attempted submission."), repair,
+              lambda ctx: result_step("Table ready.", {"analysis": written_artifact(ctx)}, query_refs(ctx))]
+    task, _, _ = await run_analysis(tmp_path, source, script, goal="Prepare the table.", required=["analysis"])
+    assert task.status is TaskStatus.SUCCEEDED, task.error
+    assert task.usage.model_calls == 5 and task.usage.tool_calls == 3
+
+
+@pytest.mark.asyncio
+async def test_token_runway_warns_while_artifact_can_still_be_written(tmp_path):
+    source = tmp_path / "records.csv"
+    source.write_text("item,score\nA,8\n", encoding="utf-8")
+
+    def query(ctx):
+        tools = ctx.tool_specs
+        submit = [tool for tool in tools if tool.name == "submit_result"]
+        full_cost = context_sizes.measure(ctx.messages, tools).est_tokens
+        submit_cost = context_sizes.measure(ctx.messages, submit).est_tokens
+        output = ctx.remaining_budget.total_tokens - 2 * full_cost - submit_cost - 1600
+        assert 0 < output <= 12_000
+        return tool_step(("data.query", {"sql": "SELECT item, score FROM records"})).model_copy(
+            update={"usage": Usage(input_tokens=full_cost, output_tokens=output)})
+
+    def write(ctx):
+        assert ctx.remaining_budget.model_calls > 2
+        assert any("last affordable work-tool turn" in m.get("content", "") for m in ctx.messages)
+        return tool_step(analysis_artifact(ctx))
+
+    script = [tool_step(("data.connect", {"path": str(source), "name": "records"})), query, write,
+              lambda ctx: result_step("Table ready.", {"analysis": written_artifact(ctx)}, query_refs(ctx))]
+    task, _, _ = await run_analysis(tmp_path, source, script, goal="Prepare the table.", required=["analysis"],
+                                   total_tokens=24_000)
+    assert task.status is TaskStatus.SUCCEEDED, task.error
+    assert task.usage.model_calls == 4 and task.usage.total_tokens <= 24_000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["diagnostic", "blank_metric", "ready"])
+async def test_csv_contract_checks_committed_query_columns_and_nonempty_cells(tmp_path, case):
+    source = tmp_path / "records.csv"
+    source.write_text("item,score,note\nA,8,\nB,9,\n", encoding="utf-8")
+    queries = {"diagnostic": "SELECT count(*) AS total FROM records",
+               "blank_metric": "SELECT item, CAST(NULL AS DOUBLE) AS score, note FROM records",
+               "ready": "SELECT item, score, note FROM records ORDER BY item"}
+    script = [tool_step(("data.connect", {"path": str(source), "name": "records"})),
+              tool_step(("data.query", {"sql": queries[case]})), lambda ctx: tool_step(analysis_artifact(ctx)),
+              lambda ctx: result_step("Query ready.", {"analysis": written_artifact(ctx)}, query_refs(ctx))]
+    goal = 'Return the final CSV.\nCSV output schema: {"columns":["item","score","note"],"nonempty":["score"]}'
+    task, verdict, _ = await run_analysis(tmp_path, source, script, goal=goal, required=["analysis"], model_calls=4)
+    detail = next(check.detail for check in verdict.checks if check.id == "report_numbers")
+    if case == "ready":
+        assert task.status is TaskStatus.SUCCEEDED
+    else:
+        assert task.status is TaskStatus.FAILED
+        assert ("columns must be" if case == "diagnostic" else "'score' is blank at data row 1") in detail
+
+
+@pytest.mark.asyncio
+async def test_real_chart_and_report_preserve_missing_values(tmp_path):
+    source = tmp_path / "measurements.csv"
+    source.write_text("category,region,amount\nA,North,8\nB,South,\n", encoding="utf-8")
+
+    def chart(ctx, kind):
+        return tool_step(("charts.render", {"query_ref": query_refs(ctx)[-1], "title": "Recorded amounts", "chart_type": kind}))
+
+    def draft(ctx):
+        report = ("reports.render", {"title": "Recorded amounts", "sections": [
+            {"type": "chart", "chart_ref": rendered_ref(ctx, "chart")},
+            {"type": "table", "query_ref": query_refs(ctx)[-1], "columns": ["category", "amount"]},
+        ]})
+        return tool_step(analysis_artifact(ctx), report)
+
+    def bar(ctx):
+        assert any("heatmap measure has missing cells" in text for text in tool_texts(ctx))
+        return chart(ctx, "bar")
+
+    def submit(ctx):
+        return result_step("Outputs ready.", {"analysis": written_artifact(ctx), "chart": rendered_ref(ctx, "chart"),
+                                              "report": rendered_ref(ctx, "report")}, query_refs(ctx))
+
+    script = [tool_step(("data.connect", {"path": str(source), "name": "measurements"})),
+              tool_step(("data.query", {"sql": "SELECT category, region, amount FROM measurements ORDER BY category"})),
+              lambda ctx: chart(ctx, "heatmap"), bar, draft, submit]
+    task, _, html = await run_analysis(tmp_path, source, script, goal="Deliver a chart and table of recorded amounts.",
+                                      required=["analysis", "chart", "report"])
+    assert task.status is TaskStatus.SUCCEEDED, task.error
+    for contents in html.values():
+        option = json.JSONDecoder().raw_decode(contents.split("ch.setOption(", 1)[1])[0]
+        assert option["series"][0]["data"] == [8.0, None]
+    assert "<td>B</td><td></td>" in html["report_numbers"]

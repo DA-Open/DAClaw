@@ -15,7 +15,7 @@ from . import extended_m1 as ext
 from .personal_m1_inputs import verified
 from .personal_m2_mempa import CODE as MEMPA_CODE, REVISION as MEMPA_REVISION
 from .personal_m2_persona import CHAT_APPS, SOCIAL_APPS, TEXT_TASKS, REVISION as PERSONA_REVISION
-from .personal_m2_persona import history, personas, questions
+from .personal_m2_persona import history, personas, questions, read_json
 
 
 @dataclass(frozen=True)
@@ -24,6 +24,7 @@ class Turn:
     prompt: str
     facts: tuple[tuple[str, str], ...] | _ArchivedFacts
     clock: datetime
+    fact_times: tuple[datetime, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -70,6 +71,20 @@ def agent_probe(root, case=None):
                                          "note_state_sha256": ext._AGENT_STATES})
 
 
+def _persona_observations(user, cutoff):
+    # A command to remove a memory is not a preference to ingest. The source
+    # only provides an event-level marker, not a stable ref for the old fact.
+    controls = set()
+    for app in (*CHAT_APPS, *SOCIAL_APPS):
+        for event in read_json(user / f"{app}.json"):
+            when = event.get("source_timestamp")
+            if type(when) is int and 0 < when < cutoff and not event.get("is_dm") and event.get("ask_to_forget"):
+                controls.add((app, when))
+    historical = history(user, cutoff)
+    observed = [row for row in historical if (row.app, row.timestamp) not in controls]
+    return observed, len(historical) - len(observed)
+
+
 def persona_probe(root, case=None):
     choice = (case or "").split("/", 1)
     for user in personas(root):
@@ -78,16 +93,21 @@ def persona_probe(root, case=None):
         for q in questions(user):
             if q.task not in TEXT_TASKS or (case and q.query_id != choice[1]):
                 continue
-            observed = history(user, q.timestamp)
+            observed, controls_excluded = _persona_observations(user, q.timestamp)
             if not observed:
                 continue
             sources = ["test", *CHAT_APPS, *SOCIAL_APPS]
-            facts = tuple(fact for row in observed
-                          for fact in _chunks(f"{row.app} user activity at "
-                                              f"{datetime.fromtimestamp(row.timestamp, UTC).isoformat()}", row.text))
+            chunks = []
+            times = []
+            for row in observed:
+                when = datetime.fromtimestamp(row.timestamp, UTC)
+                row_chunks = tuple(_chunks(f"{row.app} user activity at {when.isoformat()}", row.text))
+                chunks.extend(row_chunks)
+                times.extend([when] * len(row_chunks))
             return Probe(f"{q.user_id}/{q.query_id}",
-                         (Turn("reply", q.text, facts, datetime.fromtimestamp(q.timestamp, UTC)),),
+                         (Turn("reply", q.text, tuple(chunks), datetime.fromtimestamp(q.timestamp, UTC), tuple(times)),),
                          {"task_type": q.task, "history_cut": q.timestamp, "prior_observations": len(observed),
+                          "memory_control_observations_excluded": controls_excluded,
                           "latest_prior_observation": observed[-1].timestamp, "surface": "public user turns only",
                           "data_revision": PERSONA_REVISION,
                           "sources": [_source(user / f"{name}.json") for name in sources]})

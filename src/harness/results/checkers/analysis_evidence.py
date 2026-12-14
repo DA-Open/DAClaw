@@ -19,10 +19,44 @@ from . import successful_tool_results
 
 _JSON_OBJECT = TypeAdapter(dict)
 ARCHIVE_QUERY_ERRORS = (HarnessError, OSError, ValueError, csv.Error, KeyError)
+CSV_OUTPUT_PREFIX = "CSV output schema: "
 
 
 class AnalysisEvidenceError(ValueError):
     """The output cannot be supported by the task's durable evidence."""
+
+
+class CsvOutputSchema(BaseModel, extra="forbid"):
+    columns: list[str] = Field(min_length=1, max_length=128)
+    nonempty: list[str] = Field(default_factory=list, max_length=128)
+
+    @classmethod
+    def from_goal(cls, goal: str) -> CsvOutputSchema | None:
+        requested = [line.removeprefix(CSV_OUTPUT_PREFIX) for line in goal.splitlines()
+                     if line.startswith(CSV_OUTPUT_PREFIX)]
+        if not requested:
+            return None
+        if len(requested) != 1:
+            raise AnalysisEvidenceError("CSV output requires one explicit schema")
+        try:
+            spec = cls.model_validate_json(requested[0])
+        except ValidationError as error:
+            raise AnalysisEvidenceError("CSV output schema must contain a columns list and an optional nonempty list") from error
+        if (any(not name.strip() for name in spec.columns) or len(set(spec.columns)) != len(spec.columns)
+                or not set(spec.nonempty).issubset(spec.columns)):
+            raise AnalysisEvidenceError("CSV output columns must be unique; nonempty columns must be listed in columns")
+        return spec
+
+    def verify(self, table: QueryTable) -> None:
+        if table.record.row_count_capped:
+            raise AnalysisEvidenceError("CSV output is capped; produce a complete result query")
+        if table.columns != self.columns:
+            raise AnalysisEvidenceError(f"CSV output columns must be {self.columns!r} in that order; got {table.columns!r}")
+        for name in self.nonempty:
+            index = table.columns.index(name)
+            first_blank = next((i + 1 for i, row in enumerate(table.rows) if not row[index].strip()), None)
+            if first_blank is not None:
+                raise AnalysisEvidenceError(f"CSV output column {name!r} is blank at data row {first_blank}; use verified source data")
 
 
 class NumberReference(BaseModel, extra="forbid"):

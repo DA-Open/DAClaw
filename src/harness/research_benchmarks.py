@@ -27,7 +27,7 @@ SAMPLES = {
                              "在项目内查询公开音乐库。", ("source.zip", "lfs/query_music_brainz_20k"), 24),
     "dataclawbench": Sample("DataClawBench", "data", "task_079_enterprise_industry_analysis_easy_easy009",
                             "企业数据子任务，核对查询依据。", ("source.zip", "lfs"), 10),
-    "datascibench": Sample("DataSciBench", "data", "bcb1089", "仅生成函数文本，服务端不执行候选代码。", ("source.zip",), 1),
+    "datascibench": Sample("DataSciBench", "data", "bcb1089", "生成候选函数。已配置隔离环境时自动运行测试，否则只保存样本。", ("source.zip",), 1),
     "dv-world": Sample("DV-World", "data", "dv-evol-001", "仅核对图表数据，不评价图形。",
                        ("source.zip", "hf/DV-Evol"), 10),
     "bird-interact": Sample("BIRD-Interact", "data", "alien_1", "仅测试首次澄清，不运行数据库。",

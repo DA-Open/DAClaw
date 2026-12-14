@@ -154,8 +154,60 @@ def command_line(app, command, params, args):
     return argv
 
 
+def _cli_result(argv):
+    response = subprocess.run(argv, text=True, capture_output=True, timeout=30)
+    if response.returncode:
+        return {"application_error": response.returncode}
+    try:
+        return json.loads(response.stdout)
+    except ValueError:
+        return {"error": "tool returned no structured receipt"}
+
+
+def _write_readback(app, cmd, args):
+    if app != "rent-a-flat" or cmd not in {"save-apartment", "remove-saved-apartment"}:
+        return False
+    snapshot = _cli_result([app, "list-saved-apartments"])
+    return (isinstance(snapshot, dict) and snapshot.get("status") == "success"
+            and isinstance(snapshot.get("data"), dict)
+            and (args["apartment_id"] in snapshot["data"]) == (cmd == "save-apartment"))
+
+
+def _collection(result):
+    data = result.get("data") if isinstance(result, dict) and "data" in result else result
+    if isinstance(data, dict) and data and all(isinstance(row, dict) for row in data.values()):
+        return [{"record_id": key, **row} for key, row in data.items()]
+    if isinstance(data, list) and data and all(isinstance(row, dict) for row in data):
+        return data
+    return None
+
+
+def _result_page(collections, args):
+    if set(args) != {"result_id", "fields", "page_index", "page_limit"}:
+        raise ValueError("a result page needs result_id, fields, page_index and page_limit")
+    identifier, fields = args["result_id"], args["fields"]
+    index, size = args["page_index"], args["page_limit"]
+    if (not isinstance(identifier, str) or identifier not in collections or type(index) is not int or index < 0
+            or type(size) is not int or not 1 <= size <= 30 or not isinstance(fields, list)
+            or not 1 <= len(fields) <= 8 or any(not isinstance(key, str) for key in fields)):
+        raise ValueError("invalid result page bounds")
+    rows, columns = collections[identifier]
+    if not set(fields) <= columns or index * size >= len(rows):
+        raise ValueError("choose available fields and a valid page")
+    start, stop = index * size, (index + 1) * size
+    items = [{name: row[name] for name in fields if name in row} for row in rows[start:stop]]
+    result = {"items": items, "total": len(rows)}
+    if len(json.dumps(result, ensure_ascii=False)) > 4200:
+        return {"hint": "Use fewer fields or a smaller page_limit."}, None
+    return result, {"index": index, "size": size, "next_index": index + 1 if stop < len(rows) else None}
+
+
 def _live_agent(public, channel, thread, apps, emit):
     schemas = {}
+    dispatched = set()
+    collections = {}
+    result_number = 0
+    last_reply = None
     emit({"goal": public, "apps": sorted(apps)})
     for _ in range(10):
         raw = sys.stdin.buffer.readline(12_001)
@@ -164,19 +216,34 @@ def _live_agent(public, channel, thread, apps, emit):
         if len(raw) > 12_000:
             raise _Unavailable("agent request exceeds command size")
         request = json.loads(raw)
-        if set(request) != {"name", "arguments"}:
+        if (not isinstance(request, dict) or set(request) != {"name", "arguments"}
+                or not isinstance(request["name"], str) or not isinstance(request["arguments"], dict)):
             raise _Unavailable("invalid agent request")
         action, args = request["name"], request["arguments"]
+        read_verified = verified_write = False
+        blocked = None
+        page = None
         try:
             if action == "finish":
                 text = args.get("answer")
                 if set(args) != {"answer"} or not isinstance(text, str) or len(text) > 1800:
                     raise ValueError("invalid user response")
-                channel.send_response(text)
-                thread.join(timeout=3)
-                if not thread.is_alive():
-                    return True
-                result = {"user_response_delivered": True}
+                if text == last_reply:
+                    result = {"duplicate_suppressed": True}
+                else:
+                    channel.send_response(text)
+                    last_reply = text
+                    thread.join(timeout=3)
+                    if not thread.is_alive():
+                        return True
+                    result = {"user_response_delivered": True}
+            elif action == "stop":
+                if args:
+                    raise ValueError("stop takes no arguments")
+                return False
+            elif action == "read_result":
+                result, page = _result_page(collections, args)
+                read_verified = page is not None
             elif action == "wait":
                 if args:
                     raise ValueError("wait takes no arguments")
@@ -192,20 +259,47 @@ def _live_agent(public, channel, thread, apps, emit):
                                     if _COMMAND.fullmatch(row["command"]) and not any(
                                         fragment in row["command"] for fragment in _EXCLUDED_COMMANDS)}
                 if action == "describe":
-                    if set(args) != {"app"}:
-                        raise ValueError("describe needs one app argument")
+                    if not {"app"} <= args.keys() <= {"app", "operation"}:
+                        raise ValueError("describe needs an app and optionally an operation")
+                    operation = args.get("operation")
+                    if operation is not None:
+                        if not isinstance(operation, str) or operation not in schemas[app]:
+                            raise ValueError("unknown operation")
+                        specs = {operation: schemas[app][operation]}
+                    else:
+                        specs = schemas[app]
                     result = {cmd: {"about": str(spec["description"]).splitlines()[0] if spec["description"] else "",
                                     "parameters": {p["name"]: p["type"] + ("" if p["required"] else "?")
                                                    for p in spec["parameters"]}}
-                              for cmd, spec in schemas[app].items()}
+                              for cmd, spec in specs.items()}
+                    if len(json.dumps(result)) > 3000 and operation is None:
+                        result = {"operations": list(result), "hint": "Describe an individual operation for parameters."}
                 else:
                     _, _, cmd = action.partition(".")
                     if cmd not in schemas[app]:
                         raise ValueError("operation unavailable")
                     argv = command_line(app, cmd, schemas[app][cmd]["parameters"], args)
-                    response = subprocess.run(argv, text=True, capture_output=True, timeout=30)
-                    result = (json.loads(response.stdout) if response.returncode == 0 and response.stdout
-                              else {"application_error": response.returncode})
+                    origin = len(_jsonl(channel.events_jsonl_path))
+                    signature = tuple(argv[:2] + sorted(argv[2:]))
+                    if signature in dispatched:
+                        result = {"duplicate_suppressed": True}
+                    else:
+                        result = _cli_result(argv)
+                        function = schemas[app][cmd].get("oracle_function")
+                        event = next((item for item in reversed(_jsonl(channel.events_jsonl_path)[origin:])
+                                      if item.get("fn") == function and not item.get("event_id")), None)
+                        success = not (isinstance(result, dict) and (
+                            "application_error" in result or "error" in result
+                            or result.get("status") in ("error", "failed")))
+                        if success and event is not None:
+                            if event.get("w") is True:
+                                dispatched.add(signature)
+                                verified_write = _write_readback(app, cmd, args)
+                            elif event.get("w") is False:
+                                read_verified = True
+        except (subprocess.TimeoutExpired, OSError):
+            result = {"error": "native operation could not be confirmed"}
+            blocked = "operation_unconfirmed"
         except (ValueError, TypeError, subprocess.SubprocessError):
             result = {"error": "invalid or unavailable action or arguments"}
         if not thread.is_alive():
@@ -214,9 +308,26 @@ def _live_agent(public, channel, thread, apps, emit):
         notifications = [row["content"][:500] for row in channel.read_notifications()
                          if row.get("type") == "user_message" and isinstance(row.get("content"), str)
                          and row["content"] != public]
+        if notifications:
+            last_reply = None
         content = json.dumps(result, ensure_ascii=False)
+        if len(content) > 4500 and read_verified:
+            rows = _collection(result)
+            if rows is not None and len(rows) <= 5000:
+                result_number += 1
+                identifier = f"r{result_number}"
+                columns = {name for row in rows for name in row}
+                if len(collections) == 8:
+                    collections.pop(next(iter(collections)))
+                collections[identifier] = rows, columns
+                content = json.dumps({"result_id": identifier, "total": len(rows), "fields": sorted(columns),
+                                      "hint": "Use read_result to read the saved observation."}, ensure_ascii=False)
+                read_verified = False
         emit({"observation": content[:4500], "truncated": len(content) > 4500,
-              "messages": notifications[:3]})
+              "messages": notifications[:3], "read_verified": read_verified and len(content) <= 4500,
+              "verified_write": verified_write, "blocked": blocked, "page": page})
+        if blocked:
+            return False
     return False
 
 
