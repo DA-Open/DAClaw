@@ -13,6 +13,13 @@ exe = bundle / "Contents/MacOS/DaraOS"
 state = data / "runtime"
 subprocess.run(["codesign", "--verify", "--deep", "--strict", bundle], check=True)
 data.mkdir(mode=0o700)
+runtime = bundle / "Contents/Resources/dara/runtime"
+for name in ("initdb", "pg_ctl", "postgres"):
+    subprocess.run([runtime / "postgresql/bin" / name, "--version"], check=True)
+subprocess.run([runtime / "python/bin/python3.13", "-sB", "-c",
+                "from scripts.harness import desktop_local_runtime; import duckdb, pyarrow, pandas, asyncpg"],
+               env={"HOME": os.environ["HOME"], "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+                    "PYTHONPATH": "src:.", "PYTHONUTF8": "1"}, cwd=runtime.parent / "app", check=True)
 for iteration in range(2):
     process = subprocess.Popen([exe, "--hidden", "--local-data", data], stdout=subprocess.PIPE,
                                env={**os.environ, "DARAOS_HARNESS_DATABASE_DSN": "not-the-desktop-db"})
@@ -32,7 +39,10 @@ for iteration in range(2):
                 for line in lines:
                     if not line.startswith(b'{"event":'):
                         continue
-                    event = json.loads(line)["event"]
+                    detail = json.loads(line)
+                    event = detail["event"]
+                    if event == "managed_runtime_stopped":
+                        print("Runtime phase:", detail.get("phase"), flush=True)
                     print(event, flush=True)
                     if event == "desktop_offline":
                         raise RuntimeError("Local runtime unavailable")

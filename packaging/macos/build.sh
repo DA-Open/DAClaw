@@ -60,6 +60,7 @@ tar -xf pg.tar.bz2
   make -s install
   cp COPYRIGHT "$root/runtime/postgresql/"
 )
+python3 packaging/macos/relocate.py "$root/runtime/postgresql"
 python3 packaging/macos/sign.py "$bundle"
 codesign --verify --deep --strict "$bundle"
 name="DaraOS-$version-macOS-$arch"
