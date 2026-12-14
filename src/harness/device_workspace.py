@@ -528,8 +528,21 @@ class _PosixTree:
                 return None
             size = min(before.st_size, limit)
             data = budget.read(size, lambda amount: os.read(fd, amount))
+            # POSIX can report the same ctime tick for an equal-size rewrite.
+            # Verify only the bytes already charged to the scan budget, on the
+            # same descriptor and deadline. Never extend a prefix read.
+            if len(data) != size or self._version(before) != self._version(os.fstat(fd)):
+                return None
+            offset = 0
+            while offset < size:
+                budget.check_time()
+                block = os.pread(fd, min(_CHUNK_BYTES, size - offset), offset)
+                if not block or not data.startswith(block, offset):
+                    return None
+                offset += len(block)
+            budget.check_time()
             after = os.fstat(fd)
-            if (len(data) != size or self._version(before) != self._version(after)
+            if (self._version(before) != self._version(after)
                     or self._version(after) != self._current_version(parts)):
                 return None
             return (data, sha256(repr(self._version(after)).encode()).hexdigest()) if with_version else data
