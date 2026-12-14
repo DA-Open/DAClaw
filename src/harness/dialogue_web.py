@@ -6,11 +6,12 @@ from zoneinfo import ZoneInfo
 
 from .contracts import NotFound, TaskStatus
 from .dialogue_presentation import redact_text
+from .dialogue_local_public import LocalPublicTarget, local_queries, resolve_local_public
 
 _FRESH = re.compile(r"今[日天早晚]|明[日天]|昨天|这周|本周|周末|本月|今年|最新|最近|近期|当前|现在|刚刚|盘[前中后]|早报|晚报|"
                     r"\b(?:today|tomorrow|yesterday|this week|this month|this weekend|latest|current(?:ly)?|recent|as of)\b", re.I)
 _FACT = re.compile(r"股市|[AHＡＨ]股|港股|美股|大盘|开盘|收盘|指数|行情|公告|版本|发布|天气|预报|开馆|开放|营业|开门|"
-                    r"闭馆|班次|时刻表|交通|展览|赛程|比赛结果|节假日|到站|停运|延误|服务状态|"
+                    r"闭馆|班次|时刻表|交通|展览|申报|截止日期|报名|余票|赛程|比赛结果|节假日|到站|停运|延误|服务状态|"
                     r"\b(?:stock market|market open|market close|opening hours?|weather|forecast|notice|release|version|"
                     r"schedule|timetable|service status|service alerts?|traffic|exhibitions?|score|results?)\b", re.I)
 _DENY = re.compile(r"(?:不(?:要|必|用|许|能|再)?|勿|禁止|避免|别|无需|仅离线)(?:再|去|使用|用|尝试)?\s*"
@@ -108,6 +109,7 @@ class PublicSearchPlan:
     session: str | None
     intent: str
     optional_queries: tuple[tuple[str, str], ...] = ()
+    local_target: LocalPublicTarget | None = None
 
 
 def no_web(text):
@@ -123,10 +125,17 @@ def private_web(text):
                 or _SENSITIVE.search(_URL_STRIP.sub("", text)))
 
 
+# Named comparisons without a predefined subject taxonomy. Only consider
+# a bounded pair, still subject to the common privacy and offline checks.
+_PAIR = re.compile(r"^[A-Za-z][A-Za-z0-9.+-]{1,25}\s*(?:和|与|还是| vs\.? | versus | and )\s*"
+                   r"[A-Za-z][A-Za-z0-9.+-]{1,25}(?:\s*(?:怎么选|选哪个|哪个更好|优缺点|对比|区别))?[？?。]?$", re.I)
+
+
 def live_public(text):
     intent = _research_intent(text)
     return bool((_FRESH.search(text) and (_FACT.search(text) or intent != "general"))
-                or (_ADVICE.search(text) and intent in {"travel", "weather", "technology"})
+                or (_ADVICE.search(text) and (intent in {"travel", "weather", "technology", "news_policy"}
+                                              or _PAIR.fullmatch(text.strip())))
                 or (intent == "travel" and re.search(
                     r"门票|票价|预约|开放时间|\b(?:tickets?|admission|opening hours?|reservations?)\b", text, re.I)))
 
@@ -223,6 +232,7 @@ def _plan(topic, now, focus=""):
 
 def _query_terms(topic):
     terms = _DAY_WORDS.sub(" ", topic)
+    terms = re.sub(r"有哪些|有什么", " ", terms)
     terms = _TOPIC_FILL.sub(" ", terms)
     for request, keyword in (("怎么预约", " 预约"), ("怎么去", " 交通"), ("多少钱", " 票价"),
                              ("适合出门", " 出行"), ("怎么玩", " 游览")):
@@ -232,10 +242,20 @@ def _query_terms(topic):
     return " ".join(terms.split())
 
 
-async def search_plan(dialogue, actor, conversation, entry, now, rows=None):
+async def search_plan(dialogue, actor, conversation, entry, now, rows=None, *, resolved=None):
     body = entry["body"]
     if conversation["kind"] not in {"dara", "ordinary"} or not permits_public_body(body):
         return None
+    local = resolved or await resolve_local_public(dialogue, actor, conversation, entry, now, rows)
+    if local is not None:
+        if local.question:
+            return None
+        topic = " ".join(dict.fromkeys(part for part in (local.city, local.venue, local.branch) if part))
+        assert local.day and local.timezone
+        optional = ()
+        if local.kind == "library" and local.service != "catalogue":
+            optional = (("verify_opening", f"{local.day} {topic} 官网 临时调整 停止入馆 开放时间"),)
+        return PublicSearchPlan(topic, local_queries(local), local.day, local.timezone, None, local.kind, optional, local)
     current = body["text"]
     topic = _topic(current) if _targeted_web(body) else None
     if topic:

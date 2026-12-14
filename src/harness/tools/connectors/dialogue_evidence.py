@@ -11,6 +11,8 @@ from ...contracts import canonical_json
 from ...dialogue_context import history_ref, history_turn, public_requested, rank_history, turn_topics
 from ...dialogue_presentation import redact_text
 from ...dialogue_web import PUBLIC_WEB_PLAN_QUERY, permits_public_body, search_plan
+from ...dialogue_local_evidence import is_local_authority, page_facts
+from ...dialogue_local_public import resolve_local_public
 from ...personal.dialogue_profile import current_fact, current_preference
 from ...personal.memory_lookup import MEMORY_REF_PATTERN
 from ...personal.web_page import normalize_public_url, read_public_page
@@ -221,7 +223,7 @@ async def _search_plan(dialogue, task, actor, plan, facet=None):
                 continue
             if url in hits:
                 continue
-            if hit.get("date_kind") == "trading_day" and (not plan.date or hit.get("date") != plan.date):
+            if hit.get("date_kind") in {"trading_day", "forecast_day"} and (not plan.date or hit.get("date") != plan.date):
                 continue
             hits[url] = {
                 key: hit[key] for key in ("url", "title", "snippet", "published_at", "published_date",
@@ -232,19 +234,26 @@ async def _search_plan(dialogue, task, actor, plan, facet=None):
             hits[url]["url"] = url
             hits[url]["source_domain"] = _source_domain(url)
     # Prefer distinct publisher domains, then keep the other relevant hits.
+    values = sorted(hits.values(), key=lambda hit: (
+        bool(plan.local_target and not is_local_authority(hit["url"], hit.get("title", ""), plan.intent)),
+        ranks[hit["url"]],
+    ))
     distinct = {}
-    for hit in sorted(hits.values(), key=lambda item: ranks[item["url"]]):
+    for hit in values:
         distinct.setdefault(hit["source_domain"], hit)
     first = list(distinct.values())
-    results = (first + [hit for hit in hits.values() if hit not in first])[:6]
+    results = (first + [hit for hit in values if hit not in first])[:6]
     domains = list(dict.fromkeys(hit["source_domain"] for hit in results))
-    candidates = ([{"url": hit["url"], "source_domain": hit["source_domain"]} for hit in first[:3]
-                   if hit.get("date_kind") != "trading_day"] if plan.intent != "market" and not refining else [])
+    read_order = values if plan.intent == "library" else first
+    candidates = ([{"url": hit["url"], "source_domain": hit["source_domain"]} for hit in read_order
+                   if hit.get("date_kind") not in {"trading_day", "forecast_day"}][:3]
+                  if plan.intent != "market" and (not refining or plan.local_target) else [])
     return {
         "query_plan": list(plan.queries), "executed_queries": executed,
         "query_phase": "refinement" if refining else "initial", "requested_date": plan.date, "timezone": plan.timezone,
         "requested_session": plan.session, "intent": plan.intent, "read_candidates": candidates,
-        "optional_query_facets": list(optional) if results and not refining else [],
+        "optional_query_facets": list(optional) if (results or plan.local_target) and not refining else [],
+        "local_target": plan.local_target.payload() if plan.local_target else None,
         "retrieved_at": dialogue.clock().isoformat(), "providers": sorted(providers),
         "search_errors": errors, "source_domains": domains, "results": results,
         "verification": ("compare_claim_dates_and_values" if len(domains) > 1
@@ -292,10 +301,12 @@ class DialogueEvidenceConnector(_Base):
             elif name == "public.search_web":
                 if not permits_public_body(entry["body"]):
                     return _failed(ErrorCode.FORBIDDEN, "本轮的内容或授权不允许发送公开搜索词。")
-                plan = await search_plan(dialogue, actor, conversation, entry, task.created_at)
+                local = await resolve_local_public(dialogue, actor, conversation, entry, task.created_at)
+                plan = await search_plan(dialogue, actor, conversation, entry, task.created_at, resolved=local)
                 if plan:
                     result = await _search_plan(dialogue, task, actor, plan, facet=args.query)
-                elif args.query == PUBLIC_WEB_PLAN_QUERY or not public_requested(current, entry["body"].get("skills")):
+                elif local is not None or args.query == PUBLIC_WEB_PLAN_QUERY or not public_requested(
+                        current, entry["body"].get("skills")):
                     return _failed(ErrorCode.FORBIDDEN, "请先在当前消息中提出搜索或读取公开网页。")
                 else:
                     if not _public_query(args.query, current):
@@ -315,7 +326,8 @@ class DialogueEvidenceConnector(_Base):
                 if not permits_public_body(entry["body"]):
                     return _failed(ErrorCode.FORBIDDEN, "本轮的内容或授权不允许读取公开网页。")
                 receipts = await _public_receipts(dialogue, task, actor)
-                urls = {hit["url"] for _, receipt in receipts for hit in (receipt.data or {}).get("results", [])}
+                urls = {hit["url"] for _, receipt in receipts for bucket in ("results", "read_candidates")
+                        for hit in (receipt.data or {}).get(bucket, [])}
                 if not urls and not public_requested(current, entry["body"].get("skills")):
                     return _failed(ErrorCode.FORBIDDEN, "请先在当前消息中提出搜索或读取公开网页。")
                 url = _requested_url(args.url, current, urls)
@@ -327,11 +339,20 @@ class DialogueEvidenceConnector(_Base):
                         return receipt
                 async with asyncio.timeout(9):
                     snapshot = await read_public_page(url)
-                text = redact_text(snapshot.text[:3600])
+                from ...personal.web_page import evidence_excerpt
+                text = redact_text(evidence_excerpt(snapshot.text, current, 3600))
                 result = {"url": url, "title": redact_text(snapshot.title), "text": text,
                           "evidence_kind": "page_body", "source_domain": _source_domain(url),
                           "retrieved_at": dialogue.clock().isoformat(), "body_sha256": sha256(snapshot.text.encode()).hexdigest(),
                           "truncated": len(snapshot.text) > 3600}
+                local = next((receipt.data["local_target"] for _, receipt in receipts
+                              if receipt.data and receipt.data.get("local_target")), None)
+                if local:
+                    result["local_evidence"] = page_facts(local, url, snapshot.title, snapshot.text)
+                    if result["local_evidence"]:
+                        excerpts = list(dict.fromkeys(item.get("excerpt") or item.get("daily") or item.get("warning")
+                                                       for item in result["local_evidence"]))
+                        result["text"] = "\n".join(item for item in excerpts if item)[:3600]
                 await dialogue.task_guard(task)
                 return ToolResult(status=ToolStatus.SUCCEEDED, summary=canonical_json(result), data=result)
             await dialogue.task_guard(task)

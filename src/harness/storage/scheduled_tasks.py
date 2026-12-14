@@ -9,6 +9,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validato
 
 from ..contracts import Actor, IdempotencyConflict, InvalidRequest, InvalidTransition, NotFound, canonical_json, new_id, utcnow
 from ..personal.public_search import query_terms
+from ..personal.recommendations import valid_city
 from ..personal.web_page import normalize_public_url
 from ..personal.web_search import web_query
 
@@ -73,7 +74,36 @@ class WorkspacePlan(_Input):
     sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
+class DailyWeather(_Input):
+    city: str = Field(min_length=2, max_length=40)
+    activities: bool = Field(default=False, strict=True)
+    quiet_start: str | None = Field(default=None, pattern=_HM)
+    quiet_end: str | None = Field(default=None, pattern=_HM)
+
+    @model_validator(mode="after")
+    def check(self):
+        if not valid_city(self.city):
+            raise ValueError("请只填写公开查询的城市名称。")
+        if bool(self.quiet_start) != bool(self.quiet_end) or (self.quiet_start and self.quiet_start == self.quiet_end):
+            raise ValueError("请填写完整且不相同的静默起止时间。")
+        return self
+
+    def quiet(self, clock):
+        start, end = self.quiet_start, self.quiet_end
+        if not start:
+            return False
+        return start <= clock < end if start < end else clock >= start or clock < end
+
+    def timely(self, scheduled, now, zone):
+        local = now.astimezone(ZoneInfo(zone))
+        return (timedelta(0) <= now - scheduled < timedelta(hours=2)
+                and local.date() == scheduled.astimezone(ZoneInfo(zone)).date()
+                and not self.quiet(local.strftime("%H:%M")))
+
+
 class Source(_Input):
+    weather: DailyWeather | None = None
+    briefing: bool = Field(default=False, strict=True)
     url: str | None = Field(default=None, min_length=1, max_length=2048)
     query: str | None = Field(default=None, min_length=1, max_length=180)
     lookback_days: int | None = Field(default=None, strict=True, ge=1, le=90)
@@ -92,6 +122,16 @@ class TaskSpec(_Input):
 
     @model_validator(mode="after")
     def check(self):
+        if self.source.briefing and (self.kind != "web_search" or self.source.weather or self.delivery.send_local_time):
+            raise ValueError("每期核实建议只适用于单独投递的普通网页搜索。")
+        if weather := self.source.weather:
+            if self.kind != "web_search" or self.schedule.kind != "daily":
+                raise ValueError("天气简报只支持每日定时搜索。")
+            if self.use_preferences and not weather.activities:
+                raise ValueError("发送纯天气时请关闭个人偏好。")
+            if weather.quiet(self.schedule.local_time):
+                raise ValueError("请把每日天气安排在静默时段以外。")
+            self.source.query = weather.city + "天气"
         if not self.name.isprintable():
             raise ValueError("请填写有效的任务名称。")
         if (self.kind == "local_workspace") != (self.source.workspace is not None):
@@ -119,8 +159,22 @@ class TaskSpec(_Input):
             raise ValueError("请仅在按间隔检查时设置独立的每日汇总时间。")
         return self
 
+    def timely(self, scheduled, now):
+        if self.source.weather:
+            return self.source.weather.timely(scheduled, now, self.schedule.timezone)
+        if not self.source.briefing:
+            return True
+        zone = ZoneInfo(self.schedule.timezone)
+        minutes = min(120, self.schedule.interval_minutes or 120)
+        return (timedelta(0) <= now - scheduled < timedelta(minutes=minutes)
+                and scheduled.astimezone(zone).date() == now.astimezone(zone).date())
+
     def record(self):
         data = self.model_dump(mode="json")
+        if not self.source.briefing:
+            data["source"].pop("briefing")
+        if not self.source.weather:
+            data["source"].pop("weather")
         if self.kind != "local_workspace":
             data["source"].pop("workspace")
         return data
@@ -232,6 +286,8 @@ class ScheduledTasks:
         self.store, self.clock = dialogue_store, clock
         self.workspace_waits = workspace_waits
         self.local_account_gate = None
+        self.weather_preferences = None
+        self.context_preferences = None
 
     def workspace_enabled(self, actor):
         return self.workspace_waits is not None and self.workspace_waits.enabled(actor)
@@ -272,7 +328,11 @@ class ScheduledTasks:
             return await self._visible_rule(tx, row)
 
     async def create(self, actor, spec, now, *, baseline=None, key=None, feishu_route_key=None):
-        identity = local_plan_id(actor, key) if key is not None else new_id("scheduled")
+        if key and (spec.source.weather or spec.source.briefing):
+            identity = "scheduled_" + uuid5(NAMESPACE_URL, canonical_json(
+                ["daraos:weather" if spec.source.weather else "daraos:briefing", actor.scope_id, actor.actor_id, key])).hex
+        else:
+            identity = local_plan_id(actor, key) if key is not None else new_id("scheduled")
         values = {"id": identity, **_owner(actor), "spec": spec.record(),
                   "status": "enabled", "created_at": now, "updated_at": now, "deleted_at": None,
                   "last_run_at": None, "last_status": None, "lease_until": MINIMUM_LEASE,
@@ -283,6 +343,7 @@ class ScheduledTasks:
             await tx.lock_scope(actor.scope_id)
             if spec.kind == "local_workspace":
                 await self._workspace_authorization(tx, actor, spec)
+            if key or spec.kind == "local_workspace":
                 existing = await tx.get("scheduled_rules", identity)
                 if existing is not None:
                     if (existing["spec"] != values["spec"] or existing["deleted_at"] is not None
@@ -426,11 +487,21 @@ class ScheduledTasks:
                 return False
             spec = TaskSpec.model_validate(owner["spec"])
             scheduled = owner["next_run_at"]
+            if not spec.timely(scheduled, now):
+                status, summary, sources = "skipped", "已超出当天投递时段。", []
             if status == "workspace_due":
                 status, summary, sources = await self._schedule_workspace(tx, owner, spec, now, scheduled)
             following = next_due(spec.schedule, now, scheduled)
             ordinal = owner["ordinal"] + 1
             run_id = _new_run_id(owner, ordinal)
+            if spec.source.weather or spec.source.briefing:
+                # Local clock slot, not a mutable ordinal, identifies the occurrence.
+                slot = scheduled.astimezone(ZoneInfo(spec.schedule.timezone)).isoformat(timespec="minutes")
+                run_id = _new_run_id(owner, ("weather:" if spec.source.weather else "briefing:") + slot)
+                if await tx.get("scheduled_runs", run_id):
+                    await tx.update("scheduled_rules", owner["id"], {"next_run_at": following,
+                                    "claim_token": None, "lease_until": MINIMUM_LEASE})
+                    return False
             row = {"id": run_id, "task_id": owner["id"], "scope_id": owner["scope_id"], "actor_id": owner["actor_id"],
                    "name": spec.name, "kind": spec.kind, "status": status, "summary": summary[:SUMMARY_LIMIT],
                    "sources": list(sources), "ordinal": ordinal, "created_at": now, "scheduled_at": scheduled,
@@ -509,7 +580,8 @@ class ScheduledTasks:
             rows = await tx.rows("scheduled_runs", where, order="ordinal", descending=True,
                                  lt={"ordinal": previous["ordinal"]} if before else None, limit=limit + 1)
             items = [await self._run_view(tx, row) for row in rows[:limit]]
-            return {"items": items, "next_before": items[-1]["id"] if len(rows) > limit else None}
+        items = await self.visible_advice(actor, items)
+        return {"items": items, "next_before": items[-1]["id"] if len(rows) > limit else None}
 
     async def _run_view(self, tx, row):
         notice = row
@@ -557,7 +629,7 @@ class ScheduledTasks:
                 rule = await tx.get("scheduled_rules", row["task_id"])
                 if rule and rule["deleted_at"] is None:
                     notices.append(row)
-            return notices
+        return await self.visible_advice(actor, notices)
 
     async def get_notice(self, actor, run_id):
         async with self.store.transaction() as tx:
@@ -565,7 +637,53 @@ class ScheduledTasks:
             await tx.owned("scheduled_rules", row["task_id"], actor)
             if not row["web_notice"] or row["notice_at"] > self.clock():
                 raise NotFound("该定时任务消息未发布或已撤回。")
-            return row
+        return (await self.visible_advice(actor, [row]))[0]
+
+    async def visible_advice(self, actor, rows):
+        # Keep the factual record stable. Resolve optional advice outside the
+        # transaction so revocation also applies to historical notice readback.
+        from ..personal.recommendations import preference_digest
+
+        # Read each subscription's current consent once, including for old receipts.
+        ids = {row["task_id"] for row in rows if row.get("sources") and "_advice" in row["sources"][0]}
+        permitted = {}
+        if ids:
+            async with self.store.transaction() as tx:
+                for task_id in sorted(ids):
+                    rule = await tx.get("scheduled_rules", task_id)
+                    if not rule or rule["deleted_at"] or any(rule[k] != v for k, v in _owner(actor).items()):
+                        continue
+                    spec = TaskSpec.model_validate(rule["spec"])
+                    if spec.use_preferences:
+                        if spec.source.briefing:
+                            permitted[task_id] = spec.source.query
+                        elif spec.source.weather and spec.source.weather.activities:
+                            permitted[task_id] = None
+        digests = {}
+        output = []
+        for row in rows:
+            sources = row.get("sources") or []
+            if not sources or "_advice" not in sources[0]:
+                output.append(row)
+                continue
+            source = dict(sources[0])
+            advice = source.pop("_advice")
+            topic = advice.get("topic")
+            approved = row["task_id"] in permitted and permitted[row["task_id"]] == topic
+            if approved and topic not in digests:
+                if topic:
+                    values = await self.context_preferences(actor, topic) if self.context_preferences else []
+                else:
+                    values = await self.weather_preferences(actor) if self.weather_preferences else []
+                digests[topic] = preference_digest(values)
+            current = digests.get(topic) if approved else None
+            public = [source, *sources[1:]]
+            summary = row["summary"]
+            if current and current == advice["digest"]:
+                summary += advice["text"]
+            output.append({**row, "sources": public, "summary": summary,
+                           **({"notice_sources": public, "notice_summary": summary} if "notice_id" in row else {})})
+        return output
 
     async def delivery_history(self, actor, limit=50):
         async with self.store.transaction() as tx:
@@ -579,7 +697,7 @@ class ScheduledTasks:
                     output.append(row)
                     if len(output) == limit:
                         break
-            return output
+        return await self.visible_advice(actor, output)
 
     async def claim_deliveries(self, now, limit=8):
         claims = []
@@ -592,8 +710,12 @@ class ScheduledTasks:
                     continue
                 row = await tx.get("scheduled_runs", item["id"], lock=True)
                 if row and row["ready"] and row["available_at"] <= now:
-                    claims.append(await tx.update("scheduled_runs", row["id"],
-                        {"claim_token": str(uuid4()), "available_at": now + LEASE}))
+                    claim = await tx.update("scheduled_runs", row["id"],
+                        {"claim_token": str(uuid4()), "available_at": now + LEASE})
+                    source = rule["spec"]["source"]
+                    if source.get("weather") or source.get("briefing"):
+                        claim = {**claim, "advice_rule": rule["spec"]}
+                    claims.append(claim)
         return claims
 
     async def _claimed_delivery(self, tx, claim, now, *, route_key=None, personal_feishu=False):
@@ -603,6 +725,8 @@ class ScheduledTasks:
         row = await tx.get("scheduled_runs", claim["id"], lock=True)
         if (row and row["ready"] and claim.get("claim_token") and row["claim_token"] == claim["claim_token"]
                 and row["available_at"] > now):
+            if route_key is not None and not TaskSpec.model_validate(rule["spec"]).timely(row["scheduled_at"], now):
+                return None
             authorization = rule.get("feishu_authorization")
             if route_key is not None and (personal_feishu or authorization is not None):
                 if (not personal_feishu or not authorization or authorization["route_key"] != route_key
@@ -611,13 +735,14 @@ class ScheduledTasks:
             return row
         return None
 
-    async def bind_route(self, claim, key, now, *, personal_feishu=False):
+    async def bind_route(self, claim, key, now, *, personal_feishu=False, projected_summary=None):
         async with self.store.transaction() as tx:
             row = await self._claimed_delivery(tx, claim, now, route_key=key, personal_feishu=personal_feishu)
             if row is None or (row["route_key"] and row["route_key"] != key):
                 return False
             await tx.update("scheduled_runs", row["id"], {"route_key": key,
-                "first_attempt_at": row["first_attempt_at"] or now, "attempts": row["attempts"] + 1})
+                "first_attempt_at": row["first_attempt_at"] or now, "attempts": row["attempts"] + 1,
+                **({"notice_summary": projected_summary} if projected_summary and not row["first_attempt_at"] else {})})
             return True
 
     async def delivery_active(self, claim, key, now, *, personal_feishu=False):

@@ -53,7 +53,7 @@ async def search_trace(dialogue, actor, conversation, row, task):
                 for hit in data.get("results", ()):
                     url = _url(hit.get("url"))
                     if url:
-                        status = "snapshot" if hit.get("date_kind") == "trading_day" else "found"
+                        status = "snapshot" if hit.get("date_kind") in {"trading_day", "forecast_day"} else "found"
                         sources.setdefault(url, {"title": redact_text(hit.get("title") or "")[:150],
                                                  "url": url, "status": status})
             else:

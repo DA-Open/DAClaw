@@ -31,6 +31,27 @@ class PageSnapshot:
     digest: str
 
 
+def evidence_excerpt(text: str, topic: str, limit: int) -> str:
+    """Keep the lead, a relevant body window and late corrections within the existing budget."""
+    if len(text) <= limit:
+        return text
+    from ..dialogue_context import _terms
+
+    separator = "\n[…]\n"
+    middle = limit // 3
+    lead = limit - middle * 2 - 2 * len(separator)
+    terms = _terms(topic)
+    # Bounded overlap between candidate windows keeps split sentences in view.
+    end = len(text) - 2 * middle
+
+    def relevance(start):
+        window = text[start:start + middle]
+        return (len(terms & _terms(window)), -start)
+
+    start = max((*range(lead, end, max(1, middle // 2, end // 80)), end), key=relevance)
+    return separator.join((text[:lead], text[start:start + middle], text[-middle:]))
+
+
 def normalize_public_url(value: str) -> str:
     value = value.strip()
     if not value or len(value) > 2048 or "\\" in value or any(ord(c) < 32 for c in value):
@@ -132,6 +153,23 @@ def _snapshot(body, media_type, encoding, host):
         raise ValueError("网页没有可读取的正文，可能需要登录或运行网页脚本。")
     digest = hashlib.sha256((title + "\n" + text).encode()).hexdigest()
     return PageSnapshot(title, text, digest)
+
+
+async def fetch_public_bytes(url):
+    """Fetch one bounded, public HTTPS feed without credentials or redirects."""
+    target = httpx.URL(normalize_public_url(url))
+    address = await _address(target)
+    request = httpx.Request("GET", target.copy_with(host=address),
+                            headers={"Host": target.host, "Accept-Encoding": "gzip, identity",
+                                     "User-Agent": "DaraOS-PublicSearch/1.0"},
+                            extensions={"sni_hostname": target.host})
+    async with httpx.AsyncClient(trust_env=False, timeout=4, follow_redirects=False) as client:
+        response = await client.send(request, stream=True)
+        try:
+            response.raise_for_status()
+            return await _body(response)
+        finally:
+            await response.aclose()
 
 
 async def _body(response):

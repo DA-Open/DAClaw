@@ -125,6 +125,16 @@
 .dara-scheduled-preview { padding-block-start: 10px; }
 .dara-scheduled-preview :is(h3, p) { margin: 0 0 5px; }
 .dara-scheduled-preview h3 { font-weight: 650; }
+.dara-scheduled-briefing {
+  display: grid;
+  gap: 6px;
+  padding: 9px 0;
+  border-top: 1px solid var(--dara-line);
+  font-size: 14px;
+}
+.dara-scheduled-briefing label { display: flex; align-items: center; gap: 8px; }
+.dara-scheduled-briefing input { margin: 0; }
+.dara-scheduled-briefing p { margin: 0 0 0 21px; }
 .dara-scheduled-editor > footer, .dara-scheduled-delete > footer {
   justify-content: flex-end;
   flex-shrink: 0;

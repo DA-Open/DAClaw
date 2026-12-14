@@ -9,6 +9,7 @@ from ..storage.memory_store import is_current
 from ..storage.runtime_controls import pause_keys
 from .dialogue_memory import observations_available, plain_personal_turn
 from .memory_lookup import memory_coordinates
+from .recommendations import _NO_MEMORY, advice_allowed, advice_rank, advice_topic, context_overlap
 
 DISPLAY_VALUES = {
     "display.language": {"zh", "en"},
@@ -240,7 +241,7 @@ def _preference_rank(record, query, now):
 
 async def prompt_preferences(dialogue, actor, goal, *, project=False):
     profile = await dialogue.store.profile(actor)
-    if not profile["use_memory"]:
+    if not profile["use_memory"] or _NO_MEMORY.search(goal):
         dialogue.preference_compactor.prune(actor)
         return {}
     service = dialogue.delivery.memory
@@ -249,6 +250,7 @@ async def prompt_preferences(dialogue, actor, goal, *, project=False):
                                          statuses=[MemoryStatus.CONFIRMED], source_ref=f"user:{actor.actor_id}",
                                          limit=_PREFERENCE_CANDIDATES)
     query = _terms(goal)
+    topic = None if project else advice_topic(goal)
     display, topical, global_rules, fallback = [], [], [], []
     for index, record in enumerate(records):
         report = any(tag.startswith("display.") for tag in record.tags)
@@ -257,7 +259,16 @@ async def prompt_preferences(dialogue, actor, goal, *, project=False):
         if report:
             display.append(record)
             continue
+        if "advice.context" in record.tags and not project and advice_allowed(goal):
+            overlap = context_overlap(record.summary, goal)
+            priority = 60 + overlap if overlap and "weather.city" not in record.tags else None
+        else:
+            priority = advice_rank(record, topic)
+        if priority is None:
+            continue
         rank = _preference_rank(record, query, now)
+        if priority:
+            rank = (60 if topic == "weather" else priority, True, False, record.updated_at, record.id)
         if rank[0]:
             topical.append((rank, record))
         elif index < _RECENT_PREFERENCES and not project:
@@ -289,7 +300,9 @@ async def prompt_preferences(dialogue, actor, goal, *, project=False):
         report_dimensions.add(semantics["dimension"])
         result[record.id] = compact
         active.add((record.id, record.version, record.content_ref))
-    ordinary = [*(topical or fallback), *global_rules]
+    if (topic or any(rank[0] >= 60 for rank, _ in topical)) and global_rules:
+        topical = sorted(topical, key=lambda row: row[0], reverse=True)[:3]
+    ordinary = [*(topical or ([] if topic or not advice_allowed(goal) else fallback)), *global_rules]
     for _, record in sorted(ordinary, key=lambda item: item[0], reverse=True):
         if len(result) - len(report_dimensions) >= 4 or remaining < 100:
             break

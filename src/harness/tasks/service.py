@@ -254,7 +254,7 @@ class TaskService:
                 await hook(task, outcome)
             except (HarnessError, OSError, ValueError) as exc:
                 log.warning("after-commit hook %r failed for task %s: %s", hook, task.id, exc)
-        if self.dialogue and outcome.personal_preference:
+        if self.dialogue and (outcome.personal_preference or task.request_key.startswith("dialogue:")):
             await propose_after_dialogue(self.dialogue, task, outcome)
 
     async def request_cancel(self, scope_id: str, task_id: str, reason: str) -> Task:

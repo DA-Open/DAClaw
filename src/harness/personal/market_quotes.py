@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from .web_page import _address, _body
+from .web_page import fetch_public_bytes as _fetch
 
 _SH = ZoneInfo("Asia/Shanghai")
 _NAMES = {"000001": "上证指数", "399001": "深证成指", "399006": "创业板指"}
@@ -19,22 +19,6 @@ _FEEDS = {
     **{f"深交所 {code}": f"https://www.szse.cn/api/market/ssjjhq/getTimeData?marketId=1&code={code}"
        for code in ("399001", "399006")},
 }
-
-
-async def _fetch(url):
-    target = httpx.URL(url)
-    address = await _address(target)
-    request = httpx.Request("GET", target.copy_with(host=address),
-                            headers={"Host": target.host, "Accept-Encoding": "gzip, identity",
-                                     "User-Agent": "DaraOS-PublicSearch/1.0"},
-                            extensions={"sni_hostname": target.host})
-    async with httpx.AsyncClient(trust_env=False, timeout=4, follow_redirects=False) as client:
-        response = await client.send(request, stream=True)
-        try:
-            response.raise_for_status()
-            return await _body(response)
-        finally:
-            await response.aclose()
 
 
 def _records(feed, raw):

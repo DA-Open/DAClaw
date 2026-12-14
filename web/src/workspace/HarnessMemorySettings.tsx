@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { Dialog } from "./components";
+import { WeatherCitySettings } from "./HarnessPersonalAdvice";
 import { SettingsGroup, SettingsRow } from "./HarnessSettingsLayout";
 import { pathId } from "./harnessClient";
 import type { HarnessClient, Memory } from "./harnessClient";
@@ -50,10 +51,11 @@ function updatedTime(value?: string) {
   return formatted && <time className="dara-memory-time" dateTime={value}>{formatted}</time>;
 }
 
-export function HarnessMemorySettings({ client, enabled, busy, onToggle }: {
-  client: HarnessClient; enabled: boolean; busy: boolean; onToggle: () => void;
+export function HarnessMemorySettings({ client, enabled, busy, onToggle, personalAdvice }: {
+  client: HarnessClient; enabled: boolean; busy: boolean; onToggle: () => void; personalAdvice?: boolean;
 }) {
   const [open, setOpen] = useState(false);
+  const [cityOpen, setCityOpen] = useState(false);
 
   return <>
     <SettingsGroup title="记忆偏好">
@@ -64,6 +66,11 @@ export function HarnessMemorySettings({ client, enabled, busy, onToggle }: {
       <SettingsRow title="记忆摘要" description="管理本人事实、个人与报告展示偏好，审核 Dara 提议的候选。"
         controls={<button type="button" className="dara-secondary" onClick={() => setOpen(true)}>打开记忆摘要</button>} />
     </SettingsGroup>
+    {personalAdvice && <SettingsGroup title="天气">
+      <SettingsRow title="常用天气城市" description="设置、修改或撤销用于公开天气查询的城市。"
+        controls={<button type="button" className="dara-secondary" onClick={() => setCityOpen(true)}>管理天气城市</button>} />
+    </SettingsGroup>}
+    {cityOpen && personalAdvice && <WeatherCitySettings client={client} close={() => setCityOpen(false)} />}
     {open && <MemorySummary client={client} close={() => setOpen(false)} />}
   </>;
 }

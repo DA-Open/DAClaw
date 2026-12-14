@@ -312,10 +312,10 @@ async def test_public_research_reads_two_html_sources_and_synthesizes_advice(rep
         assert "Public page reads: 2 of 3" in content
         assert "15:00 起有合成阵雨" in content and "室内线路仍正常" in content
         assert "never-visible" not in content and "127.0.0.1/private" not in content
-        return tool_step(("public.search_web", {"query": "transport"}))
+        return tool_step(("public.search_web", {"query": "access"}))
 
     def try_duplicate(ctx):
-        assert "公交道路通告" in str(ctx.messages)
+        assert "公共交通 无障碍 到达" in str(ctx.messages)
         return tool_step(("public.search_web", {"query": "injected-private-sentinel"}))
 
     def answer(ctx):
@@ -325,12 +325,12 @@ async def test_public_research_reads_two_html_sources_and_synthesizes_advice(rep
     async with system.lifespan(), clients(system) as (api, _, __):
         cid = (await response_json(api.get("/conversations/dara")))["id"]
         model._script.extend([research, try_duplicate, answer])
-        item = await response_json(send(api, cid, "今天北京天气怎么样，适合出门吗？", "live-weather"))
+        item = await response_json(send(api, cid, "今天北京博物馆开放时间，适合出门吗？", "live-weather"))
         assert (await system.worker().run_once()).status == TaskStatus.SUCCEEDED
         reply = (await page(api, cid, around=item["reply_id"]))["items"][-1]["text"]
         assert primary in reply and independent in reply and blocked not in reply
-        assert len(queries) == 3 and "公交道路通告" in queries[-1]
-        assert all("北京天气" in query and "适合出门" not in query and "sentinel" not in query for query in queries)
+        assert len(queries) == 3 and "公共交通 无障碍 到达" in queries[-1]
+        assert all("北京博物馆" in query and "适合出门" not in query and "sentinel" not in query for query in queries)
         assert fetched == ["weather.example.org", "transit.example.net", "news.example.com"]
         actions = await repos.actions.list_for_task(item["task_id"])
         assert len(actions) == 6
@@ -346,7 +346,7 @@ async def test_public_research_reads_two_html_sources_and_synthesizes_advice(rep
         model._script.append(answer)
         await response_json(send(api, cid, "再看一下", "weather-followup"))
         assert (await system.worker().run_once()).status == TaskStatus.SUCCEEDED
-        assert all("北京天气" in query for query in queries[-2:])
+        assert all("北京博物馆" in query for query in queries[-2:])
 
 
 async def test_public_research_domains_extract_distinct_query_terms():

@@ -489,6 +489,7 @@ def build_system(
         research_archive = ResearchArchive(dialogue)
         from .personal.public_search import search_public
         from .personal.scheduled_preferences import scheduled_preferences
+        from .personal.recommendations import context_preferences, weather_preferences
         from .storage.scheduled_tasks import ScheduledTasks
         from .tasks.scheduled_tasks import ScheduledTaskRunner
         scheduled_tasks = ScheduledTasks(
@@ -502,6 +503,8 @@ def build_system(
             personal_feishu_accounts=feishu_bots.accounts if config.feishu_personal_schedules else (),
             account_gate=web_watch_runner.unavailable_reason, web_origin=config.public_web_origin,
             preferences=lambda actor: scheduled_preferences(dialogue, actor),
+            weather_preferences=lambda actor: weather_preferences(dialogue, actor, now=runtime_clock()),
+            context_preferences=lambda actor, topic: context_preferences(dialogue, actor, topic, now=runtime_clock()),
         )
         scheduled_tasks.local_account_gate = scheduled_runner.local_unavailable_reason
 

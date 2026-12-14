@@ -12,6 +12,8 @@ async def scheduled_preferences(dialogue, actor):
                                          statuses=[MemoryStatus.CONFIRMED], source_ref=f"user:{actor.actor_id}", limit=12)
     approved = []
     for record in records:
+        if {"advice.books", "advice.weather", "weather.city", "advice.context"}.intersection(record.tags):
+            continue
         try:
             current, content = await service.read(actor.scope_id, actor.actor_id, record.id)
             if current.version != record.version or current.observations or not personal_preference(current, actor, dialogue.clock()):

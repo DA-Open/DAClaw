@@ -99,6 +99,7 @@ test("natural plan clarification, explicit review, saved active lists, pause/res
   await page.getByRole("complementary", { name: "聊天侧栏" }).getByRole("link", { name: "定时任务", exact: true }).click();
   await page.getByText("原有定时网页", { exact: true }).click();
   await page.getByRole("article", { name: legacy.name }).getByText("已暂停").waitFor();
+  assert.equal(await pick(page, "每日天气").count(), 0);
   await pick(page, "新建任务").click();
   const dialog = form(page);
   await dialog.getByLabel("说明", { exact: true }).fill("关心公告的变化");
@@ -408,4 +409,281 @@ test("returning to an open historical anchor revalidates access and discards lat
   // Initial navigation and the anchor's own metadata check stay separate from focus revalidation.
   assert.ok(conversationReads >= 1);
   assert.equal(new URL(page.url()).searchParams.get("message"), mid);
+});
+
+test("daily weather requires preview, confirms delivery and can be edited to weather only", async t => {
+  let task;
+  let writes = 0;
+  const createKeys = [];
+  const page = await context(t, (path, url, req) => {
+    if (path === base && req.method() === "GET") return response({ can_schedule: true, daily_weather: 1, items: task ? [task] : [] });
+    if (path === base + "/preview") throw new Error("Weather preview should stay local");
+    if (path === base && req.method() === "POST") {
+      writes++;
+      const body = req.postDataJSON();
+      assert.equal(body.kind, "web_search");
+      assert.deepEqual(body.source, { query: "北京天气", weather: { city: "北京", activities: true, quiet_start: "22:00", quiet_end: "07:00" } });
+      assert.deepEqual(body.schedule, { kind: "daily", local_time: "08:00", timezone: "Asia/Shanghai" });
+      assert.deepEqual(body.delivery, { web: true, feishu: true });
+      assert.equal(body.use_preferences, true);
+      createKeys.push(req.headers()["idempotency-key"]);
+      if (createKeys.length < 3) return { status: 503, json: { message: "临时连接失败" } };
+      task = { ...body, id: "weather", status: "enabled", next_run_at: time };
+      return response(task);
+    }
+    if (path === base + "/weather" && req.method() === "PATCH") {
+      writes++;
+      const body = req.postDataJSON();
+      if (body.paused) task = { ...task, status: "paused" };
+      else {
+        assert.deepEqual(body.source.weather, { city: "北京", activities: false });
+        assert.equal(body.use_preferences, false);
+        task = { ...task, ...body };
+      }
+      return response(task);
+    }
+    if (path === base + "/weather/runs") return response({ items: [] });
+  });
+  await page.goto(origin);
+  await page.getByRole("complementary", { name: "聊天侧栏" }).getByRole("link", { name: "定时任务", exact: true }).click();
+  await pick(page, "每日天气").click();
+  const dialog = form(page, "设置每日天气");
+  await dialog.getByLabel("城市", { exact: true }).fill("北京");
+  await dialog.getByLabel("本人飞书", { exact: true }).check();
+  await dialog.getByLabel("静默时段", { exact: true }).check();
+  await dialog.getByLabel("附带活动建议", { exact: true }).check();
+  const preferences = dialog.getByLabel("活动建议可使用已确认的天气偏好");
+  assert.equal(await preferences.isChecked(), false);
+  await preferences.check();
+  const clock = dialog.getByLabel("每天投递时间");
+  await clock.fill("23:30");
+  await pick(dialog, "预览计划").click();
+  await dialog.getByRole("alert").getByText(/静默时段以外/).waitFor();
+  await clock.fill("08:00");
+  await pick(dialog, "预览计划").click();
+  const preview = dialog.getByRole("region", { name: "每日天气预览" });
+  await preview.getByText(/08:00.*Asia\/Shanghai.*本人飞书/).waitFor();
+  await preview.getByText(/静默 22:00–07:00/).waitFor();
+  await capture(page, "daily-weather");
+  assert.equal(writes, 0);
+  for (let retry = 0; retry < 2; retry++) {
+    await pick(dialog, "确认创建").click();
+    await dialog.getByRole("alert").getByText("临时连接失败").waitFor();
+  }
+  assert.match(createKeys[0], /^[0-9a-f-]{36}$/);
+  assert.equal(createKeys[0], createKeys[1]);
+  await dialog.getByLabel("名称", { exact: true }).fill("北京天气提醒");
+  assert.equal(await pick(dialog, "确认创建").count(), 0);
+  await pick(dialog, "预览计划").click();
+  await pick(dialog, "确认创建").click();
+  const details = page.getByRole("region", { name: "北京天气提醒" });
+  await pick(details, "编辑").click();
+  const edit = form(page, "编辑每日天气");
+  assert.equal(await edit.getByLabel("本人飞书", { exact: true }).isChecked(), true);
+  await edit.getByLabel("附带活动建议", { exact: true }).uncheck();
+  await edit.getByLabel("静默时段", { exact: true }).uncheck();
+  await pick(edit, "预览计划").click();
+  await pick(edit, "保存修改").click();
+  await details.getByText(/只发天气/).waitFor();
+  await pick(details, "暂停").click();
+  await pick(details, "恢复").waitFor();
+  assert.equal(writes, 5);
+  assert.notEqual(createKeys[0], createKeys[2]);
+});
+
+test("weather preferences require explicit consent and are revised or revoked using tagged memories", async t => {
+  let city;
+  const actions = [];
+  const page = await context(t, (path, url, req) => {
+    if (path === "/dialogue/skills") return response({ items: [], personal_advice: 1 });
+    if (path === "/memories" && req.method() === "GET") return response({ items: city ? [city] : [] });
+    if (path === "/memories/mem_city" && req.method() === "GET") return response({ record: city, text: city.text });
+    if (path === "/memories" && req.method() === "POST") {
+      const body = req.postDataJSON();
+      assert.deepEqual(body, { kind: "preference", text: "北京", summary: "常用天气城市", tags: ["weather.city"] });
+      city = { ...body, id: "mem_city", source_ref: "user:scheduled-test", updated_at: time };
+      actions.push("create");
+      return response(city);
+    }
+    if (path === "/memories/mem_city/revise") {
+      assert.equal(req.postDataJSON().text, "London");
+      assert.deepEqual(req.postDataJSON().tags, ["weather.city"]);
+      city = { ...city, ...req.postDataJSON() };
+      actions.push("revise");
+      return response(city);
+    }
+    if (path === "/memories/mem_city/forget") {
+      city = undefined;
+      actions.push("forget");
+      return response({});
+    }
+  });
+  await page.goto(origin);
+  await pick(page, "定时任务验收身份的个人设置").click();
+  await pick(page, "记忆").click();
+  await pick(page, "管理天气城市").click();
+  const dialog = form(page, "常用天气城市");
+  const input = dialog.getByLabel("城市", { exact: true });
+  await input.fill("北京某某小区");
+  assert.equal(await pick(dialog, "保存城市").isEnabled(), false);
+  await dialog.getByLabel("允许用这个城市名公开查询天气").check();
+  await pick(dialog, "保存城市").click();
+  await dialog.getByRole("alert").getByText(/请填写城市名/).waitFor();
+  assert.deepEqual(actions, []);
+  await input.fill("北京");
+  await pick(dialog, "保存城市").click();
+  await dialog.waitFor({ state: "hidden" });
+  await pick(page, "管理天气城市").click();
+  await input.fill("London");
+  await dialog.getByLabel("允许用这个城市名公开查询天气").check();
+  await pick(dialog, "保存城市").click();
+  await dialog.waitFor({ state: "hidden" });
+  await pick(page, "管理天气城市").click();
+  await input.waitFor();
+  await capture(page, "weather-city");
+  page.once("dialog", popup => popup.accept());
+  await pick(dialog, "撤销授权").click();
+  await dialog.waitFor({ state: "hidden" });
+  assert.deepEqual(actions, ["create", "revise", "forget"]);
+});
+
+test("search feedback keeps emoji separate and saves only a confirmed scoped preference", async t => {
+  const saves = [];
+  const page = await context(t, (path, url, req) => {
+    if (path === "/dialogue/skills") return response({ items: [], personal_advice: 1 });
+    if (path.endsWith("/reaction")) return response({ reaction: req.postDataJSON().emoji, version: 1 });
+    if (path === "/conversations/conv_ordinary/messages") return response({
+      items: url.searchParams.has("after") ? [] : [
+        { id: "user", kind: "user", text: "推荐周末的展览和相关工程读物", position: 1, version: 1, mode: "text" },
+        { id: "reply:assistant", kind: "assistant", status: "succeeded", text: "可以从工程设计入手。", reply_to: "user", version: 1,
+          position: 1, search_trace: { phase: "complete", queries: ["工程读物"], sources: [] } },
+      ], after: "trace",
+    });
+    if (path === "/memories" && req.method() === "POST") {
+      saves.push(req.postDataJSON());
+      return response({ id: "saved" });
+    }
+  });
+  await page.goto(origin + "/chat/conv_ordinary");
+  await pick(page, "添加表情反应").click();
+  await pick(page, "踩 不赞同").click();
+  assert.deepEqual(saves, []);
+  await pick(page, "调整建议").click();
+  const dialog = form(page, "调整以后的建议");
+  const scope = dialog.getByLabel("适用范围");
+  assert.equal(await scope.inputValue(), "context");
+  const themed = "以后推荐展览优先考虑地铁可达的地点";
+  await dialog.getByRole("textbox", { name: "偏好", exact: true }).fill(themed);
+  assert.deepEqual(saves, []);
+  await pick(dialog, "确认保存偏好").click();
+  await dialog.waitFor({ state: "hidden" });
+  assert.deepEqual(saves, [{ kind: "preference", text: themed, summary: themed, tags: ["advice.context"] }]);
+  await pick(page, "调整建议").click();
+  await scope.selectOption("books");
+  await pick(dialog, "选书优先工程实践").click();
+  await dialog.getByLabel("偏好", { exact: true }).fill("优先推荐带练习的工程书");
+  assert.equal(saves.length, 1);
+  await capture(page, "advice-feedback");
+  await pick(dialog, "确认保存偏好").click();
+  await page.getByText("已保存，可在记忆摘要中编辑或移除。").waitFor();
+  assert.deepEqual(saves[1], { kind: "preference", text: "优先推荐带练习的工程书", summary: "图书推荐偏好", tags: ["advice.books"] });
+});
+
+test("a daily weather request in chat opens a draft using the weather-specific availability", async t => {
+  let weatherAllowed = true;
+  const page = await context(t, (path, url, req) => {
+    if (path === "/dialogue/skills") return response({ items: [], personal_advice: 1 });
+    if (path === base && req.method() === "GET") {
+      return response({ can_schedule: !weatherAllowed, daily_weather: 1, can_schedule_weather: weatherAllowed, items: [] });
+    }
+    assert.notEqual(path === base && req.method() === "POST", true);
+    if (path === "/conversations/conv_ordinary/messages") return response({
+      items: url.searchParams.has("after") ? [] : [
+        { id: "weather-question", kind: "user", text: "每天给我天气", position: 1, version: 1, mode: "text" },
+        { id: "weather-answer:assistant", kind: "assistant", text: "请选择要接收预报的城市。", status: "succeeded",
+          reply_to: "weather-question", version: 1, position: 1 },
+      ], after: "weather-chat",
+    });
+  });
+  await page.goto(origin + "/chat/conv_ordinary");
+  await pick(page, "订阅每日天气").click();
+  const dialog = form(page, "设置每日天气");
+  await dialog.getByLabel("城市", { exact: true }).fill("北京");
+  await pick(dialog, "预览计划").click();
+  await dialog.getByRole("region", { name: "每日天气预览" }).waitFor();
+  await pick(dialog, "取消").click();
+  await page.waitForURL(origin + "/scheduled");
+  assert.equal(await dialog.count(), 0);
+  weatherAllowed = false;
+  await page.goto(origin + "/chat/conv_ordinary");
+  await pick(page, "订阅每日天气").click();
+  await page.getByRole("status").getByText("当前环境无法创建每日天气。").waitFor();
+  assert.equal(await pick(page, "每日天气").isEnabled(), false);
+  assert.equal(await pick(page, "新建任务").isEnabled(), true);
+});
+
+test("web search briefings get separate explicit choices for rechecking and personal preferences", async t => {
+  const spec = {
+    kind: "web_search", name: "周末展览", source: { query: "上海周末展览" },
+    schedule: weekly, instruction: "每周核对上海周末展览", delivery: { web: true, feishu: false }, model_profile_id: null,
+  };
+  let task;
+  let supported = false;
+  const writes = [];
+  const page = await context(t, (path, url, req) => {
+    if (path === base && req.method() === "GET") return response({
+      can_schedule: true, ...(supported && { contextual_briefing: 1 }), items: task ? [task] : [],
+    });
+    if (path === base + "/preview") return response({ spec, needs_clarification: null });
+    if (path === base && req.method() === "POST" || path === base + "/briefing" && req.method() === "PATCH") {
+      const body = req.postDataJSON();
+      writes.push(body);
+      task = { ...body, id: "briefing", status: "enabled", next_run_at: time };
+      return response(task);
+    }
+    if (path === base + "/briefing/runs") return response({ items: [] });
+  });
+  await page.goto(origin);
+  const openTasks = () => page.getByRole("complementary", { name: "聊天侧栏" })
+    .getByRole("link", { name: "定时任务", exact: true }).click();
+  const openPreview = async () => {
+    await pick(page, "新建任务").click();
+    const dialog = form(page);
+    await dialog.getByLabel("说明", { exact: true }).fill(spec.instruction);
+    await pick(dialog, "理解说明").click();
+    await dialog.getByRole("heading", { name: "任务计划" }).waitFor();
+    return dialog;
+  };
+  await openTasks();
+  let dialog = await openPreview();
+  const toggleName = "每期重新核实并给建议";
+  assert.equal(await dialog.getByLabel(toggleName, { exact: true }).count(), 0);
+  await pick(dialog, "取消").click();
+  supported = true;
+  await page.goto(origin);
+  await openTasks();
+  dialog = await openPreview();
+  const toggle = dialog.getByLabel(toggleName, { exact: true });
+  assert.equal(await toggle.isChecked(), false);
+  await toggle.check();
+  const consentName = "允许用已确认的个人偏好筛选建议";
+  const consent = dialog.getByLabel(consentName);
+  assert.equal(await consent.isChecked(), false);
+  await dialog.getByText(/不会发送给搜索引擎/).waitFor();
+  await consent.check();
+  await capture(page, "context-briefing");
+  assert.deepEqual(writes, []);
+  await pick(dialog, "创建任务").click();
+  const details = page.getByRole("region", { name: spec.name });
+  await details.getByText(/每期重新核实并给建议/).waitFor();
+  await pick(details, "编辑").click();
+  dialog = form(page, "编辑定时任务");
+  assert.equal(await dialog.getByLabel(consentName).isChecked(), true);
+  await dialog.getByLabel(toggleName, { exact: true }).uncheck();
+  await pick(dialog, "保存修改").click();
+  await dialog.waitFor({ state: "hidden" });
+  assert.deepEqual(writes.map(({ source, use_preferences }) => [source, use_preferences]), [
+    [{ query: "上海周末展览", briefing: true }, true],
+    [{ query: "上海周末展览" }, false],
+  ]);
 });

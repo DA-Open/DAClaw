@@ -252,6 +252,7 @@ def routes(system):
         result = {"items": catalog(system.policy, _actor(request), MODES, vision_available=await dialogue.vision_available(_actor(request))),
                   "max_table_inputs": dialogue.max_table_inputs}
         result["project_rename"] = 1
+        result["personal_advice"] = 1
         if getattr(system, "feishu_bots", None) is not None and getattr(system, "dispatcher", None) is not None:
             result["feishu_chat_sends"] = 1
         desktop_browser = request.scope.get("dara.desktop_browser", False)

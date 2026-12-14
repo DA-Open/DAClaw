@@ -15,8 +15,11 @@ from .test_w6_s4b_memory import setup
 
 
 @pytest.mark.asyncio
-async def test_trace_updates_until_answer_without_leaking_page_body(repos, tmp_path, monkeypatch):
-    gates = [(asyncio.Event(), asyncio.Event()) for _ in range(3)]
+@pytest.mark.parametrize("weather", [False, True])
+async def test_trace_updates_until_answer_without_leaking_page_body(repos, tmp_path, monkeypatch, weather):
+    # Structured local answers do not wait for a model to synthesize a missing forecast.
+    stages = ("searching", "reading", "complete") if weather else ("searching", "reading", "summarizing", "complete")
+    gates = [(asyncio.Event(), asyncio.Event()) for _ in stages[:-1]]
 
     async def pause(index):
         started, resume = gates[index]
@@ -45,11 +48,12 @@ async def test_trace_updates_until_answer_without_leaking_page_body(repos, tmp_p
     system = setup(tmp_path, repos, Model())
     async with system.lifespan(), clients(system) as (api, other, _):
         cid = (await response_json(api.post("/conversations", json={})))["id"]
-        await response_json(send(api, cid, "今天北京天气适合出门吗", "weather"))
+        question = "今天北京天气适合出门吗" if weather else "今天北京交通有何变化"
+        await response_json(send(api, cid, question, "weather"))
         cursor = (await page(api, cid))["after"]
         worker = asyncio.create_task(system.worker().run_once())
         try:
-            for index, phase in enumerate(("searching", "reading", "summarizing", "complete")):
+            for index, phase in enumerate(stages):
                 if index < len(gates):
                     await asyncio.wait_for(gates[index][0].wait(), 10)
                 else:
@@ -66,7 +70,10 @@ async def test_trace_updates_until_answer_without_leaking_page_body(repos, tmp_p
                     gates[index][1].set()
                 else:
                     assert {s["status"] for s in trace["sources"]} == {"read", "failed"}
-                    assert answer["text"] == "已核对气象来源。"
+                    if weather:
+                        assert "未核实到当日有效" in answer["text"]
+                    else:
+                        assert answer["text"] == "已核对气象来源。"
             assert not (await page(api, cid, after=cursor))["items"]
             assert (await other.get(f"/conversations/{cid}/messages")).status_code == 404
         finally:

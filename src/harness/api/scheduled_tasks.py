@@ -13,8 +13,8 @@ def routes(system):
     tasks = system.scheduled_tasks
     runner = system.scheduler.scheduled_tasks
 
-    async def require_active(actor):
-        reason = await runner.unavailable_reason(actor)
+    async def require_active(actor, *, weather=False):
+        reason = await runner.unavailable_reason(actor, weather=weather)
         if reason:
             raise ApiError(403, ErrorCode.FORBIDDEN, reason)
 
@@ -29,7 +29,9 @@ def routes(system):
     async def list_tasks(request: Request):
         actor = request.state.actor
         reason = await runner.unavailable_reason(actor)
-        result = {"items": await tasks.list(actor), "can_schedule": reason is None, "unavailable_reason": reason}
+        result = {"contextual_briefing": 1, "daily_weather": 1,
+                  "can_schedule_weather": not await runner.unavailable_reason(actor, weather=True),
+                  "items": await tasks.list(actor), "can_schedule": reason is None, "unavailable_reason": reason}
         if not request.scope.get("dara.desktop_browser") and tasks.workspace_enabled(actor):
             result["can_schedule_local_workspace"] = await runner.local_unavailable_reason(actor) is None
         return result
@@ -52,8 +54,9 @@ def routes(system):
         if payload.kind == "local_workspace":
             await require_local_account(request)
             return await tasks.create(actor, payload, runner.clock(), key=_evidence_key(key))
-        await require_active(actor)
-        await runner.require_model(actor, payload.model_profile_id)
+        await require_active(actor, weather=bool(payload.source.weather))
+        if not payload.source.weather:
+            await runner.require_model(actor, payload.model_profile_id)
         baseline = None
         if payload.kind == "web_change" and payload.schedule.kind == "once":
             baseline = await runner.baseline_for_once(payload)
@@ -61,7 +64,9 @@ def routes(system):
         route_key = None
         if payload.delivery.feishu and runner.personal_feishu_enabled(actor):
             route_key = await runner.personal_feishu_key(actor, required=True)
-        return await tasks.create(actor, payload, runner.clock(), baseline=baseline, feishu_route_key=route_key)
+        task_key = _evidence_key(key) if (payload.source.weather or payload.source.briefing) and key else None
+        return await tasks.create(actor, payload, runner.clock(), baseline=baseline, feishu_route_key=route_key,
+                                  key=task_key)
 
     @router.patch("/{task_id}")
     async def edit(task_id: str, payload: EditIn, request: Request):
@@ -70,13 +75,16 @@ def routes(system):
         old = {key: expected[key] for key in TaskSpec.model_fields}
         previous = TaskSpec.model_validate(old)
         changes = payload.model_dump(exclude_unset=True, exclude={"paused"})
+        if payload.source and payload.source.weather and not payload.source.weather.activities:
+            changes.setdefault("use_preferences", False)
         try:
             spec = TaskSpec.model_validate(old | changes)
         except ValidationError:
             raise InvalidRequest("请核对任务的来源、运行时间和投递方式。") from None
         if spec.kind != "local_workspace" and (payload.paused is False or (changes and payload.paused is not True)):
-            await require_active(actor)
-            await runner.require_model(actor, spec.model_profile_id)
+            await require_active(actor, weather=bool(spec.source.weather))
+            if not spec.source.weather:
+                await runner.require_model(actor, spec.model_profile_id)
         if spec.kind == "local_workspace" and (payload.paused is False or (changes and payload.paused is not True)):
             await require_local_account(request)
         baseline = None

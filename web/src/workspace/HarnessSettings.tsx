@@ -42,13 +42,13 @@ const runtimeLabels: Record<string, string> = {
 };
 
 export function HarnessSettings({ feishuLogin, client, dara, me, onMe, close, signOut, onRestore, devices, localDeviceBridge, localSession,
-  showDevicesFirst,
+  showDevicesFirst, personalAdvice,
   projects, onAccessChange, onProjectAccess }: {
   onProjectAccess: (project: Project) => void;
   client: HarnessClient; dara?: string; me: Me; onMe: (value: Me) => void; close: () => void; signOut: () => Promise<void>;
   onRestore: () => Promise<void>; feishuLogin: boolean;
   devices: boolean; localDeviceBridge: boolean; projects: Project[]; onAccessChange: () => void;
-  localSession?: LocalSessionControls; showDevicesFirst?: boolean;
+  localSession?: LocalSessionControls; showDevicesFirst?: boolean; personalAdvice?: boolean;
 }) {
   const [section, setSection] = useState<Section>(showDevicesFirst ? "设备" : "个人信息");
   const [filter, setFilter] = useState("");
@@ -218,7 +218,7 @@ export function HarnessSettings({ feishuLogin, client, dara, me, onMe, close, si
         </SettingsGroup>
       </form>}
       {section === "模型" && <HarnessModelSettings client={client} localMode={managedLocal} />}
-      {section === "记忆" && <HarnessMemorySettings client={client} enabled={me.use_memory} busy={busy}
+      {section === "记忆" && <HarnessMemorySettings client={client} enabled={me.use_memory} busy={busy} personalAdvice={personalAdvice}
         onToggle={() => void run(async () =>
           onMe(await client.write<Me>("/me", "PATCH", { use_memory: !me.use_memory })))} />}
       {section === "主动服务" && <>

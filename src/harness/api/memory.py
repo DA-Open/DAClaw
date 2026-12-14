@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from ..contracts import ErrorCode, InvalidTransition, MemoryKind, MemoryStatus, NotFound
 from ..personal.memory import ALL_RECORDS, MemoryRevision, has_pinned_tag
 from ..storage.memory_store import is_current
+from ..personal.recommendations import valid_city
 from .errors import ApiError
 
 
@@ -52,6 +53,8 @@ def routes(system):
     async def create(payload: CreateMemory, request: Request):
         actor = request.state.actor
         tags = list(payload.tags)
+        if "weather.city" in tags and (payload.kind != "preference" or not valid_city(payload.text.strip())):
+            raise ApiError(400, ErrorCode.INVALID_REQUEST, "请只填写要用于公开天气查询的城市名。")
         if payload.pinned and not has_pinned_tag(tags):
             tags.append("pinned")
         await check_pin(actor, tags, [])
@@ -104,6 +107,8 @@ def routes(system):
             raise NotFound("memory not found")
         if not is_current(old, service.clock()):
             raise InvalidTransition("memory is no longer current")
+        if "weather.city" in payload.tags and (old.kind != MemoryKind.PREFERENCE or not valid_city(payload.text.strip())):
+            raise ApiError(400, ErrorCode.INVALID_REQUEST, "请只填写要用于公开天气查询的城市名。")
         await check_pin(actor, payload.tags, old.tags)
         try:
             artifact = await system.repos.artifacts.get(actor.scope_id, old.content_ref)

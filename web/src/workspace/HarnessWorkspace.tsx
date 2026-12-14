@@ -41,6 +41,8 @@ import { HarnessOrderRefundAnalysis } from "./HarnessOrderRefundAnalysis";
 import { HarnessRecentMenu } from "./HarnessRecentMenu";
 import { copyConversationTitle, copyPrivateConversationLink, copyRecentConversationText, exportRecentConversationMarkdown } from "./harnessConversationActions";
 import { MessageActions } from "./MessageActions";
+import { AdviceButton } from "./HarnessPersonalAdvice";
+import { offersWeatherSchedule } from "./harnessWeather";
 import { convPath, HarnessClient, HarnessError, key, pathId, rememberSession, sessionToken } from "./harnessClient";
 import type { Conversation, Flow, Me, Message, Page, Project, Source, Timeline, UploadedAttachment } from "./harnessClient";
 import { desktopBridge } from "./desktopSession";
@@ -1694,6 +1696,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
             const finished = dataTurn && item.status === "succeeded" && !combinedPrep;
             const trace = !dataTurn && item.status !== "unavailable" && item.status !== "revoked" && item.status !== "expired"
               ? item.search_trace : undefined;
+            const subscribeWeather = !dataTurn && offersWeatherSchedule(user?.text ?? "", trace?.queries);
             const searchEnded = item.status === "cancelled" || item.status === "failed" || item.status === "succeeded"
               ? item.status : undefined;
             const answer = combinedPrep || (trace && item.status !== "succeeded") ? undefined : item.text;
@@ -1748,6 +1751,12 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
                   renderFullText={trace ? renderText : undefined} flow={flow?.analysis_task_id === item.task_id ? flow : undefined} />}
                 {recoveryControl(item, true)}
                 {!trace && taskButton}
+                {capabilities.personal_advice === 1 && item.status === "succeeded" && (trace || subscribeWeather) &&
+                  <div className="dara-recovery-buttons">
+                    {trace && <AdviceButton client={client} />}
+                    {subscribeWeather && <button type="button" className="dara-secondary"
+                      onClick={() => go("/scheduled?new=weather", true)}>订阅每日天气</button>}
+                  </div>}
               </div>
               {item.status === "succeeded" && <MessageActions value={item.reaction ?? undefined} onReact={emoji => { void react(item, emoji); }}
                 onReply={() => pickReply(item)} onCopy={!combinedPrep && (answer || item.full_text_url) ? async () => {
@@ -1882,6 +1891,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
       setShowDevicesFirst(false);
       if (workspaceEntry?.panel === "settings") navigate("/", { replace: true });
     }} signOut={() => localSession.release(signOut)} onRestore={refreshNavigation} devices={capabilities.workspace_management === 1}
+      personalAdvice={capabilities.personal_advice === 1}
       localSession={capabilities.local_session === 1 ? localSession : undefined} showDevicesFirst={showDevicesFirst}
       localDeviceBridge={capabilities.local_device_bridge === 1} projects={projects.items} onAccessChange={refreshAfterDeviceChange}
       onProjectAccess={item => setFileProject({ ...item, showDevices: true })} />}
