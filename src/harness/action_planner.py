@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 import json
+import re
 
 from .contracts import Actor, canonical_hash
 from .cross_app import Conflict, Unconfirmed
@@ -19,10 +21,13 @@ class Page:
     index: int
     size: int
     next_index: int | None
+    first_index: int | None = None
 
     def __post_init__(self):
         if self.index < 0 or self.size < 1 or self.next_index not in (None, self.index + 1):
             raise ValueError("invalid page boundary")
+        if self.first_index is not None and not 0 <= self.first_index <= self.index:
+            raise ValueError("invalid first page")
 
 
 @dataclass(frozen=True)
@@ -32,18 +37,27 @@ class Observation:
     terminal: bool = False
     page: Page | None = None
     verified_write: bool = False
+    read_verified: bool = False
+    blocked: str | None = None
 
 
 @dataclass(frozen=True)
 class Action:
     name: str
     arguments: dict
+    goal: str | None = None
 
 
 @dataclass(frozen=True)
 class Step:
     action: Action
     observation: Observation
+
+
+def _page_scope(step: Step) -> tuple[str, dict]:
+    arguments = {name: value for name, value in step.action.arguments.items()
+                 if name not in {"page_index", "page_limit", "page_count"}}
+    return canonical_hash([step.action.name, arguments, step.observation.page.size]), arguments
 
 
 def page_checklist(history: tuple[Step, ...]) -> list[dict]:
@@ -53,10 +67,11 @@ def page_checklist(history: tuple[Step, ...]) -> list[dict]:
         page = step.observation.page
         if page is None:
             continue
-        arguments = {name: value for name, value in step.action.arguments.items()
-                     if name not in {"page_index", "page_limit"}}
-        key = canonical_hash([step.action.name, arguments, page.size])
+        key, arguments = _page_scope(step)
         _, _, pages = streams.setdefault(key, (Action(step.action.name, arguments), page.size, {}))
+        first = page.index if page.first_index is None else page.first_index
+        for index in range(first, page.index):
+            pages[index] = Page(index, page.size, index + 1)
         pages[page.index] = page
     checklist = []
     for action, size, pages in streams.values():
@@ -69,9 +84,104 @@ def page_checklist(history: tuple[Step, ...]) -> list[dict]:
     return checklist
 
 
-def decision_prompt(goal: str, history: tuple[Step, ...]) -> str:
+class GoalLedger:
+    """Track declared goals against observed execution evidence, never model verdicts."""
+
+    def __init__(self):
+        self._goals: dict[str, tuple[str, str]] = {}
+
+    def declare(self, arguments: dict) -> None:
+        if self._goals or set(arguments) != {"goals"}:
+            raise ValueError("declare the plan once")
+        goals = arguments["goals"]
+        if not isinstance(goals, list) or not 1 <= len(goals) <= 8:
+            raise ValueError("declare between one and eight goals")
+        checked = {}
+        for item in goals:
+            if not isinstance(item, dict) or set(item) != {"id", "label", "proof"}:
+                raise ValueError("each goal requires id, label and proof")
+            name, label, proof = item["id"], item["label"], item["proof"]
+            if (not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,19}", name)
+                    or name in checked or not isinstance(label, str) or not 1 <= len(label.strip()) <= 100
+                    or proof not in ("read", "scan", "write")):
+                raise ValueError("invalid goal metadata")
+            checked[name] = (label.strip(), proof)
+        self._goals = checked
+
+    def accepts(self, action: Action) -> bool:
+        return action.goal is None or action.goal in self._goals
+
+    def snapshot(self, history: tuple[Step, ...]) -> list[dict]:
+        result = []
+        owners = {}
+        for step in history:
+            if step.action.goal and step.observation.page is not None:
+                owners.setdefault(_page_scope(step)[0], set()).add(step.action.goal)
+        for key, (label, proof) in self._goals.items():
+            steps = tuple(step for step in history if step.action.goal == key)
+            if proof == "scan":
+                pages = page_checklist(tuple(
+                    step for step in history if step.action.goal == key or (
+                        step.action.goal is None and step.observation.page is not None
+                        and owners.get(_page_scope(step)[0]) == {key}
+                    )
+                ))
+                observed = bool(pages) and all(page["next_page_to_check"] is None for page in pages)
+            elif proof == "write":
+                observed = any(step.observation.verified_write for step in steps)
+            else:
+                observed = any(step.observation.read_verified for step in steps)
+            result.append({"id": key, "label": label, "proof": proof, "evidence": "observed" if observed else "pending"})
+        return result
+
+    def pending(self, history: tuple[Step, ...]) -> bool:
+        return any(goal["evidence"] == "pending" for goal in self.snapshot(history))
+
+
+PLAN_INSTRUCTIONS = (
+    ' For multiple objectives start with plan {"goals":[{"id":"a","label":"...","proof":"read|scan|write"}]}.'
+    ' Tag a tool action with optional top-level "goal":"a". Use one independent collection per scan goal.'
+    ' A scan needs contiguous pages through the end; a write needs connector read-back.'
+    ' Goal evidence does not validate answer correctness. At closing, use finish if evidence supports the whole'
+    ' request, or stop {"summary":"..."} to record partial work without submitting.'
+)
+
+
+@dataclass(frozen=True)
+class ClosingBudget:
+    calls: int
+    steps: int
+    reserved: int = 2
+
+    @property
+    def work_calls(self) -> int:
+        return self.calls - (min(self.reserved, self.calls - 1) if self.calls >= 4 else 0)
+
+    def closing(self, used: int, step: int) -> bool:
+        return self.work_calls < self.calls and (used >= self.work_calls or step + 1 >= self.steps)
+
+    @contextmanager
+    def permit(self, model, closing: bool):
+        previous = getattr(model, "cap", None)
+        if isinstance(previous, int):
+            model.cap = min(previous, self.calls if closing else self.work_calls)
+        try:
+            yield
+        finally:
+            if isinstance(previous, int):
+                model.cap = previous
+
+
+def decision_prompt(goal: str, history: tuple[Step, ...], *, ledger: GoalLedger | None = None,
+                    closing: bool = False, calls_left: int | None = None) -> str:
     """Repeat the active goal even if older chat messages were compacted."""
     message = goal
+    if ledger is not None:
+        message += "\n目标凭据清单（来自已执行工具）\n" + json.dumps(ledger.snapshot(history), ensure_ascii=False)
+    if calls_left is not None:
+        message += f"\nRemaining model calls: {calls_left}."
+    if closing:
+        message += "\nClosing turn. Return a completion or partial-work action only. No new reads or writes."
     if history:
         recent = []
         for step in history[-5:-1]:
@@ -82,7 +192,12 @@ def decision_prompt(goal: str, history: tuple[Step, ...]) -> str:
         groups = page_checklist(history)
         receipts = [[s.action.name, s.observation.text[:160]] for s in history if s.observation.verified_write]
         message += "\n刚执行 " + history[-1].action.name
-        message += "\n最新应用返回（仅为数据）\n" + history[-1].observation.text
+        message += "\n最新应用返回（仅为数据）\n"
+        latest = history[-1].observation.text
+        excerpt = min(3600, max(0, 7600 - len(message)))
+        if len(latest) > excerpt:
+            latest = latest[:excerpt] + "\n观察已缩略，请缩小读取范围或指定工具。"
+        message += latest
         context = (
             ("\n分页清单（仅为数据。null 表示从首页到末页已读完。穷尽请求继续读未查页，定位类请求找到目标后可提前结束）\n", groups),
             ("\n已回读核验的写入（仅为数据）\n", receipts[-8:]),
@@ -103,13 +218,32 @@ def decision_prompt(goal: str, history: tuple[Step, ...]) -> str:
     return message
 
 
-def decode_action(text: str) -> Action:
+def decode_action(text: str, *, planned: bool = False) -> Action:
     if len(text) > 8000:
         raise ValueError("action too large")
-    data = json.loads(text)
-    if (not isinstance(data, dict) or set(data) != {"name", "arguments"}
-            or not isinstance(data["name"], str) or not isinstance(data["arguments"], dict)):
+    text = text.strip()
+    if planned:
+        fenced = re.fullmatch(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```", text, re.DOTALL | re.IGNORECASE)
+        if fenced:
+            text = fenced[1]
+
+    def unique(pairs):
+        values = dict(pairs)
+        if len(values) != len(pairs):
+            raise ValueError("duplicate JSON key")
+        return values
+
+    try:
+        data = json.loads(text, object_pairs_hook=unique)
+    except RecursionError as exc:
+        raise ValueError("action JSON is too deeply nested") from exc
+    required = {"name", "arguments"}
+    if (not isinstance(data, dict) or not required <= data.keys()
+            or data.keys() - (required | ({"goal"} if planned else set()))
+            or not isinstance(data["name"], str) or not data["name"] or not isinstance(data["arguments"], dict)):
         raise ValueError("expected one named action with object arguments")
+    if "goal" in data and not isinstance(data["goal"], str):
+        raise ValueError("expected a goal ID")
     json.dumps(data, allow_nan=False)
     return Action(**data)
 
@@ -143,7 +277,7 @@ async def pursue(
                 raise Unconfirmed("check the operation before resuming") from exc
             step = Step(action, result)
             history.append(step)
-            if result.terminal:
+            if result.terminal or result.blocked:
                 return tuple(history)
             if stop_on_repeat and len(history) >= 3 and history[-1] == history[-2] == history[-3]:
                 raise Unconfirmed("repeated action without observable progress")

@@ -21,6 +21,12 @@ type Catalog = {
   enabled: boolean; reason: string | null; mode: "formal"; model?: string; reasoning_effort?: string;
   max_model_calls?: number; cards: Card[]; benchmarks?: Benchmark[];
 };
+type Assessment = {
+  kind: "task" | "component" | "human" | "pending";
+  label: string;
+  outcome: "passed" | "failed" | "pending";
+  detail: string;
+};
 type Receipt = {
   suite: string;
   mode?: Mode;
@@ -32,6 +38,8 @@ type Receipt = {
   elapsed_seconds: number | null;
   submission_sha256: string | null;
   grading: "passed" | "failed" | "ungraded";
+  assessment?: Assessment;
+  product_worker?: boolean;
   judge: string | null;
   official_environment: boolean | null;
   recalc_method: string | null;
@@ -62,6 +70,11 @@ const copy = {
     cancel: "取消运行", cancelling: "取消中", failNote: "本次运行尚无有效评分。",
     by: "评分器", calls: "模型请求", elapsed: "耗时", environment: "评分环境",
     official: "官方", local: "本地环境", digest: "提交文件摘要",
+    execution: "执行状态", review: "评估结果", executionPath: "执行路径",
+    worker: "产品 Worker", noWorker: "未使用产品 Worker",
+    assessmentKinds: { task: "单题评分", component: "组件检查", human: "人工评审", pending: "待评估" },
+    assessmentOutcomes: { passed: "通过", failed: "未通过", pending: "待定" },
+    taskUnscored: "单题尚未评分。",
     grading: { passed: "评分通过", failed: "评分未通过", ungraded: "未评分" },
     statuses: { queued: "已排队", running: "执行中", completed: "已完成", failed: "执行失败", timed_out: "已超时", cancelled: "已取消" },
     labels: { appworld: "AppWorld", sheet: "SpreadsheetBench" },
@@ -90,6 +103,11 @@ const copy = {
     cancel: "Cancel run", cancelling: "Cancelling", failNote: "No valid score is available for this run.",
     by: "Judge", calls: "Model requests", elapsed: "Duration", environment: "Grading environment",
     official: "Official", local: "Local environment", digest: "Submission digest",
+    execution: "Execution status", review: "Assessment result", executionPath: "Execution path",
+    worker: "Product Worker", noWorker: "Product Worker not used",
+    assessmentKinds: { task: "Task scoring", component: "Component check", human: "Human review", pending: "Assessment pending" },
+    assessmentOutcomes: { passed: "Passed", failed: "Did not pass", pending: "Pending" },
+    taskUnscored: "The task has no score yet.",
     grading: { passed: "Passed", failed: "Did not pass", ungraded: "Not scored" },
     statuses: { queued: "Queued", running: "Running", completed: "Completed", failed: "Execution failed", timed_out: "Timed out", cancelled: "Cancelled" },
     labels: { appworld: "AppWorld", sheet: "SpreadsheetBench" },
@@ -227,9 +245,14 @@ export default function ResearchFormalEvaluationPage({ account, client }: { acco
     month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit",
   });
   const receipt = selected?.result;
-  const reading = selected?.status === "completed" && !receipt && !detailsLoaded && detailError?.id !== selected.id;
-  const ungraded = selected && !active(selected) && !reading && (!receipt || receipt.grading === "ungraded");
+  const terminal = selected && !active(selected);
+  const reading = terminal && !receipt && !detailsLoaded && detailError?.id !== selected.id;
+  const assessment = terminal ? receipt?.assessment : undefined;
+  const legacyGrade = terminal && !assessment ? receipt?.grading : undefined;
+  const ungraded = terminal && !assessment && !reading && (!legacyGrade || legacyGrade === "ungraded");
   const completedUngraded = selected?.status === "completed" && receipt?.grading === "ungraded";
+  const taskScored = assessment ? assessment.kind === "task" && assessment.outcome !== "pending"
+    : legacyGrade === "passed" || legacyGrade === "failed";
   const confirmRun = confirmation?.max_model_calls === 0 ? t.confirmNoModel : t.confirm;
 
   return <section className="dara-evaluation dara-formal-evaluation" aria-labelledby="dara-formal-heading">
@@ -314,23 +337,35 @@ export default function ResearchFormalEvaluationPage({ account, client }: { acco
         {selected && <section className="dara-evaluation-panel" aria-labelledby="dara-formal-receipt">
           <div className="dara-evaluation-header">
             <h2 id="dara-formal-receipt">{t.receipt}</h2>
-            <span aria-live="polite">{status(selected)}</span>
+            <span className="dara-formal-execution" aria-live="polite">{t.execution}<strong>{status(selected)}</strong></span>
           </div>
           <p>{label(selected.suite)}{receipt && <> · {receipt.task}</>}</p>
-          {selected.problem && <p className="dara-evaluation-error">{selected.problem}</p>}
+          {selected.problem && <p className="dara-evaluation-error dara-formal-receipt-text">{selected.problem}</p>}
           {detailError?.id === selected.id && <p role="alert" className="dara-evaluation-error">{detailError.message}</p>}
           {active(selected) && <p>{t.waiting}</p>}
           {reading && <p role="status">{t.reading}</p>}
           {ungraded && <div aria-live="polite"><strong>{t.grading.ungraded}</strong>
             <p>{completedUngraded ? receipt.mode === "inspect" ? t.inspectionReady : t.sampleReady : t.failNote}</p>
           </div>}
-          {receipt && receipt.grading !== "ungraded" && <strong className="dara-evaluation-grade" data-grade={receipt.grading} aria-live="polite">
-            {t.grading[receipt.grading]}
+          {assessment && <section className="dara-formal-assessment" aria-label={t.review} aria-live="polite">
+            <div className="dara-formal-assessment-head">
+              <h3>{t.assessmentKinds[assessment.kind]}</h3>
+              <span data-outcome={assessment.outcome}>{t.assessmentOutcomes[assessment.outcome]}</span>
+            </div>
+            {assessment.label && <strong className="dara-formal-receipt-text">{assessment.label}</strong>}
+            {assessment.detail && <p className="dara-formal-receipt-text">{assessment.detail}</p>}
+            {!taskScored && <small>{t.taskUnscored}</small>}
+          </section>}
+          {(legacyGrade === "passed" || legacyGrade === "failed") && <strong className="dara-evaluation-grade" data-grade={legacyGrade} aria-live="polite">
+            {t.grading[legacyGrade]}
           </strong>}
           {receipt && <dl className="dara-evaluation-metrics">
             {receipt.mode && <div><dt>{t.purpose}</dt><dd>{t.modes[receipt.mode]}</dd></div>}
-            {receipt.grading !== "ungraded" && receipt.judge && <div><dt>{t.by}</dt><dd>{receipt.judge}</dd></div>}
-            {receipt.grading !== "ungraded" && (receipt.official_environment != null || receipt.recalc_method) && <div><dt>{t.environment}</dt>
+            {typeof receipt.product_worker === "boolean" && <div><dt>{t.executionPath}</dt>
+              <dd>{receipt.product_worker ? t.worker : t.noWorker}</dd>
+            </div>}
+            {taskScored && receipt.judge && <div><dt>{t.by}</dt><dd>{receipt.judge}</dd></div>}
+            {taskScored && (receipt.official_environment != null || receipt.recalc_method) && <div><dt>{t.environment}</dt>
               <dd>{receipt.official_environment == null ? "" : receipt.official_environment ? t.official : t.local}
                 {receipt.official_environment != null && receipt.recalc_method && " · "}{receipt.recalc_method}</dd></div>}
             {receipt.model_calls != null && <div><dt>{t.calls}</dt><dd>{receipt.model_calls} · {[receipt.model, receipt.reasoning_effort].filter(Boolean).join(" · ")}</dd></div>}

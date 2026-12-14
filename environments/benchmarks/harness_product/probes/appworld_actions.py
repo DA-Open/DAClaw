@@ -89,10 +89,12 @@ def apply_action(world, name, params, args, sessions, contents):
         index = args.get("page_index", defaults["page_index"])
         size = args.get("page_limit", defaults["page_limit"])
         if type(index) is int and type(size) is int and size > 0:
+            available = {key for row in result if isinstance(row, dict) for key in row}
+            if fields and result and not set(fields) <= available:
+                return {"read_error": "unknown projected fields", "available_fields": sorted(available)}
             items = ([{key: row[key] for key in fields if key in row} if isinstance(row, dict) else row
                       for row in result] if fields else result)
-            return {"items": items, "available_fields": sorted({key for row in result[:3]
-                                                                 if isinstance(row, dict) for key in row}),
+            return {"items": items, "available_fields": sorted(available),
                     "page_index": index, "page_limit": size,
                     "next_page_to_check": index + 1 if len(result) == size else None}
     if name in {"simple_note.show_note", "file_system.show_file"} and isinstance(result.get("content"), str):
@@ -115,6 +117,28 @@ def dispatch(world, name, params, args, sessions, contents, written):
     expanded = resolved_content(name, args, contents)
     if expanded is None:
         return {"not_executed": "unknown content reference"}
+    if "page_count" in expanded:
+        if name in WRITES or not {"page_index", "page_limit"} <= {p["name"] for p in params}:
+            raise ValueError("page batching is only available on paginated reads")
+        count = expanded["page_count"]
+        if type(count) is not int or not 1 <= count <= 4:
+            raise ValueError("invalid page count")
+        request = {key: value for key, value in expanded.items() if key != "page_count"}
+        combined = None
+        for _ in range(count):
+            page = apply_action(world, name, params, request, sessions, contents)
+            if not isinstance(page, dict) or "next_page_to_check" not in page:
+                return page if combined is None else combined
+            first = page["page_index"] if combined is None else combined["first_page_index"]
+            items = page["items"] if combined is None else combined["items"] + page["items"]
+            candidate = {**page, "items": items, "first_page_index": first}
+            if len(json.dumps(candidate, ensure_ascii=False, allow_nan=False)) > 3000:
+                return page if combined is None else combined
+            combined = candidate
+            if page["next_page_to_check"] is None:
+                break
+            request["page_index"] = page["next_page_to_check"]
+        return combined
     if name not in WRITES:
         return apply_action(world, name, params, expanded, sessions, contents)
     key = sha256(json.dumps([name, expanded], sort_keys=True, allow_nan=False).encode()).hexdigest()
@@ -125,7 +149,7 @@ def dispatch(world, name, params, args, sessions, contents, written):
     return result
 
 
-def observation(result):
+def observation(result, *, read_verified=False):
     text = json.dumps(result, ensure_ascii=False, allow_nan=False)
     if len(text) > 3000:
         return {"observation": json.dumps({"too_large": True, "hint": "use a lower page_limit or narrower filters"})}
@@ -133,8 +157,12 @@ def observation(result):
     if isinstance(result, dict) and {"items", "page_index", "page_limit", "next_page_to_check"} <= result.keys():
         report["page"] = {"index": result["page_index"], "size": result["page_limit"],
                           "next_index": result["next_page_to_check"]}
+        if "first_page_index" in result:
+            report["page"]["first_index"] = result["first_page_index"]
     if isinstance(result, dict) and result.get("verified") is True:
         report["verified_write"] = True
+    if read_verified and not (isinstance(result, dict) and {"read_error", "not_executed"} & result.keys()):
+        report["read_verified"] = True
     return report
 
 
@@ -164,6 +192,9 @@ def play(task, experiment, limit):
         for _ in range(limit):
             data = json.loads(sys.stdin.buffer.readline(12000))
             name, args = data["name"], data["arguments"]
+            if name == "stop" and args == {}:
+                emit({"stopped": True})
+                return
             if name == "finish":
                 if (set(args) != {"answer"} or not isinstance(args["answer"], str)
                         or len(args["answer"]) > 2000):
@@ -182,7 +213,7 @@ def play(task, experiment, limit):
                 result = read_rejection(name, exc)
                 if result is None:
                     raise
-            emit(observation(result))
+            emit(observation(result, read_verified=name not in WRITES))
 
 
 def grade(task, name):

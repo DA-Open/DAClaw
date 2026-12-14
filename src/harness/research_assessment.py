@@ -1,0 +1,66 @@
+"""Project only fixed descriptions and checked verdicts into the account-owned receipt."""
+
+# A component grade must never change the whole-task verdict.
+GRADERS = {
+    "memoryagentbench": ("task", "MemoryAgentBench · substring_exact_match", "仅此检索题。"),
+    "longmemeval-v2": ("component", "历史文本问答", "只核对文本答案，未评截图理解。"),
+    "agentabstain": ("component", "笔记读取与澄清", "检查配对回答，未验证完整 MCP 操作。"),
+    "agenticdatabench": ("task", "AgenticDataBench · compare_csv", "上游单表比较。"),
+    "dsbench": ("component", "DSBench 答案比对", "仅核对单题选项或数值。"),
+    "dataagentbench": ("task", "DataAgentBench · validate", "原始校验器验证当前查询的答案。"),
+    "dataclawbench": ("component", "单答案一致性", "未运行上游语义裁判。"),
+    "dv-world": ("component", "图表数据", "仅核对表格是否完全匹配，图形待评。"),
+    "spider2": ("component", "SQL 编译", "只检查表结构上能否编译，尚未核对数据行。"),
+    "pare": ("task", "PARE 原生任务终态", "按最终状态判定，接受建议不代表已执行。"),
+    "tau2": ("task", "tau2 原生奖励", "仅当单次完整评估取得满分时判为通过。"),
+    "gaia2-cli": ("task", "Gaia2 原生任务终态", "语义检查降级时保留未评分。"),
+}
+
+PENDING = {
+    "halo": "已保存场景行动，需真人评价主动时机和帮助程度。",
+    "longmemeval": "已生成回答，待独立语义评分。",
+    "mempabench": "已有偏好变化前后回答，完整用户模拟与行为评分待完成。",
+    "personamem-v3": "已导出可供独立回放的推荐，尚无完整推荐评分。",
+    "datascibench": "仅生成候选函数。须在隔离环境执行测试。",
+    "bird-interact": "完成首轮答复，仍需模拟用户、数据库与隐藏测试。",
+    "miulife": "智能体阶段结束。还需独立用户模拟和结果核验。",
+    "dacomp-da": "报告已保存，尚需独立 rubric 和 GSB 评分。",
+    "gaia": "须独立核实答案与任务依据。",
+    "gaia2-cli": "语义裁判未完整运行，不能用硬规则结果代替。",
+}
+
+FAILURES = {
+    "delivery_error": "未生成可独立核对的交付文件，未评分。",
+    "budget_exhausted": "本次执行已用完预算，未取得可验证的提交。",
+    "result_schema": "交付结构不符合任务要求，未评分。",
+    "report_numbers": "报告中有数字无法由引用的查询结果核实，未评分。",
+    "verification_failed": "交付未通过产品核验，未评分。",
+    "model_budget_exhausted": "达到模型调用上限，任务尚未完成。",
+    "awaiting_simulator": "仍需模拟用户回复，未代替用户作出决定。",
+    "model_error": "模型调用未完成，未取得可评分的终态。",
+}
+
+
+def pending(suite):
+    human = suite == "halo"
+    return dict(kind="human" if human else "pending", outcome="pending",
+                label="等待真人评分" if human else "等待独立评分",
+                detail=PENDING.get(suite, "缺少完整评分回执，已保留交付结果。"))
+
+
+def project(result, assessment):
+    suite = result["suite"]
+    if (not isinstance(assessment, dict) or set(assessment) != {"suite", "task", "submission_sha256", "passed"}
+            or any(assessment[k] != result[k] for k in ("suite", "task", "submission_sha256"))
+            or not result["submission_sha256"]):
+        raise ValueError("unbound assessment")
+    passed = assessment["passed"]
+    if passed is None:
+        return
+    if type(passed) is not bool or suite not in GRADERS:
+        raise ValueError("invalid assessment")
+    kind, label, detail = GRADERS[suite]
+    outcome = "passed" if passed else "failed"
+    result["assessment"] = dict(kind=kind, outcome=outcome, label=label, detail=detail)
+    if kind == "task":
+        result.update(grading=outcome, judge=label, official_environment=False)

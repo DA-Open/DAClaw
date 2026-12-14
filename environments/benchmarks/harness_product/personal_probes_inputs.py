@@ -1,6 +1,9 @@
 """Pick observed public inputs without projecting answer or scoring fields."""
+from __future__ import annotations
+
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import cached_property
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -19,7 +22,7 @@ from .personal_m2_persona import history, personas, questions
 class Turn:
     name: str
     prompt: str
-    facts: tuple[tuple[str, str], ...]
+    facts: tuple[tuple[str, str], ...] | _ArchivedFacts
     clock: datetime
 
 
@@ -155,10 +158,62 @@ def mempa_probe(root, case=None):
 
 _WORD = re.compile(r"\b[a-zA-Z][a-zA-Z0-9_-]{3,}\b")
 _COMMON = set("what which where when from while does were with about should there their that this have after during before first used using".split())
+_ROW_ID = re.compile(rb'^\{"id":"([0-9a-f]{8})"')
 
 
 def _terms(text):
     return {word.casefold() for word in _WORD.findall(text)} - _COMMON
+
+
+def _trajectory_offsets(path, expected_sha):
+    """Verify and index only the archive. Offsets have no dependency on any question."""
+    digest = sha256()
+    index = {}
+    offset = 0
+    with path.open("rb") as stream:
+        for line in stream:
+            digest.update(line)
+            match = _ROW_ID.match(line)
+            if match is None:
+                raise ValueError("unexpected trajectory row format")
+            key = match[1].decode("ascii")
+            if key in index:
+                raise ValueError("duplicate trajectory ID")
+            index[key] = (offset, len(line))
+            offset += len(line)
+    if digest.hexdigest() != expected_sha:
+        raise ValueError("trajectory archive hash mismatch")
+    return index
+
+
+def _observations(key, row):
+    for index, observed in enumerate(row["states"]):
+        tree = observed.get("accessibility_tree")
+        if isinstance(tree, str) and tree.strip():
+            yield f"Archived browser view {key}, step {index}", tree
+
+
+@dataclass(frozen=True)
+class _ArchivedFacts:
+    path: Path
+    offsets: dict[str, tuple[int, int]]
+
+    def __iter__(self):
+        with self.path.open("rb") as stream:
+            for key, (offset, length) in self.offsets.items():
+                stream.seek(offset)
+                row = json.loads(stream.read(length))
+                if row["id"] != key:
+                    raise ValueError("trajectory did not match its source index")
+                for title, tree in _observations(key, row):
+                    yield from _chunks(title, tree)
+
+    @cached_property
+    def count(self):
+        return sum(1 for _ in self)
+
+    def __len__(self):
+        return self.count
 
 
 def longmem_probe(root, case=None):
@@ -170,10 +225,12 @@ def longmem_probe(root, case=None):
     path = root / "hf/trajectories.jsonl"
     complete = path.is_file()
     if complete:
-        verified(path, ext._LME_T)
+        offsets = _trajectory_offsets(path, ext._LME_T)
         selected = eligible[0]
-        expected = set(haystacks[selected["id"]])
-        corpus = ext._trajectory_records(path, expected)
+        ordered = haystacks[selected["id"]]
+        if not offsets.keys() >= set(ordered):
+            raise ValueError("selected trajectory IDs are absent from the official trajectory file")
+        facts = _ArchivedFacts(path, {key: offsets[key] for key in ordered})
     else:
         path = root / "hf/trajectories-00000000-08388607.prefix"
         corpus = ext._partial_records(path)
@@ -186,20 +243,13 @@ def longmem_probe(root, case=None):
         selected, overlap = max(candidates, key=lambda row: row[1])
         if overlap < 0:
             raise ValueError("no verified observed history for this Small question")
-    ordered = [key for key in haystacks[selected["id"]] if key in corpus]
-    facts = []
-    for key in ordered:
-        for index, observed in enumerate(corpus[key]["states"]):
-            # No old agent thoughts, task goals, outcomes, benchmarks keys,
-            # or prior agent responses. Each field was directly observed.
-            tree = observed.get("accessibility_tree")
-            if not isinstance(tree, str) or not tree.strip():
-                continue
-            facts.extend(_chunks(f"Archived browser view {key}, step {index}", tree))
-    if not facts:
+        ordered = [key for key in haystacks[selected["id"]] if key in corpus]
+        facts = tuple(fact for key in ordered for title, tree in _observations(key, corpus[key])
+                      for fact in _chunks(title, tree))
+    if len(facts) == 0:
         raise ValueError("no usable archived text observations")
     question = selected["question"] + "\n\nReturn the final answer using \\boxed{your answer}."
-    return Probe(selected["id"], (Turn("reply", question, tuple(facts), datetime(2027, 1, 1, tzinfo=UTC)),),
+    return Probe(selected["id"], (Turn("reply", question, facts, datetime(2027, 1, 1, tzinfo=UTC)),),
                  {"history_count": len(ordered), "expected_history": 100, "history_ids": ordered,
                   "scope": "full text haystack" if complete else "verified prefix diagnostic",
                   "screenshots_included": False, "source": path.name,

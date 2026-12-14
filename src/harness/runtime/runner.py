@@ -14,9 +14,9 @@ Each round:
    and pass it to ToolGateway (which reserves the tool budget). ``needs_approval`` or
    ``unknown`` ends the attempt in ``waiting`` with a checkpoint; the model
    is not allowed to try the same action another way (spec 5.2).
-   ``candidate_result``: hand it to the Verifier. Only ``passed`` gives
-   ``succeeded``. ``failed`` ends the task (no automatic repair rounds in the
-   first version, spec 6.3). ``inconclusive`` waits for the user.
+   ``candidate_result``: allow one bounded analysis preflight repair, then
+   hand the final candidate to the Verifier. Only ``passed`` gives
+   ``succeeded``. ``inconclusive`` waits for the user.
 
 The Runner never changes task status: it returns a ``TaskOutcome`` that
 TaskService commits. It writes the attempt's run record (``model_version``,
@@ -116,6 +116,7 @@ _PUBLIC_WEB_CALL_ID = "call_dara_public_verification"
 _FALLBACK_PAGES = "dialogue_fallback_pages"
 _LOCAL_RECHECK_QUERY = "dialogue_local_recheck_query"
 _LOCAL_RECHECK_PAGE = "dialogue_local_recheck_page"
+_ANALYSIS_PREFLIGHT = "analysis_preflight"
 
 
 @dataclass
@@ -137,6 +138,7 @@ class _Run:
     model_failures: int = 0
     model_version: str | None = None
     verified_local_answer: str | None = None
+    analysis_rejected: CandidateResult | None = None
 
     @property
     def lease(self):
@@ -219,7 +221,9 @@ class AgentRunner:
         if configuration_error:
             return self._failed(run, ErrorCode.INVALID_REQUEST, configuration_error)
         effective = analysis_pack(task.capability_ref, task.agent_role, self._features.get(task.scope_id, FeatureFlags()))
-        submission = msg.ANALYSIS_SUBMIT_RESULT_SPEC if effective == ANALYSIS_V5 else msg.SUBMIT_RESULT_SPEC
+        submission = msg.SUBMIT_RESULT_SPEC
+        if effective in VERSIONED_ANALYSIS:
+            submission = msg.ANALYSIS_SUBMIT_RESULT_SPEC if effective == ANALYSIS_V5 else msg.CURRENT_ANALYSIS_SUBMIT_RESULT_SPEC
         if task.capability_ref == "table_preview@1":
             from ..project_preview import execute_preview
             return await execute_preview(self.dialogue, self._gateway, self._verifier, task, execution)
@@ -265,6 +269,8 @@ class AgentRunner:
                 return stop
             remaining = RemainingBudget.for_task(task, self._clock())
             if remaining.model_calls <= 0 or remaining.total_tokens <= 0:
+                if run.analysis_rejected is not None:
+                    return await self._finish(task, run, run.analysis_rejected)
                 return self._exhausted(run, remaining)
             call = ToolCall(tool=PUBLIC_WEB_TOOL, args={"query": PUBLIC_WEB_PLAN_QUERY},
                             native_call_id=_PUBLIC_WEB_CALL_ID)
@@ -330,7 +336,7 @@ class AgentRunner:
                                         "tool budget exhausted before a transformation passed")
             delivery_due, token_wrap_up = (False, False)
             if effective in VERSIONED_ANALYSIS:
-                delivery_due, token_wrap_up = self._analysis_budget(run, remaining, submission, task.limits)
+                delivery_due, token_wrap_up = self._analysis_budget(task, run, remaining, submission)
             await self._remind(task, run, remaining, analysis_delivery_due=delivery_due, token_wrap_up=token_wrap_up)
             wrap_up = token_wrap_up or self._reminders.is_wrap_up(remaining)
             step = await self._call_model(task, run, remaining, wrap_up, submission)
@@ -339,10 +345,15 @@ class AgentRunner:
                 advice = _book_advice(step.candidate.summary) if isinstance(step, AssistantStep) and step.candidate else ""
                 return await self._finish(task, run, CandidateResult(summary=run.verified_local_answer + advice))
             if isinstance(step, TaskOutcome):
+                if (run.analysis_rejected is not None and step.error is not None
+                        and step.error.code in (ErrorCode.BUDGET_EXHAUSTED, ErrorCode.MODEL_ERROR)):
+                    return await self._finish(task, run, run.analysis_rejected)
                 return step
             if step is None:
                 continue  # retryable model failure, budget permitting
             if step.kind is StepKind.CANDIDATE_RESULT:
+                if effective in VERSIONED_ANALYSIS and await self._retry_analysis_submission(task, run, step, submission):
+                    continue
                 return await self._finish(task, run, step.candidate)
             outcome = await self._tools(task, run, step, wrap_up, run.steps)
             if outcome is not None:
@@ -392,17 +403,22 @@ class AgentRunner:
             f"budget used up ({', '.join(used) or 'limits'}) before a result was returned",
         )
 
-    def _analysis_budget(self, run: _Run, remaining: RemainingBudget, submission: ToolSpec,
-                         limits: Limits) -> tuple[bool, bool]:
+    def _analysis_budget(self, task: Task, run: _Run, remaining: RemainingBudget,
+                         submission: ToolSpec) -> tuple[bool, bool]:
         min_output = min(int(getattr(run.model, "max_output_tokens", 4096)), MIN_OUTPUT_TOKENS)
-        wrap_notice = msg.user(self._reminders.text("wrap_up", remaining, limits), kind="budget_reminder")
+        wrap_notice = msg.user(self._reminders.text("wrap_up", remaining, task.limits), kind="budget_reminder")
         submit_cost = context_sizes.measure([*run.messages, wrap_notice], [submission]).est_tokens + min_output
         tool_cost = context_sizes.measure(run.messages, [*run.tools, submission]).est_tokens + min_output
-        delivery_due = (remaining.model_calls <= self._reminders.config.reserve_model_calls + 2
+        delivery_due = (remaining.model_calls <= self._reminders.config.reserve_model_calls + 4
                         or remaining.tool_calls <= 3 or remaining.total_tokens < 2 * tool_cost + submit_cost)
         # A resumed run can compact its checkpoint history and keep using tools.
         # For a live run, try the lighter submission if only that request fits.
-        token_wrap_up = run.context.checkpoint is None and submit_cost <= remaining.total_tokens < tool_cost
+        token_wrap_up = False
+        if run.context.checkpoint is None and remaining.total_tokens < tool_cost:
+            token_wrap_up = (submit_cost <= remaining.total_tokens or (
+                submission is msg.CURRENT_ANALYSIS_SUBMIT_RESULT_SPEC
+                and _analysis_submission_receipts(run.messages, task.acceptance.required_artifacts) is not None
+            ))
         return delivery_due, token_wrap_up
 
     async def _remind(self, task: Task, run: _Run, remaining: RemainingBudget, *,
@@ -435,13 +451,19 @@ class AgentRunner:
         # Reserve an image allowance without serializing binary pixels into the audit trail.
         image_allowance = 4096 * len(images)
         sizes = context_sizes.measure(run.messages, tools)
-        if run.context.checkpoint is not None:
+        compact_analysis = wrap_up and submission is msg.CURRENT_ANALYSIS_SUBMIT_RESULT_SPEC
+        if run.context.checkpoint is not None or compact_analysis:
             reserved_tokens = sum(
                 r.reserved.total_tokens for r in await self._repos.usage.open_reservations(task.id)
             )
             input_limit = remaining.total_tokens - reserved_tokens - image_allowance - min(max_output, MIN_OUTPUT_TOKENS)
             if sizes.est_tokens > input_limit:
-                run.messages = _trim_resumed_history(run.messages, tools, input_limit)
+                receipt_note = (_analysis_submission_receipts(run.messages, task.acceptance.required_artifacts)
+                                if compact_analysis else None)
+                if receipt_note is not None:
+                    run.messages = _trim_resumed_history([*run.messages, receipt_note], tools, input_limit)
+                elif run.context.checkpoint is not None:
+                    run.messages = _trim_resumed_history(run.messages, tools, input_limit)
                 sizes = context_sizes.measure(run.messages, tools)
         context = run.context.model_copy(
             update={"messages": list(run.messages), "tool_specs": tools, "remaining_budget": remaining}
@@ -790,6 +812,49 @@ class AgentRunner:
 
     # -- result -----------------------------------------------------------------
 
+    async def _retry_analysis_submission(self, task: Task, run: _Run, step: AssistantStep, submission: ToolSpec) -> bool:
+        # A resumed task can lose its source permissions. A missing report in
+        # that case is not a formatting defect the model should try to repair.
+        if run.context.checkpoint is not None and not step.candidate.artifact_refs and any(
+            m.get("role") == "tool" and m.get("name") == "memory.read" and m.get("is_error")
+            for m in run.messages
+        ):
+            return False
+        preflight = getattr(self._verifier, "preflight_analysis", None)
+        if preflight is None or run.analysis_rejected is not None or any(
+            message.get("kind") == _ANALYSIS_PREFLIGHT for message in run.messages
+        ):
+            return False
+        task = await self._repos.tasks.get(run.lease.scope_id, task.id)
+        remaining = RemainingBudget.for_task(task, self._clock())
+        if remaining.model_calls < 1 or remaining.seconds <= 0:
+            return False
+        failures = await preflight(step.candidate, task)
+        if not failures:
+            return False
+        details = "\n".join(f"- {check.id}: {check.detail[:300]}" for check in failures[:5])
+        text = ("Submission preflight found problems. Correct these using this task's existing evidence and tool receipts. "
+                "Reuse valid outputs. Write a corrected artifact only when needed, then call submit_result alone.\n" + details)
+        calls = run.messages[-1].get("tool_calls", [])
+        feedback = (msg.tool_result(calls[0]["id"], msg.SUBMIT_RESULT, text, is_error=True) | {"kind": _ANALYSIS_PREFLIGHT}
+                    if calls else msg.user(text, kind=_ANALYSIS_PREFLIGHT))
+        messages = [*run.messages, feedback]
+        min_output = min(int(getattr(run.model, "max_output_tokens", 4096)), MIN_OUTPUT_TOKENS)
+        submit_cost = context_sizes.measure(messages, [submission]).est_tokens + min_output
+        if submit_cost > remaining.total_tokens:
+            return False
+        needs_artifact = any(check.id == "required_sections" or (
+            check.id == "report_numbers" and not check.detail.startswith(("summary:", "evidence["))
+        ) for check in failures)
+        if needs_artifact:
+            tool_cost = context_sizes.measure(messages, [*run.tools, submission]).est_tokens + min_output
+            if self._reminders.is_wrap_up(remaining) or tool_cost + submit_cost > remaining.total_tokens:
+                return False
+        run.analysis_rejected = step.candidate
+        run.messages.append(feedback)
+        await self._checkpoint(task, run, run.steps, pending=[], stage=_ANALYSIS_PREFLIGHT, action_ids=[])
+        return True
+
     async def _finish(self, task: Task, run: _Run, candidate: CandidateResult | None) -> TaskOutcome:
         assert candidate is not None
         preference = (candidate.personal_preference
@@ -814,7 +879,6 @@ class AgentRunner:
             )
         problems = [c.id + (f": {c.detail}" if c.detail else "") for c in verification.checks if c.status is not VerificationStatus.PASSED]
         if verification.status is VerificationStatus.FAILED:
-            # First version: no automatic repair rounds (spec 6.3).
             return self._failed(
                 run,
                 ErrorCode.VERIFICATION_FAILED,
@@ -1009,6 +1073,35 @@ def _trim_resumed_history(
     notice = msg.user(_TRIM_NOTICE_TEXT, kind=_TRIM_NOTICE_KIND)
     with_notice = [*best[:prefix_end], notice, *best[prefix_end:]]
     return with_notice if fits(with_notice) else best
+
+
+def _analysis_submission_receipts(messages: list[dict[str, Any]], required: list[str]) -> dict[str, Any] | None:
+    """Keep IDs from successful tool receipts available in a compact submission turn."""
+    artifacts: dict[str, str] = {}
+    evidence: list[str] = []
+    for message in messages:
+        if message["role"] != "tool" or message.get("is_error"):
+            continue
+        name = message.get("name")
+        head = message["content"].split("\n", 3)[:3]
+        if name == "artifacts.write":
+            found = re.fullmatch(r"wrote artifact 'analysis' as (art_[a-f0-9]{32}) \(\d+ bytes\)", head[1]) if len(head) > 1 else None
+            if found:
+                artifacts["analysis"] = found[1]
+        elif name in ("data.query", "charts.render", "reports.render"):
+            key = {"data.query": "query", "charts.render": "chart", "reports.render": "report"}[name]
+            ref = next((line.removeprefix(f"{key}_ref: ") for line in head if line.startswith(f"{key}_ref: ")), "")
+            if not re.fullmatch(r"art_[a-f0-9]{32}", ref):
+                continue
+            if key == "query":
+                evidence.append(ref)
+            else:
+                artifacts[key] = ref
+    if not evidence or not {"analysis", *required}.issubset(artifacts):
+        return None
+    return msg.user("Submission only. Use the successful receipts already obtained for this task. "
+                    "Artifact IDs: " + canonical_json(artifacts) + ". Current query receipt IDs: "
+                    + canonical_json(list(dict.fromkeys(evidence))), kind="analysis_submission_receipts")
 
 
 def _logical_key(step: int, index: int) -> str:

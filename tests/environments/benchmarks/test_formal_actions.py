@@ -219,24 +219,27 @@ async def test_question_cap_counts_queries_not_documents(tmp_path, monkeypatch):
 async def test_cost_cap_is_shared_across_roles(tmp_path, monkeypatch):
     from contextlib import asynccontextmanager
     from environments.benchmarks.harness_product import extended_tau2_live as tau, interactive_generate as cli
+    from harness.runtime.models import result_step
 
     @asynccontextmanager
     async def fake_model(cap):
         yield SimpleNamespace(calls=[])
 
     def fake_callback(model):
-        async def generate(view):
+        async def generate(view, *, worker_context=None, max_output_tokens=None):
             model.calls.append(view["role"])
-            return "ok"
+            answer = {"text": "ok"}
+            return (answer, result_step("ok")) if worker_context is not None else answer
         return generate
 
     async def simulate(*args, choose_agent, choose_user, choose_judge, **options):
+        messages = [{"role": "user", "content": "Simulated customer turn."}]
         with pytest.raises(ValueError):
             await choose_agent({"role": "judge"})
-        assert await choose_user({"role": "user"}) == "ok"
-        assert await choose_agent({"role": "agent"}) == "ok"
+        assert await choose_user({"role": "user", "messages": messages}) == {"text": "ok"}
+        assert await choose_agent({"role": "agent", "messages": messages}) == {"text": "ok"}
         with pytest.raises(ValueError):
-            await choose_judge({"role": "judge"})
+            await choose_judge({"role": "judge", "messages": messages})
         return {"trials_evaluated": 0, "trials_without_full_score": 1}
 
     monkeypatch.setenv("DARA_EVAL_FORMAL_KEY_ENV", "OPENAI_API_KEY")

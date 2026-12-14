@@ -16,10 +16,12 @@ from uuid import uuid4
 from .evaluation_profile import FORMAL_EFFORT, FORMAL_MODEL as _MODEL
 from .research_evaluation_runner import _office, _root, _stop
 from .research_benchmarks import PERSONAL, SAMPLES, check_files
+from .research_assessment import FAILURES, GRADERS, pending, project
 
 
 _MODULE = "environments.benchmarks.harness_product.trial"
 _SAMPLE_MODULE = "environments.benchmarks.harness_product.sample_run"
+_GRADE_MODULE = "environments.benchmarks.harness_product.sample_grade"
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _MAX_MODEL_CALLS = 2
 _TIMEOUT = 240
@@ -144,6 +146,28 @@ def _sample_artifact(suite):
     }.get(suite, "result.json" if suite in PERSONAL else "product-evidence.json")
 
 
+def _recover_attempts(output, suite, result):
+    """Recover bounded usage only. An interrupted solver cannot attest a submission."""
+    if suite not in ("agenticdatabench", "dacomp-da", "miulife") or result["model_calls"] is not None:
+        return
+    miu = suite == "miulife"
+    path = output / "sample" / ("progress.json" if miu else "run.json")
+    try:
+        record = _document(_read(path, _ARTIFACT_LIMIT))
+    except (ValueError, OSError, RecursionError):
+        return
+    if str(record.get("case")) != SAMPLES[suite].task or (not miu and record.get("suite") != suite):
+        return
+    calls = record.get("model_calls" if miu else "adapter_calls")
+    if type(calls) is int and 1 <= calls <= SAMPLES[suite].calls:
+        result["model_calls"] = calls
+
+
+def _trial_digest(output):
+    # Even identical submissions from separate attempts must not share a verdict.
+    return sha256(output.name.encode() + b"\0" + _read(output / "sample.json", _JSON_LIMIT)).hexdigest()
+
+
 def _sample_receipt(output, suite, result):
     spec = SAMPLES[suite]
     info = _document(_read(output / "sample.json", _JSON_LIMIT))
@@ -155,8 +179,11 @@ def _sample_receipt(output, suite, result):
             or type(info.get("verified")) is not bool):
         raise ValueError("invalid sample receipt")
     result.update(model_calls=calls, elapsed_seconds=elapsed)
+    if type(info.get("product_worker")) is bool:
+        result["product_worker"] = info["product_worker"]
     if not info["verified"]:
-        return "failed", "此题未通过执行核验，未计分。", result
+        reason = info.get("failure_code")
+        return "failed", FAILURES.get(reason if isinstance(reason, str) else "", "此题未通过执行核验，未计分。"), result
     name = info.get("evidence")
     if name != _sample_artifact(suite):
         raise ValueError("invalid sample evidence")
@@ -362,7 +389,11 @@ class FormalEvaluationRunner:
     async def _invoke(self, root, output, stage, args, env, solve_key=None):
         if os.name == "posix" and stage == "grade":
             env = env | {"DARA_EVAL_MANAGED_GRADE": "1"}
-        module = _SAMPLE_MODULE if stage == "solve" and len(args) > 1 and args[1] in SAMPLES else _MODULE
+        module = _MODULE
+        if len(args) > 1 and args[1] in SAMPLES:
+            module = _SAMPLE_MODULE if stage == "solve" else _GRADE_MODULE
+        if stage != "solve" and solve_key is not None:
+            raise ValueError("a grade must not inherit model access")
         process_env = env
         if solve_key is not None:
             key = "OPENAI_OFFICIAL_KEY" if module == _SAMPLE_MODULE and args[1] in PERSONAL else "OPENAI_API_KEY"
@@ -390,6 +421,33 @@ class FormalEvaluationRunner:
                 await _stop(child, env)
             raise
 
+    async def _assess(self, root, output, suite, result):
+        result["assessment"] = pending(suite)
+        if suite not in GRADERS:
+            return
+        assessment = output / "assessment.json"
+        if os.path.lexists(assessment):
+            raise ValueError("assessment predates grade")
+        binding = _trial_digest(output)
+        dependencies = {}
+        if suite == "memoryagentbench":
+            python = self.environ.get("DARA_EVAL_MAB_PYTHON")
+            if python and Path(python).is_absolute() and _check_path(Path(python)):
+                dependencies["DARA_EVAL_MAB_PYTHON"] = python
+        with TemporaryDirectory(prefix=".formal-grade-", dir=output.parent, ignore_cleanup_errors=True) as home:
+            env = self._child_environment(home, dependencies)
+            code = await self._invoke(root, output, "grade", ("--suite", suite), env)
+        artifact = output / "sample" / _sample_artifact(suite)
+        if sha256(_read(artifact, _ARTIFACT_LIMIT)).hexdigest() != result["submission_sha256"]:
+            raise ValueError("sample changed during grade")
+        if code:
+            result["assessment"]["detail"] = "独立评分环境未完成核验，已保留交付结果。"
+            return
+        report = _document(_read(assessment, _JSON_LIMIT))
+        if binding != _trial_digest(output) or report.pop("trial_sha256", None) != binding:
+            raise ValueError("assessment does not match this run")
+        project(result, report)
+
     async def run(self, suite: str, actor, *, features=None) -> tuple[str, str | None, dict]:
         from .evaluation_profile import product_environment
 
@@ -408,6 +466,7 @@ class FormalEvaluationRunner:
             return "failed", reason, result
 
         phase = "求解"
+        output = None
         try:
             runs = root / "runs"
             runs.mkdir(mode=0o700, exist_ok=True)
@@ -433,9 +492,14 @@ class FormalEvaluationRunner:
                 success = await self._invoke(root, output, "solve", ("--suite", suite, "--formal-gpt"), env, key)
                 del key
             if success:
+                _recover_attempts(output, suite, result)
                 return "failed", "正式评测求解失败，未评分。", result
             if suite in SAMPLES:
-                return _sample_receipt(output, suite, result)
+                status, problem, result = _sample_receipt(output, suite, result)
+                if status == "completed" and suite != "dabstep":
+                    phase = "评分"
+                    await self._assess(root, output, suite, result)
+                return status, problem, result
             summary, proof = _submission(output, suite)
             result.update(proof)
             phase = "评分"
@@ -452,6 +516,10 @@ class FormalEvaluationRunner:
             result.update(_grade(output, suite, result))
             return "completed", None, result
         except TimeoutError:
+            if output is not None:
+                _recover_attempts(output, suite, result)
             return "timed_out", f"正式评测{phase}超时，未取得有效评分。", result
         except (OSError, ValueError, RuntimeError):
+            if output is not None:
+                _recover_attempts(output, suite, result)
             return "failed", f"正式评测{phase}回执不可用，未取得有效评分。", result

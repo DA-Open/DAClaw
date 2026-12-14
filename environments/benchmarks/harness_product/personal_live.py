@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 
 from harness.contracts import Acceptance, ContextBundle, RemainingBudget
 
+from .interactive_worker import native_context
 from .personal_p1 import _pinned_source
 
 
@@ -49,7 +50,7 @@ async def _call(child, callbacks, audit, cap, counts):
 
 
 async def run_live(dataset, data, out, *, case, callbacks, native_python=None, repeat=1, max_calls=100,
-                   max_turns=10, timeout=240):
+                   max_turns=10, timeout=240, pare_execute_iterations=1):
     """Select one published case and repeat fresh native runs.
 
     Callbacks accept a role and role-local messages, and return native-protocol text.
@@ -60,6 +61,8 @@ async def run_live(dataset, data, out, *, case, callbacks, native_python=None, r
             or any(type(value) is not int or not 1 <= value <= bound for value, bound in
                    ((repeat, 20), (max_calls, 500), (max_turns, 100), (timeout, 3600)))):
         raise ValueError("invalid proactive benchmark selection or limits")
+    if type(pare_execute_iterations) is not int or not 1 <= pare_execute_iterations <= 20:
+        raise ValueError("PARE execute iterations must be between 1 and 20")
     data, out = Path(data).resolve(strict=True), Path(out).resolve()
     source = _pinned_source(dataset, data).resolve(strict=True)
     if out.is_relative_to(data) or out.is_relative_to(source):
@@ -81,9 +84,10 @@ async def run_live(dataset, data, out, *, case, callbacks, native_python=None, r
             with TemporaryDirectory(prefix="dara-proactive-live-") as cwd, (
                 trial / "native.log"
             ).open("xb") as log, (trial / "model-calls.jsonl").open("x", encoding="utf-8") as audit:
+                settings = (["--pare-execute-iterations", str(pare_execute_iterations)] if dataset == "pare" else [])
                 child = await asyncio.create_subprocess_exec(
                     str(binary), "-I", "-B", "-X", "utf8", str(_CHILD), dataset, str(source), case,
-                    str(trial), str(max_turns), str(index + 1), cwd=cwd,
+                    str(trial), str(max_turns), str(index + 1), *settings, cwd=cwd,
                     env=env | dict.fromkeys(("TEMP", "TMP", "TMPDIR"), cwd), limit=_MAX_WIRE,
                     stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=log,
                 )
@@ -117,23 +121,26 @@ def dara_text(adapter, *, max_output_tokens=2048):
     """Preserve the benchmark's text/JSON protocol through Dara's model adapter."""
     if type(max_output_tokens) is not int or max_output_tokens < 16:
         raise ValueError("invalid output token limit")
+    output_limit = max_output_tokens
 
-    async def choose(view):
+    async def choose(view, *, worker_context=None, max_output_tokens=None):
         messages = view["messages"]
         if not messages or any(
             row["role"] not in ("system", "user", "assistant") or not isinstance(row["content"], str)
             for row in messages
         ):
             raise ValueError("unexpected message in text-only proactive model protocol")
-        context = ContextBundle(
-            task_id="proactive-" + view["role"], goal="Follow the simulated environment protocol.",
+        goal = "Follow the simulated environment protocol."
+        context = (native_context(worker_context, messages, [], goal) if worker_context is not None else ContextBundle(
+            task_id="proactive-" + view["role"], goal=goal,
             acceptance=Acceptance(), messages=messages, tool_specs=[],
-            remaining_budget=RemainingBudget(model_calls=1, tool_calls=0, total_tokens=max_output_tokens,
+            remaining_budget=RemainingBudget(model_calls=1, tool_calls=0, total_tokens=output_limit,
                                              seconds=0, fraction=1),
-        )
-        step = await adapter.next_step(context, max_output_tokens=max_output_tokens)
+        ))
+        cap = min(output_limit, max_output_tokens or output_limit)
+        step = await adapter.next_step(context, max_output_tokens=cap)
         if step.tool_calls or step.candidate is None:
             raise ValueError("expected a native-protocol text reply")
-        return step.candidate.summary
+        return (step.candidate.summary, step) if worker_context is not None else step.candidate.summary
 
     return choose

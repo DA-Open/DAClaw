@@ -38,8 +38,8 @@ SAMPLES = {
                           ("longmemeval_s_cleaned.json",), 20),
     "memoryagentbench": Sample("MemoryAgentBench", "memory", "ruler_qa1_197K_no0", "用连续历史回答一个检索问题。",
                                ("data/Accurate_Retrieval-00000-of-00001.parquet",), 20),
-    "longmemeval-v2": Sample("LongMemEval-V2 Small", "memory", "d63e8a7f", "仅诊断可验证的历史文本，未含轨迹截图。",
-                             ("hf/questions.jsonl", "hf/haystacks/lme_v2_small.json"), 8),
+    "longmemeval-v2": Sample("LongMemEval-V2 Small", "memory", "d63e8a7f", "按顺序导入此题的 100 条轨迹文本，不含截图。",
+                             ("hf/questions.jsonl", "hf/haystacks/lme_v2_small.json", "hf/trajectories.jsonl"), 8),
     "mempabench": Sample("MemPABench", "memory", "user_a/fin_01", "对比事件前后两次回答，未含模拟用户。",
                          ("user_a/Authoring",), 8),
     "personamem-v3": Sample("PersonaMem-v3", "memory", "1/1:0000:151732", "依据指定时间前的历史推荐。",
@@ -69,16 +69,14 @@ def check_files(folder: Path, spec: Sample):
     for name in spec.files:
         path = folder / name
         try:
-            if path.resolve(strict=True) == path and (path.is_dir() or (path.is_file() and path.stat().st_size)):
+            if path.resolve(strict=True) == path and (
+                (path.is_dir() and any(path.iterdir())) or (path.is_file() and path.stat().st_size)
+            ):
                 found += 1
         except (OSError, RuntimeError):
             continue
     if found != len(spec.files):
         return "partial" if found else "missing"
     if folder.name == "spider2" and not any((folder / name).is_file() for name in ("source.zip", "source.zip.part")):
-        return "partial"
-    if folder.name == "longmemeval-v2" and not any(
-        (folder / "hf" / name).is_file() for name in ("trajectories.jsonl", "trajectories-00000000-08388607.prefix")
-    ):
         return "partial"
     return "present"

@@ -198,7 +198,12 @@ async def _execute(args, root, case, files):
         else:
             async with model_for(args.model_url, args.model, LIMITS.max_model_calls, False,
                                  formal_gpt=args.formal_gpt) as model:
-                result = await _project(runtime, model, case.prompt, files, bindings)
+                prompt = case.prompt
+                if getattr(args, "dataset", None) == "dsbench":
+                    prompt += ("\n\nOutput contract: In the Answer section of the report, give only the option "
+                               "letter for a multiple choice question, or the numeric result alone for a numeric "
+                               "question. Keep required citation markers. Put the method in Evidence.")
+                result = await _project(runtime, model, prompt, files, bindings)
     write_json(out / "product-evidence.json", result)
     return result
 

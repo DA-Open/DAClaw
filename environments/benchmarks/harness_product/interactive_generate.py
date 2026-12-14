@@ -1,9 +1,12 @@
-"""Metered entry for isolated native simulators, not a daily-account integration."""
+"""Run a native interactive benchmark with the evaluated roles on Dara Workers."""
 import argparse
 import asyncio
 from contextlib import AsyncExitStack
 from pathlib import Path
 
+from harness.runtime.models.base import ModelError
+
+from .interactive_worker import native_worker, quota_exhausted
 from .personal_common import formal_model
 from .product import formal_config, write_json
 
@@ -23,31 +26,65 @@ async def execute(args):
         raise ValueError("select a tau2 domain")
     roles = {"tau2": ("agent", "user", "judge"), "pare": ("observe", "user", "execute"),
              "halo": ("agent",)}[args.dataset]
+    worker_roles = {"observe", "execute"} if args.dataset == "pare" else {"agent"}
+    execute_iterations = getattr(args, "pare_execute_iterations", 4)
+    if args.dataset == "pare" and not 1 <= execute_iterations <= 20:
+        raise ValueError("select 1 to 20 PARE execution iterations")
     config = formal_config()
     config.api_key()
     args.out.mkdir(parents=True, exist_ok=False)
     trial = args.out / "native"
     report = dict(dataset=args.dataset, case=args.case, model=config.model, effort=config.reasoning_effort,
                   credential_env=config.api_key_env, max_calls=args.max_calls, repeat=args.repeat,
-                  status="failed", product_worker=False, leaderboard=False)
+                  status="failed", product_worker=False, leaderboard=False,
+                  worker_roles=sorted(worker_roles), native_roles=sorted(set(roles) - worker_roles),
+                  native_path="native/tau2-text.json" if args.dataset == "tau2" else "native/run.json",
+                  worker_turns=[], worker_routes=[], native_retries=[])
     models = {}
     if args.dataset == "pare":
         report["format_reminder"] = PARE_FORMAT
+        report["pare_execute_iterations"] = execute_iterations
     try:
         async with AsyncExitStack() as stack:
             for role in roles:
                 models[role] = await stack.enter_async_context(formal_model(args.max_calls))
             factory = tau.dara_decider if args.dataset == "tau2" else proactive.dara_text
 
+            def guard(role):
+                if role not in models or sum(len(m.calls) for m in models.values()) >= args.max_calls:
+                    raise ModelError("combined model call budget exhausted")
+
+            deliver = await stack.enter_async_context(native_worker(
+                config.model, guard, report["worker_turns"], report["worker_routes"]))
+
             def callback(role):
                 decide = factory(models[role])
 
                 async def choose(view):
-                    if view.get("role") != role or sum(len(m.calls) for m in models.values()) >= args.max_calls:
-                        raise ValueError("role mismatch or combined model call budget exhausted")
+                    if view.get("role") != role:
+                        raise ValueError("native role mismatch")
+                    try:
+                        guard(role)
+                    except ModelError as exc:
+                        raise ValueError(exc.message) from None
                     if args.dataset == "pare":
-                        view = dict(view, messages=[*view["messages"], {"role": "user", "content": PARE_FORMAT}])
-                    return await decide(view)
+                        # Same grammar for independent users and evaluated roles.
+                        # Keep it in the instruction prefix, after native role policy.
+                        messages = view["messages"]
+                        index = next((i for i, item in enumerate(messages) if item["role"] != "system"), len(messages))
+                        view = dict(view, messages=[*messages[:index], {"role": "system", "content": PARE_FORMAT},
+                                                    *messages[index:]])
+                    if role in worker_roles:
+                        return await deliver(role, view, decide)
+                    try:
+                        return await decide(view)
+                    except ModelError as error:
+                        if args.dataset != "pare" or role != "user" or not error.retryable or quota_exhausted(error):
+                            raise
+                        guard(role)
+                        report["native_retries"].append({"role": role, "http_status": error.status_code,
+                                                         "responded": error.details.get("responded")})
+                        return await decide(view)
 
                 return choose
 
@@ -63,8 +100,11 @@ async def execute(args):
                 native = await proactive.run_live(args.dataset, args.root / "official", trial, case=args.case,
                                                   callbacks={role: callback(role) for role in roles},
                                                   native_python=args.native_python, repeat=args.repeat,
-                                                  max_calls=args.max_calls, max_turns=args.max_steps)
+                                                  max_calls=args.max_calls, max_turns=args.max_steps,
+                                                  pare_execute_iterations=execute_iterations)
                 complete = native["trials_failed"] == 0
+            report["product_worker"] = bool(report["worker_turns"]) and all(row["verified"] for row in report["worker_turns"])
+            complete = complete and report["product_worker"]
             report["status"] = "native_run_completed" if complete else "incomplete"
             return complete
     finally:
@@ -84,5 +124,6 @@ if __name__ == "__main__":
     p.add_argument("--repeat", type=int, default=1)
     p.add_argument("--max-calls", type=int, required=True)
     p.add_argument("--max-steps", type=int, required=True)
+    p.add_argument("--pare-execute-iterations", type=int, default=4)
     p.add_argument("--formal-gpt", action="store_true", required=True)
     raise SystemExit(0 if asyncio.run(execute(p.parse_args())) else 1)

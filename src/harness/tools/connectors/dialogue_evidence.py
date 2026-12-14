@@ -24,6 +24,7 @@ from .files import _Base, _failed
 _TURN_REF = re.compile(r"^turn:(msg_[0-9a-f]{32})@(task_[0-9a-f]{32})$")
 _URL = re.compile(r"https?://[^\s<>\"'，。！？；、（）]+", re.IGNORECASE)
 _HISTORY_READ_LIMIT = 32_000
+_FACT_BODY_CANDIDATES = 64
 
 
 class Query(BaseModel):
@@ -40,6 +41,12 @@ _MULTIPLE_FACTS = re.compile(
     r"对比|比较|分别|各自|每[一条份个]|所有|两[条份个]|"
     r"\b(?:compar(?:e|ing|ison)|both|all|each|multiple|side[- ]by[- ]side)\b", re.I,
 )
+_REVIEW_FACTS = re.compile(
+    r"\b(?:read|check|review|consult)\s+(?:several|a few)\s+"
+    r"(?:(?:relevant|matching|authorized|saved)\s+){0,4}(?:facts|records|observations)\b|"
+    r"(?:查阅|查找|核对|参考)\s*(?:几条|多条|若干条)(?:相关的?|已保存的?)*(?:事实|记录|观察)",
+    re.I,
+)
 _SINGLE_FACT = re.compile(
     r"(?:不要|不用|不必|无需|别|不需要)\s*(?:比较|对比)|只(?:想|要|查|读)\s*一[条份个]|"
     r"\b(?:(?:do not|don['’]t|no need to)\s+compare|(?:only|just) one)\b", re.I,
@@ -49,6 +56,11 @@ _FACT_CLARIFY = "有多条可能的事实记录。请先问清用户指的是哪
 
 def _fact_name(text):
     return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
+
+
+def _fact_terms(query):
+    words = (_fact_name(word).strip(".,:;!?，。；：！？\"'“”‘’()（）") for word in query.split())
+    return list(dict.fromkeys(word for word in words if word))[:3]
 
 
 class HistoryRead(BaseModel):
@@ -127,7 +139,7 @@ async def _search_facts(dialogue, actor, task, args, current):
         return ToolResult(status=ToolStatus.SUCCEEDED, summary="[]")
     filters = dict(now=dialogue.clock(), limit=32, kinds=[MemoryKind.FACT],
                    statuses=[MemoryStatus.CONFIRMED], source_ref=f"user:{actor.actor_id}")
-    terms = list(dict.fromkeys(args.query.casefold().split()))[:3]
+    terms = _fact_terms(args.query)
     # Match before applying the candidate limit. Keep the old partial-tag
     # matches for recent records even though storage only indexes whole tags.
     records = await dialogue.repos.memories.search(actor.scope_id, " ".join(terms), **filters) if terms else []
@@ -142,7 +154,7 @@ async def _search_facts(dialogue, actor, task, args, current):
     rows = []
     explicit = set()
     for record in records:
-        if terms and not any(term in " ".join([record.summary, *record.tags]).casefold() for term in terms):
+        if not any(term in _fact_name(" ".join([record.summary, *record.tags])) for term in terms):
             continue
         ref = _fact_ref(record)
         try:
@@ -154,11 +166,37 @@ async def _search_facts(dialogue, actor, task, args, current):
             explicit.add(ref)
         if len(rows) == 5:
             break
+    if not rows and terms:
+        # Older confirmed facts may have generic summaries or no useful tags.
+        # Search a bounded window of currently permitted owner text without
+        # placing any of that text in the directory or a persistent index.
+        body_terms = [term for term in terms if len(term) >= 3
+                      or (len(term) == 2 and not term.isascii())]
+        if body_terms:
+            candidates = await dialogue.repos.memories.list(
+                actor.scope_id, **(filters | {"limit": _FACT_BODY_CANDIDATES}))
+            scored = []
+            for candidate in candidates:
+                ref = _fact_ref(candidate)
+                try:
+                    record, text = await _fact_text(dialogue, actor, ref)
+                except NotFound:
+                    continue
+                content = _fact_name(text)
+                score = sum(term in content for term in body_terms)
+                if score:
+                    scored.append((score, record))
+            scored.sort(key=lambda pair: pair[0], reverse=True)
+            for _, record in scored[:5]:
+                ref = _fact_ref(record)
+                rows.append({"ref": ref, "kind": "fact", "title": redact_text(record.summary[:80])})
+                if _fact_name(record.summary) in named:
+                    explicit.add(ref)
     refs = [row["ref"] for row in rows]
     if refs:
         await dialogue.store.remember_context_refs(actor, task, refs, field="memory_evidence")
     multiple = (args.multiple and not _SINGLE_FACT.search(current)
-                and (len(explicit) > 1 or bool(_MULTIPLE_FACTS.search(current))))
+                and (len(explicit) > 1 or bool(_MULTIPLE_FACTS.search(current) or _REVIEW_FACTS.search(current))))
     selected = rows if multiple or len(rows) <= 1 else [row for row in rows if row["ref"] in explicit]
     needs_choice = len(rows) > 1 and not multiple and len(selected) != 1
     if len(rows) == 1 and not explicit and not multiple:
@@ -191,14 +229,19 @@ async def _fact_catalogs(dialogue, actor, task):
     return candidates, user_selected, ambiguous
 
 
-async def _read_fact(dialogue, actor, task, args):
-    record = await current_fact(dialogue, actor, args.ref)
+async def _fact_text(dialogue, actor, ref):
+    record = await current_fact(dialogue, actor, ref)
     current, text = await dialogue.delivery.memory.read(actor.scope_id, actor.actor_id, record.id, include_episode=False)
     if current.version != record.version or current.content_ref != record.content_ref:
         raise NotFound("memory not found")
-    await current_fact(dialogue, actor, args.ref)
+    await current_fact(dialogue, actor, ref)
+    return record, text[:4000]
+
+
+async def _read_fact(dialogue, actor, task, args):
+    _, text = await _fact_text(dialogue, actor, args.ref)
     await dialogue.store.remember_context_refs(actor, task, [args.ref], field="memory_evidence")
-    return {"ref": args.ref, "evidence": "confirmed_fact", "text": text[:4000]}
+    return {"ref": args.ref, "evidence": "confirmed_fact", "text": text}
 
 
 async def _read_preference(dialogue, actor, task, args):
@@ -447,7 +490,7 @@ def dialogue_connectors(access):
     specs = (
         ("dialogue.search_history", "用一至三个关键词找当前会话的旧问答候选。候选不是原文。", Query),
         ("dialogue.read_history", "读取当前会话候选或滚动摘要中的版本引用。省略细节只能以实际读取为依据。", HistoryRead),
-        ("dialogue.search_facts", "找本人已确认事实的目录。只有用户明确要求比较或读取多条时才用 multiple；若返回 ask_user_to_choose，先让用户选择。", FactQuery),
+        ("dialogue.search_facts", "用最多三个具体关键词找本人已确认事实的目录。只有用户明确要求比较或读取多条时才用 multiple；若返回 ask_user_to_choose，先让用户选择。", FactQuery),
         ("dialogue.read_fact", "读取用户所指且已确认的事实正文。在回答具体事实前回读；对象仍有歧义时先澄清。", MemoryRead),
         ("dialogue.read_preference", "读取本轮版本所指的已确认偏好原文，若有 next_offset 请继续读取。", PreferenceRead),
         ("public.search_papers", "仅在用户本轮请求时，从 arXiv 查询其本轮明确提供的主题词。返回可核对链接。", PaperQuery),

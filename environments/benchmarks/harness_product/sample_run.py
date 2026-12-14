@@ -58,7 +58,7 @@ async def _interactive(suite, bank, out, spec):
     if audit["dataset"] != suite or audit["case"] != spec.task or audit["model"] != FORMAL_MODEL:
         raise ValueError("wrong simulator receipt")
     path = "native/tau2-text.json" if suite == "tau2" else "native/run.json"
-    return sum(len(items) for items in audit["calls"].values()), complete, path
+    return sum(len(items) for items in audit["calls"].values()), complete and audit.get("product_worker") is True, path
 
 
 async def _miu(bank, out, spec):
@@ -74,7 +74,7 @@ async def _miu(bank, out, spec):
                 raise
             return read(out / "progress.json")["model_calls"], False, "progress.json"
         write_json(out / "run.json", result)
-        return result["model_calls"], result["status"] in ("agent_finished", "awaiting_simulator"), "run.json"
+        return result["model_calls"], result["status"] == "agent_finished" and result.get("completed") is True, "run.json"
 
 
 async def _text_only(suite, bank, out, spec):
@@ -157,6 +157,38 @@ async def generate(suite, bank, out, spec):
     raise ValueError("unsupported sample")
 
 
+def _failure_code(out, calls, limit):
+    for file in ("run.json", "product-evidence.json", "progress.json", "native/run.json", "native/tau2-text.json"):
+        if not (out / file).is_file():
+            continue
+        evidence = read(out / file)
+        if not isinstance(evidence, dict):
+            continue
+        if evidence.get("stop_reason") == "awaiting_simulator":
+            return "awaiting_simulator"
+        attempts = evidence.get("model_calls")
+        if (isinstance(attempts, list) and attempts and isinstance(attempts[-1], dict)
+                and attempts[-1].get("retryable_error") is True):
+            return "model_error"
+        if any("ModelError" in str(row.get("error", "")) for row in evidence.get("trials", [])
+               if isinstance(row, dict)):
+            return "model_error"
+        for task in evidence.get("tasks") or [evidence.get("task")]:
+            if not isinstance(task, dict):
+                continue
+            verdicts = task.get("verification") or []
+            for verdict in [verdicts] if isinstance(verdicts, dict) else verdicts:
+                for check in verdict.get("checks", []):
+                    if check.get("status") == "failed" and check.get("id") in ("result_schema", "report_numbers"):
+                        return check["id"]
+            code = (task.get("error") or {}).get("code")
+            if code in ("budget_exhausted", "verification_failed", "model_error"):
+                return code
+        if evidence.get("runner_error"):
+            return "delivery_error"
+    return "model_budget_exhausted" if calls == limit else None
+
+
 async def run(suite, bank, target):
     spec = SAMPLES[suite]
     if not spec.calls or spec.blocked:
@@ -167,12 +199,17 @@ async def run(suite, bank, target):
     calls, ok, artifact = await generate(suite, bank, target / "sample", spec)
     if type(calls) is not int or not 1 <= calls <= spec.calls:
         raise ValueError("invalid model request count")
-    data = (target / "sample" / artifact).read_bytes() if ok else b""
+    out = target / "sample"
+    data = (out / artifact).read_bytes() if ok else b""
     if ok and not data:
         raise ValueError("empty evidence")
     receipt = dict(suite=suite, task=spec.task, denominator=1, model=FORMAL_MODEL, reasoning_effort="low",
+                   failure_code=None if ok else _failure_code(out, calls, spec.calls),
                    model_calls=calls, elapsed_seconds=round(time.monotonic()-start, 3),
                    verified=bool(ok), evidence=artifact, submission_sha256=digest(data) if ok else None)
+    if suite in ("tau2", "pare", "halo"):
+        audit = read(out / "audit.json")
+        receipt["product_worker"] = bool(audit.get("worker_turns")) and audit.get("product_worker") is True
     write_json(target / "sample.json", receipt)
 
 

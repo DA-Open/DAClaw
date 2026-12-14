@@ -11,6 +11,7 @@ from harness.contracts import Acceptance, ContextBundle, RemainingBudget, ToolSp
 from harness.runtime.messages import Message
 
 from .extended_tau2 import _venv_python, inspect_source
+from .interactive_worker import native_context
 
 
 _MAX_LINE = 2 * 1024 * 1024
@@ -147,7 +148,7 @@ def dara_decider(adapter, *, output_tokens=2048):
     if type(output_tokens) is not int or output_tokens < 16:
         raise ValueError("set a positive adapter output limit")
 
-    async def choose(view):
+    async def choose(view, *, worker_context=None, max_output_tokens=None):
         names = {}
         messages = []
         for source in view["messages"]:
@@ -166,19 +167,23 @@ def dara_decider(adapter, *, output_tokens=2048):
         specs = [ToolSpec(name=tool["function"]["name"], description=tool["function"].get("description") or "",
                           input_schema=tool["function"]["parameters"], read_only=False, side_effects=True)
                  for tool in view["tools"]]
-        context = ContextBundle(task_id="tau2-" + view["role"], goal="Follow the native tau2 role transcript.",
-                                acceptance=Acceptance(), messages=messages, tool_specs=specs,
-                                remaining_budget=RemainingBudget(model_calls=1, tool_calls=8, total_tokens=output_tokens,
-                                                                 seconds=0, fraction=1))
-        step = await adapter.next_step(context, max_output_tokens=output_tokens)
+        goal = "Follow the native tau2 role transcript."
+        context = (native_context(worker_context, messages, specs, goal) if worker_context is not None else
+                   ContextBundle(task_id="tau2-" + view["role"], goal=goal, acceptance=Acceptance(),
+                                 messages=messages, tool_specs=specs,
+                                 remaining_budget=RemainingBudget(model_calls=1, tool_calls=8, total_tokens=output_tokens,
+                                                                  seconds=0, fraction=1)))
+        step = await adapter.next_step(context, max_output_tokens=min(output_tokens, max_output_tokens or output_tokens))
         if step.tool_calls:
             if ((step.message or {}).get("content") or "").strip():
                 raise ValueError("tau2 forbids text mixed with tool calls")
             if any(call.get("invalid") for call in (step.message or {}).get("tool_calls", ())):
                 raise ValueError("Dara adapter returned malformed tool arguments")
-            return {"calls": [{"name": call.tool, "arguments": call.args} for call in step.tool_calls]}
-        if step.candidate is None:
+            decision = {"calls": [{"name": call.tool, "arguments": call.args} for call in step.tool_calls]}
+        elif step.candidate is None:
             raise ValueError("missing adapter response")
-        return {"text": step.candidate.summary}
+        else:
+            decision = {"text": step.candidate.summary}
+        return (decision, step) if worker_context is not None else decision
 
     return choose

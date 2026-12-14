@@ -52,6 +52,36 @@
 .dara-formal-confirm .dara-dialog-form { overflow-wrap: anywhere; }
 .dara-formal-confirm .dara-dialog-form footer { flex-wrap: wrap; }
 
+.dara-formal-execution, .dara-formal-assessment-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+}
+.dara-formal-execution strong { color: var(--dara-ink); }
+.dara-formal-assessment {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  padding: 11px 12px;
+  border: 1px solid var(--dara-line);
+  border-radius: 8px;
+}
+.dara-formal-assessment-head { justify-content: space-between; }
+.dara-formal-assessment-head h3 { margin: 0; font-size: 14px; font-weight: 650; }
+.dara-formal-assessment-head span {
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--dara-side);
+  color: var(--dara-muted);
+  font-size: 12px;
+}
+.dara-formal-assessment-head [data-outcome="passed"] { color: var(--dara-accent); }
+.dara-formal-assessment-head [data-outcome="failed"] { color: var(--dara-error, var(--dara-ink)); }
+.dara-formal-assessment > strong { font-size: 13px; }
+.dara-formal-assessment p { margin: 0; }
+.dara-formal-receipt-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+
 @media (max-width: 840px) {
   .dara-evaluation .dara-formal-grid { grid-template-columns: minmax(0, 1fr); }
   .dara-formal-cards { max-height: min(480px, 52dvh); }

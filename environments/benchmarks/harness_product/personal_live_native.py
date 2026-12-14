@@ -61,6 +61,11 @@ def _readonly_sql(action, arg1, arg2, dbname, origin):
     return sqlite3.SQLITE_OK if allowed else sqlite3.SQLITE_DENY
 
 
+def _changed_app_states(initial, terminal):
+    before = {app["name"]: app["app_state"] for app in initial}
+    return sorted(name for name in before.keys() & terminal.keys() if before[name] != terminal[name])
+
+
 def _halo(args, wire):
     from benchmark_catalog import input_fingerprint, load_benchmark_items
     import benchmark_catalog
@@ -189,7 +194,7 @@ def _pare(args, wire):
         user_engine_config=LLMEngineConfig(model_name="user"),
         observe_engine_config=LLMEngineConfig(model_name="observe"),
         execute_engine_config=LLMEngineConfig(model_name="execute"),
-        user_max_iterations=1, observe_max_iterations=1, execute_max_iterations=1,
+        user_max_iterations=1, observe_max_iterations=1, execute_max_iterations=args.pare_execute_iterations,
         max_turns=args.max_turns, export=True, output_dir=str(environment), use_custom_logger=False,
     )
     runner = ReceiptRunner(user_agent_builder=UserAgentBuilder(InjectedBuilder()),
@@ -205,16 +210,21 @@ def _pare(args, wire):
     if not path.is_relative_to(environment):
         raise ValueError("PARE export escaped its trial directory")
     content = path.read_bytes()
-    metadata = json.loads(content)["metadata"]
+    exported = json.loads(content)
+    metadata = exported["metadata"]
     expected = ScenarioStatus.Valid if result.success else ScenarioStatus.Invalid
     if (metadata["definition"]["scenario_id"] != args.case
             or metadata["definition"]["run_number"] != args.run_number
             or metadata["annotation"]["validation_decision"] != expected.value):
         raise ValueError("exported PARE trace does not match the terminal oracle receipt")
     decisions = extract_decision_points(path, proactive_model_id="dara-injected", user_model_id="injected")
+    changed = _changed_app_states(exported["apps"], json.loads(terminal.read_bytes()))
     return {"status": "native_evaluated", "native_task_success": result.success, "proposals": result.proposal_count,
             "acceptances": result.acceptance_count, "turns": result.number_of_turns,
             "read_actions": result.read_only_actions, "write_actions": result.write_actions,
+            "accepted_without_counted_write": result.acceptance_count > 0 and result.write_actions == 0,
+            "terminal_changed_apps": changed,
+            "execute_max_iterations": args.pare_execute_iterations,
             "decision_points": len(decisions), "trace_sha256": sha256(content).hexdigest(),
             "decisions": [point.final_decision for point in decisions],
             "trace": path.relative_to(args.out).as_posix(), "token_usage": None,
@@ -229,6 +239,7 @@ def main():
     parser.add_argument("out", type=Path)
     parser.add_argument("max_turns", type=int)
     parser.add_argument("run_number", type=int)
+    parser.add_argument("--pare-execute-iterations", type=int, default=1)
     args = parser.parse_args()
     wire, sys.stdout = sys.stdout, sys.stderr
     socket.socket.connect = socket.socket.connect_ex = socket.create_connection = socket.getaddrinfo = _no_network

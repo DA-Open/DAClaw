@@ -267,9 +267,12 @@ class ProductCase:
         result = (await self.api.get(f"/artifacts/{last['result_ref']}")).raise_for_status()
         self.out.joinpath("report.md").write_bytes(result.content)
         if self.case.export_csv:
-            from .data_delivery import export_table
+            from .data_delivery import TableExportUnavailable, export_table
 
-            receipt["export"] = await export_table(self.api, result.content, self.out)
+            try:
+                receipt["export"] = await export_table(self.api, last, self.out)
+            except TableExportUnavailable as error:
+                receipt["export"] = {"status": "unavailable", "reason": str(error)}
         return receipt, {"ref": last["result_ref"], "file": "report.md",
                          "sha256": digest(result.content), "bytes": len(result.content)}, None
 
@@ -345,6 +348,8 @@ def result_status(evidence):
         tasks = evidence.get("tasks")
         if (not routes.intersection(submit) or not readback <= routes or not tasks
                 or tasks[-1]["status"] != "succeeded" or not is_verified(tasks[-1])):
+            return "failed"
+        if ((evidence.get("receipt") or {}).get("export") or {}).get("status") == "unavailable":
             return "failed"
         return "delivered"
     last = evidence["tasks"][-1] if evidence["tasks"] else None

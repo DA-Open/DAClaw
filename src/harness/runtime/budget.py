@@ -29,14 +29,13 @@ from ..storage.repositories import UsageRepository
 REMINDER_PREFIX = "[budget]"
 ANALYSIS_DELIVERY = "analysis_delivery"
 ANALYSIS_DELIVERY_TEXT = (
-    "Use sufficient query evidence or verified archive evidence already obtained to write the Markdown "
-    "analysis now. Include Question, Answer, and Evidence headings. Cite each reported amount at its "
+    "When you have enough query or verified archive evidence, write the Markdown analysis. "
+    "Include Question, Answer, and Evidence headings. Cite each reported amount at its "
     "exact value, row, and period. Put its da-ref or da-history comment immediately after the visible "
-    "number. Write analysis and render "
-    "any requested chart in the same turn if they are independent. Render a requested HTML brief "
-    "once its dependencies are ready, using number_refs for quoted current amounts. Keep measured "
-    "numbers in the checked artifacts and use a short "
-    "status in submit_result. Include the artifact and evidence references."
+    "number. Batch independent artifact and chart calls. In a requested HTML brief, use query tables "
+    "or chart references for measured values and use number_refs for quoted current amounts in prose. "
+    "Submit as soon as the requested artifacts are ready, leaving time to correct validation errors. "
+    "Use a short status and the actual artifact and evidence references."
 )
 
 # Output tokens a call needs at least to be worth making when the token

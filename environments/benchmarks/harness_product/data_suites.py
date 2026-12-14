@@ -87,7 +87,8 @@ def prepare(root, suite, row):
         return normalize(suite, {"task_id": row["instance_id"], "question": row["instruction"],
                                  "files": [paths[0].name]}, paths[0].parent.resolve())
     question = required_text(row["question"], "question") + (
-        "\nDeliver output.csv as the result of one final query. Cite only that query in the analysis report."
+        "\nDeliver output.csv as the result of one final query. Select exactly that query's receipt in "
+        "submit_result.evidence. The verified receipt selects the CSV export."
         "\nThe project contains the following uploaded inputs: " + ", ".join(p.name for p in paths))
     with TemporaryDirectory() as folder:
         for path in paths:
@@ -192,10 +193,16 @@ async def main():
         parser.error("DAComp reports require the upstream independent rubric and GSB judges")
     if any(os.getenv(key) for key in ("OPENAI_API_KEY", "OPENAI_OFFICIAL_KEY")):
         parser.error("grade without solver credentials")
+    from .data_delivery import verified_query_ref
+
     result = json.loads(record.read_bytes())
+    export = (result.get("receipt") or {}).get("export") or {}
+    if (result["status"] != "delivered" or export.get("status", "exported") != "exported"
+            or not result.get("tasks") or export.get("query_ref") != verified_query_ref(result["tasks"][-1])):
+        raise ValueError("no verified CSV delivery to grade")
     data = (out / "product/output.csv").read_bytes()
-    if (result["status"] != "delivered" or result["suite"] != suite or result["case"] != args.case
-            or result["input_sha256"] != case.fingerprint()[0] or result["receipt"]["export"]["sha256"] != digest(data)
+    if (result["suite"] != suite or result["case"] != args.case
+            or result["input_sha256"] != case.fingerprint()[0] or export.get("sha256") != digest(data)
             or result["model"] != FORMAL_MODEL or result["reasoning_effort"] != "low" or (out / "grade.json").exists()):
         raise ValueError("submission mismatch or already graded")
     write_json(out / "grade.json", {"case": args.case, "score": compare(root, row, data),

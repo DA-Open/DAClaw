@@ -11,8 +11,12 @@ import subprocess
 from tempfile import TemporaryDirectory
 import zipfile
 
-from harness.action_planner import Action, Observation, decision_prompt, decode_action, pursue
-from harness.contracts import Actor
+from harness.action_planner import (
+    PLAN_INSTRUCTIONS, Action, ClosingBudget, GoalLedger, Observation, PlanningBudgetExhausted, Step,
+    decision_prompt, decode_action, pursue,
+)
+from harness.contracts import Actor, canonical_hash
+from harness.cross_app import Unconfirmed
 from harness.evaluation_profile import FORMAL_MODEL, FORMAL_EFFORT
 from harness.runtime.models import ScriptedModelAdapter, result_step
 
@@ -22,6 +26,21 @@ from .session import ACTOR, SCOPE, product_session
 
 ARCHIVE = "6584198eb1410af285f60c48ca1e1954e13895c9b8da4f46118b309fd820551e"
 RUN = "scenario"
+
+
+class SimulatorCallError(RuntimeError):
+    def __init__(self, operation, category, returncode=None):
+        super().__init__(f"simulator {operation}: {category}")
+        self.diagnostic = {"operation": operation, "category": category, "returncode": returncode}
+
+
+class InvalidSimulatorAction(ValueError):
+    """An instruction rejected before starting a simulator process."""
+
+
+def _read_operation(name):
+    return name == "mem_read" or name.partition(".")[2].startswith(
+        ("get_", "list_", "search_", "read_", "find_", "show_", "peek_", "check_"))
 
 
 class Simulator:
@@ -50,13 +69,22 @@ class Simulator:
                        PA_JUDGE=FORMAL_MODEL, PA_LLM_EFFORT=FORMAL_EFFORT, PA_LLM="openai")
         else:
             env.update(PA_NO_JUDGE="1")
-        proc = subprocess.run([*self.command, op, RUN, *args], env=env, cwd=self.root,
-                              capture_output=True, stdin=subprocess.DEVNULL, timeout=90)
+        try:
+            proc = subprocess.run([*self.command, op, RUN, *args], env=env, cwd=self.root,
+                                  capture_output=True, stdin=subprocess.DEVNULL, timeout=90)
+        except subprocess.TimeoutExpired as error:
+            raise SimulatorCallError(op, "timeout") from error
+        except OSError as error:
+            raise SimulatorCallError(op, "launch_error") from error
         if proc.returncode:
-            raise RuntimeError(f"simulator {op} failed with exit {proc.returncode}")
-        return proc.stdout.decode().strip()
+            raise SimulatorCallError(op, "nonzero_exit", proc.returncode)
+        try:
+            return proc.stdout.decode().strip()
+        except UnicodeError as error:
+            raise SimulatorCallError(op, "invalid_stdout") from error
 
-    async def execute(self, actor, action, key):
+    @staticmethod
+    def command_for(action):
         name, args = action.name, action.arguments
         if name == "wait":
             minutes = args["minutes"]
@@ -78,8 +106,26 @@ class Simulator:
             command = ("tool", name, json.dumps(args, ensure_ascii=False, allow_nan=False))
         if any(not isinstance(v, str) or v == "-" for v in command):
             raise ValueError("invalid command arguments")
+        return command
+
+    async def execute(self, actor, action, key):
+        try:
+            command = self.command_for(action)
+        except (KeyError, ValueError, TypeError) as error:
+            raise InvalidSimulatorAction("invalid simulator arguments") from error
         result = await asyncio.to_thread(self.call, *command)
-        return Observation(result, name == "done" and result == "好")
+        name = action.name
+        if name == "done":
+            return Observation(result, terminal=result == "好")
+        if _read_operation(name):
+            try:
+                data = json.loads(result)
+            except ValueError:
+                return Observation(result)
+            verified = isinstance(data, (dict, list)) and not (isinstance(data, dict) and (
+                "error" in data or data.get("success") is False or data.get("status") in ("error", "failed")))
+            return Observation(result, read_verified=verified)
+        return Observation(result)
 
 
 @asynccontextmanager
@@ -133,12 +179,20 @@ async def solve(sim, work, case, budget, *, agent_only=False):
     if not groups:
         raise ValueError("upstream tool catalog changed")
     catalog.update({n: n for n in ("wait", "mem_read", "mem_write", "say", "done", "describe")})
-    if agent_only or sim.formal:
-        catalog["format_error"] = "local decision feedback"
+    managed = agent_only or sim.formal
+    if managed:
+        catalog.update({name: "local planning" for name in ("plan", "stop", "budget_close", "format_error")})
     owner = Actor(scope_id=SCOPE, actor_id=ACTOR)
     runtime = work / "runtime"
     runtime.mkdir()
     receipts = []
+    ledger = GoalLedger()
+    completed = []
+    writes = {}
+    limits = ClosingBudget(budget, budget)
+    attempted = []
+    format_streak = 0
+    last_diagnostic = {}
     async with model_for(sim.formal or agent_only, budget) as model, product_session(runtime, model) as (system, api, routes):
         cid = await new_conversation(api)
         initial = (goal + "\n工具名直接作为 name。要看某应用的参数先调用 describe，参数 app 为应用标识。"
@@ -146,50 +200,156 @@ async def solve(sim, work, case, budget, *, agent_only=False):
         if agent_only:
             initial += ('\n可用 wait {"minutes":1}、say {"text":"..."}、done {"summary":"..."}。'
                         '需要用户答复时选择 say，只有完成后才选择 done。')
+        if managed:
+            initial += PLAN_INSTRUCTIONS.replace("use finish", "use done")
+            initial += ' Close with done, say to request a necessary reply, or stop without submitting.'
 
-        def record(status, action=None):
+        def record(status, action=None, stop_reason=None, diagnostic=None):
+            if status == "decision_received":
+                last_diagnostic.clear()
+            if diagnostic is not None:
+                last_diagnostic.update(diagnostic)
             if agent_only:
                 write_json(sim.out / "progress.json", dict(case=case, status=status, action=action,
-                           receipts=receipts, model_calls=len(model.calls), official_score=None))
+                           stop_reason=stop_reason, completed=status == "agent_finished",
+                           receipts=receipts, model_calls=len(model.calls), official_score=None,
+                           diagnostic=last_diagnostic))
 
         async def decide(history):
-            message = decision_prompt(initial, history)
-            turn = await product_turn(system, api, cid, message, f"decision-{len(history)}")
+            if managed and len(model.calls) >= budget:
+                return Action("stop", {})
+            closing = managed and limits.closing(len(model.calls), len(history))
+            message = decision_prompt(initial, history, ledger=ledger if managed else None, closing=closing,
+                                      calls_left=budget-len(model.calls) if managed else None)
+            with limits.permit(model, closing):
+                turn = await product_turn(system, api, cid, message, f"decision-{len(history)}")
+            receipts.append(turn["receipt"]["task_id"])
             reply = turn["reply"]
             if agent_only:
-                record("decision_received")
+                record("decision_received", diagnostic={
+                    "prompt_chars": len(message), "verified": turn["verified"], "reply_status": reply["status"],
+                    "preview_truncated": bool(reply.get("preview_truncated")), "task_error": turn["task"]["error"],
+                })
             if not turn["verified"] or reply["status"] != "succeeded" or reply.get("preview_truncated"):
+                if (managed and not closing and limits.work_calls < budget and len(model.calls) >= limits.work_calls
+                        and (turn["task"]["error"] or {}).get("code") == "model_error"):
+                    return Action("budget_close", {})
+                if managed:
+                    return Action("stop", {"reason": "unverified_worker_decision"})
                 raise RuntimeError("unverified planner response")
-            receipts.append(turn["receipt"]["task_id"])
             try:
-                return decode_action(reply["text"])
+                decision = decode_action(reply["text"], planned=managed)
+                if (not ledger.accepts(decision) or decision.name not in catalog
+                        or decision.name in {"budget_close", "format_error"}
+                        or (decision.name == "say" and not managed)):
+                    raise ValueError("unknown goal or action")
+                if closing and decision.name not in {"done", "say", "stop"}:
+                    return Action("stop", {})
+                return decision
             except ValueError:
-                if not (agent_only or sim.formal):
+                if not managed:
                     raise
-                return Action("format_error", {})
+                return Action("format_error", {"closing": closing})
 
         async def dispatch(actor, action, key):
+            nonlocal format_streak
+            attempted.append(action.name)
+            if agent_only:
+                record("dispatching", action.name)
             if action.name == "format_error":
-                return Observation('没有执行操作。请仅返回一个 JSON 动作对象，包含 name 和 arguments，不能附加解释。')
+                format_streak += 1
+                record("format_rejected", action.name, diagnostic={
+                    "stage": "decision_format", "consecutive_rejections": format_streak,
+                })
+                if format_streak >= 4 or action.arguments.get("closing"):
+                    return Observation("Action format could not be recovered. Task remains incomplete.",
+                                       blocked="format_recovery_exhausted")
+                return Observation(f'没有执行操作（连续格式错误 {format_streak} 次）。'
+                                   '请仅返回一个 JSON 动作对象，包含 name 和 arguments，不能附加解释。')
+            if action.name != "budget_close":
+                format_streak = 0
+            if action.name == "budget_close":
+                return Observation("Working allowance reached. Use the reserved closing turn.")
+            if action.name == "plan":
+                try:
+                    ledger.declare(action.arguments)
+                except ValueError as exc:
+                    return Observation(str(exc))
+                return Observation("Plan recorded. Each goal needs its own tool evidence.")
+            if action.name == "stop" or (action.name == "done" and ledger.pending(tuple(completed))):
+                reason = ("unverified_worker_decision" if action.arguments.get("reason") == "unverified_worker_decision"
+                          else "goals_pending" if ledger.pending(tuple(completed)) else "closed_without_submission")
+                return Observation("Stopped without submitting.", blocked=reason)
             if agent_only and action.name == "say":
                 if not isinstance(action.arguments.get("text"), str) or not action.arguments["text"].strip():
                     raise ValueError("missing user question")
                 write_json(sim.out / "question.json", {"text": action.arguments["text"]})
-                return Observation("Awaiting simulator response", terminal=True)
+                return Observation("Awaiting simulator response. Task remains incomplete.", blocked="awaiting_simulator")
             if action.name == "describe":
-                return Observation("\n".join(groups[action.arguments["app"]]))
-            return await sim.execute(actor, action, key)
+                app = action.arguments.get("app")
+                if not isinstance(app, str) or app not in groups:
+                    return Observation("Choose one of the available applications.")
+                entries = groups[app]
+                tool = action.arguments.get("tool")
+                if isinstance(tool, str):
+                    return Observation("\n".join(line for line in entries if line.lstrip().startswith(f"- {tool}（"))
+                                       or "Unknown tool in the selected app.")
+                text = "\n".join(entries)
+                if len(text) > 3200:
+                    return Observation("Tool names. Call describe with app and one full tool name:\n"
+                                       + "\n".join(line.partition("（")[0].strip() for line in entries))
+                return Observation(text)
+            mutation = managed and not _read_operation(action.name) and action.name not in {"say", "wait", "done"}
+            fingerprint = canonical_hash([actor.account_id, action.name, action.arguments])
+            if mutation and fingerprint in writes:
+                return Observation("Repeated write suppressed. Review the preceding result before planning.")
+            try:
+                result = await sim.execute(actor, action, key)
+            except InvalidSimulatorAction:
+                if not managed:
+                    raise
+                record("dispatch_rejected", action.name,
+                       diagnostic={"stage": "action_validation", "category": "invalid_arguments"})
+                return Observation("No simulator operation ran. Check the tool argument names, types and limits.")
+            except SimulatorCallError as error:
+                if not agent_only:
+                    raise
+                record("dispatch_failed", action.name, diagnostic={"stage": "simulator", **error.diagnostic})
+                return Observation("Simulator execution could not be confirmed. Task remains incomplete.",
+                                   blocked="simulator_dispatch_unconfirmed")
+            if mutation:
+                writes[fingerprint] = result
+            completed.append(Step(action, result))
+            if agent_only:
+                record("observation_received", action.name, diagnostic={"observation_chars": len(result.text)})
+            return result
 
-        steps = await pursue(owner, RUN, catalog, decide, dispatch,
-                              lambda a, x: a == owner and (sim.formal or agent_only or x.name != "say"),
-                              max_steps=budget, timeout=1800)
-        status = "submitted"
+        try:
+            steps = await pursue(owner, RUN, catalog, decide, dispatch,
+                                  lambda a, x: a == owner and (sim.formal or agent_only or x.name != "say"),
+                                  max_steps=budget, timeout=1800)
+            last = steps[-1]
+            action, reason = last.action.name, last.observation.blocked
+        except (Unconfirmed, PlanningBudgetExhausted, TimeoutError) as error:
+            if not agent_only:
+                raise
+            action = attempted[-1] if attempted else None
+            if isinstance(error, Unconfirmed):
+                reason = "operation_unconfirmed"
+            elif isinstance(error, PlanningBudgetExhausted):
+                reason = "step_budget_exhausted"
+            else:
+                reason = "planner_timeout"
+            record("planner_stopped", action, diagnostic={"stage": "planner", "category": reason})
+        status = "incomplete" if reason else "submitted"
         if agent_only:
-            status = "awaiting_simulator" if steps[-1].action.name == "say" else "agent_finished"
-            record(status, steps[-1].action.name)
-        return {"actions": [s.action.name for s in steps], "receipts": receipts,
-                "route_count": len(routes), "status": status,
-                **({"model_calls": len(model.calls), "official_score": None} if agent_only else {})}
+            if not reason:
+                status = "agent_finished"
+            record(status, action, reason)
+        return {"actions": attempted, "receipts": receipts, "route_count": len(routes), "status": status,
+                "stop_reason": reason, "completed": not reason, "goals": ledger.snapshot(tuple(completed)),
+                **({"model_calls": len(model.calls), "official_score": None, "diagnostic": last_diagnostic}
+                   if agent_only else {})}
 
 
 def main():
@@ -221,7 +381,8 @@ def main():
                           max_steps=args.max_steps, archive_sha256=ARCHIVE)
             try:
                 result.update(asyncio.run(solve(sim, work, args.case, args.max_steps, agent_only=agent_only)))
-                result["submission_sha256"] = digest(meta.read_bytes())
+                if result["status"] == "submitted":
+                    result["submission_sha256"] = digest(meta.read_bytes())
             finally:
                 write_json(record, result)
             if formal or agent_only:

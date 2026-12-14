@@ -5,6 +5,8 @@ import re
 from collections.abc import Awaitable, Callable
 from decimal import Decimal
 
+from pydantic import ValidationError
+
 from .analysis_evidence import AnalysisEvidence, AnalysisEvidenceError, NumberReference, QueryTable, decimal
 
 _NUMBER_TEXT = r"[+−-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][+-]?\d+)?"
@@ -133,21 +135,28 @@ async def verify_numbers(
         visible = _COMMENT.sub(lambda m: " " * len(m[0]), line)
         if _has_spelled_out_quantity(visible):
             raise AnalysisEvidenceError(
-                "write amounts and shares with Arabic digits and cite the query cell; "
+                f"line {index + 1}: write amounts and shares with Arabic digits and cite the query cell; "
                 "use a number_refs placeholder in render text"
             )
         for citation in _CITATION.finditer(line):
-            ref = NumberReference.model_validate_json(citation["ref"])
-            table = await evidence.table(ref.query_ref)
-            if not _matches_period(period_at(index, visible, citation.start()), ref.period):
-                raise AnalysisEvidenceError("the stated period does not match the number reference")
-            if decimal(citation["value"]) != decimal(table.number(ref)):
-                raise AnalysisEvidenceError("a displayed number does not match its referenced query cell")
+            location = f"line {index + 1}, column {citation.start() + 1}"
+            try:
+                ref = NumberReference.model_validate_json(citation["ref"])
+                table = await evidence.table(ref.query_ref)
+                if not _matches_period(period_at(index, visible, citation.start()), ref.period):
+                    raise AnalysisEvidenceError("the stated period does not match the number reference")
+                if decimal(citation["value"]) != decimal(table.number(ref)):
+                    raise AnalysisEvidenceError("a displayed number does not match its referenced query cell")
+            except ValidationError as error:
+                field = ".".join(map(str, error.errors()[0]["loc"]))
+                raise AnalysisEvidenceError(f"{location}: invalid da-ref {field or 'JSON'}") from error
+            except AnalysisEvidenceError as error:
+                raise AnalysisEvidenceError(f"{location}: {error}") from error
             evidence.use_columns(ref.query_ref, [ref.column])
             used.append(ref.query_ref)
         remaining = _CITATION.sub(lambda m: " " * len(m[0]), line)
         if "<!--" in remaining and "da-ref:" in remaining:
-            raise AnalysisEvidenceError("place each valid da-ref comment immediately after its displayed number")
+            raise AnalysisEvidenceError(f"line {index + 1}: place each valid da-ref comment immediately after its displayed number")
         remaining = _NON_AMOUNT.sub(lambda m: " " * len(m[0]), remaining)
         remaining = _PERIOD.sub(lambda m: " " * len(m[0]), remaining)
         for literal in _NUMBER.finditer(remaining):
@@ -156,7 +165,7 @@ async def verify_numbers(
             matching = _fallback_evidence(literal[0], period_at(index, visible, literal.start()), tables)
             if matching is None:
                 raise AnalysisEvidenceError(
-                    "a number needs exactly one matching same-period evidence cell. "
+                    f"line {index + 1}, column {literal.start() + 1}: a number needs exactly one matching same-period evidence cell. "
                     "Use da-ref in Markdown or number_refs in render text."
                 )
             ref, column = matching

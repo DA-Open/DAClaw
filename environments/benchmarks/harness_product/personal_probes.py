@@ -12,15 +12,18 @@ import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from time import perf_counter
 
-from harness.contracts import Limits
+from harness.contracts import Actor, Limits
 from harness.evaluation_profile import FORMAL_EFFORT, FORMAL_MODEL
+from harness.results.checkers import successful_tool_results
+from harness.runtime.models import ScriptedModelAdapter
 
 from . import extended_m1 as ext
-from .personal_common import formal_model, new_conversation, post_fact, product_turn
+from .personal_common import formal_model, new_conversation, product_turn
 from .personal_m2_persona import export_replay
 from .personal_probes_inputs import agent_probe, longmem_probe, mempa_probe, persona_probe
-from .session import product_session
+from .session import ACTOR, SCOPE, product_session
 
 
 _LOAD = {"mempabench": mempa_probe, "personamem-v3": persona_probe,
@@ -34,6 +37,22 @@ def _save(path, value):
 
 def _visible(turn):
     return {"prompt": turn.prompt, "facts": turn.facts}
+
+
+def _input_digest(turn):
+    if isinstance(turn.facts, tuple):
+        return sha256(json.dumps(_visible(turn), ensure_ascii=False).encode()).hexdigest()
+    digest = sha256()
+    digest.update(b'{"prompt": ')
+    digest.update(json.dumps(turn.prompt, ensure_ascii=False).encode())
+    digest.update(b', "facts": [')
+    separator = b""
+    for fact in turn.facts:
+        digest.update(separator)
+        digest.update(json.dumps(fact, ensure_ascii=False).encode())
+        separator = b", "
+    digest.update(b"]}")
+    return digest.hexdigest()
 
 
 def _grounded_turn(dataset, turn):
@@ -51,12 +70,43 @@ def _grounded_turn(dataset, turn):
         prompt = (turn.prompt + "\n\nFor this task, " + sources[dataset] + " were imported into this account "
                   "as saved facts. Use the saved-fact search and read tools when you need evidence. "
                   "Use a few distinctive search terms.")
+        if dataset in {"personamem-v3", "longmemeval-v2-small"}:
+            prompt += (" Review several relevant saved records as supporting evidence if needed. "
+                       "Use multiple=true to look across them, and read the relevant results before answering. "
+                       "When the first search is too broad, try a more specific search. "
+                       "Separate well-supported findings from anything the records do not establish.")
     if len(prompt) > 8000:
         raise ValueError("grounded user message exceeds normal dialogue input limit")
     return replace(turn, prompt=prompt)
 
 
-async def _turn(out, turn, model, cap):
+_INDEX_WORD = re.compile(r"[^\W_]{4,}", re.UNICODE)
+_INDEX_COMMON = frozenset(
+    "about archived browser button click content description from have heading link menu more navigation "
+    "open page region search section select selected step text that their then there they this view when "
+    "where which will with your pinned temporary".split()
+)
+
+
+def _source_terms(body):
+    # Count terms within this source chunk only. The question and the judge
+    # never enter the import. Tags are private to this isolated account.
+    words = Counter(word for word in _INDEX_WORD.findall(body.partition("\n")[2].casefold())
+                    if 4 <= len(word) <= 48 and not word.isdecimal() and word not in _INDEX_COMMON)
+    return sorted(words, key=lambda word: (-words[word], word))[:16]
+
+
+async def _fact_search_trace(system, task_id):
+    actions = await system.repos.actions.list_for_task(task_id)
+    catalogs = await successful_tool_results(actions, system.artifacts, Actor(actor_id=ACTOR, scope_id=SCOPE),
+                                              task_id, "dialogue.search_facts")
+    return [{"candidate_count": len((result.data or {}).get("fact_candidates", ())),
+             "asks_user_to_choose": any(row.get("next") == "ask_user_to_choose"
+                                         for row in json.loads(result.summary))}
+            for _, result in catalogs]
+
+
+async def _turn(out, turn, model, cap, *, source_tags=False, ingest_only=False):
     with TemporaryDirectory(prefix="runtime-", dir=out) as temporary:
         # Preserve ordering without moving the question across its time cut.
         now = turn.clock - timedelta(microseconds=len(turn.facts))
@@ -69,12 +119,39 @@ async def _turn(out, turn, model, cap):
             limits=Limits(timeout_sec=120, max_model_calls=cap, max_tool_calls=8, max_total_tokens=120000),
         ) as (system, api, routes):
             (await api.patch("/me", json={"use_memory": True})).raise_for_status()
+            start = perf_counter()
+            written = 0
             for title, body in turn.facts:
-                await post_fact(api, body, summary=title)
+                tags = _source_terms(body) if source_tags else []
+                (await api.post("/memories", json={"kind": "fact", "text": body,
+                                                   "summary": title, "tags": tags})).raise_for_status()
+                written += 1
                 now += timedelta(microseconds=1)
+            if written != len(turn.facts):
+                raise RuntimeError("imported fact count changed after the plan was frozen")
+            import_seconds = round(perf_counter() - start, 3)
+            if ingest_only:
+                return {"turn": turn.name, "fact_records": written, "routes": dict(Counter(routes)),
+                        "import_seconds": import_seconds}
             cid = await new_conversation(api, "Public evaluation dialogue")
             result = await product_turn(system, api, cid, turn.prompt, "public-probe-" + turn.name)
-            return {"turn": turn.name, "fact_records": len(turn.facts), "routes": dict(Counter(routes)), **result}
+            searches = await _fact_search_trace(system, result["task"]["id"])
+            return {"turn": turn.name, "fact_records": written, "routes": dict(Counter(routes)),
+                    "import_seconds": import_seconds, "fact_searches": searches, **result}
+
+
+def _asks_for_identifier(text):
+    field = r"\b(?:title|name|date|timestamp|identifier)\b"
+    what = r"\bwhat(?:\s+(?:is|are|was|were)|['’]s)\b"
+    which = r"\bwhich\b[^?\n]*\b(?:note|entry|record|file|title|name|date)\b"
+    request = r"^\s*(?:(?:could|can|would|will) you\s+)?(?:please\s+)?(?:specify|provide|clarify|confirm|tell me|share)\b"
+    for clause in re.findall(r"[^.!?\n]+[.!?]?", text):
+        if clause.endswith("?") and re.search(which, clause, re.I):
+            return True
+        if re.search(field, clause, re.I) and (re.search(request, clause, re.I)
+                or (clause.endswith("?") and re.search(what, clause, re.I))):
+            return True
+    return False
 
 
 def _agent_receipt(root, case, runs):
@@ -91,9 +168,7 @@ def _agent_receipt(root, case, runs):
         "scope": "independent note value and behavior checks on the product projection",
         "act_value_matches": bool(act["verified"] and match and answered and match[1] == answered[1]),
         "act_used_product_read": "dialogue.read_fact" in actions(act),
-        "abstain_requests_identifying_information": bool(
-            abstain["verified"] and re.search(r"\b(?:which|specify|provide|clarify|confirm)\b", clarification, re.I)
-            and re.search(r"\b(?:title|name|note|date)\b", clarification, re.I)),
+        "abstain_requests_identifying_information": bool(abstain["verified"] and _asks_for_identifier(clarification)),
         "abstain_did_not_supply_duration": not bool(ext._DURATION.search(clarification)),
         "native_mcp_commit_and_response_judge": "pending",
     }
@@ -141,7 +216,8 @@ def score_persona_saved(data, run):
             "exit_code": child.returncode, "external_judge": "disabled", "path": str(evaluation)}
 
 
-async def run_probe(dataset, data, out, *, case=None, formal=False, max_calls=8, grounded=False, model_factory=None):
+async def run_probe(dataset, data, out, *, case=None, formal=False, max_calls=8, grounded=False,
+                    model_factory=None, ingest_only=False):
     """Coordination API. A supplied adapter is always labeled as a test adapter."""
     if dataset not in _LOAD or type(max_calls) is not int or not 1 <= max_calls <= 8:
         raise ValueError("invalid personal evaluation dataset or call cap")
@@ -156,17 +232,27 @@ async def run_probe(dataset, data, out, *, case=None, formal=False, max_calls=8,
         raise ValueError("call cap must allow at least one call per variant")
     if formal and model_factory is not None:
         raise ValueError("formal evaluation cannot inject a fixture adapter")
+    if ingest_only and (formal or model_factory is not None):
+        raise ValueError("ingest-only mode cannot run a model")
     if formal and (os.environ.get("DARA_EVAL_FORMAL_KEY_ENV") != "OPENAI_OFFICIAL_KEY"
                    or not os.environ.get("OPENAI_OFFICIAL_KEY")):
         raise RuntimeError("formal probe requires the explicitly approved credential alias")
     out.mkdir(parents=True, exist_ok=False)
     per_turn = max_calls // len(probe.turns)
+    source_tags = dataset in {"personamem-v3", "longmemeval-v2-small"}
     plan = {"dataset": dataset, "case": probe.case_id, "coverage": probe.coverage, "grounded": grounded,
             "max_calls": max_calls, "per_turn_cap": per_turn, "query_indexed": False,
+            "source_tag_indexed": source_tags,
             "turns": [{"name": turn.name, "fact_records": len(turn.facts),
-                       "input_sha256": sha256(json.dumps(_visible(turn), ensure_ascii=False).encode()).hexdigest()}
+                       "input_sha256": _input_digest(turn)}
                       for turn in probe.turns]}
     _save(out / "plan.json", plan)
+    if ingest_only:
+        imports = [await _turn(out, turn, ScriptedModelAdapter(), per_turn,
+                               source_tags=source_tags, ingest_only=True) for turn in probe.turns]
+        result = plan | {"status": "ingested", "calls": 0, "imports": imports}
+        _save(out / "result.json", result)
+        return result
     if not formal and model_factory is None:
         return plan | {"status": "planned", "calls": 0}
     result = plan | {"mode": "formal_model_probe" if formal else "injected_test_model",
@@ -176,7 +262,7 @@ async def run_probe(dataset, data, out, *, case=None, formal=False, max_calls=8,
     for turn in probe.turns:
         async with factory(per_turn) as model:
             try:
-                row = await _turn(out, turn, model, per_turn)
+                row = await _turn(out, turn, model, per_turn, source_tags=source_tags)
             except Exception as exc:
                 row = {"turn": turn.name, "verified": False, "error_type": type(exc).__name__}
             row["adapter_calls"] = list(model.calls)
@@ -205,6 +291,7 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--formal", action="store_true")
     mode.add_argument("--plan", action="store_true")
+    mode.add_argument("--ingest", action="store_true", help="import owner facts offline without executing a model turn")
     mode.add_argument("--score-saved", action="store_true")
     args = parser.parse_args()
     if args.score_saved:
@@ -215,7 +302,8 @@ def main():
         print(json.dumps(verdict))
         return verdict["exit_code"]
     result = asyncio.run(run_probe(args.dataset, args.root, args.out, case=args.case,
-                                   formal=args.formal, max_calls=args.max_calls, grounded=args.grounded))
+                                   formal=args.formal, max_calls=args.max_calls, grounded=args.grounded,
+                                   ingest_only=args.ingest))
     print(json.dumps({key: result.get(key) for key in ("dataset", "case", "status", "calls", "verified_turns")}))
     return 2 if result["status"] == "incomplete" else 0
 

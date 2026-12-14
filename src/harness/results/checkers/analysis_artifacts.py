@@ -173,11 +173,11 @@ async def render_chart(evidence: AnalysisEvidence, request: ChartRequest) -> Ren
 
 async def render_report(evidence: AnalysisEvidence, request: ReportRequest, *,
                         fill_text=fill_numbers, history_only: bool = False) -> RenderedOutput:
-    title, refs = await fill_text(evidence, request.title, request.number_refs)
+    title, refs = await _number_location("title", fill_text(evidence, request.title, request.number_refs))
     sections = []
-    for section in request.sections:
+    for index, section in enumerate(request.sections):
         if isinstance(section, NarrativeSection):
-            text, sources = await fill_text(evidence, section.text, section.number_refs)
+            text, sources = await _number_location(f"sections[{index}].text", fill_text(evidence, section.text, section.number_refs))
             refs.extend(sources)
             sections.append({"type": section.type, "text": text})
         elif history_only:
@@ -217,6 +217,13 @@ def render_error(error: Exception) -> str:
     if isinstance(error, AnalysisEvidenceError):
         return str(error)
     return "rendered output or its source evidence is invalid or unavailable"
+
+
+async def _number_location(location, operation):
+    try:
+        return await operation
+    except RENDER_ERRORS as error:
+        raise AnalysisEvidenceError(f"{location}: {render_error(error)}") from error
 
 
 def _failed(spec, error: Exception) -> CheckResult:
@@ -308,14 +315,14 @@ async def report_numbers(spec, ctx, *, check_text=_current_text,
         metadata = await evidence.records.get(ctx.task.scope_id, analysis_ref)
         if metadata.task_id != ctx.task.id:
             raise AnalysisEvidenceError("analysis must be a Markdown artifact of this task")
-        for ref in ctx.candidate.evidence_refs:
-            await evidence.table(ref)
+        for index, ref in enumerate(ctx.candidate.evidence_refs):
+            await _number_location(f"evidence[{index}]", evidence.table(ref))
         text, problem = await ctx.read_text("analysis")
         if text is None:
             raise AnalysisEvidenceError("the analysis Markdown is unavailable: " + problem)
         # A Markdown answer is the deliverable, even if a chart or brief was also requested.
-        refs.extend(await check_text(evidence, _answer(text), answer=True))
-        refs.extend(await check_text(evidence, ctx.candidate.summary))
+        refs.extend(await _number_location("analysis Answer", check_text(evidence, _answer(text), answer=True)))
+        refs.extend(await _number_location("summary", check_text(evidence, ctx.candidate.summary)))
         grain_refs = evidence.take_grain_review_refs()
         grain_outputs = set()
         returned = await evidence.receipts("reports.render")
@@ -324,7 +331,8 @@ async def report_numbers(spec, ctx, *, check_text=_current_text,
             raise AnalysisEvidenceError("report must be returned by reports.render on this task")
         for ref, (action, _) in returned.items():
             request = ReportRequest.model_validate(await evidence.tool_args(action))
-            expected = await render_report(evidence, request, fill_text=fill_text, history_only=history_only)
+            expected = await _number_location(f"report {ref}", render_report(
+                evidence, request, fill_text=fill_text, history_only=history_only))
             actual = await evidence.output("report", ref, "text/html", expected.source_refs)
             if actual.content != expected.content:
                 raise AnalysisEvidenceError("report HTML does not match its verified narrative and query tables")
