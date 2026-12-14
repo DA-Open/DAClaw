@@ -90,8 +90,19 @@ export function AttachmentMenu({ singleTable, canAddTable, canAddImage, hasProje
   </div>;
 }
 
+function PicturePreview({ file }: { file: File }) {
+  const [src, setSrc] = useState<string>();
+  useEffect(() => {
+    const url = URL.createObjectURL(file);
+    setSrc(url);
+    return () => URL.revokeObjectURL(url);
+  }, [file]);
+  return src ? <img alt="待发送图片预览" src={src} width={36} height={36}
+    style={{ objectFit: "contain", borderRadius: 5 }} /> : null;
+}
+
 export function SelectedAttachments({ files, active, remove, retry, busy }: {
-  files: Partial<Record<SourceKind, { id: string; label: string; error?: string; uploaded?: object }[]>>;
+  files: Partial<Record<SourceKind, { id: string; label: string; error?: string; uploaded?: object; file?: File }[]>>;
   active?: SourceKind; remove: (kind: SourceKind, id: string) => void;
   retry: (kind: SourceKind, id: string) => void; busy: boolean;
 }) {
@@ -99,7 +110,8 @@ export function SelectedAttachments({ files, active, remove, retry, busy }: {
     {(["table", "image"] as const).flatMap(kind => (files[kind] ?? []).map(file => {
       const Icon = kind === "image" ? Image : FileSpreadsheet;
       return <span key={file.id} className="dara-harness-selected-file" aria-label={file.label} data-active={active === kind}>
-        <Icon size={15} aria-hidden="true" /><span title={file.label}>{file.label}</span>
+        {kind === "image" && file.file ? <PicturePreview file={file.file} /> : <Icon size={15} aria-hidden="true" />}
+        <span title={file.label}>{file.label}</span>
         {active !== kind && <small>已保留</small>}
         {file.error ? <button className="dara-upload-retry" type="button" disabled={busy} title={file.error} onClick={() => retry(kind, file.id)}>重试上传</button>
           : file.uploaded && <small>已上传</small>}

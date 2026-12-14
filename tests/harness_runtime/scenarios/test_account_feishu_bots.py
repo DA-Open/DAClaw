@@ -100,3 +100,34 @@ async def test_challenge_attempts_expiry_and_retry(tmp_path, repos):
         now += 601
         assert (await api.post(url + "/verify", json={"code": service.messages[-1][1]})).status_code != 200
         assert (await response_json(api.get(BASE)))["selected_id"] == "deployment"
+
+
+async def test_upgrade_preserves_reminders_until_verified_and_requires_separate_inbound_consent(tmp_path, repos):
+    from harness.personal.feishu_chat import verified_personal_feishu_route
+    system, service = setup(tmp_path, repos)
+    bots = system.feishu_bots
+    bots.app_id = "cli_original"
+    payload = {"app_id": bots.app_id, "app_secret": "fixture-bot-secret", "upgrade_deployment": True}
+    async with system.lifespan(), clients(system) as (api, other, _):
+        assert (await response_json(api.get(BASE)))["items"][0]["upgrade_available"]
+        for rejected in (payload | {"app_id": "cli_wrong"}, payload | {"recipient": "ou_redirect"}):
+            assert (await api.post(BASE, json=rejected)).status_code == 400
+        assert (await other.post(BASE, json=payload)).status_code != 200
+        assert not service.messages
+        pending = await response_json(api.post(BASE, json=payload))
+        assert pending["selected_id"] == "deployment"
+        assert payload["app_secret"] not in json.dumps(pending) and "ou_original" not in json.dumps(pending)
+        bot = next(item for item in pending["items"] if item["upgrade_pending"])
+        recipient, code, _ = service.messages[0]
+        assert recipient == "open_id:ou_original"
+        verify = BASE + "/" + bot["id"] + "/verify"
+        assert (await api.post(verify, json={"code": f"{(int(code)+1)%1000000:06d}"})).status_code == 400
+        assert (await bots.selected(ACTOR))["id"] == "deployment"
+        assert await verified_personal_feishu_route(bots, ACTOR) is None
+        upgraded = await response_json(api.post(verify, json={"code": code}))
+        active, = upgraded["items"]
+        assert active["selected"] and active["verified"] and active["inbound_can_enable"]
+        assert not active["inbound_enabled"] and not active["upgrade_pending"]
+        assert await verified_personal_feishu_route(bots, ACTOR)
+        await bots.set_inbound(ACTOR, active["id"], True)
+        assert (await bots.selected(ACTOR))["inbound_generation"]

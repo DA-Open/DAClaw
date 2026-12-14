@@ -87,7 +87,7 @@ export function HarnessLocalFolderProject({ client, session, onEmpty, onOpened, 
 
   const original = selection?.existing_project;
   const showOriginal = selection && original && (originalUnavailable || Date.parse(selection.access_expires_at) <= Date.now());
-  return <Dialog title={selection ? "确认本地文件夹项目" : "添加项目"} close={dismiss}>
+  return <Dialog title={selection ? "确认本地文件夹项目" : "添加项目"} className="dara-project-create" close={dismiss}>
     {selection ? <form className="dara-dialog-form" onSubmit={event => void submit(event)}>
       <label>项目名称<input required maxLength={100} value={name} disabled={Boolean(stage)}
         readOnly={Boolean(confirmed || selection.existing_project)} onChange={event => setName(event.target.value)} /></label>
@@ -109,7 +109,7 @@ export function HarnessLocalFolderProject({ client, session, onEmpty, onOpened, 
       </footer>
     </form> : <div className="dara-harness-settings-body">
       <p>关联本地文件夹让项目读取已授权的原件，不会上传整个文件夹。写入原件需要另外批准。</p>
-      <div className="dara-harness-row">
+      <div className="dara-project-options">
         <button type="button" className="dara-secondary" disabled={Boolean(stage)} onClick={onEmpty}>
           <Plus size={16} aria-hidden="true" />新建空项目
         </button>

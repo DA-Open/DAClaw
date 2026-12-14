@@ -125,6 +125,12 @@ class FeishuBots:
                 bot.pop("inbound_generation", None)
                 bot.pop("inbound_since", None)
 
+    def _upgrade_target(self, actor, app_id):
+        if not app_id or app_id != self.app_id or not self._bound(actor) or not self.vault:
+            return None
+        destination = self.bindings[actor.scope_id][actor.actor_id]
+        return destination if destination.startswith("open_id:ou_") else None
+
     async def view(self, actor, heartbeat, healthy):
         state = await self._read(actor)
         rows = list(state["bots"].values())
@@ -145,6 +151,9 @@ class FeishuBots:
                 status = "unknown"
             items.append({k: bot[k] for k in ("id", "app_id", "name", "verified")} |
                          {"selected": state["selected"] == bot["id"], "status": status,
+                          "upgrade_available": bot["id"] == DEPLOYMENT
+                          and bool(self._upgrade_target(actor, bot["app_id"])),
+                          "upgrade_pending": bool(bot.get("upgrade_pending")),
                           "inbound_enabled": state["selected"] == bot["id"] and bool(bot.get("inbound_generation")),
                           "inbound_can_enable": bot["verified"] and state["selected"] == bot["id"]
                           and bot.get("recipient", "").startswith("open_id:"),
@@ -152,11 +161,17 @@ class FeishuBots:
         return {"enabled": self.manages(actor) and self.vault is not None, "items": items,
                 "selected_id": next((row["id"] for row in items if row["selected"]), None)}
 
-    async def add(self, actor, name, app_id, app_secret, address):
+    async def add(self, actor, name, app_id, app_secret, address, *, upgrade_deployment=False):
         self._require(actor)
         name, app_id = name.strip(), app_id.strip()
         if not re.fullmatch(r"cli_[A-Za-z0-9]{1,80}", app_id) or not re.fullmatch(r"[!-~]{8,256}", app_secret):
             raise InvalidRequest("请填写飞书提供的 App ID 与 App Secret。")
+        if upgrade_deployment:
+            if address is not None:
+                raise InvalidRequest("验证已有机器人时只能使用原账号绑定的收件人。")
+            address = self._upgrade_target(actor, app_id)
+        if not address:
+            raise InvalidRequest("请核对应用和本人私聊绑定。")
         try:
             kind, address = private_recipient(address.strip())
         except ValueError as exc:
@@ -164,7 +179,9 @@ class FeishuBots:
         if len(name) > 80 or app_secret in name or app_secret in app_id or (name and not name.isprintable()):
             raise InvalidRequest("请填写有效的机器人名称。")
         async with self._edit(actor) as state:
-            if app_id == self.app_id and self._bound(actor) and state["deployment"]:
+            if upgrade_deployment and not state["deployment"]:
+                raise InvalidTransition("原机器人已移除，请重新添加。")
+            if not upgrade_deployment and app_id == self.app_id and self._bound(actor) and state["deployment"]:
                 raise InvalidRequest("这个机器人已在列表中。")
             existing = next((b for b in state["bots"].values() if b["app_id"] == app_id), None)
             if existing and existing["verified"]:
@@ -174,6 +191,8 @@ class FeishuBots:
             bot_id = existing["id"] if existing else str(uuid4())
             bot = {"id": bot_id, "name": name or app_id, "app_id": app_id, "app_secret": app_secret,
                    "recipient": f"{kind}:{address}", "verified": False, "custom_name": bool(name)}
+            if upgrade_deployment:
+                bot["upgrade_pending"] = True
             code, attempt = self._challenge(state, bot, existing)
             state["bots"][bot_id] = bot
         await self._send_challenge(actor, bot, code, attempt)
@@ -189,11 +208,17 @@ class FeishuBots:
                    code_hash=sha256((attempt + ":" + code).encode()).hexdigest())
         return code, attempt
 
+    def _check_upgrade(self, state, actor, bot):
+        if bot.get("upgrade_pending") and (not state["deployment"]
+                                          or self._upgrade_target(actor, bot["app_id"]) != bot["recipient"]):
+            raise InvalidTransition("原绑定已变更，请重新验证。")
+
     async def resend(self, actor, bot_id):
         async with self._edit(actor) as state:
             bot = self._item(state, actor, bot_id)
             if bot["verified"]:
                 raise InvalidRequest("这个机器人已经验证。")
+            self._check_upgrade(state, actor, bot)
             code, attempt = self._challenge(state, bot, bot)
         await self._send_challenge(actor, bot, code, attempt)
 
@@ -230,6 +255,10 @@ class FeishuBots:
             else:
                 for field in ("code_hash", "attempt", "attempts_left", "delivered"):
                     bot.pop(field, None)
+                # Keep the existing delivery route until the owner proves access.
+                self._check_upgrade(state, actor, bot)
+                if bot.pop("upgrade_pending", False):
+                    state["deployment"] = False
                 bot["verified"] = True
                 self._select(state, bot_id)
         if error:
@@ -276,6 +305,7 @@ class FeishuBots:
             self._item(state, actor, bot_id)
             if bot_id == DEPLOYMENT:
                 state["deployment"] = False
+                state["bots"] = {k: v for k, v in state["bots"].items() if not v.get("upgrade_pending")}
             else:
                 del state["bots"][bot_id]
             if state["selected"] == bot_id:

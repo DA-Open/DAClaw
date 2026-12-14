@@ -122,15 +122,34 @@ function DeviceRows({ items, projectName, localDeviceId, disabled, revoke }: {
     }} />);
 }
 
-export function HarnessAccountDeviceManagement({ client, management, localDeviceBridge, appLocalSession, projects = [], onChange }: {
+export function HarnessAccountDeviceManagement({ client, management, localDeviceBridge, appLocalSession, projects = [], onChange, onProjectAccess }: {
+  onProjectAccess: (project: Project) => void;
   client: HarnessClient; management: boolean; localDeviceBridge: boolean; appLocalSession?: boolean;
   projects?: Project[]; onChange?: () => void;
 }) {
+  const [selection, setSelection] = useState("");
+  const target = projects.find(item => item.id === selection) ?? projects[0];
   const list = useDeviceList<Device>(client, management ? devicesPath : undefined);
   const action = useDeviceAction(client);
   if (!management) return <p>当前账号未开放设备管理。</p>;
 
-  return <SettingsGroup title="已配对设备">
+  return <>
+    <SettingsGroup title="项目目录授权">
+      <div className="dara-device-access">
+        <p>{appLocalSession
+          ? "Windows 和 macOS 桌面端登录后会核验本机。新项目可从侧栏「项目 ＋」选择本地文件夹。连接本机不会自动授权目录。"
+          : localDeviceBridge
+            ? "此版本使用 Windows 本机桥。先选项目，再选择文件夹并确认授权，无需手动输入配对码。"
+            : "普通网页需要配对设备。选择项目后填写设备名称，申请配对码，在目标设备完成配对和目录登记，再回到项目确认授权。"}</p>
+        {target ? <div className="dara-panel-line">
+          <select aria-label="授权项目" value={target.id} onChange={event => setSelection(event.target.value)}>
+            {projects.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}
+          </select>
+          <button type="button" className="dara-secondary" onClick={() => onProjectAccess(target)}>管理项目授权</button>
+        </div> : <p>请先从侧栏「项目 ＋」创建或打开项目。</p>}
+      </div>
+    </SettingsGroup>
+    <SettingsGroup title="已配对设备">
     <div className="dara-device-tools"><p>{appLocalSession ? "管理各项目已登记的设备和目录授权。"
       : localDeviceBridge ? "在项目数据页选择文件夹时自动连接本机。"
       : "从所属项目的数据页申请配对。"}</p><Controls refresh={list.refresh} loading={list.loading} /></div>
@@ -142,7 +161,7 @@ export function HarnessAccountDeviceManagement({ client, management, localDevice
         updated => { list.apply(updated); list.refresh(); onChange?.(); },
       )} />
     {action.failure && <p role="alert">{action.failure}</p>}
-  </SettingsGroup>;
+  </SettingsGroup></>;
 }
 
 function ConfirmButton({ children, question, disabled, action }: {
@@ -189,16 +208,17 @@ function DevicePairingForm({ client, projectId, disabled }: { client: HarnessCli
 }
 
 type ProjectDeviceProps = {
+  initiallyOpen?: boolean;
   client: HarnessClient; projectId: string; projectName?: string; sources?: Source[]; management: boolean;
   bridge?: boolean; localConnection?: boolean; sync: boolean; onChange?: () => void;
 };
 
 export function HarnessProjectDeviceManagement(props: ProjectDeviceProps) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(!!props.initiallyOpen);
   const { management, sync } = props;
   if (!management && !sync) return null;
   const title = management ? (sync ? "设备与目录授权 · 单表同步" : "设备与目录授权") : "单表同步";
-  return <details className="dara-project-devices" onToggle={event => setOpen(event.currentTarget.open)}>
+  return <details open={open} className="dara-project-devices" onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>{title}</summary>
     {open && <ProjectDevicePanel key={props.projectId} {...props} />}
   </details>;
@@ -293,7 +313,7 @@ function ProjectDevicePanel({ client, projectId, projectName, sources = [], mana
           <label>目录别名<input required maxLength={80} value={directoryAlias} onChange={event => setDirectoryAlias(event.target.value)} /></label>
           <button type="submit" className="dara-secondary" disabled={pickerDisabled}>选择文件夹</button>
         </form>
-        <p>点击后会弹出 Windows 文件夹选择框。</p>
+        <p>{localConnection === undefined ? "点击后会弹出 Windows 文件夹选择框。" : "选择本机文件夹后，请在下方确认项目授权。"}</p>
         {directoryAction.failure && <p role="alert">{directoryAction.failure}</p>}
         {localNotice && <p role="status">{localNotice}</p>}
       </> : <DevicePairingForm key={projectId} client={client} projectId={projectId} disabled={!!devices.failure || !!bindings.failure} />}

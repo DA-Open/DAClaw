@@ -57,6 +57,11 @@ class DialogueRepository:
         async with self.transaction() as tx:
             return await tx.profile(actor, changes or {})
 
+    async def rename_project(self, key, actor, name):
+        async with self.transaction() as tx:
+            await tx.owned("projects", key, actor, lock=True)
+            return await tx.update("projects", key, {"name": name})
+
     async def pin(self, name, key, actor, pinned):
         async with self.transaction() as tx:
             row = await tx.owned(name, key, actor, lock=True)

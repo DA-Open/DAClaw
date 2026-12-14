@@ -27,6 +27,7 @@ from . import dialogue_attachments as uploads
 from . import dialogue_context as continuity
 from .dialogue_presentation import HIDDEN, analysis_text, projected_sql, redact_text, safe_generated_html, secret_field
 from .dialogue_skills import MODE_SKILLS, catalog, skill_selection, turn_allows_tool
+from .dialogue_web import PUBLIC_WEB_CHECK_KIND, PUBLIC_WEB_TOOL, search_plan
 
 LEGACY_CHAT = "dialogue_text@1"
 CHAT = "dialogue_text@2"
@@ -95,6 +96,7 @@ class Dialogue:
         self.history_prefetch = history_prefetch
         self.preference_compactor = PreferenceCompactor()
         self.vision_enabled = False
+        self.personal_vision = None
         self.web_watches = self.scheduled_tasks = None
         self.workspace_evidence = None
         self.workspace_pages = None
@@ -634,8 +636,18 @@ class Dialogue:
             return self.tasks.prepare(request.model_copy(update={"capability_ref": ORDER_REFUND_ANALYSIS}), actor, origin)
         return await self.tasks.prepare_for_storage(request, actor, origin)
 
+    async def vision_available(self, actor):
+        if self.vision_enabled:
+            return True
+        if not self.personal_vision:
+            return False
+        try:
+            return bool(await self.personal_vision.get(actor))
+        except (InvalidTransition, InvalidRequest):
+            return False
+
     def resolve_skills(self, actor, mode, selection):
-        items = catalog(self.delivery.policy, actor, MODES, vision_available=self.vision_enabled)
+        items = catalog(self.delivery.policy, actor, MODES, vision_available=self.vision_enabled or self.personal_vision is not None)
         enabled = {item["id"] for item in items if item["enabled"] and item["mode"] == mode}
         if mode in MODE_SKILLS and MODE_SKILLS[mode] not in enabled:
             raise InvalidRequest("required tools for this mode are unavailable")
@@ -703,7 +715,8 @@ class Dialogue:
         pictures = [row for row in attached if row["media"] != "table"]
         if len(pictures) > 4:
             raise InvalidRequest("select at most four images")
-        if pictures and (mode != "text" or "image_read" not in self.resolve_skills(actor, mode, selection)):
+        if pictures and (mode != "text" or not await self.vision_available(actor)
+                         or "image_read" not in self.resolve_skills(actor, mode, selection)):
             raise InvalidRequest("image reading must be enabled for the deployment and this turn")
         project_tables = {row["logical"] for row in attached if row["target"] == "projects"}
         if project_tables:
@@ -1104,7 +1117,7 @@ class Dialogue:
             return []
         actor = Actor(scope_id=task.scope_id, actor_id=task.actor_id)
         conv = await self.store.get("conversations", entry["conversation_id"], actor)
-        if (not self.vision_enabled or entry["body"]["mode"] != "text"
+        if (not await self.vision_available(actor) or entry["body"]["mode"] != "text"
                 or "image_read" not in entry["body"].get("skills", ())):
             raise NotFound("image reading is disabled for this turn")
         return await uploads.image_payloads(self, actor, conv, images)
@@ -1191,6 +1204,13 @@ class Dialogue:
                       "Memory search is unavailable. Text from the quoted answer alone is not numeric evidence."}
             if archive_ref and any(tool.name == "memory.read" for tool in tools):
                 brief["content"] += f"\n\nVerified archive explicitly quoted by the user (read with memory.read): {archive_ref}"
+        if task.capability_ref == CHAT and is_chat and any(tool.name == PUBLIC_WEB_TOOL for tool in tools):
+            plan = await search_plan(self, actor, conversation, entry, task.created_at, rows)
+            if plan:
+                brief["kind"] = PUBLIC_WEB_CHECK_KIND
+                brief["content"] += "\n\nUse the server's public verification receipt for this request. " + canonical_json(
+                    {"public_topic": plan.topic, "date": plan.date, "timezone": plan.timezone,
+                     "requested_session": plan.session})
         messages = [system, brief]
         if snapshot_id:
             snapshot = await self.workspace_pages.read(actor, conversation, snapshot_id, task.id)

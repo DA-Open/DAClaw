@@ -594,3 +594,42 @@ test("task settings bind approvals and unknown reconciliation to the displayed r
   await dialog.getByText("已登记核对结果。").waitFor();
   assert.equal(sent, 1);
 });
+
+test("a pasted screenshot stays local until send and can be sent without a caption", async t => {
+  const uploads = [];
+  const page = await fixture(t, ({ path, url, request }) => {
+    if (path === "/dialogue/skills") return { json: { items: [
+      { id: "image_read", label: "图片解读", mode: "text", enabled: true },
+    ] } };
+    if (path === "/conversations/dara-1/attachments") {
+      uploads.push(url.searchParams.get("filename"));
+      return { status: 201, json: { id: "photo" } };
+    }
+    if (path === "/conversations/dara-1/messages" && request.method() === "POST")
+      return { status: 202, json: { message_id: "m" } };
+  });
+  await page.goto(origin + "/chat/dara");
+  const composer = page.getByRole("textbox", { name: "消息" });
+  await page.locator('[aria-label="选择本机图片"]').waitFor({ state: "attached" });
+  const paste = withImage => composer.evaluate((el, image) => {
+    const data = new DataTransfer();
+    data.setData("text/plain", "hello");
+    if (image) data.items.add(new File([Uint8Array.from(atob(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aOQAAAABJRU5ErkJggg=="
+    ), ch => ch.charCodeAt(0))], "", { type: "image/png" }));
+    return el.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+  }, withImage);
+  assert.equal(await paste(false), true);
+  assert.equal(await paste(true), false);
+  await page.getByRole("img", { name: "待发送图片预览" }).waitFor();
+  await page.getByRole("button", { name: "移除 截图.png" }).click();
+  assert.equal(uploads.length, 0);
+  await paste(true);
+  const sent = page.waitForRequest(r => r.url().includes("dara-1/messages") && r.method() === "POST");
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  const body = (await sent).postDataJSON();
+  assert.deepEqual(uploads, ["截图.png"]);
+  assert.deepEqual(body.attachment_ids, ["photo"]);
+  assert.deepEqual(body.skills, ["image_read"]);
+  assert.ok(body.text);
+});

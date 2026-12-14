@@ -938,7 +938,15 @@ Tests still race separate database connections within a single worker.
 `integration/test_postgres.py` races separate connections against each
 other (claims, the last budget unit, one action key, one request key, old
 and new worker committing); removing the row locks makes those tests fail.
+## Current public facts and screenshots
+
+On a time-sensitive public question in an ordinary or Dara chat, the runner can perform a bounded search through the same audited gateway before the first model response. A short follow-up can reuse a recent public topic in that conversation. Ask to stay offline to opt out. Do not include private information in public queries. The mainland index lookup uses fixed public sources for the Shanghai Composite, Shenzhen Component and ChiNext. It distinguishes the trading day and observation time from the retrieval time. Observations can be delayed.
+
+Paste a screenshot in the composer or choose a PNG, JPEG or WebP up to 4 MiB. The preview stays local until you send. Desktop enables image input for active personal models by default. On hosted instances set `DARAOS_HARNESS_VISION_ENABLED=1` on the API and worker and select a model that supports image inputs.
+
 ## Feishu private messaging
+
+The deployment bot can receive scheduled reminders without being a personal chat route. If the account already has an app-specific Open ID binding, choose **Verify personal chat** from that bot’s menu. Enter the corresponding app secret, then verify the code delivered to the original account. The verified personal route replaces the deployment entry only after successful verification. Receiving incoming messages requires separate consent. See [Find your Open ID](https://open.feishu.cn/document/faq/trouble-shooting/how-to-obtain-openid).
 
 Use **Settings → Feishu** to save your own bot and verify the private destination through its one-time code. To send from a conversation, choose **Send to Feishu** or type a direct command such as `给飞书发：你好`. Check the exact text and verified destination before confirming. A successful send shows the provider's receipt. If the result is unknown, check the original record before sending again. Scheduled messages require a separate opt-in on each rule.
 

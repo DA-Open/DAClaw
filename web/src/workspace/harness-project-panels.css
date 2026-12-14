@@ -1,0 +1,63 @@
+
+.dara-dialog.dara-project-settings { width: min(460px, calc(100vw - 24px)); }
+.dara-dialog.dara-task-panel { width: min(560px, calc(100vw - 24px)); }
+.dara-dialog:is(.dara-project-settings, .dara-task-panel, .dara-project-files) {
+  max-height: calc(100dvh - 28px);
+  overflow: auto;
+  padding: clamp(15px, 3vw, 22px);
+  overflow-wrap: anywhere;
+  font-size: 14px;
+}
+:is(.dara-project-settings, .dara-task-panel, .dara-project-files) .dara-dialog-inner > header { margin-bottom: 14px; }
+:is(.dara-project-settings, .dara-task-panel, .dara-project-files) .dara-harness-settings-body { grid-template-columns: minmax(0, 1fr); }
+.dara-panel-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; justify-content: space-between; }
+.dara-panel-line button, .dara-project-data-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+.dara-project-settings .dara-harness-settings-body { gap: 16px; }
+.dara-project-settings label.dara-project-title { grid-template-columns: 42px minmax(0,1fr); gap: 10px; }
+.dara-project-title > span { display: grid; place-items: center; border-radius: 11px; background: var(--dara-tint); color: var(--dara-accent); }
+.dara-project-title input { height: 42px; width: 100%; font-size: 15px; font-weight: 550; }
+.dara-project-settings :is(p,small), .dara-device-access p, .dara-task-panel article p {
+  color: var(--dara-muted);
+  font-size: 13px;
+  line-height: 1.6;
+}
+.dara-project-settings section > p { margin-top: 8px; }
+.dara-project-source { margin-top: 8px; padding: 8px 10px; border-radius: 8px; background: var(--dara-paper); }
+.dara-project-source > span, .dara-device-access select { flex: 1; min-width: 0; }
+.dara-project-data-link { color: var(--dara-accent); justify-self: start; padding-block: 4px; }
+.dara-project-data-link:hover { text-decoration: underline; }
+.dara-project-settings footer, .dara-task-actions { border-top: 1px solid var(--dara-line); padding-top: 14px; justify-content: flex-end; }
+.dara-project-settings footer button { justify-content: center; min-width: 66px; }
+.dara-device-access { display: grid; gap: 12px; padding-block: 12px; }
+.dara-device-access select { width: 100%; text-overflow: ellipsis; }
+.dara-project-files .dara-harness-settings-body > form { display: flex; align-items: flex-end; gap: 8px; flex-wrap: wrap; }
+.dara-project-files .dara-harness-settings-body > form > label { flex: 1 1 190px; min-width: 0; }
+.dara-task-heading { align-items: flex-start; }
+.dara-task-heading h3 { flex: 1 1 210px; font-size: 16px; line-height: 1.6; }
+.dara-task-status { display: flex; align-items: center; gap: 6px; border-radius: 20px; padding: 5px 10px; color: var(--dara-accent); background: var(--dara-tint); font-size: 12px; }
+.dara-task-status::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.dara-task-status[data-state="succeeded"] { color: light-dark(#08714d, #73dec0); background: #28b68c1a; }
+.dara-task-status[data-state="failed"], .dara-task-actions .dara-task-cancel { color: var(--dara-error); }
+.dara-task-status[data-state="cancelled"] { color: var(--dara-muted); }
+.dara-task-panel .dara-harness-settings-body article { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 14px; margin: 0; }
+.dara-task-panel article h3 { margin-right: auto; }
+.dara-task-panel article :is(p,pre) { flex-basis: 100%; min-width: 0; }
+.dara-task-panel article pre { order: 1; max-height: 25dvh; overflow: auto; }
+.dara-task-actions button:first-child { margin-inline-end: auto; }
+.dara-task-actions [aria-expanded="true"] svg { transform: rotate(180deg); }
+.dara-task-panel ol { border-inline-start: 1px solid var(--dara-line); margin-inline-start: 5px; padding-inline-start: 14px; list-style: none; }
+.dara-task-panel li { position: relative; padding-block: 5px; color: var(--dara-muted); font-size: 13px; }
+.dara-task-panel li::before { content: ""; position: absolute; left: -18px; top: 12px; width: 7px; height: 7px; border-radius: 50%; background: var(--dara-accent); }
+@media (max-width: 520px) {
+  .dara-device-access select { flex-basis: 100%; }
+  .dara-task-actions { justify-content: space-between; gap: 5px; }
+  .dara-task-actions button { gap: 3px; font-size: 12px; }
+  .dara-task-actions button:first-child { margin-inline-end: 0; }
+  .dara-task-panel .dara-harness-settings-body .dara-secondary { padding-inline: 7px; }
+  .dara-task-actions button:first-child svg { display: none; }
+}

@@ -552,6 +552,75 @@ test("watch delivery reads legacy modes and writes converted quiet hours only af
   await screenshot(page, "watch-delivery-390");
 });
 
+test("Feishu menu is anchored, verifies a built-in bot and requires separate consent for private chat", async t => {
+  const path = "/me/feishu/bots";
+  const deployment = { id: "deployment", name: "飞书 CLI", app_id: "cli_example", verified: true,
+    upgrade_available: true, selected: true, status: "online", checked_at: "2026-12-09T00:00:00Z" };
+  const candidate = { ...deployment, id: "personal", verified: false, selected: false, upgrade_pending: true, upgrade_available: false };
+  let items = [deployment], receiving = false;
+  const calls = [];
+  const page = await context(t, { width: 717, height: 889 }, (url, _query, req) => {
+    if (!url.startsWith(path)) return;
+    if (req.method() === "POST") {
+      calls.push(url);
+      if (url === path) {
+        assert.deepEqual(req.postDataJSON(), { app_id: deployment.app_id, app_secret: "test-only", name: deployment.name, upgrade_deployment: true });
+        items = [deployment, candidate];
+      } else if (url === path + "/personal/verify") {
+        assert.deepEqual(req.postDataJSON(), {code: "123456"});
+        items = [{ ...candidate, verified: true, selected: true, upgrade_pending: false, inbound_can_enable: true }];
+      } else if (url === path + "/personal/inbound") {
+        assert.deepEqual(req.postDataJSON(), {enabled: true});
+        receiving = true;
+        items[0].inbound_enabled = true;
+      }
+    }
+    return { enabled: true, delivery_available: true, private_chat_available: true, items,
+      selected_id: items.find(bot => bot.selected)?.id, private_chat_status: receiving ? "connected" : "not_enabled" };
+  });
+  await page.goto(origin + "/settings");
+  const pane = page.getByRole("dialog", { name: "设置", exact: true });
+  await pane.getByRole("button", {name: "飞书", exact: true}).click();
+  const trigger = pane.getByRole("button", {name: "管理飞书 CLI"});
+  const menu = pane.getByRole("menu", {name: "管理飞书 CLI"});
+  await trigger.click();
+  await menu.waitFor();
+  const rect = await menu.boundingBox(), anchor = await trigger.boundingBox();
+  assert.ok(Math.abs(rect.x + rect.width - anchor.x - anchor.width) <= 6);
+  assert.ok(Math.abs(rect.y - anchor.y - anchor.height) <= 6);
+  assert.equal(await menu.getByRole("menuitem", {name: "打开飞书机器人"}).getAttribute("href"),
+    "https://applink.feishu.cn/client/bot/open?appId=cli_example");
+  await screenshot(page, "feishu-menu");
+  await page.keyboard.press("Escape");
+  await menu.waitFor({state: "hidden"});
+  assert.ok(await trigger.evaluate(el => document.activeElement === el));
+  await trigger.click();
+  await menu.getByRole("menuitem", {name: "检查连接"}).click();
+  await pane.getByText(/已更新「飞书 CLI」/).waitFor();
+  assert.deepEqual(calls, [path + "/deployment/check"]);
+  await trigger.click();
+  await menu.getByRole("menuitem", {name: "验证本人私聊"}).click();
+  const upgrade = page.getByRole("dialog", {name: "验证本人私聊"});
+  assert.equal(await upgrade.locator("input").count(), 1);
+  await screenshot(page, "feishu-upgrade");
+  await upgrade.getByLabel("应用密钥").fill("test-only");
+  await upgrade.getByRole("button", {name: "发送验证码"}).click();
+  const verify = page.getByRole("dialog", {name: "验证机器人"});
+  await verify.getByLabel("验证码", {exact: true}).waitFor();
+  assert.ok(deployment.selected && !candidate.selected);
+  await verify.getByRole("button", {name: "关闭弹窗"}).click();
+  await pane.getByText("私聊待验证", {exact: true}).waitFor();
+  await pane.getByRole("button", {name: "输入验证码"}).click();
+  await verify.getByLabel("验证码", {exact: true}).fill("123456");
+  await verify.getByRole("button", {name: "验证并连接"}).click();
+  await pane.getByRole("button", {name: "允许接收本人私聊"}).click();
+  assert.equal(receiving, false);
+  await page.getByRole("button", {name: "确认允许"}).click();
+  await pane.getByRole("button", {name: "停止接收私聊"}).waitFor();
+  assert.ok(receiving);
+  assert.deepEqual(calls, [path + "/deployment/check", path, path + "/personal/verify", path + "/personal/inbound"]);
+});
+
 test("Feishu bots stay on the account across refresh, switching and disconnecting", async t => {
   const path = "/me/feishu/bots";
   const records = [{ id: "deployment", name: "原有机器人", app_id: "cli_old", verified: true,
@@ -592,6 +661,9 @@ test("Feishu bots stay on the account across refresh, switching and disconnectin
   await row("原有机器人").getByRole("button", { name: "断开", exact: true }).waitFor();
   await pane.getByRole("button", { name: "添加机器人" }).click();
   const add = page.getByRole("dialog", { name: "添加飞书机器人" });
+  await add.getByText("在哪里找到这些信息？").click();
+  await add.getByText(/复制成员 ID/).waitFor();
+  await screenshot(page, "feishu-add");
   await add.getByLabel("机器人名称").fill("个人提醒");
   await add.getByLabel("应用 ID").fill("cli_work");
   await add.getByLabel("应用密钥").fill("test-only");
@@ -610,11 +682,26 @@ test("Feishu bots stay on the account across refresh, switching and disconnectin
   await row("个人提醒").getByRole("button", { name: "连接", exact: true }).waitFor();
   assert.equal(await pane.getByText(/当前接收提醒/).count(), 0);
   await pane.getByRole("button", { name: "管理个人提醒" }).click();
-  await page.getByRole("button", { name: "删除机器人", exact: true }).click();
+  const menu = pane.getByRole("menu", {name: "管理个人提醒"});
+  assert.equal(await menu.getByRole("menuitem", {name: "验证本人私聊"}).count(), 0);
+  await menu.getByRole("menuitem", { name: "删除机器人", exact: true }).click();
+  await screenshot(page, "feishu-delete");
+  assert.equal(records.length, 2);
   await page.getByRole("button", { name: "确认删除" }).click();
   await row("个人提醒").waitFor({ state: "detached" });
   await page.setViewportSize({ width: 390, height: 844 });
   assert.equal(await pane.evaluate(el => el.scrollWidth <= el.clientWidth), true);
+  assert.equal(records.length, 1);
+  await pane.getByRole("button", { name: "管理原有机器人" }).click();
+  const narrow = pane.getByRole("menu", {name: "管理原有机器人"});
+  await narrow.waitFor();
+  assert.ok(await narrow.evaluate(el => el.getBoundingClientRect().right <= innerWidth && el.getBoundingClientRect().left >= 0));
+  await screenshot(page, "feishu-menu-narrow");
+  await page.keyboard.press("Escape");
+  await pane.getByRole("button", { name: "添加机器人" }).click();
+  await add.getByText("在哪里找到这些信息？").click();
+  assert.ok(await add.evaluate(el => el.scrollWidth <= el.clientWidth));
+  await add.getByRole("button", { name: "取消" }).click();
   assert.equal(records.length, 1);
 });
 

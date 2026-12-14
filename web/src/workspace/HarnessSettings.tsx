@@ -43,7 +43,8 @@ const runtimeLabels: Record<string, string> = {
 
 export function HarnessSettings({ feishuLogin, client, dara, me, onMe, close, signOut, onRestore, devices, localDeviceBridge, localSession,
   showDevicesFirst,
-  projects, onAccessChange }: {
+  projects, onAccessChange, onProjectAccess }: {
+  onProjectAccess: (project: Project) => void;
   client: HarnessClient; dara?: string; me: Me; onMe: (value: Me) => void; close: () => void; signOut: () => Promise<void>;
   onRestore: () => Promise<void>; feishuLogin: boolean;
   devices: boolean; localDeviceBridge: boolean; projects: Project[]; onAccessChange: () => void;
@@ -140,7 +141,7 @@ export function HarnessSettings({ feishuLogin, client, dara, me, onMe, close, si
       {section === "设备" && <>
         {localSession && <LocalSessionSettings session={localSession} />}
         {devices && <HarnessAccountDeviceManagement client={client} management={devices} localDeviceBridge={localDeviceBridge} appLocalSession={!!localSession}
-          projects={projects} onChange={onAccessChange} />}
+          projects={projects} onChange={onAccessChange} onProjectAccess={project => { close(); onProjectAccess(project); }} />}
       </>}
       {section === "已归档对话" && <HarnessArchivedSettings client={client} onRestore={onRestore} />}
       {section === "个人信息" && <form onSubmit={event => {

@@ -223,3 +223,20 @@ async def test_screenshot_requires_vision_and_passes_real_pixels(repos, tmp_path
         assert outcome.status is TaskStatus.SUCCEEDED, outcome.error
         assert seen == [(16, 84, 225)]
     await sdk.close()
+
+
+@pytest.mark.asyncio
+async def test_rename_project_keeps_identity_and_owner(repos, tmp_path):
+    system = setup(tmp_path, repos, ScriptedModelAdapter(), paths=pilot_paths(tmp_path))
+    async with system.lifespan(), clients(system) as (api, same, other):
+        assert (await response_json(api.get("/dialogue/skills")))["project_rename"] == 1
+        project = await response_json(api.post("/projects", json={"name": "原名"}))
+        url = "/projects/" + project["id"]
+        for peer in (same, other):
+            assert (await peer.patch(url, json={"name": "other"})).status_code == 404
+        assert (await api.patch(url, json={"name": "   "})).status_code == 400
+        updated = await response_json(api.patch(url, json={"name": "  调研  "}))
+        assert updated == project | {"name": "调研"}
+        assert await response_json(api.get(url)) == updated
+        await api.delete(url)
+        assert (await api.patch(url, json={"name": "again"})).status_code == 404

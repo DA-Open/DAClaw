@@ -197,7 +197,7 @@ test("a completed run opens the exact old Dara message and supports secured hist
     if (path === "/conversations/dara/browse") { browse++; return response({ new_reminders: 0 }); }
     if (path === "/conversations/dara/reminders/" + old) return response({ ...notice, decision: { summary: notice.summary }, task_id: initial.id });
     if (path === "/conversations/dara/messages") {
-      if (req.method() === "POST") { posted = req.postDataJSON(); return { status: 202, json: {} }; }
+      if (req.method() === "POST") { posted = req.postDataJSON(); return { status: 202, json: { message_id: "msg_followup" } }; }
       const mid = url.searchParams.get("around");
       if (mid) {
         around.push(mid);
@@ -239,6 +239,7 @@ test("a completed run opens the exact old Dara message and supports secured hist
   assert.equal(await paperLink.getAttribute("href"), paper.url);
   assert.equal(await detail.getByText(paper.title, { exact: false }).count(), 1);
   await detail.getByText(/保留原论文的推荐理由/).waitFor();
+  await capture(page, "reminder-detail");
   await page.context().route(paper.url, route => route.fulfill({ body: "Synthetic paper landing page" }));
   const [paperTab] = await Promise.all([page.waitForEvent("popup"), paperLink.click()]);
   await paperTab.waitForURL(paper.url);

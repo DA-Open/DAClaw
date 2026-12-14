@@ -1,7 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
-import { ArrowUp, Bell, CalendarCheck, Ellipsis, FlaskConical, Folder, Home, Menu, MessageSquare, Moon, PanelLeftClose, PanelLeftOpen, Plus, Puzzle, Settings, Sparkles, Sun, X } from "lucide-react";
+import { ArrowUp, Bell, CalendarCheck, FlaskConical, Folder, Home, Menu, MessageSquare, Moon, PanelLeftClose, PanelLeftOpen, Plus, Puzzle, Settings, Sparkles, Sun, X } from "lucide-react";
 import ResearchPage, { ResearchNav } from "../pages/ResearchPage";
 import { DaraOutline, DaraProfile, Dialog, Wordmark } from "./components";
 import { HarnessMessageInputs } from "./HarnessMessageInputs";
@@ -34,6 +34,7 @@ import { useProjectLocalFolder } from "./useLocalEvidenceFolder";
 import type { WorkspaceBinding, WorkspaceWaitReceipt } from "./workspaceEvidenceApi";
 import { HarnessMessageRecovery } from "./HarnessMessageRecovery";
 import { HarnessProjectFiles } from "./HarnessProjectFiles";
+import { HarnessProjectMenu, HarnessProjectSettings } from "./HarnessProjectMenu";
 import { HarnessLocalFolderDiscovery, type DiscoveryHandoff } from "./HarnessLocalFolderDiscovery";
 import { HarnessOrderRefundAnalysis } from "./HarnessOrderRefundAnalysis";
 import { HarnessRecentMenu } from "./HarnessRecentMenu";
@@ -258,14 +259,14 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   const [settings, setSettings] = useState(false);
   const [showDevicesFirst, setShowDevicesFirst] = useState(false);
   const [taskId, setTaskId] = useState<string>();
-  const [navItem, setNavItem] = useState<Project>();
+  const [projectSettings, setProjectSettings] = useState<Project>();
   const [recentMenu, setRecentMenu] = useState<string>();
   const [recentDecision, setRecentDecision] = useState<RecentDecision>();
   const [recentName, setRecentName] = useState("");
   const [recentActionError, setRecentActionError] = useState("");
   const [recentActionBusy, setRecentActionBusy] = useState(false);
   const visitedRecent = useRef<string | undefined>(undefined);
-  const [fileProject, setFileProject] = useState<Project>();
+  const [fileProject, setFileProject] = useState<Project & { showDevices?: boolean }>();
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchText, setSearchText] = useState("");
   const [hits, setHits] = useState<Page<{user: Message; reply: Message}>>();
@@ -449,7 +450,8 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   const quoteMessage = quote ? textQuoteMessage(text.trim(), quote.file) : "";
   const quoteTooLong = Boolean(quote && countMessageCharacters(quoteMessage) > textQuoteLimit);
   const workspaceBlocked = sending || conflictingInputs || !!quote;
-  const canSend = !!text.trim() && !evidencePaths && !sending && !clearingCurrent && readingQuote !== quoteScope && !waitingForDara && !waitingOnDevice &&
+  const imageOnly = sourceKind === "image" && !!selection?.length && !quote && !workspaceBinding;
+  const canSend = (!!text.trim() || imageOnly) && !evidencePaths && !sending && !clearingCurrent && readingQuote !== quoteScope && !waitingForDara && !waitingOnDevice &&
     (quote ? !quoteBlocked && !quoteTooLong && !quote.attempt :
       workspaceBinding ? !workspaceBlocked : (!skillId || !!selectedSkill?.enabled) &&
         (!sourceKind || !!selection?.length) && (sourceKind !== "table" || (selection?.length ?? 0) <= tableLimit));
@@ -904,6 +906,24 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
     chooseSources(kind, files.map(file => ({ file, label: file.name })));
   }
 
+  function pasteImage(event: React.ClipboardEvent<HTMLTextAreaElement>) {
+    const data = event.clipboardData;
+    const items = Array.from(data.items).filter(item => item.kind === "file" && item.type.startsWith("image/"));
+    const images = items.length
+      ? items.map(item => item.getAsFile()).filter((file): file is File => file !== null)
+      : Array.from(data.files).filter(file => file.type.startsWith("image/"));
+    if (!images.length) return;
+    event.preventDefault();
+    if (!canAddImage) return setError("图片解读未启用。请在设置中选择支持图片的模型，并确认服务已开启图片输入。");
+    if (sending || quote || workspaceBinding || selections.image?.length || selections.table?.length) {
+      return setError("请先完成当前发送，或移除已有附件和引用后再粘贴图片。");
+    }
+    const suffix: Record<string, string> = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp" };
+    if (images.some(file => !suffix[file.type])) return setError("请粘贴 PNG、JPEG 或 WebP 图片。");
+    closeComposerMenu();
+    chooseFiles("image", images.map(file => new File([file], "截图." + suffix[file.type], { type: file.type })));
+  }
+
   function dropFiles(files: File[]) {
     closeComposerMenu();
     if (!files.length) return;
@@ -1100,7 +1120,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
         return;
       }
     }
-    const question = text.trim();
+    const question = text.trim() || (imageOnly ? "请解读这张图片。" : "");
     const fingerprint = JSON.stringify([draftKey, text, parent, reuseReply, skillId, workspaceBinding?.id,
       selection?.map(item => [item.id, "sourceId" in item ? item.revision : undefined])]);
     const operation = failedSends.current.get(fingerprint) ?? { request: key(), draft: draftKey };
@@ -1516,7 +1536,13 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
             </nav>}
             {projects.items.map(value => <div className="dara-nav-item-actions" key={value.id}><button type="button" className="dara-project-row"
               aria-pressed={project === value.id} onClick={() => { setProject(project === value.id ? undefined : value.id); go("/"); }}><Folder size={15} />{value.name}{value.pinned && " · 置顶"}</button>
-              <button type="button" className="dara-icon" aria-label={value.name + " 项目操作"} onClick={() => setNavItem(value)}><Ellipsis size={16}/></button></div>)}
+              <HarnessProjectMenu client={client} project={value} connected={localFolderTree && localConnection === true}
+                settings={() => setProjectSettings(value)} data={() => setFileProject(value)} failed={setError}
+                changed={async removed => {
+                  if (removed && project === value.id) setProject(undefined);
+                  if (removed && active?.project_id === value.id) go("/");
+                  if (!removed || project !== value.id) await refreshNavigation();
+                }} /></div>)}
             {projects.before && <button type="button" className="dara-secondary" onClick={() => {
               void client.get<Page<Project>>("/projects?before=" + pathId(projects.before!)).then(page =>
                 setProjects({ items: [...projects.items, ...page.items], before: page.before })).catch(error => setError(String(error)));
@@ -1787,7 +1813,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
               onChange={event => { const files = Array.from(event.currentTarget.files ?? []); event.currentTarget.value = ""; chooseFiles("table", files); }} />
             {canAddImage && <input ref={imageInput} type="file" aria-label="选择本机图片" hidden accept={attachmentFormats.image}
               onChange={event => { const files = Array.from(event.currentTarget.files ?? []); event.currentTarget.value = ""; chooseFiles("image", files); }} />}
-            <textarea ref={editor} aria-label="消息" placeholder={id === "dara" ? `给 ${partnerName} 发消息` : "给 DaraOS 发消息"} rows={2} value={text} maxLength={8000}
+            <textarea ref={editor} onPaste={pasteImage} aria-label="消息" placeholder={id === "dara" ? `给 ${partnerName} 发消息` : "给 DaraOS 发消息"} rows={2} value={text} maxLength={8000}
               disabled={(sending && !outgoing.some(item => item.status === "sending")) || Boolean(quote?.attempt)}
               onChange={event => { setText(event.target.value); setReuseChoice(undefined); }}
               onKeyDown={event => {
@@ -1841,9 +1867,10 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
       if (workspaceEntry?.panel === "settings") navigate("/", { replace: true });
     }} signOut={() => localSession.release(signOut)} onRestore={refreshNavigation} devices={capabilities.workspace_management === 1}
       localSession={capabilities.local_session === 1 ? localSession : undefined} showDevicesFirst={showDevicesFirst}
-      localDeviceBridge={capabilities.local_device_bridge === 1} projects={projects.items} onAccessChange={refreshAfterDeviceChange} />}
+      localDeviceBridge={capabilities.local_device_bridge === 1} projects={projects.items} onAccessChange={refreshAfterDeviceChange}
+      onProjectAccess={item => setFileProject({ ...item, showDevices: true })} />}
     {taskId && <HarnessTaskPanel key={taskId} id={taskId} client={client} close={() => setTaskId(undefined)} />}
-    {fileProject && <HarnessProjectFiles key={fileProject.id} project={fileProject} client={client}
+    {fileProject && <HarnessProjectFiles key={fileProject.id} project={fileProject} client={client} showDevices={fileProject.showDevices}
       capabilities={capabilities} localConnection={localConnection} accessVersion={accessVersion} onLocalVisit={updateLocalVisits}
       onDiscoveryHandoff={value => bringDiscoveredFile(fileProject.id, value)}
       onAccessChange={refreshAfterDeviceChange}
@@ -1902,20 +1929,20 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
         </div>
       </form>
     </Dialog>}
-    {navItem && <Dialog title={navItem.name} close={() => setNavItem(undefined)}>
-      <div className="dara-harness-settings-body"><button className="dara-secondary" onClick={() => {setFileProject(navItem); setNavItem(undefined);}}>项目数据</button>
-      {["pin","delete"].map(op => <button className="dara-secondary" key={op} onClick={async () => {
-        if (op === "delete" && !window.confirm("确认删除此项目？")) return;
-        const base = "/projects/" + pathId(navItem.id);
-        try {
-          if (op === "pin") await client.write(base + "/pin", "PUT", {pinned: !navItem.pinned});
-          else { await client.write(base, "DELETE"); if (project === navItem.id) setProject(undefined); if (active?.project_id === navItem.id) go("/"); }
-          setNavItem(undefined); if (!(op === "delete" && project === navItem.id)) await refreshNavigation();
-        } catch (e) {setNavItem(undefined); setError(String(e));}
-      }}>{op === "pin" ? navItem.pinned ? "取消置顶" : "置顶" : "删除"}</button>)}</div>
-    </Dialog>}
-    {searchOpen && active && <Dialog title="搜索当前对话" close={() => setSearchOpen(false)}><div className="dara-harness-settings-body">
-      <form onSubmit={e => {e.preventDefault(); void searchMessages();}}><label>关键词<input required maxLength={160} value={searchText} onChange={e => setSearchText(e.target.value)}/></label><button className="dara-secondary">查找</button></form>
+    {projectSettings && <HarnessProjectSettings client={client} project={projectSettings} capabilities={capabilities}
+      connected={localConnection} close={() => setProjectSettings(undefined)}
+      data={showDevices => { setFileProject({ ...projectSettings, showDevices }); setProjectSettings(undefined); }}
+      saved={updated => {
+        setProjects(page => ({ ...page, items: page.items.map(item => item.id === updated.id ? updated : item) }));
+        setEntryProject(item => item?.id === updated.id ? updated : item);
+        setProjectSettings(undefined);
+      }} />}
+    {searchOpen && active && <Dialog title="搜索当前对话" className="dara-search-dialog" close={() => setSearchOpen(false)}><div className="dara-harness-settings-body">
+      <form onSubmit={e => {e.preventDefault(); void searchMessages();}}>
+        <input aria-label="关键词" placeholder="输入关键词搜索消息" autoFocus required maxLength={160}
+          value={searchText} onChange={e => setSearchText(e.target.value)}/>
+        <button type="submit" className="dara-primary" disabled={!searchText.trim()}>查找</button>
+      </form>
       {hits && !hits.items.length && <p>没有匹配的消息。</p>}{hits?.items.map(hit => <article key={hit.user.id}><p>{hit.user.text}</p><p>{hit.reply.text}</p>{hit.reply.status === "succeeded" && <button className="dara-secondary" onClick={() => {
         setSearchOpen(false); pickReply(hit.reply);
       }}>引用回复</button>}</article>)}{hits?.before && searched === searchText.trim() && <button className="dara-secondary" onClick={() => void searchMessages(true)}>更多结果</button>}
@@ -1928,7 +1955,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
           loading={!catalog && !catalogError} error={catalogError} retry={() => setCatalogRetry(count => count + 1)} />
       </div>
     </Dialog>}
-    {pickerProject && <Dialog title="选择项目数据表" close={() => setPickerProject(undefined)} className="dara-harness-settings">
+    {pickerProject && <Dialog title="选择项目数据表" close={() => setPickerProject(undefined)} className="dara-harness-settings dara-table-picker">
       <div className="dara-harness-settings-body">
         {!sources && !sourceError && <p role="status">正在读取项目数据表…</p>}
         {sourceError && <p role="alert">{sourceError}</p>}
@@ -1943,9 +1970,11 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
               event.target.checked ? [...current, source.id] : current.filter(id => id !== source.id))} /> {source.name || source.path}
             {capabilities.table_input_revisions === 1 && source.revision !== undefined && " · 版本 " + source.revision}</label>;
         })}
-        {!!sources?.length && <button type="button" className="dara-primary" disabled={!checkedSources.length}
+        {!!sources?.length && <footer className="dara-dialog-actions">
+          <button type="button" className="dara-secondary" onClick={() => setPickerProject(undefined)}>取消</button>
+          <button type="button" className="dara-primary" disabled={!checkedSources.length}
           onClick={() => chooseSources("table", sources.filter(source => checkedSources.includes(source.id)).map(source =>
-            ({ sourceId: source.id, label: source.name || source.path, revision: source.revision })))}>添加所选数据表</button>}
+            ({ sourceId: source.id, label: source.name || source.path, revision: source.revision })))}>添加所选数据表</button></footer>}
       </div>
     </Dialog>}
     {projectEntryOpen && canOpenLocalProject && <HarnessLocalFolderProject key={localSession.state?.status ?? "unknown"}
@@ -1958,7 +1987,8 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
           setProjectName(undefined); setProject(value.id); go("/");
         }).catch(error => setError(String(error)));
       }}><label>项目名称<input required maxLength={80} value={projectName} onChange={event => setProjectName(event.target.value)} /></label>
-        <footer><button type="submit" className="dara-primary" disabled={!projectName.trim()}>创建</button></footer></form>
+        <footer><button type="button" className="dara-secondary" onClick={() => setProjectName(undefined)}>取消</button>
+          <button type="submit" className="dara-primary" disabled={!projectName.trim()}>创建</button></footer></form>
     </Dialog>}
   </div>;
 }

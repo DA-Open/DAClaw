@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from harness.contracts import MemoryKind, MemoryStatus, TaskStatus, canonical_json
+from harness.contracts import MemoryKind, MemoryStatus, StaleLease, TaskStatus, canonical_json
 from harness.dialogue_context import RECENT_BYTES
 from harness.runtime.models import ScriptedModelAdapter, result_step, tool_step
 
@@ -67,16 +67,185 @@ async def test_public_web_search_authorizes_own_result_and_rejects_unreturned_li
         assert calls[-1] == ("search", requested) and len(calls) == 3
 
         public_question = "上海博物馆东馆这周的开放时间有变化吗？"
-        topic = "上海博物馆东馆 开放时间"
-        model._script.extend([tool_step(("public.search_web", {"query": topic})), result_step("已查公开来源。")])
+        def public_page(ctx):
+            assert "索引摘要" in str(ctx.messages)
+            return tool_step(("public.read_page", {"url": source}))
+
+        model._script.extend([public_page, result_step("已查公开来源。")])
         await response_json(send(api, cid, public_question, "natural-current"))
         assert (await system.worker().run_once()).status == TaskStatus.SUCCEEDED
-        assert calls[-1] == ("search", topic)
+        fresh = [value for kind, value in calls[3:] if kind == "search"]
+        assert len(fresh) == 2 and all("上海博物馆东馆" in value and "开放时间" in value for value in fresh)
+        assert fresh[0] != fresh[1]
 
         model._script.extend([tool_step(("public.search_web", {"query": "这周的开放时间"})), result_step("留在会话内。")])
         await response_json(send(api, cid, "我附件里的会所这周的开放时间有变化吗？", "private-current"))
         assert (await system.worker().run_once()).status == TaskStatus.SUCCEEDED
-        assert len(calls) == 4
+        assert len(calls) == 6 and calls[-1] == ("read", source)
+
+
+async def test_automatic_public_plan_keeps_scope_across_followups_and_blocks_private_turns(repos, tmp_path, monkeypatch):
+    from harness.runtime.models import ModelConfig, OpenAIChatAdapter, OpenAIResponsesAdapter
+    from harness.tools.connectors import dialogue_evidence
+
+    opening = "https://exchange.example.org/market"
+    reporting = "https://news.example.net/market"
+    calls = []
+    clock = Clock()
+
+    async def search(query):
+        calls.append(query)
+        url = opening if "交易所" in query or "official" in query else reporting
+        return {"provider": "fixture", "results": [
+            {"url": url, "title": "合成公开来源", "snippet": "合成开盘数值 3264",
+             "date": "2026-11-13", "date_kind": "trading_day", "observed_at": "2026-11-13T09:30:00+08:00"},
+            {"url": "https://yesterday.example.com/stale", "title": "合成旧值 127",
+             "date": "2026-11-12", "date_kind": "trading_day"},
+        ]}
+
+    async def no_html(url):
+        pytest.fail(f"structured observations do not require HTML reads: {url}")
+
+    monkeypatch.setattr(dialogue_evidence, "search_web", search)
+    monkeypatch.setattr(dialogue_evidence, "read_public_page", no_html)
+    model = ScriptedModelAdapter()
+    system = setup(tmp_path, repos, model, clock=clock)
+
+    def first_model_step(ctx):
+        content = str(ctx.messages)
+        assert "compare_claim_dates_and_values" in content
+        assert "exchange.example.org" in content and "news.example.net" in content
+        assert "trading_day" in content and "observed_at" in content and "retrieved_at" in content
+        assert "合成开盘数值 3264" in content and "合成旧值 127" not in content
+        assert "public.search_web" not in {tool.name for tool in ctx.tool_specs}
+        config = ModelConfig(provider="openai", model="synthetic")
+        chat = OpenAIChatAdapter(config, client=object()).build_request(ctx)["messages"]
+        responses = OpenAIResponsesAdapter(config, client=object()).build_request(ctx)["input"]
+        assert chat[-1]["role"] == responses[-1]["role"] == "user"
+        assert "Server public verification receipt" in chat[-1]["content"]
+        assert responses[-1]["content"] == chat[-1]["content"]
+        assert "call_dara_public_verification" not in str(chat + responses)
+        return result_step("已按 2026-11-13 核对。")
+
+    async with system.lifespan(), clients(system) as (api, _, __):
+        cid = (await response_json(api.get("/conversations/dara")))["id"]
+        questions = ("给我一份今日股市早报", "A股", "再看一下", "上证指数今天多少", "分析一下今日开盘数据")
+        for index, question in enumerate(questions):
+            model._script.append(first_model_step)
+            item = await response_json(send(api, cid, question, f"live-market-{index}"))
+            assert (await system.worker().run_once()).status == TaskStatus.SUCCEEDED
+            assert "按 2026-11-13 核对" in (await page(api, cid, around=item["reply_id"]))["items"][-1]["text"]
+            task = await system.tasks.get(ACTOR.scope_id, item["task_id"])
+            assert task.usage.model_calls == task.usage.tool_calls == 1
+            action, = await repos.actions.list_for_task(item["task_id"])
+            assert action.tool == "public.search_web" and action.logical_key == "step-0.0"
+        assert len(calls) == 10
+        assert all(query.startswith("2026-11-13 ") for query in calls)
+        assert all(query.endswith("交易所 开盘") for query in calls[::2])
+        assert all("A股" in query for query in calls), calls
+        assert "上证指数" in calls[6] and calls[7].endswith("市场行情 实时")
+        assert not any(word in query for query in calls for word in ("给我一份", "分析一下", "再看一下", "多少"))
+
+        for index, question in enumerate(("今日股市早报，不要联网", "用我的附件查今日股市", "再看一下")):
+            model._script.extend([tool_step(("public.search_web", {"query": question})), result_step("没有发送公开查询。")])
+            await response_json(api.post(f"/conversations/{cid}/messages",
+                headers={"Idempotency-Key": f"no-live-{index}"},
+                json={"text": question, "skills": ["web_search"]} if index < 2 else {"text": question}))
+            assert (await system.worker().run_once()).status == TaskStatus.SUCCEEDED
+        assert len(calls) == 10
+
+        another = (await response_json(api.post("/conversations", json={"title": "合成英语测试"})))["id"]
+        model._script.extend([first_model_step, result_step("ordinary reply")])
+        await response_json(send(api, another, "What is the Cambridge train service timetable today?", "english-fresh"))
+        assert (await system.worker().run_once()).status == TaskStatus.SUCCEEDED
+        assert all("Cambridge train service timetable" in query and "A股" not in query
+                   and "What is" not in query for query in calls[-2:])
+        assert len(calls) == 12
+        plain = await response_json(send(api, another, "Describe how a train timetable works.", "ordinary"))
+        assert (await system.worker().run_once()).status == TaskStatus.SUCCEEDED
+        assert len(calls) == 12 and not await repos.actions.list_for_task(plain["task_id"])
+
+
+@pytest.mark.parametrize("checkpoint_saved", [False, True])
+async def test_public_search_recovers_step_zero_without_repeating_requests(repos, tmp_path, monkeypatch, checkpoint_saved):
+    from harness.tools.connectors import dialogue_evidence
+
+    clock = Clock()
+    calls = []
+
+    async def search(query):
+        calls.append(query)
+        return {"provider": "fixture", "results": [{"url": "https://museum.example.org/current",
+                                                  "title": "当前展馆", "snippet": "闭馆日期已调整"}]}
+
+    def answer(ctx):
+        assert "闭馆日期已调整" in str(ctx.messages)
+        return result_step("已查到公开来源。")
+
+    monkeypatch.setattr(dialogue_evidence, "search_web", search)
+    model = ScriptedModelAdapter([answer])
+    system = setup(tmp_path, repos, model, clock=clock)
+    save = repos.tasks.checkpoint
+
+    async def interrupt_after_gateway(lease, ref, now):
+        checkpoint = json.loads((await system.artifacts.read(ref, ACTOR)).content)["checkpoint"]
+        if checkpoint["stage"] == "tools_completed" and checkpoint["step_id"].endswith(".step-0"):
+            if checkpoint_saved:
+                await save(lease, ref, now)
+            raise StaleLease("test interruption after the public search reached the durable action")
+        await save(lease, ref, now)
+
+    async with system.lifespan(), clients(system) as (api, _, __):
+        cid = (await response_json(api.get("/conversations/dara")))["id"]
+        item = await response_json(send(api, cid, "今天合成展馆开放时间？", "automatic-search-resume"))
+        with monkeypatch.context() as interrupted:
+            interrupted.setattr(repos.tasks, "checkpoint", interrupt_after_gateway)
+            assert (await system.worker(worker_id="before-search-restart").run_once()).lease_lost
+        assert len(calls) == 2 and not model.calls
+        original, = await repos.actions.list_for_task(item["task_id"])
+        clock.advance(61)
+        assert await repos.tasks.reclaim_expired(clock(), 3) == 1
+        assert (await system.worker(worker_id="after-search-restart").run_once()).status == TaskStatus.SUCCEEDED
+        assert len(calls) == 2 and len(model.calls) == 1
+        assert await repos.actions.list_for_task(item["task_id"]) == [original]
+        task = await system.tasks.get(ACTOR.scope_id, item["task_id"])
+        assert task.usage.model_calls == task.usage.tool_calls == 1
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_public_search_respects_policy_and_exposes_missing_evidence(repos, tmp_path, monkeypatch, enabled):
+    from harness.app import build_system
+    from harness.config import HarnessConfig
+    from harness.tools.connectors import dialogue_evidence
+
+    calls = []
+
+    async def unavailable(query):
+        calls.append(query)
+        raise ConnectionError("synthetic public provider unavailable")
+
+    def answer(ctx):
+        content = str(ctx.messages)
+        assert ("Server public verification receipt" in content) == enabled
+        if enabled:
+            assert '"verification":"no_evidence"' in content and '"search_errors":2' in content
+        assert "public.search_web" not in {tool.name for tool in ctx.tool_specs}
+        return result_step("今日开盘数值尚未核实。")
+
+    monkeypatch.setattr(dialogue_evidence, "search_web", unavailable)
+    model = ScriptedModelAdapter([answer])
+    clock = Clock()
+    policy = {"users": {ACTOR.scope_id: {"main": {"paths": []}}},
+              "disabled_tools": [] if enabled else ["public.search_web"]}
+    system = build_system(HarnessConfig(artifact_root=tmp_path / "artifacts"), model, repos=repos, clock=clock,
+                          policy_spec=policy)
+    async with system.lifespan(), clients(system) as (api, _, __):
+        cid = (await response_json(api.get("/conversations/dara")))["id"]
+        item = await response_json(send(api, cid, "上证指数今日开盘多少", "unavailable-open"))
+        assert (await system.worker().run_once()).status == TaskStatus.SUCCEEDED
+        assert len(calls) == (2 if enabled else 0)
+        task = await system.tasks.get(ACTOR.scope_id, item["task_id"])
+        assert task.usage.tool_calls == int(enabled) and task.usage.model_calls == 1
 
 
 async def test_old_anchor_and_reread_use_actual_owned_original(repos, tmp_path):

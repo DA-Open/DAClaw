@@ -249,8 +249,9 @@ def routes(system):
 
     @router.get("/dialogue/skills")
     async def skills_catalog(request: Request):
-        result = {"items": catalog(system.policy, _actor(request), MODES, vision_available=dialogue.vision_enabled),
+        result = {"items": catalog(system.policy, _actor(request), MODES, vision_available=await dialogue.vision_available(_actor(request))),
                   "max_table_inputs": dialogue.max_table_inputs}
+        result["project_rename"] = 1
         if getattr(system, "feishu_bots", None) is not None and getattr(system, "dispatcher", None) is not None:
             result["feishu_chat_sends"] = 1
         desktop_browser = request.scope.get("dara.desktop_browser", False)
@@ -316,6 +317,13 @@ def routes(system):
     @router.get("/projects/{project_id}")
     async def get_project(project_id: str, request: Request):
         return _conversation(await store.get("projects", project_id, _actor(request)))
+
+    @router.patch("/projects/{project_id}")
+    async def rename_project(project_id: str, payload: ProjectIn, request: Request):
+        name = payload.name.strip()
+        if not name or not name.isprintable():
+            raise InvalidRequest("请输入有效的项目名称。")
+        return _conversation(await store.rename_project(project_id, _actor(request), name))
 
     @router.get("/projects/{project_id}/sources")
     async def sources(project_id: str, request: Request):

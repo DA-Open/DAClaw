@@ -436,6 +436,8 @@ def build_system(
     if dialogue is not None:
         from .dialogue_attachments import vision_model
         dialogue.vision_enabled = vision_model(model)
+        if not dialogue.vision_enabled and os.getenv("DARAOS_HARNESS_VISION_ENABLED") == "1":
+            dialogue.personal_vision = runner.personal_models
         builder = DialogueContext(builder, dialogue)
         gateway.dialogue = tasks.dialogue = runner.dialogue = delivery.dialogue = dialogue
     proactive = ProactiveController(repos, tasks, policy, memories=memory, versions=versions,

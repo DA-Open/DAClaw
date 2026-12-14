@@ -11,7 +11,8 @@ import { HarnessLocalFolderDiscovery, type DiscoveryHandoff } from "./HarnessLoc
 
 type ProjectPreview = { source: Source; requestKey: string; value?: unknown; error?: string; taskEnded?: boolean };
 
-export function HarnessProjectFiles({client, project, close, analyze, capabilities, localConnection, accessVersion, onLocalVisit, onAccessChange, onDiscoveryHandoff, capabilityLoading, capabilityError, retryCapabilities}: {
+export function HarnessProjectFiles({client, project, close, analyze, capabilities, localConnection, accessVersion, onLocalVisit, onAccessChange, onDiscoveryHandoff, capabilityLoading, capabilityError, retryCapabilities, showDevices}: {
+  showDevices?: boolean;
   client: HarnessClient; project: Project; close: () => void; analyze: (s: Source) => void; capabilities: HarnessCapabilities;
   onAccessChange: () => void; capabilityLoading: boolean; capabilityError?: string; retryCapabilities: () => void;
   localConnection?: boolean;
@@ -92,7 +93,12 @@ export function HarnessProjectFiles({client, project, close, analyze, capabiliti
         void submitUpload({ file, source: source?.id, revision: source?.revision, foreground, request: key() });
       }}/></label>;
   }
-  return <Dialog title={project.name + " · 项目数据"} close={close} className="dara-harness-settings"><div className="dara-harness-settings-body">
+  const devicePanel = (capabilities.workspace_management === 1 || capabilities.table_sync === 1) && <HarnessProjectDeviceManagement initiallyOpen={showDevices}
+      client={client} projectId={project.id} projectName={project.name} sources={sources}
+      management={capabilities.workspace_management === 1} bridge={capabilities.local_device_bridge === 1} localConnection={localConnection}
+      sync={capabilities.table_sync === 1} onChange={onAccessChange} />;
+  return <Dialog title={project.name + " · 项目数据"} close={close} className="dara-harness-settings dara-project-files"><div className="dara-harness-settings-body">
+    {showDevices && devicePanel}
     {capabilityLoading && <p role="status">正在读取上传能力…</p>}
     {capabilityError && <div role="status"><p>暂时无法读取扩展能力，仍可使用已有项目入口。</p>
       <button type="button" className="dara-secondary" onClick={retryCapabilities}>重新读取能力</button></div>}
@@ -143,10 +149,7 @@ export function HarnessProjectFiles({client, project, close, analyze, capabiliti
         }}>移除</button></div>
       {overview === s.id && <HarnessProjectOverview key={s.id} client={client} endpoint={path + "/sources/" + pathId(s.id) + "/overview"}
         onClose={() => setOverview(undefined)} />}</article>)}
-    {(capabilities.workspace_management === 1 || capabilities.table_sync === 1) && <HarnessProjectDeviceManagement
-      client={client} projectId={project.id} projectName={project.name} sources={sources}
-      management={capabilities.workspace_management === 1} bridge={capabilities.local_device_bridge === 1} localConnection={localConnection}
-      sync={capabilities.table_sync === 1} onChange={onAccessChange} />}
+    {!showDevices && devicePanel}
     {!sources.length && <p>项目中暂无数据表。</p>}{details && <pre>{details}</pre>}
     {table && <section aria-label={(table.source.name || "数据表") + " · 数据预览"}><h3>{table.source.name || "数据表"}</h3>
       {table.error ? <p role="alert">{table.error} <button type="button" className="dara-chip" disabled={busy}

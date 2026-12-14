@@ -271,6 +271,7 @@ async def _running(dsn, postgres, folder, web_dist, identity, token, nonce, stop
         feishu_private_inbound=True,
     )
     spec = _spec(owner, token, config.data_version_root)
+    os.environ.setdefault("DARAOS_HARNESS_VISION_ENABLED", "1")
     system = build_system(config, _PersonalOnly(), policy_spec=spec)
     system.runner.personal_model_owner = owner
     lanes = [RunLane.FOREGROUND, RunLane.BACKGROUND]

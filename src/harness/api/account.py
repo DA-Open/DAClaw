@@ -81,7 +81,9 @@ class BotIn(_Input):
     name: str = Field(default="", max_length=80)
     app_id: str = Field(min_length=1, max_length=100)
     app_secret: SecretStr = Field(min_length=8, max_length=256)
-    recipient: str = Field(min_length=1, max_length=256, validation_alias=AliasChoices("recipient", "open_id"))
+    recipient: str | None = Field(default=None, min_length=1, max_length=256,
+                                  validation_alias=AliasChoices("recipient", "open_id"))
+    upgrade_deployment: StrictBool = False
 
 
 class BotCode(_Input):
@@ -302,7 +304,7 @@ def routes(system):
     async def add_bot(payload: BotIn, request: Request):
         actor = request.state.actor
         await bot_manager().add(actor, payload.name, payload.app_id, payload.app_secret.get_secret_value(),
-                                payload.recipient)
+                                payload.recipient, upgrade_deployment=payload.upgrade_deployment)
         return await bot_view(actor)
 
     @router.post("/me/feishu/bots/{bot_id}/verify")

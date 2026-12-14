@@ -457,7 +457,7 @@ export function HarnessScheduledTasks({ client, openMessage }: { client: Harness
       {!deleteTask && actionError && <p role="alert" className="dara-scheduled-action-error">{actionError}</p>}
     </div>
     {editor && <EditorForm editor={editor} client={client} close={() => setEditor(undefined)} onSaved={update} />}
-    {deleteTask && <Dialog title="删除定时任务" className="dara-scheduled-dialog" close={() => { if (!busy) setDeleteTask(undefined); }}>
+    {deleteTask && <Dialog title="删除定时任务" className="dara-scheduled-dialog dara-scheduled-confirm" close={() => { if (!busy) setDeleteTask(undefined); }}>
       <section className="dara-scheduled-delete">
         <p>删除「{deleteTask.name}」和它的运行记录？</p>
         {actionError && <p role="alert" className="dara-danger-text">{actionError}</p>}

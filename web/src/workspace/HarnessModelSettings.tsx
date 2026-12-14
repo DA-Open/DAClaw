@@ -205,7 +205,7 @@ export function HarnessModelSettings({ client, localMode = false }: { client: Ha
           : "删除当前配置后，普通文本聊天和 Dara 对话需要重新启用个人模型。系统不会自动启用其他服务。"}</p>}
         <div className="dara-settings-form-actions">
           <button type="button" className="dara-secondary" disabled={busy} onClick={() => show()}>取消</button>
-          <button type="button" className="dara-primary" disabled={busy} onClick={() => {
+          <button type="button" className="dara-primary dara-confirm-delete" disabled={busy} onClick={() => {
             void run(async () => {
               setView(await client.write<Profiles>(profilePath(panel.profile.id), "DELETE"));
               setPanel(undefined);

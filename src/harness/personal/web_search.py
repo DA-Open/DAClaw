@@ -37,7 +37,27 @@ def _topic_terms(value):
             yield word
 
 
+def _dated_candidates(day, hits, market):
+    year, month, date = map(int, day.split("-"))
+    for hit in hits:
+        title = hit["title"]
+        text = f'{title} {hit["snippet"]} {hit["url"]}'
+        full = re.findall(r"(?<!\d)(20\d\d)[./年_-]?(\d{1,2})[./月_-]?(\d{1,2})(?!\d)", text)
+        partial = re.findall(r"(?<!\d)(\d{1,2})月(\d{1,2})日", text)
+        if full and (year, month, date) not in [tuple(map(int, parts)) for parts in full]:
+            continue
+        if not full and partial and (month, date) not in [tuple(map(int, parts)) for parts in partial]:
+            continue
+        if market and (not (full or partial) or not re.search(
+                r"股|指数|沪指|行情|开盘|收盘|market|stock|exchange", title, re.I)):
+            continue
+        yield hit
+
+
 def _rank(query, hits, limit):
+    if re.match(r"^\d{4}-\d\d-\d\d ", query):
+        market = query.endswith(("交易所 开盘", "交易所 收盘", "市场行情 开盘", "市场行情 收盘", "市场行情 实时"))
+        hits = list(_dated_candidates(query[:10], hits, market))
     terms = set(_topic_terms(query)) - _COMMON
     if not terms:
         return hits[:limit]
@@ -106,6 +126,9 @@ async def search_web(topic, *, limit=5):
     query = web_query(topic)
     if type(limit) is not int or not 1 <= limit <= 5:
         raise ValueError("网页搜索最多返回 5 条结果。")
+    from .market_quotes import index_evidence
+    if quotes := await index_evidence(query):
+        return {"provider": "公开指数行情", "results": quotes[:limit]}
     tavily_key = os.getenv("TAVILY_API_KEY", "").strip()
     target = _TAVILY_SEARCH if tavily_key else _PUBLIC_INDEX.copy_merge_params(
         {"index": "web", "q": query, "size": 2 * limit})

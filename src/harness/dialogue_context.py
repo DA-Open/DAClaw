@@ -6,6 +6,7 @@ import re
 from .contracts import InvalidRequest, NotFound, TaskStatus, canonical_json
 from .context.resume import CheckpointUnreadable
 from .dialogue_presentation import redact_text
+from .dialogue_web import live_public, no_web, private_web, short_followup
 from .runtime import messages as msg
 
 CONTEXT_KIND = "dara_context_data"
@@ -45,27 +46,13 @@ _PREFETCH_ROWS = 96
 _PREFETCH_REFS = 4
 _MAX_REPLY_CHAIN = 8
 
-# The public tool remains explicitly opt-in. The same check conservatively
-# excludes pre-upgrade turns that may contain untracked web-derived text.
+# Explicit public requests keep the existing search and link-reading route.
 _PUBLIC_REQUEST = re.compile(
     r"https?://|联网|(?:查找|查一下|查下|搜|检索|找).{0,50}(?:arxiv|论文|网页|文献|互联网|网上)|"
     r"(?:^|[，。！？\n])\s*(?:(?:请|帮我|能否)\s*)?(?:查一下|查找|查一查|搜一下|搜索|检索)\s*"
     r"(?!本地|会话|聊天记录|历史对话|上轮|上次|之前|附件|项目表|我的|我以前|我之前|我上次|我们|这张表|这份文档)\S|"
     r"\b(?:search|look up|find|browse)\b.{0,80}\b(?:papers?|literature|web|internet|arxiv)\b|"
     r"^\s*(?:please\s+)?(?:search for|look up)\s+(?!our|my|this conversation|chat history)\S", re.IGNORECASE,
-)
-_PRIVATE_LOOKUP = re.compile(
-    r"我的|我以前|我上次|我之前|我们(?:的|之前)|我们公司|上轮|本地|附件|已上传|聊天记录|历史对话|内部|"
-    r"\b(?:my|our|attached|uploaded|internal|this conversation|chat history)\b", re.I,
-)
-_CURRENT_LOOKUP = re.compile(
-    r"这周|本周|今晚|今日|今天|明天|本月|最近|最新|当前|现在|今年|是否有变化|有变化吗|有调整吗|"
-    r"\b(?:today|tomorrow|this week|this month|latest|currently|as of|recent)\b", re.I,
-)
-_PUBLIC_FACT = re.compile(
-    r"开放|营业|开门|闭馆|公告|发行|版本|发布|班次|时刻表|展览|赛程|比赛结果|天气|交通|观测|节假日|"
-    r"\b(?:opening hours?|schedule|release|public notice|service alerts?|exhibitions?|weather|timetable|events?)\b",
-    re.I,
 )
 _LEXEMES = re.compile(r"[\u3400-\u9fff]+|[a-z0-9][a-z0-9_-]+")
 _COMMON = frozenset(
@@ -99,11 +86,9 @@ _TOPICS = (
 
 
 def public_requested(text, skills=()):
-    if "web_search" in (skills or ()):
-        return True
-    if _PRIVATE_LOOKUP.search(text) and not re.search(r"https?://|联网|公开网页|(?:在)?网上|\bon the web\b", text, re.I):
+    if no_web(text) or private_web(text):
         return False
-    return bool(_PUBLIC_REQUEST.search(text) or (_CURRENT_LOOKUP.search(text) and _PUBLIC_FACT.search(text)))
+    return "web_search" in (skills or ()) or bool(_PUBLIC_REQUEST.search(text) or live_public(text))
 
 
 def history_ref(row):
@@ -132,6 +117,7 @@ def plain_history_row(row):
             "workspace_snapshot_id",
         ))
         and not public_requested(body["text"], body.get("skills", ()))
+        and not short_followup(body["text"])
     )
 
 

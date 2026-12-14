@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { ChevronDown, RefreshCw } from "lucide-react";
 import { Dialog } from "./components";
 import { HarnessError, pathId, type HarnessClient } from "./harnessClient";
 
@@ -71,12 +72,13 @@ export function HarnessTaskPanel({ client, id, close }: {client: HarnessClient; 
       setBusy(false);
     }
   }
-  return <Dialog title="任务详情" close={close} className="dara-harness-settings"><div className="dara-harness-settings-body">
+  return <Dialog title="任务详情" close={close} className="dara-harness-settings dara-task-panel"><div className="dara-harness-settings-body">
     {error && <p role="alert">{error}</p>}
     {feedback && <p role="status">{feedback}</p>}
     {!task && !error && <p role="status">正在读取任务…</p>}
-    {task && <><h3>{task.goal}</h3><p role="status">{task.cancel_requested && !ended(task.status)
-      ? "已请求取消，等待任务停止" : waits[task.wait_condition ?? ""] ?? statuses[task.status] ?? task.status}</p>
+    {task && <><div className="dara-panel-line dara-task-heading"><h3>{task.goal}</h3>
+      <p role="status" className="dara-task-status" data-state={task.status}>{task.cancel_requested && !ended(task.status)
+      ? "已请求取消，等待任务停止" : waits[task.wait_condition ?? ""] ?? statuses[task.status] ?? task.status}</p></div>
       {task.error && <p>{task.error.message}</p>}
       {task.pending_approvals.map(a => <article key={a.action_id}><h3>待审批 · {a.tool}</h3>
         {a.args_ref && <button type="button" className="dara-secondary" disabled={busy} onClick={() => void act(async () =>
@@ -95,18 +97,21 @@ export function HarnessTaskPanel({ client, id, close }: {client: HarnessClient; 
         }}>{outcome === "happened" ? "确认已发生" : "确认未发生"}</button>)}</article>)}
       {task.status === "waiting" && task.wait_condition === "input" && <div className="dara-harness-row"><button className="dara-secondary" disabled={busy} onClick={() => void act(() => client.write(path + "/resume", "POST", {expected_version: task.version, input_refs: []}))}>用现有输入继续</button>
         <button type="button" className="dara-secondary" onClick={close}>返回对话，选择新表发起新一轮</button></div>}
-      {!ended(task.status) && <button className="dara-secondary" disabled={busy || task.cancel_requested} onClick={() => {
+    </>}
+    <div className="dara-panel-line dara-task-actions">
+      <button className="dara-secondary" disabled={busy} onClick={() => { setError(""); setRefresh(n => n + 1); }}>
+        <RefreshCw size={14}/>刷新任务状态</button>
+      {task && !ended(task.status) && <button className="dara-secondary dara-task-cancel" disabled={busy || task.cancel_requested} onClick={() => {
         if (window.confirm("取消这个任务？")) void act(() => client.write(path + "/cancel", "POST", {reason: "用户取消"}));
       }}>取消任务</button>}
-      <button className="dara-secondary" disabled={busy} aria-expanded={!!steps} onClick={() => {
+      {task && <button className="dara-secondary" disabled={busy} aria-expanded={!!steps} onClick={() => {
         if (steps) setSteps(undefined);
         else void act(async () => setSteps((await client.get<{steps: Step[]}>(path + "/trace")).steps));
-      }}>{steps ? "收起执行记录" : "查看执行记录"}</button>
-      {steps && <section aria-label="执行记录"><ol>{steps.map((step, i) => {
-        const label = stepTitle(step);
-        return label && <li key={i}>{Number.isFinite(step.t) && `${step.t.toFixed(1)} 秒 · `}{label}</li>;
-      })}</ol>{!steps.some(stepTitle) && <p>暂无执行记录。</p>}</section>}
-    </>}
-    <button className="dara-secondary" disabled={busy} onClick={() => { setError(""); setRefresh(n => n + 1); }}>刷新任务状态</button>
+      }}>{steps ? "收起执行记录" : "查看执行记录"}<ChevronDown size={15}/></button>}
+    </div>
+    {task && steps && <section aria-label="执行记录"><ol>{steps.map((step, i) => {
+      const label = stepTitle(step);
+      return label && <li key={i}>{Number.isFinite(step.t) && `${step.t.toFixed(1)} 秒 · `}{label}</li>;
+    })}</ol>{!steps.some(stepTitle) && <p>暂无执行记录。</p>}</section>}
   </div></Dialog>;
 }

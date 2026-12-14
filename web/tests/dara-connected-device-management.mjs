@@ -74,6 +74,118 @@ async function capture(page, name) {
   if (evidence) await page.screenshot({ path: join(evidence, name + ".png") });
 }
 
+test("project popover follows the trigger, checks folder access and saves the project name", async t => {
+  let canReveal = true;
+  let revealed = 0;
+  let renamed;
+  const page = await browserFixture(t, ({path, request}) => {
+    if (path === "/dialogue/skills") return { json: { ...managed, local_session: 1, local_folder_tree: 1, local_device_bridge: 1, project_rename: 1 } };
+    if (path.startsWith("/me/local-session")) return { json: { status: "connected", auto_connect: true, verified_at: time } };
+    if (path === bases[1]) return { json: { items: [{ ...expiredBinding, alias: "秋季订单", status: "active" }] } };
+    if (path === "/projects/project_a/local-folder") return { json: { status: "available", alias: "秋季订单", can_reveal: canReveal } };
+    if (path === "/projects/project_a/local-folder/reveal") { revealed++; return { json: { opened: true } }; }
+    if (path === "/projects/project_a" && request.method() === "PATCH") {
+      renamed = request.postDataJSON();
+      return { json: { ...project, ...renamed } };
+    }
+  });
+  await page.goto(origin + "/");
+  const trigger = button(page, "合成项目 项目操作");
+  const menu = page.getByRole("menu", {name: "合成项目 项目操作"});
+  const item = name => menu.getByRole("menuitem", {name, exact: true});
+  await trigger.click();
+  await item("打开本机文件夹").waitFor();
+  const anchor = await trigger.boundingBox(), pop = await menu.boundingBox();
+  assert.ok(Math.abs(pop.x - anchor.x - anchor.width) < 10 && Math.abs(pop.y - anchor.y) < 10);
+  await capture(page, "menu-light");
+  await item("打开本机文件夹").click();
+  await menu.waitFor({ state: "hidden" });
+  canReveal = false;
+  await button(page, "切换深色").click();
+  await trigger.click();
+  await item("置顶").focus();
+  await page.keyboard.press("ArrowDown");
+  assert.ok(await item("项目设置").evaluate(node => document.activeElement === node));
+  assert.equal(await item("打开本机文件夹").count(), 0);
+  await item("项目设置").click();
+  const settings = page.getByRole("dialog", {name: "项目设置"});
+  await settings.getByText("秋季订单").waitFor();
+  await settings.getByLabel("项目名称").fill("订单分析");
+  await capture(page, "settings-dark");
+  await button(settings, "保存").click();
+  await button(page, "订单分析 项目操作").waitFor();
+  assert.deepEqual(renamed, {name: "订单分析"});
+  assert.equal(revealed, 1);
+});
+
+test("project popover supports Escape, pin and cancelled removal on older deployments", async t => {
+  let pinned = false, deleted = false;
+  const page = await browserFixture(t, ({path, request}) => {
+    if (path === "/dialogue/skills") return { json: { items: [] } };
+    if (path === "/projects") return { json: { items: deleted ? [] : [{ ...project, pinned }] } };
+    if (path === "/projects/project_a/pin" && request.method() === "PUT") {
+      pinned = request.postDataJSON().pinned;
+      return { json: { ...project, pinned } };
+    }
+    if (path === "/projects/project_a" && request.method() === "DELETE") {
+      deleted = true;
+      return { json: {} };
+    }
+  }, {width: 375, height: 740});
+  await page.goto(origin + "/");
+  await button(page, "打开侧栏").click();
+  const trigger = button(page, "合成项目 项目操作");
+  const menu = page.getByRole("menu", {name: "合成项目 项目操作"});
+  const item = name => menu.getByRole("menuitem", {name, exact: true});
+  await trigger.click();
+  await item("置顶").waitFor();
+  assert.ok(await menu.evaluate(node => {
+    const box = node.getBoundingClientRect();
+    return box.left >= 0 && box.right <= innerWidth && box.bottom <= innerHeight;
+  }));
+  await capture(page, "menu-narrow");
+  await page.keyboard.press("Escape");
+  await menu.waitFor({state: "hidden"});
+  assert.ok(await trigger.evaluate(node => document.activeElement === node));
+  await trigger.click();
+  await item("置顶").click();
+  await button(page, "合成项目 · 置顶").waitFor();
+  await trigger.click();
+  await item("取消置顶").waitFor();
+  await item("项目设置").click();
+  const settings = page.getByRole("dialog", {name: "项目设置"});
+  assert.equal(await settings.getByLabel("项目名称").isEditable(), false);
+  assert.equal(await button(settings, "保存").count(), 0);
+  await button(settings, "关闭").click();
+  page.removeAllListeners("dialog");
+  page.once("dialog", prompt => prompt.dismiss());
+  await trigger.click();
+  await item("移除项目").click();
+  await trigger.click();
+  assert.equal(deleted, false);
+  page.once("dialog", prompt => prompt.accept());
+  await item("移除项目").click();
+  await trigger.waitFor({state: "hidden"});
+  assert.ok(deleted);
+});
+
+test("web device settings go straight to the selected project authorization on a narrow screen", async t => {
+  const page = await browserFixture(t, ({path}) => {
+    if (path === "/dialogue/skills") return { json: managed };
+    if (bases.includes(path)) return { json: { items: [] } };
+  }, {width: 390, height: 810});
+  await page.goto(origin + "/settings");
+  const settings = page.getByRole("dialog", {name: "设置"});
+  await button(settings, "设备").click();
+  await button(settings, "管理项目授权").waitFor();
+  await capture(page, "devices-narrow");
+  await button(settings, "管理项目授权").click();
+  const data = page.getByRole("dialog", {name: "合成项目 · 项目数据"});
+  await button(data, "申请配对").waitFor();
+  assert.ok(await data.evaluate(node => node.scrollWidth <= node.clientWidth));
+  await capture(page, "access-narrow");
+});
+
 test("project device pairing, generation confirmation, sync conflicts and revocations", async t => {
   let paired = false;
   let binding;

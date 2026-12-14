@@ -120,14 +120,16 @@ export function FeishuSendDialog({ client, draft, close, onPreview, onChange, op
         <label htmlFor="dara-feishu-send-text">发送文案</label>
         <textarea id="dara-feishu-send-text" maxLength={8000} rows={5} value={text} disabled={draft.busy}
           onChange={event => setText(event.target.value)} />
-        <button type="submit" className="dara-primary" disabled={draft.busy || !text.trim()}>
-          {draft.busy ? "正在核对目标…" : draft.error ? "重新核对预览" : "预览发送"}
-        </button>
+        <footer className="dara-dialog-actions">
+          <button type="button" className="dara-secondary" onClick={openSettings}>打开飞书设置</button>
+          <button type="submit" className="dara-primary" disabled={draft.busy || !text.trim()}>
+            {draft.busy ? "正在核对目标…" : draft.error ? "重新核对预览" : "预览发送"}
+          </button>
+        </footer>
       </form>}
       {(draft.error || error) && <p role="alert">{error || draft.error}</p>}
-      {!record && <button type="button" className="dara-secondary" onClick={openSettings}>打开飞书设置</button>}
       {!record && draft.error && <p>在账号设置中选择「飞书」，核对本人私聊机器人。</p>}
-      {record && <div className="dara-harness-row">
+      {record && <div className="dara-dialog-actions">
         {record.status === "pending_confirmation" && record.confirmation_token && !unconfirmed && <>
           <button type="button" className="dara-primary" disabled={busy} onClick={() => void operate("confirm")}>确认发送</button>
           <button type="button" className="dara-secondary" disabled={busy} onClick={() => void operate("cancel")}>取消预览</button>

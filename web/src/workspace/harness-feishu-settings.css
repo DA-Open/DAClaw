@@ -4,8 +4,37 @@
   gap: 7px;
 }
 .dara-feishu-name svg { flex-shrink: 0; color: var(--dara-muted); }
-.dara-feishu-actions { flex-wrap: wrap; }
-.dara-feishu-dialog .dara-dialog-inner { max-height: 85dvh; overflow-y: auto; }
+.dara-feishu-actions { flex-wrap: wrap; justify-content: flex-end; }
+.dara-feishu-state > span:first-child::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  margin-right: 6px;
+  vertical-align: 1px;
+  background: var(--dara-muted);
+}
+.dara-feishu-state[data-status="online"] > span:first-child::before { background: light-dark(#098460, #63dbaf); }
+.dara-feishu-state[data-status="offline"] > span:first-child::before { background: var(--dara-error); }
+.dara-bot-identity {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--dara-line);
+  border-radius: 12px;
+  background: var(--dara-paper);
+}
+.dara-bot-identity svg { color: var(--dara-accent); flex: none; }
+.dara-bot-identity p { font-size: 13px; color: var(--dara-muted); }
+.dara-feishu-dialog details { border-radius: 10px; background: var(--dara-paper); padding: 10px 12px; }
+.dara-feishu-dialog details > summary { cursor: pointer; color: var(--dara-ink); font-weight: 550; }
+.dara-feishu-dialog details a { color: var(--dara-accent); text-decoration: underline; }
+.dara-feishu-dialog details :is(p,li) { margin-top: 6px; }
+.dara-feishu-dialog ol { list-style-type: decimal; padding-inline-start: 20px; }
+.dara-feishu-dialog input[name="code"] { font-variant-numeric: tabular-nums; letter-spacing: .22em; }
+.dara-feishu-dialog input[name="code"]::placeholder { letter-spacing: normal; }
 .dara-feishu-dialog .dara-dialog-form { display: grid; gap: 14px; }
 .dara-feishu-dialog .dara-dialog-form > :is(p, details),
 .dara-feishu-history span { font-size: 13px; line-height: 1.55; color: var(--dara-muted); }
