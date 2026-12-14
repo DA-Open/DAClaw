@@ -43,11 +43,13 @@ function Start-DaraApp([string]$app, [string]$arguments, [bool]$recovering) {
     $start = [Diagnostics.ProcessStartInfo]::new($app)
     $start.Arguments = $arguments
     $start.WorkingDirectory = [IO.Directory]::GetParent($app).Parent.FullName
-    $start.UseShellExecute = $false
-    foreach ($name in @($start.EnvironmentVariables.Keys)) {
-        if ($name -like 'DARA_UPDATE_*') { $start.EnvironmentVariables.Remove($name) }
+    # Launch through the shell so the new GUI process cannot inherit the
+    # relay's dead standard streams. Only this exiting worker's env changes.
+    $start.UseShellExecute = $true
+    foreach ($entry in @(Get-ChildItem Env:DARA_UPDATE_*)) {
+        [Environment]::SetEnvironmentVariable($entry.Name, $null, 'Process')
     }
-    if ($recovering) { $start.EnvironmentVariables['DARA_UPDATE_FAILED'] = '1' }
+    if ($recovering) { $env:DARA_UPDATE_FAILED = '1' }
     $appProcess = [Diagnostics.Process]::Start($start)
     $appProcess.Dispose()
 }
