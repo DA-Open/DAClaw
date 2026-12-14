@@ -171,13 +171,28 @@ def _restricted_func(answer):
                ast.Return, ast.Name, ast.Load, ast.Store, ast.Constant, ast.Call, ast.Attribute, ast.Subscript,
                ast.BinOp, ast.Add, ast.Tuple, ast.List, ast.Dict, ast.comprehension, ast.ListComp,
                ast.GeneratorExp, ast.IfExp, ast.UnaryOp, ast.USub, ast.Compare, ast.Eq, ast.NotEq, ast.In)
-    builtins = {"sum": sum, "len": len, "dict": dict, "float": float, "int": int, "Counter": Counter}
+    builtins = {"sum": sum, "len": len, "dict": dict, "float": float, "int": int, "Counter": Counter,
+                "isinstance": isinstance}
+    # NumPy scalar normalization is a common part of returning ordinary Python numbers.
+    # Permit only the type guard and the corresponding zero-argument conversion.
+    scalar_attrs = set()
+    for node in ast.walk(body[0]):
+        if not isinstance(node, ast.IfExp):
+            continue
+        match node:
+            case ast.IfExp(
+                test=ast.Call(func=ast.Name(id="isinstance"), keywords=[], args=[
+                    ast.Name(id=name), ast.Attribute(value=ast.Name(id="np"), attr="generic") as kind]),
+                body=ast.Call(func=ast.Attribute(value=ast.Name(id=owner), attr="item") as method,
+                              args=[], keywords=[]),
+            ) if name == owner:
+                scalar_attrs.update((kind, method))
     for node in ast.walk(body[0]):
         if not isinstance(node, allowed) or (node is not body[0] and isinstance(node, ast.FunctionDef)):
             raise ValueError(f"unexpected syntax in isolated function: {type(node).__name__}")
         if isinstance(node, ast.Name) and node.id.startswith("__"):
             raise ValueError("private and special names not supported")
-        if isinstance(node, ast.Attribute) and not (isinstance(node.value, ast.Name) and
+        if isinstance(node, ast.Attribute) and node not in scalar_attrs and not (isinstance(node.value, ast.Name) and
                 (node.attr == "get" or (node.value.id == "np" and node.attr == "sum"))):
             raise ValueError("unexpected attribute in isolated function")
         if isinstance(node, ast.Call) and not (isinstance(node.func, ast.Attribute) or
@@ -187,7 +202,11 @@ def _restricted_func(answer):
     if (function.decorator_list or function.args.defaults or function.args.kw_defaults or function.returns or
             any(arg.annotation is not None for arg in ast.walk(function.args) if isinstance(arg, ast.arg))):
         raise ValueError("unexpected definition-time expression in isolated function")
-    scope = {"__builtins__": builtins, "np": SimpleNamespace(sum=sum)}
+    numpy = SimpleNamespace(sum=sum)
+    if scalar_attrs:
+        from numpy import generic
+        numpy.generic = generic
+    scope = {"__builtins__": builtins, "np": numpy}
     exec(compile(ast.Module(body=body, type_ignores=[]), "<candidate>", "exec"), scope)
     return scope["task_func"]
 

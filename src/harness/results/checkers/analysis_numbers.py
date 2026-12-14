@@ -146,7 +146,11 @@ async def verify_numbers(
                 if not _matches_period(period_at(index, visible, citation.start()), ref.period):
                     raise AnalysisEvidenceError("the stated period does not match the number reference")
                 if decimal(citation["value"]) != decimal(table.number(ref)):
-                    raise AnalysisEvidenceError("a displayed number does not match its referenced query cell")
+                    raise AnalysisEvidenceError(
+                        "a displayed number does not match its referenced query cell. "
+                        f"Recheck CSV {table.record.csv_ref}, data row {ref.row} (zero-based), "
+                        f"column {ref.column[:64]!r}; use the exact value and period."
+                    )
             except ValidationError as error:
                 field = ".".join(map(str, error.errors()[0]["loc"]))
                 raise AnalysisEvidenceError(f"{location}: invalid da-ref {field or 'JSON'}") from error
@@ -166,7 +170,7 @@ async def verify_numbers(
             if matching is None:
                 raise AnalysisEvidenceError(
                     f"line {index + 1}, column {literal.start() + 1}: a number needs exactly one matching same-period evidence cell. "
-                    "Use da-ref in Markdown or number_refs in render text."
+                    "Use da-ref in Markdown or number_refs in render text, with the query ID, column, zero-based row, and period."
                 )
             ref, column = matching
             evidence.use_columns(ref, [column])

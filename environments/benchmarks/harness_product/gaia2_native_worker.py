@@ -183,29 +183,50 @@ def _collection(result):
 
 
 def _result_page(collections, args):
-    if set(args) != {"result_id", "fields", "page_index", "page_limit"}:
+    required = {"result_id", "fields", "page_index", "page_limit"}
+    if not required <= args.keys() <= required | {"where", "order_by", "descending", "page_count"}:
         raise ValueError("a result page needs result_id, fields, page_index and page_limit")
     identifier, fields = args["result_id"], args["fields"]
     index, size = args["page_index"], args["page_limit"]
+    count = args.get("page_count", 1)
     if (not isinstance(identifier, str) or identifier not in collections or type(index) is not int or index < 0
             or type(size) is not int or not 1 <= size <= 30 or not isinstance(fields, list)
-            or not 1 <= len(fields) <= 8 or any(not isinstance(key, str) for key in fields)):
+            or not 1 <= len(fields) <= 8 or any(not isinstance(key, str) for key in fields)
+            or type(count) is not int or not 1 <= count <= 4):
         raise ValueError("invalid result page bounds")
     rows, columns = collections[identifier]
-    if not set(fields) <= columns or index * size >= len(rows):
-        raise ValueError("choose available fields and a valid page")
-    start, stop = index * size, (index + 1) * size
+    where, order, descending = args.get("where", {}), args.get("order_by"), args.get("descending", False)
+    if (not set(fields) <= columns or not isinstance(where, dict) or not where.keys() <= columns
+            or len(where) > 4 or any(type(value) not in {str, int, float, bool} for value in where.values())
+            or type(descending) is not bool or (order is not None and (not isinstance(order, str) or order not in columns))):
+        raise ValueError("invalid cached collection projection")
+    rows = [row for row in rows if all(type(row.get(key)) is type(value) and row[key] == value
+                                     for key, value in where.items())]
+    if order is not None and rows:
+        types = {type(row.get(order)) for row in rows}
+        if not (types <= {int, float} or types == {str}):
+            raise ValueError("sort requires one consistently typed scalar field across matching rows")
+        rows.sort(key=lambda row: row[order], reverse=descending)
+    if index and index * size >= len(rows):
+        raise ValueError("choose a valid page")
+    start = index * size
+    last = max(index, min(index + count - 1, (len(rows) - 1) // size))
+    stop = (last + 1) * size
     items = [{name: row[name] for name in fields if name in row} for row in rows[start:stop]]
     result = {"items": items, "total": len(rows)}
-    if len(json.dumps(result, ensure_ascii=False)) > 4200:
-        return {"hint": "Use fewer fields or a smaller page_limit."}, None
-    return result, {"index": index, "size": size, "next_index": index + 1 if stop < len(rows) else None}
+    if len(json.dumps(result, ensure_ascii=False)) > 3200:
+        return {"hint": "Use fewer fields, a smaller page_limit, or fewer pages."}, None
+    page = {"index": last, "size": size, "next_index": last + 1 if stop < len(rows) else None}
+    if last != index:
+        page["first_index"] = index
+    return result, page
 
 
 def _live_agent(public, channel, thread, apps, emit):
     schemas = {}
     dispatched = set()
     collections = {}
+    collection_apps = {}
     result_number = 0
     last_reply = None
     emit({"goal": public, "apps": sorted(apps)})
@@ -221,6 +242,7 @@ def _live_agent(public, channel, thread, apps, emit):
             raise _Unavailable("invalid agent request")
         action, args = request["name"], request["arguments"]
         read_verified = verified_write = False
+        app = None
         blocked = None
         page = None
         try:
@@ -242,7 +264,10 @@ def _live_agent(public, channel, thread, apps, emit):
                     raise ValueError("stop takes no arguments")
                 return False
             elif action == "read_result":
-                result, page = _result_page(collections, args)
+                try:
+                    result, page = _result_page(collections, args)
+                except ValueError as error:
+                    result = {"error": str(error)}
                 read_verified = page is not None
             elif action == "wait":
                 if args:
@@ -291,11 +316,17 @@ def _live_agent(public, channel, thread, apps, emit):
                         success = not (isinstance(result, dict) and (
                             "application_error" in result or "error" in result
                             or result.get("status") in ("error", "failed")))
-                        if success and event is not None:
+                        if event is not None:
                             if event.get("w") is True:
                                 dispatched.add(signature)
-                                verified_write = _write_readback(app, cmd, args)
-                            elif event.get("w") is False:
+                                for identifier, owner in tuple(collection_apps.items()):
+                                    if owner == app:
+                                        del collections[identifier], collection_apps[identifier]
+                                if success:
+                                    verified_write = _write_readback(app, cmd, args)
+                                else:
+                                    blocked = "operation_unconfirmed"
+                            elif success and event.get("w") is False:
                                 read_verified = True
         except (subprocess.TimeoutExpired, OSError):
             result = {"error": "native operation could not be confirmed"}
@@ -310,21 +341,25 @@ def _live_agent(public, channel, thread, apps, emit):
                          and row["content"] != public]
         if notifications:
             last_reply = None
+            collections.clear()
+            collection_apps.clear()
         content = json.dumps(result, ensure_ascii=False)
-        if len(content) > 4500 and read_verified:
+        if app is not None and len(content) > 3200 and read_verified:
             rows = _collection(result)
             if rows is not None and len(rows) <= 5000:
                 result_number += 1
                 identifier = f"r{result_number}"
                 columns = {name for row in rows for name in row}
                 if len(collections) == 8:
-                    collections.pop(next(iter(collections)))
+                    evicted = next(iter(collections))
+                    del collections[evicted], collection_apps[evicted]
                 collections[identifier] = rows, columns
+                collection_apps[identifier] = app
                 content = json.dumps({"result_id": identifier, "total": len(rows), "fields": sorted(columns),
                                       "hint": "Use read_result to read the saved observation."}, ensure_ascii=False)
                 read_verified = False
-        emit({"observation": content[:4500], "truncated": len(content) > 4500,
-              "messages": notifications[:3], "read_verified": read_verified and len(content) <= 4500,
+        emit({"observation": content[:3200], "truncated": len(content) > 3200,
+              "messages": notifications[:3], "read_verified": read_verified and len(content) <= 3200,
               "verified_write": verified_write, "blocked": blocked, "page": page})
         if blocked:
             return False

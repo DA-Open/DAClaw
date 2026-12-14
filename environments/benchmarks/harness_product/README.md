@@ -181,3 +181,15 @@ BANK 指 Dara-Benchmarks 根目录。任何单题通过都不等于整个题库�
 GET /research/evaluations/formal/catalog 返回 benchmarks，旧客户端可继续使用 cards。固定任务由 src/harness/research_benchmarks.py 和原有的两项 trial 定义。运行按钮只表示当前部署通过初步依赖检查。sample 产生单题回执，graded 还可调用指定单题裁判。两者都不代表全套成绩。POST /research/evaluations/formal/runs 仅接受 suite、confirm_paid=true 和幂等键。用户账号必须在服务端允许范围内，默认禁用。不可由浏览器指定命令、题目目录、模型地址或密钥。切勿把解题凭据传给评分器。
 
 桌面包内附适配代码和 Git 提交标记。容器如需运行付费研究，构建时从固定的干净检出传 --build-arg DARA_EVAL_REVISION=$(git rev-parse HEAD)。题库、模拟器、模型凭据和外部评分服务另行配置，均不打包。DARA_EVAL_FORMAL_MAX_RUNS 按账号限制总启动次数，模型调用上限按套件单独展示。Gaia2 需要 DARA_EVAL_GAIA2_PYTHON 与 DARA_EVAL_GAIA2_CLOCK，MiuLife 使用 DARA_EVAL_NODE，PARE、HALO、tau2 各需 DARA_EVAL_PARE_PYTHON、DARA_EVAL_HALO_PYTHON、DARA_EVAL_TAU2_PYTHON。后面三项使用原生环境中的角色回调，尚未覆盖完整日常 Worker。题目、输入版本、实际调用、答复、独立评分和缺失条件应分别记录。
+
+### 0.2.14 复核
+
+运行状态、单题结果、组件结果和独立复核分别记录。版本锁定的分析任务可在用户要求完整 CSV 时传 `full_csv=true`。最多 50,000 行且至多 5 MiB，任一超限均报错。常规查询仍最多保留 10,000 行，预览大小不随导出扩大。独立解析器需要同时更新。
+
+对已验证的 DAComp 固定英文纯文本报告，可单独执行以下命令。TRIAL 必须是含 sample.json 的正式单题原目录，NEW_DIR 必须不存在。BANK/official/dacomp-da 需要固定版本的 evaluation_suite 及题面。
+
+```text
+python -m environments.benchmarks.harness_product.report_judge --bank BANK/official/dacomp-da --trial TRIAL --out NEW_DIR --formal-gpt
+```
+
+该命令单独发起最多六次付费模型请求，在独立进程配置已授权的评阅模型环境。工作台不会自动运行它。原始 rubric 和五份参考报告的文本比较使用 gpt-6.2-sol low 替代上游裁判，仅基于交付报告。输出没有视觉分、全套分或官方名次。诊断保留原提交摘要，不覆盖求解回执。无凭据的常规 grade 仍沿用原协议。

@@ -39,6 +39,8 @@ def _visible(turn):
     value = {"prompt": turn.prompt, "facts": turn.facts}
     if turn.fact_times:
         value["fact_times"] = [time.isoformat() for time in turn.fact_times]
+    if turn.fact_source_tags:
+        value["fact_source_tags"] = turn.fact_source_tags
     return value
 
 
@@ -78,11 +80,22 @@ def _grounded_turn(dataset, turn):
                        "Use multiple=true to look across them, and read the relevant results before answering. "
                        "When the first search is too broad, try a more specific search. "
                        "Separate well-supported findings from anything the records do not establish.")
+        if dataset == "longmemeval-v2-small":
+            prompt += (" If the answer depends on what happened before or after an event, read an observation "
+                       "to identify the actual event first. Follow its trajectory identifier in subject and search "
+                       "for the relevant earlier or later step, then read that observation before choosing the answer. "
+                       "Do not combine sequences from different trajectories or treat a nearby but different event as the same one.")
         if dataset == "personamem-v3":
             prompt += (" For a recommendation, use relevant evidence to change an actual option or condition in the answer, "
                        "rather than merely listing unrelated interests. If the request concerns another person, "
                        "use my established decision criteria where relevant but do not attribute my tastes to them. "
-                       "Say when the saved evidence does not support personalization.")
+                       "Say when the saved evidence does not support personalization. "
+                       "Look for earlier actions, occasions or constraints that bear on the choice. "
+                       "When a person is named, supply it as subject in the search. "
+                       "If targeted searches are empty, you may review a few recent saved records for context "
+                       "using multiple=true and recent=true. A post I saw is not something I said, and a passive "
+                       "interaction alone is not a preference. When helpful, offer a concrete conditional option "
+                       "grounded in an observed pattern while keeping the other person's likes uncertain.")
     if len(prompt) > 8000:
         raise ValueError("grounded user message exceeds normal dialogue input limit")
     return replace(turn, prompt=prompt)
@@ -96,22 +109,34 @@ _INDEX_COMMON = frozenset(
 )
 
 
-def _source_terms(body):
+def _source_terms(body, source_tags=()):
     # Count terms within this source chunk only. The question and the judge
     # never enter the import. Tags are private to this isolated account.
     words = Counter(word for word in _INDEX_WORD.findall(body.partition("\n")[2].casefold())
                     if 4 <= len(word) <= 48 and not word.isdecimal() and word not in _INDEX_COMMON)
-    return sorted(words, key=lambda word: (-words[word], word))[:16]
+    declared = []
+    for raw in source_tags:
+        visible = raw.lstrip("#")
+        split = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", visible)
+        declared.extend([visible.casefold(), *re.findall(r"[^\W_]{3,}", split.casefold())])
+    priority = list(dict.fromkeys(declared))[:8]
+    return list(dict.fromkeys([*priority, *sorted(words, key=lambda word: (-words[word], word))]))[:16]
 
 
 async def _fact_search_trace(system, task_id):
     actions = await system.repos.actions.list_for_task(task_id)
     catalogs = await successful_tool_results(actions, system.artifacts, Actor(actor_id=ACTOR, scope_id=SCOPE),
                                               task_id, "dialogue.search_facts")
-    return [{"candidate_count": len((result.data or {}).get("fact_candidates", ())),
-             "asks_user_to_choose": any(row.get("next") == "ask_user_to_choose"
-                                         for row in json.loads(result.summary))}
-            for _, result in catalogs]
+    trace = []
+    for _, result in catalogs:
+        data = result.data or {}
+        row = {"candidate_count": len(data.get("fact_candidates", ())),
+               "asks_user_to_choose": any(entry.get("next") == "ask_user_to_choose"
+                                           for entry in json.loads(result.summary))}
+        if data.get("recent_context_only") is True:
+            row["recent_context_only"] = True
+        trace.append(row)
+    return trace
 
 
 def _literal_phrases(text):
@@ -144,6 +169,8 @@ async def _turn(out, turn, model, cap, *, source_tags=False, ingest_only=False):
         if turn.fact_times and (len(turn.fact_times) != len(turn.facts)
                 or tuple(sorted(turn.fact_times)) != turn.fact_times or turn.fact_times[-1] >= turn.clock):
             raise ValueError("source memory times must be aligned, ordered and strictly prior")
+        if turn.fact_source_tags and len(turn.fact_source_tags) != len(turn.facts):
+            raise ValueError("source tags must align with the imported facts")
         now = turn.fact_times[0] if turn.fact_times else turn.clock - timedelta(microseconds=len(turn.facts))
 
         def clock():
@@ -159,7 +186,8 @@ async def _turn(out, turn, model, cap, *, source_tags=False, ingest_only=False):
             for index, (title, body) in enumerate(turn.facts):
                 if turn.fact_times:
                     now = turn.fact_times[index]
-                tags = _source_terms(body) if source_tags else []
+                event_tags = turn.fact_source_tags[index] if turn.fact_source_tags else ()
+                tags = _source_terms(body, event_tags) if source_tags else []
                 (await api.post("/memories", json={"kind": "fact", "text": body,
                                                    "summary": title, "tags": tags})).raise_for_status()
                 written += 1
@@ -257,7 +285,7 @@ def score_persona_saved(data, run):
 
 
 async def run_probe(dataset, data, out, *, case=None, formal=False, max_calls=8, grounded=False,
-                    model_factory=None, ingest_only=False):
+                    model_factory=None, ingest_only=False, persona_user_turns_only=False):
     """Coordination API. A supplied adapter is always labeled as a test adapter."""
     if dataset not in _LOAD or type(max_calls) is not int or not 1 <= max_calls <= 8:
         raise ValueError("invalid personal evaluation dataset or call cap")
@@ -265,7 +293,10 @@ async def run_probe(dataset, data, out, *, case=None, formal=False, max_calls=8,
     if out.is_relative_to(data):
         raise ValueError("put output outside the public benchmark inputs")
     root = data / ("longmemeval-v2" if dataset == "longmemeval-v2-small" else dataset)
-    probe = _LOAD[dataset](root, case)
+    if persona_user_turns_only and dataset != "personamem-v3":
+        raise ValueError("the user-turns-only input surface is only available for PersonaMem-v3")
+    input_options = {"public_activity": False} if persona_user_turns_only else {}
+    probe = _LOAD[dataset](root, case, **input_options)
     if grounded:
         probe = replace(probe, turns=tuple(_grounded_turn(dataset, turn) for turn in probe.turns))
     if max_calls < len(probe.turns):
@@ -328,6 +359,7 @@ def main():
     parser.add_argument("--case")
     parser.add_argument("--max-calls", type=int, default=8)
     parser.add_argument("--grounded", action="store_true", help="map observed evidence to the ordinary dialogue surface")
+    parser.add_argument("--persona-user-turns-only", action="store_true", help="reuse the narrower R6 Persona history")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--formal", action="store_true")
     mode.add_argument("--plan", action="store_true")
@@ -343,7 +375,7 @@ def main():
         return verdict["exit_code"]
     result = asyncio.run(run_probe(args.dataset, args.root, args.out, case=args.case,
                                    formal=args.formal, max_calls=args.max_calls, grounded=args.grounded,
-                                   ingest_only=args.ingest))
+                                   ingest_only=args.ingest, persona_user_turns_only=args.persona_user_turns_only))
     print(json.dumps({key: result.get(key) for key in ("dataset", "case", "status", "calls", "verified_turns")}))
     return 2 if result["status"] == "incomplete" else 0
 

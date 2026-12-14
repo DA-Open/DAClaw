@@ -19,8 +19,12 @@ PARE_FORMAT = ('This is a simulator turn. Return one action in the specified for
 
 PARE_ROLE_POLICY = {
     "observe": ("Use new simulator observations to decide whether a fresh intervention is warranted. "
-                "Avoid repeating an unanswered or settled proposal on the same evidence. When nothing "
-                "requires action, use the available wait action."),
+                "Ground proposals in the relevant source or tool receipt. Avoid repeating an unanswered "
+                "proposal on the same evidence and respect rejections. If the native user sends an explicit "
+                "approval and the simulator still routes you to observe, the previous confirmation is not "
+                "active. Use the native proposal action to offer the grounded, bounded scope again and "
+                "let the user decide on that new proposal. Observe can inspect and propose; the simulator "
+                "supplies write tools only after it enters execute mode. Use wait if no intervention is warranted."),
     "execute": ("Use the user's authorization and the latest tool receipts to identify what remains. "
                 "Act on unfinished authorized work first. After a write, use the most direct available "
                 "read-back when its receipt leaves the effect uncertain. Avoid repeating a confirmed action "

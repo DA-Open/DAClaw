@@ -411,6 +411,12 @@ class AgentRunner:
         wrap_notice = msg.user(self._reminders.text("wrap_up", remaining, task.limits), kind="budget_reminder")
         submit_cost = context_sizes.measure([*run.messages, wrap_notice], [submission]).est_tokens + min_output
         tool_cost = context_sizes.measure(run.messages, [*run.tools, submission]).est_tokens + min_output
+        if remaining.total_tokens < 2 * tool_cost + submit_cost:
+            compacted = _compact_superseded_query_errors(run.messages)
+            if compacted is not None:
+                run.messages = compacted
+                submit_cost = context_sizes.measure([*run.messages, wrap_notice], [submission]).est_tokens + min_output
+                tool_cost = context_sizes.measure(run.messages, [*run.tools, submission]).est_tokens + min_output
         delivery_due = (remaining.model_calls <= self._reminders.config.reserve_model_calls + 4
                         or remaining.tool_calls <= 3 or remaining.total_tokens < 2 * tool_cost + submit_cost)
         # A resumed run can compact its checkpoint history and keep using tools.
@@ -1097,6 +1103,31 @@ def _analysis_submission_receipts(messages: list[dict[str, Any]], required: list
     return msg.user("Submission only. Use the successful receipts already obtained for this task. "
                     "Artifact IDs: " + canonical_json(artifacts) + ". Current query receipt IDs: "
                     + canonical_json(list(dict.fromkeys(evidence))), kind="analysis_submission_receipts")
+
+
+def _compact_superseded_query_errors(messages: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+    """Drop complete failed SQL turns superseded by successful execution under a tight budget."""
+    drop: set[int] = set()
+    later_success = False
+    for i in range(len(messages) - 1, 0, -1):
+        message = messages[i]
+        if message.get("role") != "tool" or message.get("name") != "data.query":
+            continue
+        if not message.get("is_error"):
+            later_success = True
+            continue
+        earlier = messages[i - 1]
+        calls = earlier.get("tool_calls", ())
+        if (later_success and earlier["role"] == "assistant" and len(calls) == 1
+                and calls[0]["name"] == "data.query" and calls[0]["id"] == message.get("tool_call_id")):
+            drop.update((i - 1, i))
+    if not drop:
+        return None
+    kind = "superseded_query_history"
+    compacted = [message for i, message in enumerate(messages) if i not in drop and message.get("kind") != kind]
+    compacted.append(msg.user("Earlier failed SQL attempts were omitted to save budget. "
+                             "Successful query receipts and later errors remain available.", kind=kind))
+    return compacted
 
 
 def _analysis_receipt_ids(messages: list[dict[str, Any]]) -> tuple[dict[str, str], list[str]]:

@@ -34,6 +34,9 @@ class Query(BaseModel):
 
 class FactQuery(Query):
     multiple: bool = Field(default=False, description="Only when the user asks to compare or retrieve multiple facts.")
+    subject: str | None = Field(default=None, min_length=1, max_length=80,
+                                description="A named person, group, or event the evidence must mention.")
+    recent: bool = Field(default=False, description="Only if explicitly authorized, show a few recent records when search is empty.")
 
 
 _QUOTED_FACT = re.compile(r'"([^"\n]+)"|“([^”\n]+)”|「([^」\n]+)」|《([^》\n]+)》|`([^`\n]+)`')
@@ -43,8 +46,20 @@ _MULTIPLE_FACTS = re.compile(
 )
 _REVIEW_FACTS = re.compile(
     r"\b(?:read|check|review|consult)\s+(?:several|a few)\s+"
-    r"(?:(?:relevant|matching|authorized|saved)\s+){0,4}(?:facts|records|observations)\b|"
-    r"(?:查阅|查找|核对|参考)\s*(?:几条|多条|若干条)(?:相关的?|已保存的?)*(?:事实|记录|观察)",
+    r"(?:(?:relevant|matching|authorized|saved|recent)\s+){0,4}(?:facts|records|observations)\b|"
+    r"(?:查阅|查找|核对|参考)\s*(?:几条|多条|若干条)(?:最近的?|相关的?|已保存的?)*(?:事实|记录|观察)",
+    re.I,
+)
+_RECENT_REVIEW = re.compile(
+    r"\b(?:read|check|review|consult)\s+(?:several|a few)\s+recent\s+"
+    r"(?:(?:relevant|authorized|saved)\s+){0,3}(?:facts|records|observations)\s+for context\b|"
+    r"(?:查阅|查找|核对|参考)\s*(?:几条|若干条)最近的?(?:已保存的?)?(?:事实|记录|观察)"
+    r"(?:作为|用作|补充)背景",
+    re.I,
+)
+_RECENT_REVIEW_DENIED = re.compile(
+    r"\b(?:do not|don['’]t|never|no need to)\b[^.!?]{0,60}\brecent\b|"
+    r"(?:不要|不用|不许|无需|别|禁止)[^。！？]{0,20}最近",
     re.I,
 )
 _SINGLE_FACT = re.compile(
@@ -87,6 +102,15 @@ def _fact_matchers(terms):
         else:
             patterns.append(re.compile(re.escape(term)))
     return patterns
+
+
+def _fact_subject(subject):
+    name = _fact_name(subject).strip(".,:;!?，。；：！？\"'“”‘’()（）")
+    if not name:
+        raise ValueError("empty fact subject")
+    start = r"(?<![a-z0-9])" if re.match(r"[a-z0-9]", name) else ""
+    end = r"(?![a-z0-9])" if re.search(r"[a-z0-9]$", name) else ""
+    return re.compile(start + re.escape(name) + end)
 
 
 class HistoryRead(BaseModel):
@@ -164,11 +188,13 @@ async def _search_facts(dialogue, actor, task, args, current):
                    statuses=[MemoryStatus.CONFIRMED], source_ref=f"user:{actor.actor_id}")
     terms = _fact_terms(args.query)
     matchers = _fact_matchers(terms)
+    subject = _fact_subject(args.subject) if args.subject else None
     synthesis = (args.multiple and not _SINGLE_FACT.search(current)
                  and bool(_MULTIPLE_FACTS.search(current) or _REVIEW_FACTS.search(current)))
     # Match before applying the candidate limit. Keep the old partial-tag
     # matches for recent records even though storage only indexes whole tags.
-    index_terms = dict.fromkeys(form for term in terms for form in _fact_forms(term))
+    scoped_terms = _fact_terms(args.subject) if subject else []
+    index_terms = dict.fromkeys(form for term in [*terms, *scoped_terms] for form in _fact_forms(term))
     records = await dialogue.repos.memories.search(actor.scope_id, " ".join(index_terms), **filters) if terms else []
     if len(records) < 5:
         seen = {r.id for r in records}
@@ -182,7 +208,7 @@ async def _search_facts(dialogue, actor, task, args, current):
         title = _fact_name(record.summary)
         metadata = _fact_name(" ".join([record.summary, *record.tags]))
         facets = {i for i, pattern in enumerate(matchers) if pattern.search(metadata)}
-        if not facets:
+        if not facets or (subject and not subject.search(metadata)):
             continue
         ref = _fact_ref(record)
         try:
@@ -190,7 +216,7 @@ async def _search_facts(dialogue, actor, task, args, current):
         except NotFound:
             continue
         matches[ref] = (record, facets, title in named)
-    if terms and (not matches or (synthesis and len(matches) < 5)):
+    if terms and (not matches or ((synthesis or subject) and len(matches) < 5)):
         # Older confirmed facts may have generic summaries or no useful tags.
         # Search a bounded window of currently permitted owner text without
         # placing any of that text in the directory or a persistent index.
@@ -199,6 +225,8 @@ async def _search_facts(dialogue, actor, task, args, current):
         if body_matchers:
             candidates = await dialogue.repos.memories.list(
                 actor.scope_id, **(filters | {"limit": _FACT_BODY_CANDIDATES}))
+            if subject:
+                candidates = list({record.id: record for record in [*records, *candidates]}.values())[:_FACT_BODY_CANDIDATES]
             for candidate in candidates:
                 ref = _fact_ref(candidate)
                 try:
@@ -206,14 +234,26 @@ async def _search_facts(dialogue, actor, task, args, current):
                 except NotFound:
                     continue
                 content = _fact_name(text)
+                if subject and not subject.search(_fact_name(record.summary)) and not subject.search(content):
+                    continue
                 facets = {i for i, pattern in body_matchers if pattern.search(content)}
+                if subject:
+                    metadata = _fact_name(" ".join([record.summary, *record.tags]))
+                    facets.update(i for i, pattern in enumerate(matchers) if pattern.search(metadata))
                 if facets:
                     if ref in matches:
                         facets.update(matches[ref][1])
                     matches[ref] = (record, facets, _fact_name(record.summary) in named)
-    # Stable ties across backends. Count distinct facets, not repeated words.
-    ranked = sorted(matches.values(), key=lambda item: (item[2], len(item[1]), item[0].updated_at, item[0].id),
-                    reverse=True)
+    # Within a named timeline prefer an exact step or heading phrase over
+    # equally topical nearby entries. Preserve the existing unscoped order.
+    phrase = _fact_subject(args.query) if subject and len(terms) > 1 else None
+
+    def candidate_key(item):
+        record, total, named_match = item
+        heading_match = bool(phrase and phrase.search(_fact_name(record.summary)))
+        return named_match, len(total), heading_match, record.updated_at, record.id
+
+    ranked = sorted(matches.values(), key=candidate_key, reverse=True)
     rows = []
     explicit = set()
     for record, _, named_match in ranked:
@@ -228,6 +268,22 @@ async def _search_facts(dialogue, actor, task, args, current):
         if len(rows) == 5:
             break
     refs = [row["ref"] for row in rows]
+    recent_only = False
+    if (not rows and args.recent and synthesis and not subject
+            and _RECENT_REVIEW.search(current) and not _RECENT_REVIEW_DENIED.search(current)):
+        recent_records = await dialogue.repos.memories.list(actor.scope_id, **filters)
+        for candidate in recent_records:
+            ref = _fact_ref(candidate)
+            try:
+                await current_fact(dialogue, actor, ref)
+            except NotFound:
+                continue
+            rows.append({"ref": ref, "kind": "fact", "title": redact_text(candidate.summary[:80]),
+                         "scope": "recent_context_only"})
+            if len(rows) == 3:
+                break
+        refs = [row["ref"] for row in rows]
+        recent_only = bool(refs)
     if refs:
         await dialogue.store.remember_context_refs(actor, task, refs, field="memory_evidence")
     multiple = synthesis or (args.multiple and len(explicit) > 1 and not _SINGLE_FACT.search(current))
@@ -241,10 +297,12 @@ async def _search_facts(dialogue, actor, task, args, current):
         selected = [{"kind": row["kind"], "title": row["title"], "next": "ask_user_to_choose"} for row in rows]
     else:
         selected = [row | {"next": "read_fact_for_evidence"} for row in selected]
-    return ToolResult(status=ToolStatus.SUCCEEDED, summary=canonical_json(selected),
-                      data={"fact_candidates": refs,
-                            "fact_choice_required": needs_choice or (len(rows) > 1 and not multiple),
-                            "fact_user_selected": refs if multiple else sorted(explicit)})
+    data = {"fact_candidates": refs,
+            "fact_choice_required": needs_choice or (len(rows) > 1 and not multiple),
+            "fact_user_selected": refs if multiple else sorted(explicit)}
+    if recent_only:
+        data["recent_context_only"] = True
+    return ToolResult(status=ToolStatus.SUCCEEDED, summary=canonical_json(selected), data=data)
 
 
 async def _fact_catalogs(dialogue, actor, task):
@@ -530,8 +588,8 @@ def dialogue_connectors(access):
     specs = (
         ("dialogue.search_history", "用一至三个关键词找当前会话的旧问答候选。候选不是原文。", Query),
         ("dialogue.read_history", "读取当前会话候选或滚动摘要中的版本引用。省略细节只能以实际读取为依据。", HistoryRead),
-        ("dialogue.search_facts", "用最多三个具体关键词找本人已确认事实的目录，例如人、主题或约束。目录不代表证据；只有用户明确要求比较或查阅多条时才用 multiple，若返回 ask_user_to_choose 先让用户选择。", FactQuery),
-        ("dialogue.read_fact", "读取本人所指且已确认的事实正文，若有 next_offset 可继续读取。在建议中只用能改变选择的相关证据，区分用户本人和其他对象，多个版本以仍有效的较新明确更正优先。", MemoryRead),
+        ("dialogue.search_facts", "用最多三个具体关键词找本人已确认事实的目录，例如事件、动作、主题或约束。指定的人或事件可填 subject。只有明确获准查阅多条记录时才用 multiple，只有获准查阅最近记录且搜索无结果时才用 recent；返回 ask_user_to_choose 时先澄清。", FactQuery),
+        ("dialogue.read_fact", "读取本人已确认的事实正文，若有 next_offset 可继续读取。在建议中用能改变选择的证据，区分原话、主动互动与被动浏览。只提到某人无法证明其喜好，用户本人的历史不能当作他人的偏好。", MemoryRead),
         ("dialogue.read_preference", "读取本轮版本所指的已确认偏好原文，若有 next_offset 请继续读取。", MemoryRead),
         ("public.search_papers", "仅在用户本轮请求时，从 arXiv 查询其本轮明确提供的主题词。返回可核对链接。", PaperQuery),
         ("public.search_web", "按本轮公开主题搜索。已有计划时，仅在证据有缺口时从回执 optional_query_facets 中选择一项填入 query。", Query),

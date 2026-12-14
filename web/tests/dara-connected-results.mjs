@@ -103,6 +103,14 @@ test("saved results show only conclusions and let readers open bounded calculati
   await page.getByRole("button", {name:"图表", exact:true}).click();
   const chartDialog = page.getByRole("dialog", {name:"图表"});
   await chartDialog.frameLocator("iframe").getByText("本轮图表", {exact:true}).waitFor();
+  const viewport = page.viewportSize();
+  await page.setViewportSize({ width: 390, height: 850 });
+  const chartRegion = chartDialog.getByRole("region", { name: "图表预览" });
+  assert.ok(await chartRegion.evaluate(el => el.scrollWidth > el.clientWidth));
+  await chartRegion.focus();
+  await page.keyboard.press("ArrowRight");
+  await page.waitForFunction(() => document.querySelector(".dara-chart-scroll").scrollLeft > 0);
+  await page.setViewportSize(viewport);
   await chartDialog.getByRole("button", {name:"关闭弹窗"}).click();
   const chartDownload = page.waitForEvent("download");
   await page.getByRole("button", {name:"下载图表"}).click();

@@ -43,8 +43,10 @@ ENTITY_REVIEW_TEXT = (
     "If the requested total or ranking is by entity, verify that keys and names have the right grain. "
     "Use available source identifiers and context to check plausible aliases. Compare exact-label totals with totals "
     "after defensible normalization when it can change the answer. When feasible, calculate both rankings and join "
-    "audit counts in one query. Keep ambiguous matches separate, count each transaction once, and disclose the "
-    "merge rule or unresolved ambiguity in Evidence. Avoid repeating diagnostics once they support a conclusion."
+    "audit counts in one query. Preserve non-Latin letters and numeric identifiers during cleanup. Keep ambiguous matches separate. "
+    "Do not merge on empty keys. Inspect original labels and supporting keys in leading groups "
+    "for collisions across different entities. Count each transaction once and disclose the merge rule or "
+    "unresolved ambiguity in Evidence. Avoid repeating diagnostics once they support a conclusion."
 )
 
 # Output tokens a call needs at least to be worth making when the token

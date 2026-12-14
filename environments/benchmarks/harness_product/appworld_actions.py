@@ -8,7 +8,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from harness.action_planner import (
-    PLAN_INSTRUCTIONS, Action, ClosingBudget, GoalLedger, Observation, Page, PlanningBudgetExhausted,
+    INLINE_EVIDENCE_INSTRUCTIONS, Action, ClosingBudget, GoalLedger, Observation, Page, PlanningBudgetExhausted,
     Step, decision_prompt, decode_action, pursue,
 )
 from harness.contracts import Actor
@@ -66,6 +66,16 @@ def describe(catalog, arguments):
     return entries
 
 
+def read_batch(catalog, arguments):
+    reads = arguments.get("reads")
+    if (set(arguments) != {"reads"} or not isinstance(reads, list) or not 1 <= len(reads) <= 3
+            or any(not isinstance(item, dict) or set(item) != {"name", "arguments"}
+                   or not isinstance(item["name"], str) or item["name"] not in catalog or item["name"] in WRITES
+                   or not isinstance(item["arguments"], dict) or "page_count" in item["arguments"] for item in reads)):
+        raise ValueError("batch only supports one to three catalog lookups")
+    return reads
+
+
 async def solve(root, out, split, task, budget, *, max_calls=None):
     check(root, split, task)
     # A product turn may involve several model requests. Preserve the original
@@ -84,8 +94,9 @@ async def solve(root, out, split, task, budget, *, max_calls=None):
     completed = []
     model = None
     ledger = GoalLedger()
-    limits = ClosingBudget(max_calls, budget)
-    actions = dict.fromkeys([*catalog, "describe", "finish", "format_error", "budget_close", "plan", "stop"], "")
+    limits = ClosingBudget(max_calls, budget, reserved=1 if max_calls >= 8 else 2)
+    native_calls = 0
+    actions = dict.fromkeys([*catalog, "describe", "finish", "format_error", "budget_close", "plan", "stop", "read_batch"], "")
     summary = dict(split=split, task=task, experiment=experiment, budget=budget, max_calls=max_calls, status="failed",
                    model=FORMAL_MODEL, effort=FORMAL_EFFORT, steps=trace, leaderboard=False,
                    profile=isolated_profile().model_dump(mode="json"))
@@ -103,8 +114,10 @@ async def solve(root, out, split, task, budget, *, max_calls=None):
                     'For exhaustive requests follow next_page_to_check until exhausted. '
                     'Resume a unique incomplete scan via continue_page with {"goal":"scan_id"} in arguments. '
                     'Use fields for wide paginated results so readable pages fit. '
+                    'For independent GET lookups, read_batch accepts reads [{"name":"app.action","arguments":{}}] '
+                    'with up to three calls. Each counts against native steps. Use page_count on a single paginated action. '
                     'To submit, choose finish with {"answer":"..."} containing only the requested answer, '
-                    'empty string for a completed action without a question.' + PLAN_INSTRUCTIONS)
+                    'empty string for a completed action without a question.' + INLINE_EVIDENCE_INSTRUCTIONS)
             async with formal_model(max_calls) as model, product_session(runtime, model) as (system, api, _):
                 cid = await new_conversation(api)
 
@@ -119,7 +132,7 @@ async def solve(root, out, split, task, budget, *, max_calls=None):
                     closing = limits.closing(before, len(history))
                     prompt = decision_prompt(goal, history, ledger=ledger, closing=closing, calls_left=max_calls-before,
                                              closing_actions='finish {"answer":"..."} or stop {"summary":"..."}',
-                                             worker_summary=True)
+                                             worker_summary=True, inline_evidence=True)
                     with limits.permit(model, closing):
                         result = await product_turn(system, api, cid, prompt, f"step-{len(history)}")
                     row = dict(task_id=result["receipt"]["task_id"], verified=result["verified"],
@@ -135,10 +148,11 @@ async def solve(root, out, split, task, budget, *, max_calls=None):
                         summary["stop_reason"] = "model_budget_exhausted" if len(model.calls) >= max_calls else "unverified_decision"
                         raise RuntimeError("unverified decision")
                     try:
-                        action = decode_action(reply["text"], planned=True, worker_summary=True)
+                        action = decode_action(reply["text"], planned=True, worker_summary=True, inline_evidence=True)
                         if action.name == "continue_page":
                             goal_id = action.arguments.get("goal")
-                            if closing or action.goal is not None or set(action.arguments) != {"goal"} or not isinstance(goal_id, str):
+                            if (closing or action.goal is not None or action.plan is not None or action.evidence is not None
+                                    or set(action.arguments) != {"goal"} or not isinstance(goal_id, str)):
                                 raise ValueError("choose a single scan goal before closing")
                             action = ledger.continuation(history, goal_id)
                             if action.name in WRITES:
@@ -147,9 +161,16 @@ async def solve(root, out, split, task, budget, *, max_calls=None):
                         if action.name == "finish" and (set(action.arguments) != {"answer"}
                                 or not isinstance(action.arguments["answer"], str) or len(action.arguments["answer"]) > 2000):
                             raise ValueError("finish requires a bounded answer string")
-                        if (not ledger.accepts(action) or action.name not in actions
+                        if (action.name not in actions
                                 or action.name in {"budget_close", "format_error"}):
                             raise ValueError("unknown goal or action")
+                        if action.name == "stop" and (action.arguments.keys() - {"summary"}
+                                or not isinstance(action.arguments.get("summary", ""), str)):
+                            raise ValueError("stop accepts an optional summary")
+                        if not closing or action.name in {"finish", "stop"}:
+                            action, linked = ledger.prepare_for_dispatch(action, history)
+                            if not linked:
+                                row["evidence_binding"] = "rejected"
                     except ValueError:
                         if closing:
                             row.update(name="stop", local=True)
@@ -163,6 +184,7 @@ async def solve(root, out, split, task, budget, *, max_calls=None):
                     return action
 
                 async def dispatch(actor, action, key):
+                    nonlocal native_calls
                     name, args = action.name, action.arguments
                     if name == "format_error":
                         result = Observation("Invalid action JSON. Nothing executed. Return one JSON action only.")
@@ -188,7 +210,27 @@ async def solve(root, out, split, task, budget, *, max_calls=None):
                             result = Observation(data)
                         except (KeyError, TypeError, ValueError):
                             result = Observation("Unknown application. Choose an available app identifier.")
+                    elif name == "read_batch":
+                        try:
+                            calls = read_batch(catalog, args)
+                        except ValueError as exc:
+                            result = Observation(str(exc))
+                        else:
+                            if native_calls + len(calls) >= budget:
+                                result = Observation("Native budget needs one slot for closing. Choose fewer lookups.")
+                            else:
+                                replies = []
+                                for call in calls:
+                                    native_calls += 1
+                                    replies.append(await exchange(call))
+                                rendered = json.dumps([[call["name"], reply["observation"]]
+                                                       for call, reply in zip(calls, replies)], ensure_ascii=False)
+                                result = (Observation(rendered, read_verified=all(r.get("read_verified") for r in replies))
+                                          if len(rendered) <= 3200 else Observation("Batch too wide. Read fewer results."))
+                    elif name != "finish" and native_calls + 1 >= budget:
+                        result = Observation("Native action allowance reached. One slot remains for ending the run.")
                     else:
+                        native_calls += 1
                         data = await exchange({"name": name, "arguments": args})
                         if name == "finish":
                             if data != {"submitted": True, "task": task, "experiment": experiment}:

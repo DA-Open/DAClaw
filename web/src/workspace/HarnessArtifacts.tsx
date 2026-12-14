@@ -14,7 +14,7 @@ type Evidence = {
   queries: Sample[];
 };
 type Artifacts = { items: (Artifact & { grain_review_required?: boolean })[]; evidence?: Evidence };
-type Loaded = { type: "text"; title: string; value: string } | { type: "html"; title: string; document: string; scripts: boolean }
+type Loaded = { type: "text"; title: string; value: string } | { type: "html"; title: string; document: string; scripts: boolean; chart: boolean }
   | { type: "evidence"; title: string; value: Evidence };
 type FileView = Exclude<Loaded, { type: "evidence" }>;
 const labels = { chart: "图表", report: "HTML 报告", result: "结果正文" };
@@ -26,7 +26,7 @@ const cellLabel = (cell: unknown) => cell == null ? "空值" : cell === "" ? "�
 
 const sha256 = async (text: string) => new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)));
 
-async function htmlPreview(title: string, value: string, hash: string, verified?: string): Promise<FileView> {
+async function htmlPreview(title: string, value: string, hash: string, chart: boolean, verified?: string): Promise<FileView> {
   const policy = ["default-src 'none'", "style-src 'unsafe-inline'", "img-src data:", "font-src data:", "form-action 'none'", "base-uri 'none'"];
   let scripts = false;
   if (verified) {
@@ -44,7 +44,7 @@ async function htmlPreview(title: string, value: string, hash: string, verified?
   const csp = '<meta http-equiv="Content-Security-Policy" content="' + policy.join("; ") + '">';
   const documentHtml = /^\s*<!doctype html>/i.test(value)
     ? value.replace(/^(\s*<!doctype html>)/i, "$1" + csp) : csp + value;
-  return { type: "html", title, document: documentHtml, scripts };
+  return { type: "html", title, document: documentHtml, scripts, chart };
 }
 
 function saveFile(file: FileView) {
@@ -119,20 +119,22 @@ export function HarnessArtifacts({ client, conversation, message, flow, mode, re
     finally { if (start === generation.current) setLoading(false); }
   }
 
-  function fileButtons(title: string, url: string, html = false, verified?: string, download = true) {
+  function fileButtons(title: string, url: string, artifact?: Artifact) {
     const load = async (): Promise<FileView> => {
       const start = generation.current;
       const { value, hash } = await client.messageArtifact(url);
       if (start !== generation.current) throw new Error("对话已切换。");
       const previous = hashes.current.get(url);
       if (previous && previous !== hash) throw new Error("当前内容与此前读取的版本不一致。");
-      const file: FileView = html ? await htmlPreview(title, value, hash, verified) : { type: "text", title, value };
+      const file: FileView = artifact?.media_type.startsWith("text/html")
+        ? await htmlPreview(title, value, hash, artifact.kind === "chart", artifact.verified_html_hash)
+        : { type: "text", title, value };
       hashes.current.set(url, hash);
       return file;
     };
     return <span key={url} className="dara-artifact-file">
       <button type="button" disabled={loading} onClick={() => void read(load)}>{title}</button>
-      {download && <button type="button" disabled={loading} aria-label={"下载" + title} title={"下载" + title} onClick={() => void read(load, true)}>
+      {artifact?.kind !== "result" && <button type="button" disabled={loading} aria-label={"下载" + title} title={"下载" + title} onClick={() => void read(load, true)}>
         <Download size={15} />
       </button>}
     </span>;
@@ -153,8 +155,7 @@ export function HarnessArtifacts({ client, conversation, message, flow, mode, re
         ? <span key={item.url} className="dara-artifact-file" role="status">
           {labels[item.kind]}口径待核。重新计算后可预览和下载。
         </span>
-        : fileButtons(labels[item.kind], item.url, item.media_type.startsWith("text/html"),
-          item.verified_html_hash, item.kind !== "result"))}
+        : fileButtons(labels[item.kind], item.url, item))}
       {hasFullText && fileButtons("完整正文", message.full_text_url!)}
       {transformId && <HarnessTransformRegistration key={transformId} client={client} taskId={transformId} />}
       {hasEvidence && <button type="button" disabled={loading} onClick={() => { void read(async () => {
@@ -166,12 +167,21 @@ export function HarnessArtifacts({ client, conversation, message, flow, mode, re
     {listError && <p role="alert">{listError} <button type="button" onClick={() => setAttempt(value => value + 1)}>重试读取产物</button></p>}
     {error && <p role="alert">{error} <button type="button" disabled={loading} onClick={() => retry.current?.()}>重试</button></p>}
     {preview && <Dialog title={preview.title} className="dara-data-preview" close={() => setPreview(undefined)}>
-      {preview.type === "html" && <iframe sandbox={preview.scripts ? "allow-scripts" : ""} referrerPolicy="no-referrer"
-        title={preview.title} srcDoc={preview.document} />}
+      {preview.type === "html" && <HtmlArtifactPreview file={preview} />}
       {preview.type === "text" && (renderFullText?.(preview.value) ?? <pre>{preview.value}</pre>)}
       {preview.type === "evidence" && <ResultEvidence value={preview.value} />}
     </Dialog>}
   </section>;
+}
+
+function HtmlArtifactPreview({ file }: { file: Extract<Loaded, { type: "html" }> }) {
+  const frame = <iframe sandbox={file.scripts ? "allow-scripts" : ""} referrerPolicy="no-referrer"
+    title={file.title} srcDoc={file.document} />;
+  if (!file.chart) return frame;
+  return <>
+    <p className="dara-chart-scroll-hint">可左右滚动查看完整图表。</p>
+    <div className="dara-chart-scroll" role="region" aria-label="图表预览" tabIndex={0}>{frame}</div>
+  </>;
 }
 
 function SampleTable({ value, label }: { value: Sample; label: string }) {

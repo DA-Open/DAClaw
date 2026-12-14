@@ -13,7 +13,7 @@ if sys.platform == "linux":
     import resource
 
 from ..local_process import load_seccomp, read_local_request
-from .data import ReadonlySource, _render, _to_csv, file_digest, open_readonly, register_source, run_readonly
+from .data import FullCsvLimit, ReadonlySource, _render, _to_csv, file_digest, open_readonly, register_source, run_readonly
 from .join_grain import review_join_grain
 
 REPLY = TypeAdapter(dict)
@@ -66,14 +66,19 @@ def execute(request):
                                request["catalog"], request["registration"])
     sources = [ReadonlySource(**(entry | {"path": Path(entry["path"])})) for entry in request["sources"]]
     digests = request["digests"]
+    full_csv = request.get("full_csv", False)
+    if full_csv and (not digests or len(request["statements"]) != 1 or request["preview"] is None):
+        raise ValueError("full_csv requires one version-locked analysis query with a preview")
     for path, digest in digests.items():
         if file_digest(Path(path)) != digest:
             raise ValueError("source changed again")
     results = []
     with open_readonly(sources) as con:
         for statement in request["statements"]:
-            result = run_readonly(con, statement)
+            result = run_readonly(con, statement, full_csv=full_csv)
             output = {"columns": result.columns, "row_count": result.row_count, "capped": result.capped}
+            if result.csv is not None:
+                output["full_csv"] = True
             if request["preview"] is not None:
                 output["preview"] = _render(result.columns, result.rows[:request["preview"]],
                                             result.row_count, result.capped)
@@ -91,7 +96,7 @@ def execute(request):
             if request["rows"] is not None:
                 output["rows"] = result.rows[:request["rows"]]
             if request["preview"] is not None or request["rows"] is not None:
-                output["csv"] = _to_csv(result.columns, result.rows)
+                output["csv"] = result.csv if result.csv is not None else _to_csv(result.columns, result.rows)
             # Interactive versioned queries request a preview. Leave older unlocked
             # data and rows-only replay unchanged.
             if request["preview"] is not None and digests:
@@ -113,6 +118,8 @@ if __name__ == "__main__":
         if request["isolate_network"]:
             disable_network()
         reply = REPLY.dump_json({"result": execute(request)}, fallback=str)
+    except FullCsvLimit as exc:
+        reply = REPLY.dump_json({"csv_limit": str(exc)})
     except ValueError as exc:
         reply = REPLY.dump_json({"invalid": str(exc)})
     except (duckdb.OutOfMemoryException, MemoryError):

@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 import zipfile
 
 from harness.action_planner import (
-    PLAN_INSTRUCTIONS, Action, ClosingBudget, GoalLedger, Observation, PlanningBudgetExhausted, Step,
+    INLINE_EVIDENCE_INSTRUCTIONS, Action, ClosingBudget, GoalLedger, Observation, PlanningBudgetExhausted,
     decision_prompt, decode_action, pursue,
 )
 from harness.contracts import Actor, canonical_hash
@@ -242,15 +242,15 @@ async def solve(sim, work, case, budget, *, agent_only=False):
     catalog.update({n: n for n in ("wait", "mem_read", "mem_write", "say", "done", "describe")})
     managed = agent_only or sim.formal
     if managed:
-        catalog.update({name: "local planning" for name in ("plan", "stop", "budget_close", "format_error")})
+        catalog.update({name: "local planning" for name in ("plan", "stop", "budget_close", "format_error", "read_memory")})
     owner = Actor(scope_id=SCOPE, actor_id=ACTOR)
     runtime = work / "runtime"
     runtime.mkdir()
     receipts = []
     ledger = GoalLedger()
-    completed = []
+    latest_history = ()
     writes = {}
-    limits = ClosingBudget(budget, budget)
+    limits = ClosingBudget(budget, budget, reserved=1 if budget >= 8 else 2)
     attempted = []
     format_streak = 0
     last_diagnostic = {}
@@ -262,7 +262,9 @@ async def solve(sim, work, case, budget, *, agent_only=False):
             initial += ('\n可用 wait {"minutes":1}、say {"text":"..."}、done {"summary":"..."}。'
                         '需要用户答复时选择 say，只有完成后才选择 done。')
         if managed:
-            initial += PLAN_INSTRUCTIONS.replace("use finish", "use done")
+            initial += INLINE_EVIDENCE_INSTRUCTIONS
+            initial += (' describe 可用 {"operations":["app.tool","app.tool"]} 读取最多 4 个真实工具签名。'
+                        ' read_memory {"files":["文件1.md","文件2.md"]} 可同时回读最多 3 个记忆文件。')
             initial += ' Close with done, say to request a necessary reply, or stop without submitting.'
 
         def record(status, action=None, stop_reason=None, diagnostic=None):
@@ -277,13 +279,15 @@ async def solve(sim, work, case, budget, *, agent_only=False):
                            diagnostic=last_diagnostic))
 
         async def decide(history):
+            nonlocal latest_history
+            latest_history = history
             if managed and len(model.calls) >= budget:
                 return Action("stop", {})
             closing = managed and limits.closing(len(model.calls), len(history))
             message = decision_prompt(initial, history, ledger=ledger if managed else None, closing=closing,
                                       calls_left=budget-len(model.calls) if managed else None,
                                       closing_actions='done {"summary":"..."}, say {"text":"..."}, or stop',
-                                      worker_summary=managed)
+                                      worker_summary=managed, inline_evidence=managed)
             with limits.permit(model, closing):
                 turn = await product_turn(system, api, cid, message, f"decision-{len(history)}")
             receipts.append(turn["receipt"]["task_id"])
@@ -302,9 +306,9 @@ async def solve(sim, work, case, budget, *, agent_only=False):
                 raise RuntimeError("unverified planner response")
             rejection = "action_payload"
             try:
-                decision = decode_action(reply["text"], planned=managed, worker_summary=managed)
+                decision = decode_action(reply["text"], planned=managed, worker_summary=managed, inline_evidence=managed)
                 rejection = "action_schema_or_scope"
-                if (not ledger.accepts(decision) or decision.name not in catalog
+                if (decision.name not in catalog
                         or decision.name in {"budget_close", "format_error"}
                         or (decision.name == "say" and not managed)):
                     raise ValueError("unknown goal or action")
@@ -313,8 +317,14 @@ async def solve(sim, work, case, budget, *, agent_only=False):
                     value = decision.arguments.get(field)
                     if set(decision.arguments) != {field} or not isinstance(value, str) or not value.strip():
                         raise ValueError("invalid interaction arguments")
+                if decision.name == "stop" and (decision.arguments.keys() - {"summary"}
+                        or not isinstance(decision.arguments.get("summary", ""), str)):
+                    raise ValueError("stop accepts an optional summary")
                 if closing and decision.name not in {"done", "say", "stop"}:
-                    return Action("stop", {})
+                    return Action("stop", {"reason": "closing_action_unavailable"})
+                decision, linked = ledger.prepare_for_dispatch(decision, history)
+                if not linked:
+                    record("evidence_binding_rejected", decision.name, diagnostic={"evidence_binding": "rejected"})
                 return decision
             except ValueError:
                 if not managed:
@@ -349,9 +359,12 @@ async def solve(sim, work, case, budget, *, agent_only=False):
                 except ValueError as exc:
                     return Observation(str(exc))
                 return Observation("Plan recorded. Each goal needs its own tool evidence.")
-            if action.name == "stop" or (action.name == "done" and ledger.pending(tuple(completed))):
-                reason = ("unverified_worker_decision" if action.arguments.get("reason") == "unverified_worker_decision"
-                          else "goals_pending" if ledger.pending(tuple(completed)) else "closed_without_submission")
+            if action.name == "stop" or (action.name == "done" and ledger.pending(latest_history)):
+                reason = action.arguments.get("reason") if action.name == "stop" else None
+                if reason not in ("closing_action_unavailable", "unverified_worker_decision"):
+                    reason = "goals_pending" if ledger.pending(latest_history) else "closed_without_submission"
+                if isinstance(action.arguments.get("summary"), str):
+                    record("stopped", action.name, diagnostic={"partial_summary": action.arguments["summary"][:600]})
                 return Observation("Stopped without submitting.", blocked=reason)
             if agent_only and action.name == "say":
                 if not isinstance(action.arguments.get("text"), str) or not action.arguments["text"].strip():
@@ -360,6 +373,14 @@ async def solve(sim, work, case, budget, *, agent_only=False):
                     write_json(sim.out / "question.json", {"text": action.arguments["text"]})
                     return Observation("Awaiting simulator response. Task remains incomplete.", blocked="awaiting_simulator")
             if action.name == "describe":
+                operations = action.arguments.get("operations")
+                if "operations" in action.arguments:
+                    if (set(action.arguments) != {"operations"} or not isinstance(operations, list)
+                            or not 1 <= len(operations) <= 4
+                            or any(not isinstance(name, str) or name not in catalog or "." not in name
+                                   for name in operations)):
+                        return Observation("请提供至多 4 个工具表中的完整工具名。")
+                    return Observation("\n".join(catalog[name] for name in dict.fromkeys(operations))[:3200])
                 app = action.arguments.get("app")
                 if not isinstance(app, str) or app not in groups:
                     return Observation("Choose one of the available applications.")
@@ -373,6 +394,20 @@ async def solve(sim, work, case, budget, *, agent_only=False):
                     return Observation("Tool names. Call describe with app and one full tool name:\n"
                                        + "\n".join(line.partition("（")[0].strip() for line in entries))
                 return Observation(text)
+            if action.name == "read_memory":
+                files = action.arguments.get("files")
+                if (set(action.arguments) != {"files"} or not isinstance(files, list) or not 1 <= len(files) <= 3
+                        or any(not isinstance(file, str) or not re.fullmatch(r"[\w -]{1,100}\.md", file) for file in files)):
+                    return Observation("请提供 1 到 3 个已知记忆文件名。")
+                results = await asyncio.gather(*(sim.execute(actor, Action("mem_read", {"file": file}), key)
+                                                 for file in dict.fromkeys(files)), return_exceptions=True)
+                if any(isinstance(result, BaseException) or result.blocked for result in results):
+                    return Observation("记忆回读未得到可靠回执。", blocked="memory_read_unconfirmed")
+                observed = {file: result.text for file, result in zip(dict.fromkeys(files), results)}
+                body = json.dumps(observed, ensure_ascii=False)
+                if len(body) > 3200:
+                    return Observation("记忆批量回读过长，请读取较少的文件。")
+                return Observation(body, read_verified=all(result.read_verified for result in results))
             mutation = managed and not _read_operation(action.name) and action.name not in {"say", "wait", "done"}
             fingerprint = canonical_hash([actor.account_id, action.name, action.arguments])
             if mutation and fingerprint in writes:
@@ -399,7 +434,6 @@ async def solve(sim, work, case, budget, *, agent_only=False):
                 return Observation(result.text, blocked="awaiting_followup")
             if mutation:
                 writes[fingerprint] = result
-            completed.append(Step(action, result))
             if agent_only:
                 record("observation_received", action.name, diagnostic={"observation_chars": len(result.text)})
             return result
@@ -409,6 +443,7 @@ async def solve(sim, work, case, budget, *, agent_only=False):
                                   lambda a, x: a == owner and (sim.formal or agent_only or x.name != "say"),
                                   max_steps=budget, timeout=1800)
             last = steps[-1]
+            latest_history = steps
             action, reason = last.action.name, last.observation.blocked
         except (Unconfirmed, PlanningBudgetExhausted, TimeoutError) as error:
             if not agent_only:
@@ -427,7 +462,7 @@ async def solve(sim, work, case, budget, *, agent_only=False):
                 status = "agent_finished"
             record(status, action, reason)
         return {"actions": attempted, "receipts": receipts, "route_count": len(routes), "status": status,
-                "stop_reason": reason, "completed": not reason, "goals": ledger.snapshot(tuple(completed)),
+                "stop_reason": reason, "completed": not reason, "goals": ledger.snapshot(latest_history),
                 **({"model_calls": len(model.calls), "official_score": None, "diagnostic": last_diagnostic}
                    if agent_only else {})}
 

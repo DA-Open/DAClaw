@@ -143,6 +143,15 @@ async def run_text(data, out, *, domain, task_id, choose_agent, choose_user, cho
     return result
 
 
+_AGENT_DECISION_POLICY = (
+    "Follow the native policy and use current tool results to check what is actually available. "
+    "If the requested path is unavailable and the user has not chosen among viable alternatives, give the "
+    "material consequences of the available options neutrally and ask one direct question about which path "
+    "they want. Treat an explicit decision to keep the current state as settled. For a change, follow the "
+    "native confirmation requirements and make completion claims only after a successful tool receipt."
+)
+
+
 def dara_decider(adapter, *, output_tokens=2048):
     """Use an existing Dara model adapter with native typed tools and messages."""
     if type(output_tokens) is not int or output_tokens < 16:
@@ -160,6 +169,9 @@ def dara_decider(adapter, *, output_tokens=2048):
             key = source.get("id") if role == "tool" else None
             messages.append(Message(role=role, content=source.get("content") or "", tool_calls=calls,
                                     tool_call_id=key, name=names.get(key), is_error=source.get("error", False)).to_dict())
+        if view["role"] == "agent":
+            prefix = next((i for i, message in enumerate(messages) if message["role"] != "system"), len(messages))
+            messages.insert(prefix, Message(role="system", content=_AGENT_DECISION_POLICY).to_dict())
         if view["response_schema"] is not None:
             messages.insert(0, Message(role="system",
                 content="Return only a JSON object satisfying this schema, without code fences: "

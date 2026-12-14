@@ -25,6 +25,7 @@ class Turn:
     facts: tuple[tuple[str, str], ...] | _ArchivedFacts
     clock: datetime
     fact_times: tuple[datetime, ...] = ()
+    fact_source_tags: tuple[tuple[str, ...], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -85,7 +86,56 @@ def _persona_observations(user, cutoff):
     return observed, len(historical) - len(observed)
 
 
-def persona_probe(root, case=None):
+_VISIBLE_POST_FIELDS = ("title", "text", "caption", "overall_description")
+_ENGAGED = re.compile(r"^(?:liked|saved|commented|shared|reposted|reacted|double-tapped to like)\b", re.I)
+_PASSIVE = re.compile(r"^(?:viewed|stayed|appeared|skipped|scrolled|opened|expanded|long-pressed|tapped|dismissed)\b", re.I)
+
+
+def _public_persona_activity(user, cutoff):
+    for app in SOCIAL_APPS:
+        for event in read_json(user / f"{app}.json"):
+            when = event.get("source_timestamp")
+            if (type(when) is not int or not 0 < when < cutoff or event.get("is_dm") is not False
+                    or event.get("is_group_dm") or event.get("ask_to_forget")
+                    or event.get("visibility") not in (None, "public")):
+                continue
+            interaction = event.get("interaction_format") or {}
+            action = interaction.get("action_label")
+            if not isinstance(action, str) or not action.strip():
+                continue
+            action = " ".join(action.split())[:120]
+            if event.get("is_self_authored") is True:
+                kind = "self-authored public activity"
+            elif _ENGAGED.search(action):
+                kind = "active engagement with another public post"
+            elif _PASSIVE.search(action):
+                kind = "passive interaction with another public post"
+            else:
+                kind = "public interaction of unclassified strength"
+            post = event.get("content")
+            post = post if isinstance(post, dict) else {}
+            text_fields = [(field, post[field].strip()) for field in _VISIBLE_POST_FIELDS
+                           if isinstance(post.get(field), str) and post[field].strip()]
+            hashtags = event.get("source_hashtags")
+            tags = tuple(dict.fromkeys(tag for tag in hashtags if isinstance(tag, str)
+                                       and re.fullmatch(r"#[\w-]{1,48}", tag)))[:16] if isinstance(hashtags, list) else ()
+            if not text_fields and not tags:
+                continue
+            label = "authored post" if event.get("is_self_authored") is True else "observed post"
+            body = [f"Observed public action: {action}", f"Evidence type: {kind}"]
+            if tags:
+                body.append("Visible event tags: " + " ".join(tags))
+            body.extend(f"{label} {field}: {value}" for field, value in text_fields)
+            when = datetime.fromtimestamp(when, UTC)
+            title = f"{app} public event at {when.isoformat()} ({action})"
+            # Each page repeats its attribution, even when a post is long.
+            attributed = "\n".join(body[:2]) + "\n"
+            source_text = "\n".join(body[2:])
+            for part, full in _chunks(title, source_text):
+                yield when, part, part + "\n" + attributed + full.partition("\n")[2], tags
+
+
+def persona_probe(root, case=None, *, public_activity=True):
     choice = (case or "").split("/", 1)
     for user in personas(root):
         if case and (len(choice) != 2 or choice[0] != user.name):
@@ -94,21 +144,26 @@ def persona_probe(root, case=None):
             if q.task not in TEXT_TASKS or (case and q.query_id != choice[1]):
                 continue
             observed, controls_excluded = _persona_observations(user, q.timestamp)
-            if not observed:
-                continue
             sources = ["test", *CHAT_APPS, *SOCIAL_APPS]
-            chunks = []
-            times = []
+            records = []
             for row in observed:
                 when = datetime.fromtimestamp(row.timestamp, UTC)
-                row_chunks = tuple(_chunks(f"{row.app} user activity at {when.isoformat()}", row.text))
-                chunks.extend(row_chunks)
-                times.extend([when] * len(row_chunks))
+                for title, body in _chunks(f"{row.app} user activity at {when.isoformat()}", row.text):
+                    records.append((when, title, body, ()))
+            public_records = tuple(_public_persona_activity(user, q.timestamp)) if public_activity else ()
+            records.extend(public_records)
+            if not records:
+                continue
+            records.sort(key=lambda row: row[0])
+            times, titles, chunks, source_tags = zip(*records, strict=True)
             return Probe(f"{q.user_id}/{q.query_id}",
-                         (Turn("reply", q.text, tuple(chunks), datetime.fromtimestamp(q.timestamp, UTC), tuple(times)),),
+                         (Turn("reply", q.text, tuple(zip(titles, chunks, strict=True)),
+                               datetime.fromtimestamp(q.timestamp, UTC), times, source_tags if public_activity else ()),),
                          {"task_type": q.task, "history_cut": q.timestamp, "prior_observations": len(observed),
                           "memory_control_observations_excluded": controls_excluded,
-                          "latest_prior_observation": observed[-1].timestamp, "surface": "public user turns only",
+                          "latest_prior_observation": int(times[-1].timestamp()),
+                          "surface": "public user turns plus attributed public activity" if public_activity else "public user turns only",
+                          "public_activity_fact_records": len(public_records),
                           "data_revision": PERSONA_REVISION,
                           "sources": [_source(user / f"{name}.json") for name in sources]})
     raise ValueError("no authorized historical observations for a matching text query")

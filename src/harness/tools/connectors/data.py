@@ -70,6 +70,9 @@ from ..parse_client import ParserContainerOOM, parser_image, run_parser
 
 INLINE_ROWS = 20
 MAX_ROWS = 10_000
+MAX_FULL_CSV_ROWS = 50_000
+# A complete artifact must fit the existing single-request artifact download.
+MAX_FULL_CSV_BYTES = 5 * 1024 * 1024
 INLINE_CHARS = 6_000
 MAX_SQL_CHARS = 20_000
 MAX_SOURCE_BYTES = 500 * 1024 * 1024
@@ -103,6 +106,7 @@ _STRING_LITERAL = re.compile(
     re.DOTALL,
 )
 _PATH_LITERAL = re.compile(rb"[/\\~]|\.(?:csv|tsv|parquet|json|jsonl|ndjson|db|duckdb|xlsx|gz|zst)", re.IGNORECASE)
+_ASCII_CLEANUP_LITERAL = re.compile(r"\[\^(?:[a-zA-Z0-9 _-]*[a-zA-Z]-[a-zA-Z][a-zA-Z0-9 _-]*)\]")
 
 
 def _failed(code: ErrorCode, message: str) -> ToolResult:
@@ -176,6 +180,21 @@ class ReadonlyResult:
     rows: list[tuple]
     row_count: int
     capped: bool
+    csv: str | None = None
+
+
+class FullCsvLimit(ValueError):
+    """An explicit export cannot produce a complete artifact within its limits."""
+
+
+class _BoundedCsvBuffer(io.StringIO):
+    size = 0
+
+    def write(self, text: str) -> int:
+        self.size += len(text.encode("utf-8"))
+        if self.size > MAX_FULL_CSV_BYTES:
+            raise FullCsvLimit(f"complete CSV exceeds the {MAX_FULL_CSV_BYTES:,}-byte limit")
+        return super().write(text)
 
 
 def file_digest(path: Path) -> str:
@@ -373,23 +392,39 @@ def register_source(path: Path, kind: str, hint: str, catalog: list[dict], regis
             "columns": columns, "row_count": rows, "sha256": digest, "size_bytes": path.stat().st_size} | workbook
 
 
-def run_readonly(con: duckdb.DuckDBPyConnection, sql: str) -> ReadonlyResult:
+def run_readonly(con: duckdb.DuckDBPyConnection, sql: str, *, full_csv: bool = False) -> ReadonlyResult:
     """Run one read-only statement under the same gate as data.query."""
     problem = _check_select(con, sql)
     if problem is not None:
         raise ValueError(problem)
+    if full_csv:
+        cursor = con.execute(sql)
+        columns = [str(column[0]) for column in cursor.description]
+        buffer = _BoundedCsvBuffer()
+        writer = csv.writer(buffer, lineterminator="\n")
+        writer.writerow(columns)
+        rows = []
+        while batch := cursor.fetchmany(128):
+            if len(rows) + len(batch) > MAX_FULL_CSV_ROWS:
+                raise FullCsvLimit(f"complete CSV exceeds the {MAX_FULL_CSV_ROWS:,}-row limit")
+            writer.writerows(batch)
+            rows.extend(batch)
+        return ReadonlyResult(columns=columns, rows=rows, row_count=len(rows), capped=False, csv=buffer.getvalue())
     rows, columns = _run(con, sql, MAX_ROWS)
     total, capped = _count(con, sql, len(rows))
     return ReadonlyResult(columns=columns, rows=rows, row_count=total, capped=capped)
 
 
-async def query_readonly(sources, statements, *, preview=None, rows=None, digests=None, series_columns=False, authority=None):
+async def query_readonly(sources, statements, *, preview=None, rows=None, digests=None, series_columns=False,
+                         authority=None, full_csv=False):
     request = {
         "sources": [asdict(source) | {"path": str(source.path)} for source in sources],
         "statements": statements, "preview": preview, "rows": rows, "digests": digests or {},
     }
     if series_columns:
         request["series_columns"] = True
+    if full_csv:
+        request["full_csv"] = True
     return await _sql_process(request, authority)
 
 
@@ -403,6 +438,8 @@ async def _sql_process(request, authority=None):
                                         timeout=SQL_TIMEOUT_SECONDS, prefix="daraos-sql-")
     if "memory_limit" in result:
         raise duckdb.OutOfMemoryException(result["memory_limit"])
+    if "csv_limit" in result:
+        raise FullCsvLimit(result["csv_limit"])
     if "invalid" in result:
         raise ValueError(result["invalid"])
     if "error" in result:
@@ -463,9 +500,10 @@ DATA_CONNECT = ToolSpec(
 DATA_QUERY = ToolSpec(
     name="data.query",
     description=(
-        "Run one read-only SQL query (SELECT or WITH ... SELECT) over the tables connected in this task. "
+        "Run one read-only DuckDB SQL query (SELECT or WITH ... SELECT) over the tables connected in this task. "
+        "Use explicit AS aliases for computed columns. "
         "Returns columns, the exact row count and a preview; the full result and the SQL are stored as "
-        "artifacts. Cite the returned query_ref in the result as evidence."
+        "artifacts. For an explicitly requested complete CSV, set full_csv=true. Cite the returned query_ref."
     ),
     input_schema={
         "type": "object",
@@ -477,6 +515,8 @@ DATA_QUERY = ToolSpec(
                 "maximum": 200,
                 "description": f"Preview rows to return (default {INLINE_ROWS}).",
             },
+            "full_csv": {"type": "boolean", "description":
+                         f"Require a complete CSV of up to {MAX_FULL_CSV_ROWS:,} rows and 5 MiB. Does not change preview size."},
         },
         "required": ["sql"],
         "additionalProperties": False,
@@ -621,11 +661,17 @@ class DataConnector(_Base):
         if task:
             if task.capability_ref in VERSIONED_ANALYSIS or task.capability_ref == ORDER_REFUND_ANALYSIS:
                 versions = {source["path"]: source["sha256"] for source in session.views.values()}
+        full_csv = call.args.get("full_csv", False)
+        if type(full_csv) is not bool or (full_csv and not versions):
+            return _failed(ErrorCode.INVALID_REQUEST, "full_csv requires a boolean and a version-locked analysis task")
         try:
             result, = await query_readonly([_source(meta) for meta in session.views.values()], [sql], preview=limit,
-                                           digests=versions, series_columns=bool(versions), authority=call)
+                                           digests=versions, series_columns=bool(versions), authority=call,
+                                           **({"full_csv": True} if full_csv else {}))
             if versions and "series_numeric_columns" not in result:
                 return _failed(ErrorCode.TOOL_ERROR, "SQL executor did not return versioned query column metadata")
+        except FullCsvLimit as exc:
+            return _failed(ErrorCode.LIMITS_EXCEEDED, str(exc))
         except ValueError as exc:
             return _failed(ErrorCode.INVALID_REQUEST, str(exc))
         except TimeoutError:
@@ -637,6 +683,10 @@ class DataConnector(_Base):
         except (duckdb.Error, OSError) as exc:
             return _failed(ErrorCode.TOOL_ERROR, _short(f"query failed: {exc}"))
         columns, total, capped = result["columns"], result["row_count"], result["capped"]
+        csv_bytes = result["csv"].encode("utf-8")
+        if full_csv and (result.get("full_csv") is not True or capped
+                         or total > MAX_FULL_CSV_ROWS or len(csv_bytes) > MAX_FULL_CSV_BYTES):
+            return _failed(ErrorCode.TOOL_ERROR, "SQL executor did not return a complete bounded CSV")
         query_id = new_id("q")
         source_paths = dict.fromkeys(
             path for source in session.views.values()
@@ -649,7 +699,7 @@ class DataConnector(_Base):
                 task_id=call.task_id,
                 name=f"query/{query_id}.csv",
                 media_type="text/csv",
-                content=result["csv"].encode("utf-8"),
+                content=csv_bytes,
                 source_refs=[f"sql:{query_id}", f"action:{call.action_id}", *source_refs],
             )
         )
@@ -665,6 +715,8 @@ class DataConnector(_Base):
         }
         if versions:
             evidence.update(source_versions=versions, series_numeric_columns=result["series_numeric_columns"])
+        if full_csv:
+            evidence["full_csv"] = True
         grain = result.get("join_grain")
         if grain:
             evidence["join_grain"] = grain
@@ -679,7 +731,7 @@ class DataConnector(_Base):
             )
         )
         # The model needs the reference to cite it; the preview alone does not carry it.
-        summary = f"query_ref: {json_ref.id}\n" + _grain_summary(grain) + result["preview"]
+        summary = f"query_ref: {json_ref.id}\n" + _grain_summary(grain) + _normalization_note(sql) + result["preview"]
         if len(summary) > INLINE_CHARS:
             summary = summary[:INLINE_CHARS] + "\n[preview truncated; read the csv artifact for the rows]"
         return ToolResult(
@@ -691,7 +743,7 @@ class DataConnector(_Base):
                 "columns": columns,
                 "row_count": total,
                 "row_count_capped": capped,
-            } | ({"join_grain": grain} if grain else {}),
+            } | ({"join_grain": grain} if grain else {}) | ({"full_csv": True} if full_csv else {}),
             artifact_refs=[json_ref.id, csv_ref.id],
         )
 
@@ -794,6 +846,13 @@ def _grain_summary(review):
     return ""
 
 
+def _normalization_note(sql: str) -> str:
+    if re.search(r"\bregexp_replace\s*\(", sql, flags=re.IGNORECASE) and _ASCII_CLEANUP_LITERAL.search(sql):
+        return ("Identity review: an ASCII-only cleanup can merge unrelated non-Latin names or leave empty keys. "
+                "Check original labels and corroborating keys in the leading groups before using the ranking.\n")
+    return ""
+
+
 def _describe(con: duckdb.DuckDBPyConnection, name: str) -> tuple[list[dict[str, str]], int]:
     columns = [
         {"name": str(row[0]), "type": str(row[1])}
@@ -835,11 +894,14 @@ def _check_select(con: duckdb.DuckDBPyConnection, sql: str) -> str | None:
     if _FILE_FUNCS.search(sql):
         return "sql may not read files: query the tables registered by data.connect"
     if _has_path_literal(sql):
-        return "sql may not name a file path: query the tables registered by data.connect"
+        return ("sql may not name a file path: query the tables registered by data.connect. "
+                "If text cleanup triggered this check, simplify it with lower, trim, or replacements for observed text.")
     try:
         statements = con.extract_statements(sql)
     except duckdb.Error as exc:
-        return f"cannot parse sql: {_short(str(exc))}"
+        details = _short(str(exc))
+        return (f"cannot parse sql: {details}. For aliases, use explicit AS and a simple or double-quoted identifier. "
+                "Correct the indicated expression and reuse valid query receipts where possible.")
     if len(statements) != 1:
         return f"run one statement at a time (got {len(statements)})"
     if statements[0].type != duckdb.StatementType.SELECT:

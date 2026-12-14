@@ -78,6 +78,20 @@ def test_spider_recovers_schema_from_local_zip_prefix_and_checks_sql_without_row
     assert not components._grade_spider(tmp_path, "local001", "DELETE FROM sites")["compiled"]
 
 
+def test_restricted_scalar_conversion_keeps_the_guard_and_type():
+    import numpy as np
+
+    snippet = ("import numpy as np\ndef task_func(x):\n"
+               "    return x.item() if isinstance(x, np.generic) else x")
+    convert = components._restricted_func(snippet)
+    assert type(convert(np.int64(7))) is int
+    assert convert(1.5) == 1.5
+    for bad in ("x.item()", "x.item(1) if isinstance(x, np.generic) else x",
+                "x.item() if isinstance(other, np.generic) else x", "np.generic"):
+        with pytest.raises(ValueError):
+            components._restricted_func("def task_func(x):\n    return " + bad)
+
+
 def test_restricted_code_supports_the_task_without_file_or_unapproved_imports():
     snippet = ("from collections import Counter\n"
                "def task_func(items):\n"

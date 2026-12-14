@@ -91,7 +91,7 @@ def prepare(root, suite, row):
                                  "files": [paths[0].name]}, paths[0].parent.resolve())
     public_question = required_text(row["question"], "question")
     question = public_question + (
-        "\nDeliver output.csv as the result of one final query. Select exactly that query's receipt in "
+        "\nDeliver output.csv as the result of one final data.query with full_csv=true. Select exactly that query's receipt in "
         "submit_result.evidence. The verified receipt selects the CSV export. If the evidence cannot support "
         "the requested output, write the missing prerequisite in the analysis artifact and submit its actual artifact ID. "
         "Use only successful supporting queries as evidence. Do not present a diagnostic query as the CSV deliverable."
