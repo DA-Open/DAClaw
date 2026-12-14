@@ -121,6 +121,26 @@ test("a paired browser points to desktop settings and has no install action", as
   assert.equal(await settings.getByRole("button", { name: "一键更新" }).count(), 0);
 });
 
+test("Mac trial shows manual replacement and never offers the Windows updater", async t => {
+  const page = await context(t, { width: 904, height: 881 }, () => undefined);
+  await page.addInitScript(() => {
+    window.daraDesktop = {
+      macOS: true, credentialIsolation: false,
+      capabilities: async () => ({ remember: false, notifications: false }),
+      updates: {
+        watch: () => () => {},
+        status: async () => ({ status: "unconfigured", currentVersion: "0.2.6" }),
+      },
+    };
+  });
+  await page.goto(origin);
+  await page.getByRole("button", { name: "验收身份的个人设置" }).click();
+  const settings = page.getByRole("dialog", { name: "设置" });
+  await settings.getByRole("button", { name: "版本", exact: true }).click();
+  await settings.getByText(/Mac 试用版需手动替换应用/).waitFor();
+  assert.equal(await settings.getByRole("button", { name: /检查更新|一键更新/ }).count(), 0);
+});
+
 test("desktop shows inline check, defer, confirmation, progress and recoverable failure", async t => {
   const page = await context(t, { width: 904, height: 881 }, () => undefined);
   await page.addInitScript(() => {

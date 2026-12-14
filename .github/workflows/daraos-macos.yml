@@ -44,6 +44,12 @@ jobs:
           test "$(uname -m)" = "${{ matrix.arch }}"
           node --test desktop/test/local-runtime.test.cjs
           bash packaging/macos/build.sh "$RUNNER_TEMP/output"
+      - name: Exercise read-only folder projects on the native filesystem
+        run: |
+          uv venv --python 3.13.13
+          uv export --frozen --extra harness --extra harness-macos --extra feishu --no-dev --no-emit-project --format requirements-txt --no-hashes > "$RUNNER_TEMP/test-requirements.txt"
+          uv pip install --only-binary :all: -r "$RUNNER_TEMP/test-requirements.txt" 'pytest>=9,<10' 'pytest-asyncio>=1.3,<2'
+          .venv/bin/python -m pytest -q -o addopts="" -m "not integration" tests/harness_runtime/unit/test_desktop_mac_folders.py tests/harness_runtime/scenarios/test_remote_local_folder_bridge.py::test_managed_desktop_keeps_the_authenticated_native_folder_bridge
       - name: Encrypt explicitly requested build for local collection
         id: transfer
         env:

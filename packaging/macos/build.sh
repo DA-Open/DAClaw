@@ -41,12 +41,12 @@ cp -R src/harness "$root/app/src/"
 
 # Copy a relocatable, managed interpreter. The target computer needs no development tools.
 uv python install 3.13.13 --install-dir "$work/cpython" --no-bin
-cp -R "$work"/cpython/cpython-3.13.13-macos-*/. "$root/runtime/python/"
+ditto "$work"/cpython/cpython-3.13.13-macos-* "$root/runtime/python"
 py="$root/runtime/python/bin/python3.13"
 uv export --frozen --extra harness --extra harness-macos --extra feishu --no-dev --no-emit-project --no-header --format requirements-txt --output-file "$work/requirements.txt" >/dev/null
 uv pip install --python "$py" --target "$root/runtime/python/lib/python3.13/site-packages" --link-mode copy --only-binary :all: --require-hashes -r "$work/requirements.txt"
 "$py" -IB -c 'import asyncpg,duckdb,pandas,pyarrow,tzdata;from lark_oapi.ws import Client'
-"$py" -IB packaging/macos/icon.py "$resources"
+"$py" -IB packaging/macos/icon.py
 iconutil -c icns "$work/DaraOS.iconset" -o "$resources/DaraOS.icns"
 
 # PostgreSQL resolves share/ and lib/ relative to the relocated bin/ directory.
@@ -60,8 +60,7 @@ tar -xf pg.tar.bz2
   make -s install
   cp COPYRIGHT "$root/runtime/postgresql/"
 )
-python3 packaging/macos/sign.py "$root/runtime"
-codesign --force --sign - --timestamp=none "$bundle"
+python3 packaging/macos/sign.py "$bundle"
 codesign --verify --deep --strict "$bundle"
 name="DaraOS-$version-macOS-$arch"
 mkdir "$work/image"
@@ -70,6 +69,11 @@ ln -s /Applications "$work/image/Applications"
 hdiutil create -quiet -volname DaraOS -srcfolder "$work/image" -format UDZO "$out/$name.dmg"
 hdiutil verify "$out/$name.dmg"
 mkdir "$work/installed 跨平台"
-ditto "$work/image/DaraOS.app" "$work/installed 跨平台/DaraOS.app"
+mkdir "$work/mount"
+hdiutil attach -readonly -nobrowse -mountpoint "$work/mount" "$out/$name.dmg"
+trap 'hdiutil detach "$work/mount" && rm -rf "$work"' EXIT
+ditto "$work/mount/DaraOS.app" "$work/installed 跨平台/DaraOS.app"
+hdiutil detach "$work/mount"
+trap 'rm -rf "$work"' EXIT
 python3 packaging/macos/smoke.py "$work/installed 跨平台/DaraOS.app" "$work/user data"
 (cd "$out" && shasum -a 256 "$name.dmg" | tee "$name.sha256")
