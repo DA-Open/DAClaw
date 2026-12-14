@@ -179,6 +179,20 @@ def _scope(text):
     return text.strip(" \t\r\n，。！？?!.").casefold()
 
 
+# For a short affiliation lookup, keep both public names in every query.
+# A bare clarification is only meaningful after a matching identity question.
+_AFFILIATION = re.compile(
+    r"(?P<org>[a-z][\w.+-]{1,25}(?: [a-z][\w.+-]{1,25})?)\s*的\s*"
+    r"(?P<name>[a-z][\w.-]{1,24}(?: [a-z][\w.-]{1,24})?)(?P<who>是谁|是哪位)?", re.I | re.ASCII,
+)
+
+
+def _affiliation_plan(match):
+    subject = f"{match['org']} {match['name']}"
+    return PublicSearchPlan(subject, (subject, subject + " interview"), None, "UTC", None, "identity",
+                            (("profile", f"{match['name']} {match['org']} profile"),))
+
+
 def _plan(topic, now, focus=""):
     chinese = bool(re.search(r"[\u3400-\u9fff]", topic))
     market = bool(_MARKET.search(topic))
@@ -257,11 +271,14 @@ async def search_plan(dialogue, actor, conversation, entry, now, rows=None, *, r
             optional = (("verify_opening", f"{local.day} {topic} 官网 临时调整 停止入馆 开放时间"),)
         return PublicSearchPlan(topic, local_queries(local), local.day, local.timezone, None, local.kind, optional, local)
     current = body["text"]
+    affiliation = _AFFILIATION.fullmatch(_topic(current) or "")
+    if affiliation and affiliation["who"]:
+        return _affiliation_plan(affiliation)
     topic = _topic(current) if _targeted_web(body) else None
-    if topic:
+    if topic and not affiliation:
         return _plan(topic, now)
     focus = _scope(current)
-    if not short_followup(current):
+    if not affiliation and not short_followup(current):
         return None
     if rows is None:
         _, rows = await dialogue.store.page(actor, conversation["id"], before=entry["position"], limit=_MAX_PRIOR)
@@ -274,8 +291,12 @@ async def search_plan(dialogue, actor, conversation, entry, now, rows=None, *, r
         if row["kind"] != "turn" or not permits_public_body(row["body"]):
             break
         previous = row["body"]["text"]
-        if _targeted_web(row["body"]) and (topic := _topic(previous)):
-            if _MARKET_SCOPE.search(focus) and not _MARKET.search(topic):
+        if affiliation:
+            name = re.escape(affiliation["name"].casefold())
+            if not re.fullmatch(rf"(?:{name}\s*(?:是谁|是哪位)|who is {name})", _scope(previous)):
+                break
+        if affiliation or (_targeted_web(row["body"]) and (topic := _topic(previous))):
+            if not affiliation and _MARKET_SCOPE.search(focus) and not _MARKET.search(topic):
                 break
             try:
                 task = await dialogue.tasks.get(actor.scope_id, row["task_id"])
@@ -286,7 +307,7 @@ async def search_plan(dialogue, actor, conversation, entry, now, rows=None, *, r
                 await dialogue.check_task(actor, task)
             except NotFound:
                 break
-            return _plan(topic, now, focus)
+            return _affiliation_plan(affiliation) if affiliation else _plan(topic, now, focus)
         previous_focus = _scope(previous)
         if not short_followup(previous):
             break
@@ -296,4 +317,9 @@ async def search_plan(dialogue, actor, conversation, entry, now, rows=None, *, r
             focus = previous_focus + " " + focus
         if _MARKET_SCOPE.search(previous_focus) and not _MARKET_SCOPE.search(focus):
             focus = previous_focus + " " + focus
+    if affiliation and topic:
+        # Explicit search without a preceding identity question can be about
+        # a product too. Do not assume that the second term is a person.
+        subject = f"{affiliation['org']} {affiliation['name']}"
+        return PublicSearchPlan(subject, (subject, subject + " overview"), None, "UTC", None, "entity")
     return None

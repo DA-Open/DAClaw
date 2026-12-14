@@ -112,6 +112,7 @@ _REFERENCED_READ_TOOLS = frozenset({"files.read", "data.query", "data.profile"})
 _TRIM_NOTICE_TEXT = "Earlier checkpoint history was shortened to fit the task budget."
 _TRIM_NOTICE_KIND = "checkpoint_trim_notice"
 _PUBLIC_WEB_CALL_ID = "call_dara_public_verification"
+_FALLBACK_PAGES = "dialogue_fallback_pages"
 _LOCAL_RECHECK_QUERY = "dialogue_local_recheck_query"
 _LOCAL_RECHECK_PAGE = "dialogue_local_recheck_page"
 
@@ -280,6 +281,20 @@ class AgentRunner:
             outcome = await self._public_pages(task, run, search_receipt.get("read_candidates", []))
             if outcome is not None:
                 return outcome
+            if not local and _first_pages_failed(run.messages):
+                # Reuse only other URLs in this turn's receipt. Reserve step zero
+                # slots 4 and 5 for recovery, disjoint from the initial batch.
+                attempted = {hit["url"] for hit in search_receipt.get("read_candidates", [])}
+                alternatives = [hit for hit in search_receipt.get("results", [])
+                                if hit["url"] not in attempted and not hit.get("date_kind")]
+                if alternatives:
+                    task = await self._repos.tasks.get(lease.scope_id, lease.task_id)
+                    stop = self._check(task, run, lease_lost)
+                    if stop is not None:
+                        return stop
+                    outcome = await self._public_pages(task, run, alternatives, fallback=True)
+                    if outcome is not None:
+                        return outcome
             # Offer a follow-up search only when the initial plan supplies safe,
             # named facets. Structured market data needs no such refinement.
             if not search_receipt.get("optional_query_facets"):
@@ -570,20 +585,23 @@ class AgentRunner:
             return {}
         return (receipts[0][1].data or {}) if receipts else {}
 
-    async def _public_pages(self, task: Task, run: _Run, candidates: list[dict]) -> TaskOutcome | None:
+    async def _public_pages(self, task: Task, run: _Run, candidates: list[dict], *,
+                            fallback: bool = False) -> TaskOutcome | None:
+        kind = _FALLBACK_PAGES if fallback else PUBLIC_WEB_PAGES_KIND
+        offset, limit = (4, 2) if fallback else (1, 3)
         if (not candidates or not any(tool.name == PUBLIC_PAGE_TOOL for tool in run.tools)
-                or any(message.get("kind") == PUBLIC_WEB_PAGES_KIND for message in run.messages)):
+                or any(message.get("kind") == kind for message in run.messages)):
             return None
         remaining = RemainingBudget.for_task(task, self._clock())
         calls = [
             ToolCall(tool=PUBLIC_PAGE_TOOL, args={"url": candidate["url"]}, native_call_id=f"call_dara_public_page_{i}")
-            for i, candidate in enumerate(candidates[:min(3, remaining.tool_calls)], 1)
+            for i, candidate in enumerate(candidates[:min(limit, remaining.tool_calls)], offset)
         ]
         if not calls:
             return None
         step = AssistantStep(kind=StepKind.TOOL_CALLS, model=run.model.model, tool_calls=calls)
-        run.messages.append(_assistant_message(step) | {"kind": PUBLIC_WEB_PAGES_KIND})
-        return await self._tools(task, run, step, False, 0, index_offset=1)
+        run.messages.append(_assistant_message(step) | {"kind": kind})
+        return await self._tools(task, run, step, False, 0, index_offset=offset)
 
     async def _local_public_result(self, task, run, target, initial, lease_lost):
         # Read the facts and provenance from committed actions, not the rendered
@@ -893,9 +911,23 @@ def _present_public_receipt(messages: list[dict[str, Any]]) -> None:
             return
 
 
-def _present_public_pages(messages: list[dict[str, Any]]) -> None:
+def _first_pages_failed(messages):
     for index, proposal in enumerate(messages):
-        if proposal.get("role") != "assistant" or proposal.get("kind") != PUBLIC_WEB_PAGES_KIND:
+        if proposal.get("kind") != PUBLIC_WEB_PAGES_KIND or proposal.get("role") != "assistant":
+            continue
+        calls = proposal["tool_calls"]
+        replies = messages[index + 1:index + 1 + len(calls)]
+        return bool(calls) and len(calls) == len(replies) and all(
+            reply.get("tool_call_id") == call["id"] and reply.get("is_error")
+            for call, reply in zip(calls, replies, strict=True)
+        )
+    return False
+
+
+def _present_public_pages(messages: list[dict[str, Any]]) -> None:
+    for index in reversed(range(len(messages))):
+        proposal = messages[index]
+        if proposal.get("role") != "assistant" or proposal.get("kind") not in (PUBLIC_WEB_PAGES_KIND, _FALLBACK_PAGES):
             continue
         calls = proposal["tool_calls"]
         replies = messages[index + 1:index + 1 + len(calls)]
@@ -907,9 +939,8 @@ def _present_public_pages(messages: list[dict[str, Any]]) -> None:
                  "and compare publisher domains, dates and independently reported facts.\n")
         texts = [f"[{call['args']['url']}]\n{reply['content']}" for call, reply in zip(calls, replies, strict=True)]
         messages[index:index + 1 + len(calls)] = [
-            msg.user(intro + "\n\n".join(texts), kind=PUBLIC_WEB_PAGES_KIND)
+            msg.user(intro + "\n\n".join(texts), kind=proposal["kind"])
         ]
-        return
 
 
 def _trim_resumed_history(

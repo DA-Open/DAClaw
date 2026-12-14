@@ -73,6 +73,9 @@ def _index_terms(query):
         ("近期论文 原文", "论文"), ("综述 研究进展", "综述"),
         ("官方规格 发布说明", "releases"), ("对比评测 基准", "对比"),
         ("官方资料", "官网"), ("独立资料 事实核对", "介绍"),
+        ("原始资料 官方说明", "原文"), ("背景 其他来源", "背景"),
+        ("primary records official documentation", "documentation"),
+        ("context corroboration", "background"),
         ("official sources", "official"), ("independent evidence", "guide"),
     ):
         if not stem.endswith(" " + suffix):
@@ -111,6 +114,8 @@ def _index_terms(query):
 
 
 def _relevant(hit, subject):
+    if re.search("博彩|彩票|百家乐|娱乐城|棋牌|捕鱼游戏", hit["title"]):
+        return False
     if not subject:
         return True
     content = (hit["title"] + " " + hit["snippet"] + " " + hit["url"]).casefold()
@@ -119,8 +124,6 @@ def _relevant(hit, subject):
         if not all(any(term in content for term in _topic_terms(part)) for part in parts):
             return False
     words = set(_topic_terms(subject)) - _COMMON
-    if re.search("博彩|彩票|百家乐|娱乐城|棋牌|捕鱼游戏", hit["title"]):
-        return False
     return not words or sum(term in content for term in words) >= max(1, (len(words) + 1) // 2)
 
 
@@ -209,7 +212,8 @@ async def search_web(topic, *, limit=5):
         if forecast := await weather_evidence(query):
             return {"provider": "Open-Meteo", "results": forecast[:limit]}
     tavily_key = os.getenv("TAVILY_API_KEY", "").strip()
-    request_terms, subject = (query, "") if tavily_key else _index_terms(query)
+    index_terms, subject = _index_terms(query)
+    request_terms = query if tavily_key else index_terms
     target = _TAVILY_SEARCH if tavily_key else _PUBLIC_INDEX.copy_merge_params(
         {"index": "web", "q": request_terms, "size": 2 * limit})
     try:

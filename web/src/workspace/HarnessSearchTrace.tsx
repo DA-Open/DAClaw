@@ -28,11 +28,14 @@ export function HarnessSearchTrace({ trace, ended, children }: {
   const goal = Array.from(queries[0] ?? "");
   const sites = new Set(sources.map(({ url }) => url.hostname)).size;
   const pages = new Set(sources.filter(item => item.status === "read").map(({ url }) => url.href)).size;
+  const snapshots = sources.filter(item => item.status === "snapshot").length;
+  const unavailable = ended && ended !== "cancelled" && !pages && !snapshots;
+  const count = sources.length ? ` · ${sources.length} 个来源` : ended ? " · 未获得可核实来源" : "";
   return <section className="dara-search-trace" aria-label="网页搜索过程">
     <button type="button" className="dara-search-toggle" aria-controls={id} aria-expanded={expanded}
       onClick={() => setExpanded(value => !value)}>
       {ended ? <Globe size={15} /> : <LoaderCircle className="dara-search-spinner" size={15} />}
-      <span aria-live="polite" aria-atomic="true">{label}{(ended || sources.length > 0) && " · " + sources.length + " 个来源"}</span>
+      <span aria-live="polite" aria-atomic="true">{label}{count}</span>
       <ChevronDown size={14} />
     </button>
     <div id={id} hidden={!expanded} className="dara-search-details">
@@ -46,7 +49,8 @@ export function HarnessSearchTrace({ trace, ended, children }: {
         {queries.map(query => <li key={query}><bdi>{query}</bdi></li>)}
       </ul>}
       {sources.length > 0 && <div className="dara-search-step">
-        <BookOpen size={15}/>已读取 {pages} 个页面
+        <BookOpen size={15}/>{unavailable ? "未读到网页正文，摘要仅供参考"
+          : snapshots && !pages ? `已获取 ${snapshots} 份数据快照` : `已读取 ${pages} 个页面`}
       </div>}
       {sources.length > 0 && <ol className="dara-search-sources" aria-label="网页来源">
         {sources.map(({title, url, status}, index) =>

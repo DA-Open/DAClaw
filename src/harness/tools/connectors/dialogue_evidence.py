@@ -223,6 +223,12 @@ async def _search_plan(dialogue, task, actor, plan, facet=None):
                 continue
             if url in hits:
                 continue
+            if plan.intent in {"identity", "entity"}:
+                # A generic profile match or a host-name match alone is insufficient.
+                labels = set(re.findall(r"[a-z0-9]+", " ".join((
+                    hit.get("title", ""), hit.get("snippet", ""), url)).casefold()))
+                if not set(re.findall(r"[a-z0-9]+", plan.topic.casefold())) <= labels:
+                    continue
             if hit.get("date_kind") in {"trading_day", "forecast_day"} and (not plan.date or hit.get("date") != plan.date):
                 continue
             hits[url] = {

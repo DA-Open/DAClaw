@@ -99,3 +99,54 @@ async def test_public_index_keeps_subject_before_generic_search_facets(monkeypat
     result = await web_search.search_web("北京故宫开放时间和门票预约有什么建议 官网 开放时间 预约门票")
     assert seen == [result["executed_query"]] == ["故宫开放时间"]
     assert [x["title"] for x in result["results"]] == ["故宫开放时间"]
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("publishers", [1, 3])
+async def test_affiliation_followup_keeps_both_terms_and_replaces_unreadable_sources(
+        repos, tmp_path, monkeypatch, publishers):
+    queries, reads = [], []
+
+    async def search(query):
+        queries.append(query)
+        return {"provider": "fixture", "results": [
+            {"url": "https://irrelevant.example.org/about", "title": "官方说明", "snippet": "机械公司"},
+            *[{"url": f"https://publisher{i % publishers}.example/story/{i}", "title": "NovaLabs interview with Riley",
+               "snippet": "Profile"} for i in range(3)],
+        ] if len(queries) == 1 else [
+            {"url": f"https://publisher{3 % publishers}.example/story/3", "title": "Riley", "snippet": "Interview at NovaLabs"}]}
+
+    async def read(url):
+        reads.append(url)
+        if len(reads) <= publishers:
+            raise ConnectionError("document unavailable")
+        return PageSnapshot(title="Riley at NovaLabs", text="verified-interview-marker", digest="a" * 64)
+
+    def answer(ctx):
+        assert "verified-interview-marker" in str(ctx.messages)
+        assert "机械公司" not in str(ctx.messages)
+        return result_step("找到了对应的访谈。")
+
+    monkeypatch.setattr(dialogue_evidence, "search_web", search)
+    monkeypatch.setattr(dialogue_evidence, "read_public_page", read)
+    model = ScriptedModelAdapter()
+    model._script.extend([result_step("哪家机构？"), answer])
+    system = setup(tmp_path, repos, model)
+    async with system.lifespan(), clients(system) as (api, _, __):
+        cid = (await response_json(api.post("/conversations", json={})))["id"]
+        for i, text in enumerate(("Riley是谁", "NovaLabs的Riley")):
+            await response_json(send(api, cid, text, f"identity-{i}"))
+            assert (await system.worker().run_once()).status == TaskStatus.SUCCEEDED
+        trace = (await page(api, cid))["items"][-1]["search_trace"]
+        assert queries == ["NovaLabs Riley", "NovaLabs Riley interview"]
+        assert len(set(reads)) == len(reads) == min(4, publishers + 2)
+        assert [s["status"] for s in trace["sources"]].count("read") == len(reads) - publishers
+        assert [s["status"] for s in trace["sources"]].count("failed") == publishers
+
+
+def test_refinement_does_not_turn_generic_words_into_evidence():
+    from harness.personal.web_search import _index_terms, _relevant
+    terms, subject = _index_terms("墨雨音乐节 原始资料 官方说明")
+    assert "墨雨音乐节" in terms and subject == "墨雨音乐节"
+    assert not _relevant({"url": "https://example.org/", "title": "官方说明", "snippet": "机械公司"}, subject)
