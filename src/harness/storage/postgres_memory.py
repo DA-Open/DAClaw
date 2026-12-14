@@ -63,7 +63,8 @@ class PgMemoryStore:
             query = query.where(s.memories.c.subject_ref == subject_ref)
         return await self._read(query.order_by(s.memories.c.updated_at.desc()), limit)
 
-    async def search(self, scope_id, query, *, now, kinds=None, limit=20, episode_sources=None):
+    async def search(self, scope_id, query, *, now, kinds=None, limit=20, episode_sources=None,
+                     source_ref=None, statuses=None):
         matches = []
         for term in query_terms(query):
             escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
@@ -71,6 +72,10 @@ class PgMemoryStore:
                                term == any_(s.memories.c.tags_lc)))
         score = sum(case((match, 1), else_=0) for match in matches)
         statement = _query(scope_id, now, kinds).where(or_(*matches))
+        if source_ref is not None:
+            statement = statement.where(s.memories.c.source_ref == source_ref)
+        if statuses is not None:
+            statement = statement.where(s.memories.c.status.in_(statuses))
         if episode_sources is not None:
             columns = s.memories.c
             statement = statement.where(or_(columns.kind != MemoryKind.EPISODE,

@@ -21,6 +21,8 @@ _NAMES = (*_NAMES, "attachments")
 _TABLES.update(web_rules=schema.web_watch_rules, web_changes=schema.web_watch_changes)
 _TABLES.update(scheduled_rules=schema.scheduled_task_rules, scheduled_runs=schema.scheduled_task_runs)
 _TABLES.update(research_runs=schema.research_runs, research_run_exports=schema.research_run_exports)
+_TABLES["research_evaluation_runs"] = schema.research_evaluation_runs
+_TABLES["research_formal_evaluation_runs"] = schema.research_formal_evaluation_runs
 _TABLES["version_receipts"] = schema.dataset_version_receipts
 _TABLES.update(local_devices=schema.local_devices, device_pairings=schema.device_pairings,
                workspace_bindings=schema.workspace_bindings, workspace_evidence=schema.workspace_evidence)
@@ -33,6 +35,7 @@ _TABLES["report_input_updates"] = schema.dialogue_report_input_updates
 _TABLES["feishu_chat_sends"] = schema.dialogue_feishu_sends
 _TABLES.update(feishu_inbound=schema.dialogue_feishu_inbound, feishu_sockets=schema.dialogue_feishu_sockets)
 _NAMES = (*_NAMES, "web_rules", "web_changes", "scheduled_rules", "scheduled_runs", "research_runs", "research_run_exports",
+          "research_evaluation_runs", "research_formal_evaluation_runs",
           "version_receipts", "local_devices", "device_pairings", "workspace_bindings", "workspace_evidence", "device_table_syncs",
           "workspace_snapshots", "workspace_sealed_artifacts", "device_exports", "local_folder_projects",
           "local_folder_open_receipts", "project_methods", "report_input_updates", "feishu_chat_sends",

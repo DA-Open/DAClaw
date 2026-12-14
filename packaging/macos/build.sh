@@ -38,6 +38,10 @@ cp -R agent/{data_agent,__init__.py} "$root/app/agent/"
 cp tools/{patch_parser,__init__}.py "$root/app/tools/"
 cp scripts/harness/{desktop_*,local_*,personal_device_bridge,remote_folder_bridge}.py "$root/app/scripts/harness/"
 cp -R src/harness "$root/app/src/"
+mkdir -p "$root/app/environments/benchmarks" "$root/app/packaging/release"
+cp -R environments/benchmarks/harness_product "$root/app/environments/benchmarks/"
+cp packaging/release/candidate-version.txt "$root/app/packaging/release/"
+printf '%s\n' "$sha" > "$root/app/benchmark-revision.txt"
 
 # Copy a relocatable, managed interpreter. The target computer needs no development tools.
 uv python install 3.13.13 --install-dir "$work/cpython" --no-bin

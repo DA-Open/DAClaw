@@ -1576,6 +1576,8 @@ class PgRepositories(Repositories):
                     select(s.web_watch_rules.c.id), select(s.web_watch_changes.c.id),
                     select(s.scheduled_task_rules.c.id), select(s.scheduled_task_runs.c.id),
                     select(s.research_runs.c.id), select(s.research_run_exports.c.id),
+                    select(s.research_evaluation_runs.c.id),
+                    select(s.research_formal_evaluation_runs.c.id),
                     select(s.dialogue_profiles.c.actor_id).where(s.dialogue_profiles.c.model_envelope.is_(None),
                                                                  s.dialogue_profiles.c.feishu_envelope.is_(None)),
                 ] if self.dialogue is not None else []),

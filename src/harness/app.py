@@ -227,6 +227,7 @@ class HarnessSystem:
     web_watches: object | None = field(default=None, repr=False)
     scheduled_tasks: object | None = field(default=None, repr=False)
     research_archive: object | None = field(default=None, repr=False)
+    research_evaluations: object | None = field(default=None, repr=False)
     local_devices: LocalDevices | None = field(default=None, repr=False)
     _features: dict[str, FeatureFlags] = field(default_factory=dict, repr=False)
     _owned_pg: PgRepositories | None = field(default=None, repr=False)
@@ -473,7 +474,7 @@ def build_system(
         feishu_inbound = FeishuInbound(dialogue, feishu_bots, feishu, runtime_clock, FeishuSocket())
         dialogue.feishu_inbound = feishu_inbound
 
-    web_watches = web_watch_runner = scheduled_tasks = scheduled_runner = research_archive = None
+    web_watches = web_watch_runner = scheduled_tasks = scheduled_runner = research_archive = research_evaluations = None
     if dialogue is not None:
         from .personal.web_page import read_public_page
         from .storage.web_watches import WebWatches
@@ -487,6 +488,8 @@ def build_system(
                                          web_watch_accounts=spec.get("web_watch_accounts", ()))
         from .research_archive import ResearchArchive
         research_archive = ResearchArchive(dialogue)
+        from .research_evaluations import ResearchEvaluations
+        research_evaluations = ResearchEvaluations(dialogue.store, runtime_clock, features=features, config=config)
         from .personal.public_search import search_public
         from .personal.scheduled_preferences import scheduled_preferences
         from .personal.recommendations import context_preferences, weather_preferences
@@ -546,7 +549,7 @@ def build_system(
         scheduler=Scheduler(repos, proactive, recovery, MockCalendarSource(), habits=habits, clock=clock,
                             data_workflows=dialogue.workflows if dialogue is not None else None,
                             web_watches=web_watch_runner, scheduled_tasks=scheduled_runner, research_archive=research_archive,
-                            feishu_inbound=feishu_inbound,
+                            feishu_inbound=feishu_inbound, research_evaluations=research_evaluations,
                             heartbeat_root=config.artifact_root, system_clock=runtime_clock,
                             dispatch_pending=dispatcher.dispatch_pending if config.feishu_auto_dispatch else None,
                             dispatch_configuration=feishu_dispatch_configuration),
@@ -562,6 +565,7 @@ def build_system(
         web_watches=web_watches,
         scheduled_tasks=scheduled_tasks,
         research_archive=research_archive,
+        research_evaluations=research_evaluations,
         local_devices=local_devices,
         _features=features,
         _owned_pg=owned_pg,

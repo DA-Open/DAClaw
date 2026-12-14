@@ -25,7 +25,8 @@ import uuid
 import pytest
 
 IMAGE = os.environ.get("DARAOS_HARNESS_TEST_PG_IMAGE", "postgres:16")
-TABLES = ("dialogue_feishu_sockets", "dialogue_feishu_inbound", "dialogue_feishu_sends",
+TABLES = ("research_formal_evaluation_runs", "research_evaluation_runs",
+          "dialogue_feishu_sockets", "dialogue_feishu_inbound", "dialogue_feishu_sends",
           "dialogue_report_input_updates", "dialogue_project_methods", "local_folder_open_receipts", "local_folder_projects",
           "device_exports", "workspace_sealed_artifacts", "workspace_snapshots", "device_table_syncs",
           "workspace_evidence", "workspace_bindings", "device_pairings", "local_devices",

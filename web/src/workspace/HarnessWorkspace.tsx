@@ -34,6 +34,7 @@ import { useProjectLocalFolder } from "./useLocalEvidenceFolder";
 import type { WorkspaceBinding, WorkspaceWaitReceipt } from "./workspaceEvidenceApi";
 import { HarnessMessageRecovery } from "./HarnessMessageRecovery";
 import { HarnessSearchTrace } from "./HarnessSearchTrace";
+import { DownloadFormula } from "./HarnessFormulaCopy";
 import { HarnessProjectFiles } from "./HarnessProjectFiles";
 import { HarnessProjectMenu, HarnessProjectSettings } from "./HarnessProjectMenu";
 import { HarnessLocalFolderDiscovery, type DiscoveryHandoff } from "./HarnessLocalFolderDiscovery";
@@ -1527,7 +1528,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
             onClick={event => { event.preventDefault(); go("/scheduled"); }}><CalendarCheck size={16} />定时任务</Link>
           <Link to="/research" className="dara-project-row dara-research-link" aria-current={research ? "page" : undefined}
             onClick={event => { event.preventDefault(); go("/research"); }}><FlaskConical size={16} />科研</Link>
-          {research && <ResearchNav />}
+          {research && <ResearchNav onNavigate={() => setDrawer(false)} />}
           {skillEntry}
           <section className="dara-project-section" aria-labelledby="dara-project-heading">
             <div className="dara-project-header"><h2 id="dara-project-heading">项目</h2>
@@ -1716,6 +1717,9 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
                   整理（DE）· {statuses[flow.transform_status] ?? flow.transform_status} → 分析（DA）· {flow.analysis_status
                     ? statuses[flow.analysis_status] ?? flow.analysis_status : workflowEnded ? "未开始" : "等待整理"}
                 </p>}
+                {active?.project_id && item.status === "succeeded" && item.workbook_formula && capabilities.workbook_formulas === 1 &&
+                  <div className="dara-project-toolbar"><DownloadFormula client={client} project={active.project_id} cid={active.id}
+                    message={item.id} revision={item.workbook_formula.revision} source={item.workbook_formula.source_id}/></div>}
                 {trace && <HarnessSearchTrace key={searchEnded ? "result" : "live"} trace={trace} ended={searchEnded}>
                   {taskButton}
                 </HarnessSearchTrace>}

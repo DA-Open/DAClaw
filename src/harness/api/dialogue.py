@@ -193,6 +193,8 @@ def routes(system):
     workspace_pages = getattr(dialogue, "workspace_pages", None)
     from . import dialogue_attachments
     router.include_router(dialogue_attachments.routes(system))
+    from . import workbook_formulas
+    router.include_router(workbook_formulas.routes(dialogue))
     cursor = InboxCursor(system.config.artifact_root)
 
     def namespace(actor, identity, direction):
@@ -252,6 +254,7 @@ def routes(system):
         result = {"items": catalog(system.policy, _actor(request), MODES, vision_available=await dialogue.vision_available(_actor(request))),
                   "max_table_inputs": dialogue.max_table_inputs}
         result["project_rename"] = 1
+        result["ranked_preview"] = 1
         result["personal_advice"] = 1
         if getattr(system, "feishu_bots", None) is not None and getattr(system, "dispatcher", None) is not None:
             result["feishu_chat_sends"] = 1
@@ -259,6 +262,8 @@ def routes(system):
         if dialogue.transform.versions is not None:
             result["foreground_tables"] = {"uploads": 1, "versions": 1}
             result["table_input_revisions"] = 1
+        if workbook_formulas.enabled(dialogue):
+            result["workbook_formulas"] = 1
         if not desktop_browser and local_devices is not None and local_devices.enabled(_actor(request)):
             result["workspace_management"] = 1
             bridge = getattr(request.app.state, "local_device_bridge", None)

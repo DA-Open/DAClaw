@@ -3,8 +3,9 @@ import csv
 from io import StringIO
 import json
 
+from .collection_view import validate_view
 from .contracts import (
-    Acceptance, AgentRole, ArtifactInput, CandidateResult, CheckSpec, ErrorCode, NotFound,
+    Acceptance, AgentRole, ArtifactInput, CandidateResult, CheckSpec, ErrorCode, InvalidTransition, NotFound,
     RunLane, TaskError, TaskOrigin, TaskOutcome, TaskRequest, TaskStatus, ToolCall, ToolStatus,
     TriggerType, VerificationStatus,
 )
@@ -37,7 +38,7 @@ async def message_pin(dialogue, actor, cid, mid, sid):
     raise NotFound("message input is unavailable")
 
 
-async def start_preview(system, actor, pid, sid, request_key=None, *, cid=None, mid=None):
+async def start_preview(system, actor, pid, sid, request_key=None, *, cid=None, mid=None, ranking=None):
     dialogue = system.dialogue
     subject = sid
     if mid:
@@ -49,8 +50,16 @@ async def start_preview(system, actor, pid, sid, request_key=None, *, cid=None, 
         pin, = await dialogue.source_pins(actor, {"project_id": pid}, [sid])
     else:
         pin = await attachment_pin(dialogue, actor, cid, sid)
-    request = TaskRequest(request_key="project-preview:" + digest([actor.actor_id, cid, subject, pin["event"], request_key]),
-                          goal="Preview this exact table version.", capability_ref=CAPABILITY, subject_ref=subject,
+    identity = [actor.actor_id, cid, subject, pin["event"], request_key]
+    goal = "Preview this exact table version."
+    if ranking is not None:
+        if pin["revision"] != ranking.expected_revision:
+            raise InvalidTransition("数据表已更新，请重新打开预览。")
+        direction = "DESC" if ranking.descending else "ASC"
+        goal = f"Rank table preview by column {ranking.column} {direction}"
+        identity.append(goal)
+    request = TaskRequest(request_key="project-preview:" + digest(identity),
+                          goal=goal, capability_ref=CAPABILITY, subject_ref=subject,
                           acceptance=Acceptance(required_artifacts=["preview"], checks=[CheckSpec(id="artifact_readable")]),
                           input_refs=["file:" + pin["physical"], "dataset-version:" + pin["event"]],
                           limits=dialogue.tasks._config.default_limits, conversation_id=cid)
@@ -103,8 +112,23 @@ async def execute_preview(dialogue, gateway, verifier, task, execution):
     names = [_quoted(c["name"]) for c in columns]
     # CSV uses the same spelling for NULL and the empty string; tag non-null cells.
     selection = ", ".join(f"'v' || left(cast({name} as varchar), 64) as {name}" for name in names)
+    order = ""
+    if task.goal.startswith("Rank table preview by column "):
+        import re
+
+        match = re.fullmatch(r"Rank table preview by column ([0-7]) (ASC|DESC)", task.goal)
+        if not match or int(match[1]) >= len(columns):
+            raise NotFound("preview column unavailable")
+        fields = [column["name"] for column in columns]
+        view = validate_view({"table": meta["table"], "fields": fields, "order_by": fields[int(match[1])],
+                              "descending": match[2] == "DESC", "limit": 3}, [meta["table"]], fields,
+                             max_fields=8, max_rows=3)
+        # Rank the full source by typed values before truncating any preview cells.
+        direction = "DESC" if view["descending"] else "ASC"
+        order = f" ORDER BY src.{_quoted(view['order_by'])} {direction} NULLS LAST"
+    table = _quoted(meta["table"]) + (" AS src" + order if order else "")
     query = await gateway.invoke(execution, ToolCall(tool="data.query", logical_key="preview-rows:" + execution.lease.attempt_id,
-        args={"sql": f"SELECT {selection} FROM {_quoted(meta['table'])} LIMIT 3"}))
+        args={"sql": f"SELECT {selection} FROM {table} LIMIT 3"}))
     if query.status != ToolStatus.SUCCEEDED:
         return TaskOutcome(status=TaskStatus.FAILED, error=query.error)
     document = await dialogue.delivery.artifacts.read(query.artifact_refs[1], actor)

@@ -5,12 +5,32 @@ import type { HarnessCapabilities } from "./harnessCapabilities";
 import { Dialog } from "./components";
 import { PreviewTable } from "./HarnessArtifacts";
 import { loadTablePreview, TablePreviewError, tablePreviewMessage } from "./harnessTable";
+import { HarnessFormulaCopy } from "./HarnessFormulaCopy";
 import { HarnessProjectOverview } from "./HarnessProjectOverview";
 import { HarnessProjectDeviceManagement } from "./HarnessDeviceManagement";
 import { HarnessLocalFolderTree } from "./HarnessLocalFolderTree";
 import { HarnessLocalFolderDiscovery, type DiscoveryHandoff } from "./HarnessLocalFolderDiscovery";
 
-type ProjectPreview = { source: Source; requestKey: string; value?: unknown; error?: string; taskEnded?: boolean };
+type Rank = {column: number; descending: boolean};
+type ProjectPreview = { source: Source; rank?: Rank; requestKey: string; value?: unknown; error?: string; taskEnded?: boolean };
+
+function PreviewOrder({value, rank, onChoose}: {value: unknown; rank?: Rank; onChoose: (rank?: Rank) => void}) {
+  const columns = (value as {columns?: {name?: string}[]} | null)?.columns;
+  if (!Array.isArray(columns) || !columns.length) return null;
+  return <label>全表排序 · 显示前 3 行
+    <select value={rank ? rank.column + (rank.descending ? "d" : "a") : ""}
+      onChange={e => {
+        const id = e.target.value;
+        onChoose(id ? {column: Number(id.slice(0, -1)), descending: id.endsWith("d")} : undefined);
+      }}>
+      <option value="">原始顺序</option>
+      {columns.slice(0, 8).map((c, i) => <optgroup label={c?.name || "列 " + (i + 1)} key={i}>
+        <option value={i + "d"}>{c?.name} · 降序</option>
+        <option value={i + "a"}>{c?.name} · 升序</option>
+      </optgroup>)}
+    </select>
+  </label>;
+}
 
 export function HarnessProjectFiles({client, project, close, analyze, capabilities, localConnection, accessVersion, onLocalVisit, onAccessChange, onDiscoveryHandoff, capabilityLoading, capabilityError, retryCapabilities, showDevices}: {
   showDevices?: boolean;
@@ -28,6 +48,7 @@ export function HarnessProjectFiles({client, project, close, analyze, capabiliti
   const lookupId = useId();
   const [candidates, setCandidates] = useState<Source[]>();
   const [details, setDetails] = useState("");
+  const [formula, setFormula] = useState<string>();
   const [overview, setOverview] = useState<string>();
   const [table, setTable] = useState<ProjectPreview>();
   const [busy, setBusy] = useState(false);
@@ -50,16 +71,16 @@ export function HarnessProjectFiles({client, project, close, analyze, capabiliti
   async function refreshSources() {
     setSources((await client.get<Page<Source>>(path + "/sources")).items);
   }
-  async function preview(source: Source, requestKey: string = key()) {
+  async function preview(source: Source, requestKey: string = key(), rank?: Rank) {
     setBusy(true); setDetails(""); setError("");
     setTable({ source, requestKey });
     try {
       const value = await loadTablePreview(client, path + "/sources/" + pathId(source.id), {
-        revision: source.revision, requestKey,
+        revision: source.revision, requestKey, rank,
       });
-      setTable({ source, requestKey, value });
+      setTable({ source, requestKey, rank, value });
     } catch (problem) {
-      setTable({ source, requestKey, error: tablePreviewMessage(problem),
+      setTable({ source, requestKey, rank, error: tablePreviewMessage(problem),
         taskEnded: problem instanceof TablePreviewError && problem.taskEnded });
     } finally { setBusy(false); }
   }
@@ -177,6 +198,9 @@ export function HarnessProjectFiles({client, project, close, analyze, capabiliti
         <div className="dara-project-toolbar">
           <button type="button" className="dara-secondary" disabled={!s.available || busy} onClick={() => void preview(s)}>预览数据表</button>
           <button type="button" className="dara-secondary" disabled={!s.available || busy} onClick={() => analyze(s)}>分析此表</button>
+          {capabilities.workbook_formulas === 1 && s.available && s.revision !== undefined && /\.xlsx$/i.test(s.name || s.path) &&
+            <button type="button" className="dara-secondary" disabled={busy} aria-expanded={formula === s.id}
+              onClick={() => setFormula(formula === s.id ? undefined : s.id)}>填充公式</button>}
         </div>
       </div>
       <details className="dara-project-table-actions"><summary>更多操作</summary><div className="dara-project-toolbar">
@@ -194,6 +218,8 @@ export function HarnessProjectFiles({client, project, close, analyze, capabiliti
             setDetails(""); setTable(undefined);
           });
         }}>移除</button></div></details>
+      {formula === s.id && s.revision !== undefined && s.available && capabilities.workbook_formulas === 1 &&
+        <HarnessFormulaCopy key={s.id + ":" + s.revision} client={client} project={project.id} source={s.id} revision={s.revision}/>}
       {overview === s.id && <HarnessProjectOverview key={s.id} client={client} endpoint={path + "/sources/" + pathId(s.id) + "/overview"}
         onClose={() => setOverview(undefined)} />}</article>)}
     {sourceLoading ? <p role="status">正在读取项目数据…</p>
@@ -202,12 +228,14 @@ export function HarnessProjectFiles({client, project, close, analyze, capabiliti
     {details && <pre>{details}</pre>}
     {table && <section aria-label={(table.source.name || "数据表") + " · 数据预览"}><h3>{table.source.name || "数据表"}</h3>
       {table.error ? <p role="alert">{table.error} <button type="button" className="dara-chip" disabled={busy}
-        onClick={() => void preview(table.source, table.taskEnded ? undefined : table.requestKey)}>重试</button></p>
+        onClick={() => void preview(table.source, table.taskEnded ? undefined : table.requestKey, table.rank)}>重试</button></p>
         : table.value === undefined ? <p role="status">正在读取…</p> : <>
           {capabilities.table_input_revisions === 1 && table.source.revision !== undefined && <div className="dara-harness-row">
             <span>预览版本 {table.source.revision}</span>
             <button type="button" className="dara-secondary" disabled={busy} onClick={() => analyze(table.source)}>分析预览版本</button>
           </div>}
+          {capabilities.ranked_preview === 1 && table.source.revision !== undefined &&
+            <PreviewOrder value={table.value} rank={table.rank} onChoose={rank => void preview(table.source, key(), rank)}/>}
           <PreviewTable value={table.value} />
         </>}
     </section>}

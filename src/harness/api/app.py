@@ -586,6 +586,9 @@ def create_app(
         if system.research_archive is not None:
             from .research_history import routes as research_history_routes
             app.include_router(research_history_routes(system))
+        if system.research_evaluations is not None:
+            from .research_evaluations import routes as research_evaluation_routes
+            app.include_router(research_evaluation_routes(system.research_evaluations))
     return app
 
 

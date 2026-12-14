@@ -2,6 +2,7 @@
 import asyncio
 from hashlib import sha256
 import re
+import unicodedata
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -28,6 +29,26 @@ _HISTORY_READ_LIMIT = 32_000
 class Query(BaseModel):
     model_config = ConfigDict(extra="forbid")
     query: str = Field(min_length=1, max_length=160)
+
+
+class FactQuery(Query):
+    multiple: bool = Field(default=False, description="Only when the user asks to compare or retrieve multiple facts.")
+
+
+_QUOTED_FACT = re.compile(r'"([^"\n]+)"|“([^”\n]+)”|「([^」\n]+)」|《([^》\n]+)》|`([^`\n]+)`')
+_MULTIPLE_FACTS = re.compile(
+    r"对比|比较|分别|各自|每[一条份个]|所有|两[条份个]|"
+    r"\b(?:compar(?:e|ing|ison)|both|all|each|multiple|side[- ]by[- ]side)\b", re.I,
+)
+_SINGLE_FACT = re.compile(
+    r"(?:不要|不用|不必|无需|别|不需要)\s*(?:比较|对比)|只(?:想|要|查|读)\s*一[条份个]|"
+    r"\b(?:(?:do not|don['’]t|no need to)\s+compare|(?:only|just) one)\b", re.I,
+)
+_FACT_CLARIFY = "有多条可能的事实记录。请先问清用户指的是哪一条，再读取正文。"
+
+
+def _fact_name(text):
+    return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
 
 
 class HistoryRead(BaseModel):
@@ -101,13 +122,25 @@ async def _search_history(dialogue, actor, conversation, entry, args):
     return result
 
 
-async def _search_facts(dialogue, actor, task, args):
+async def _search_facts(dialogue, actor, task, args, current):
     if not (await dialogue.store.profile(actor))["use_memory"]:
-        return []
-    records = await dialogue.repos.memories.list(actor.scope_id, now=dialogue.clock(), limit=32,
-        kinds=[MemoryKind.FACT], statuses=[MemoryStatus.CONFIRMED], source_ref=f"user:{actor.actor_id}")
-    terms = args.query.casefold().split()[:3]
+        return ToolResult(status=ToolStatus.SUCCEEDED, summary="[]")
+    filters = dict(now=dialogue.clock(), limit=32, kinds=[MemoryKind.FACT],
+                   statuses=[MemoryStatus.CONFIRMED], source_ref=f"user:{actor.actor_id}")
+    terms = list(dict.fromkeys(args.query.casefold().split()))[:3]
+    # Match before applying the candidate limit. Keep the old partial-tag
+    # matches for recent records even though storage only indexes whole tags.
+    records = await dialogue.repos.memories.search(actor.scope_id, " ".join(terms), **filters) if terms else []
+    if len(records) < 5:
+        seen = {r.id for r in records}
+        recent = await dialogue.repos.memories.list(actor.scope_id, **filters)
+        records.extend(r for r in recent if r.id not in seen)
+    named = {_fact_name(next(value for value in match.groups() if value))
+             for match in _QUOTED_FACT.finditer(current)}
+    named.add(_fact_name(current))
+    records.sort(key=lambda record: _fact_name(record.summary) not in named)
     rows = []
+    explicit = set()
     for record in records:
         if terms and not any(term in " ".join([record.summary, *record.tags]).casefold() for term in terms):
             continue
@@ -117,11 +150,45 @@ async def _search_facts(dialogue, actor, task, args):
         except NotFound:
             continue
         rows.append({"ref": ref, "kind": "fact", "title": redact_text(record.summary[:80])})
+        if _fact_name(record.summary) in named:
+            explicit.add(ref)
         if len(rows) == 5:
             break
-    if rows:
-        await dialogue.store.remember_context_refs(actor, task, [row["ref"] for row in rows], field="memory_evidence")
-    return rows
+    refs = [row["ref"] for row in rows]
+    if refs:
+        await dialogue.store.remember_context_refs(actor, task, refs, field="memory_evidence")
+    multiple = (args.multiple and not _SINGLE_FACT.search(current)
+                and (len(explicit) > 1 or bool(_MULTIPLE_FACTS.search(current))))
+    selected = rows if multiple or len(rows) <= 1 else [row for row in rows if row["ref"] in explicit]
+    needs_choice = len(rows) > 1 and not multiple and len(selected) != 1
+    if len(rows) == 1 and not explicit and not multiple:
+        # A search narrowed using a name copied from this turn's directory
+        # cannot stand in for the user's clarification.
+        _, _, needs_choice = await _fact_catalogs(dialogue, actor, task)
+    if needs_choice:
+        selected = [{"kind": row["kind"], "title": row["title"], "next": "ask_user_to_choose"} for row in rows]
+    else:
+        selected = [row | {"next": "read_fact_for_evidence"} for row in selected]
+    return ToolResult(status=ToolStatus.SUCCEEDED, summary=canonical_json(selected),
+                      data={"fact_candidates": refs,
+                            "fact_choice_required": needs_choice or (len(rows) > 1 and not multiple),
+                            "fact_user_selected": refs if multiple else sorted(explicit)})
+
+
+async def _fact_catalogs(dialogue, actor, task):
+    actions = await dialogue.repos.actions.list_for_task(task.id)
+    catalogs = await successful_tool_results(
+        actions, dialogue.delivery.artifacts, actor, task.id, "dialogue.search_facts")
+    candidates, user_selected = set(), set()
+    ambiguous = False
+    for _, result in catalogs:
+        data = result.data or {}
+        candidates.update(data.get("fact_candidates", ()))
+        user_selected.update(data.get("fact_user_selected", ()))
+        ambiguous |= data.get("fact_choice_required") is True
+    # Repeating a search with a guessed title cannot resolve an earlier
+    # ambiguity. Only the user's selection or request for multiple facts can.
+    return candidates, user_selected, ambiguous
 
 
 async def _read_fact(dialogue, actor, task, args):
@@ -297,8 +364,13 @@ class DialogueEvidenceConnector(_Base):
             elif name == "dialogue.read_history":
                 result = await _read_history(dialogue, actor, conversation, entry, args)
             elif name == "dialogue.search_facts":
-                result = await _search_facts(dialogue, actor, task, args)
+                result = await _search_facts(dialogue, actor, task, args, current)
+                await dialogue.task_guard(task)
+                return result
             elif name == "dialogue.read_fact":
+                candidates, user_selected, ambiguous = await _fact_catalogs(dialogue, actor, task)
+                if ambiguous and args.ref in candidates and args.ref not in user_selected:
+                    return _failed(ErrorCode.INVALID_REQUEST, _FACT_CLARIFY)
                 result = await _read_fact(dialogue, actor, task, args)
             elif name == "dialogue.read_preference":
                 if args.ref not in entry["body"].get("personal_refs", ()):
@@ -375,8 +447,8 @@ def dialogue_connectors(access):
     specs = (
         ("dialogue.search_history", "用一至三个关键词找当前会话的旧问答候选。候选不是原文。", Query),
         ("dialogue.read_history", "读取当前会话候选或滚动摘要中的版本引用。省略细节只能以实际读取为依据。", HistoryRead),
-        ("dialogue.search_facts", "列出本账号本人的已确认事实引用。候选、过期事实与经过不参与。目录只能用于选择。", Query),
-        ("dialogue.read_fact", "读取一条已确认事实的当前版本正文。按原文回答，不能用目录或巡检经过替代。", MemoryRead),
+        ("dialogue.search_facts", "找本人已确认事实的目录。只有用户明确要求比较或读取多条时才用 multiple；若返回 ask_user_to_choose，先让用户选择。", FactQuery),
+        ("dialogue.read_fact", "读取用户所指且已确认的事实正文。在回答具体事实前回读；对象仍有歧义时先澄清。", MemoryRead),
         ("dialogue.read_preference", "读取本轮版本所指的已确认偏好原文，若有 next_offset 请继续读取。", PreferenceRead),
         ("public.search_papers", "仅在用户本轮请求时，从 arXiv 查询其本轮明确提供的主题词。返回可核对链接。", PaperQuery),
         ("public.search_web", "按本轮公开主题搜索。已有计划时，仅在证据有缺口时从回执 optional_query_facets 中选择一项填入 query。", Query),

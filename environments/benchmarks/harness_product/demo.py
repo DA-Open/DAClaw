@@ -16,6 +16,7 @@ def cases(data_root):
     yield "dacomp-da", local | {"task_id": "seats-workflow", "transform": "Prepare the total of nonnegative seats."}
     yield "dacomp-da", local | {"task_id": "wrong-citation"}
     yield "dacomp-da", local | {"task_id": "unavailable-source"}
+    (data_root / "legacy.sqlite").write_bytes(b"not an exported SQLite snapshot")
     yield "dacomp-da", local | {"task_id": "sqlite-original", "files": ["legacy.sqlite"]}
     archivist = {
         "question": "What is the archive accession for the oak sample?",
@@ -45,20 +46,29 @@ def query_parts(context):
     return (query, *[cell.strip() for cell in row.strip("|").split("|")])
 
 
-def draft(context, goal, *, bad=False):
+def draft(context, goal, *, bad=False, workbook=False):
     query, period, amount = query_parts(context)
     if bad:
         amount = str(int(amount) + 1)
     citation = {"label": "confirmed_seats", "query_ref": query, "column": "seats", "row": 0, "period": period}
     markdown = (f"## Question\n{goal}\n\n## Answer\nFor {period}, there are {amount}<!-- da-ref: "
                 f"{json.dumps(citation)} --> confirmed seats.\n\n## Evidence\n- {query}\n")
+    if workbook:
+        citation.update(label="total_amount", column="amount")
+        markdown = (f"## Question\n{goal}\n\n## Answer\nTotal amount: {amount}<!-- da-ref: "
+                    f"{json.dumps(citation)} -->.\n\n## Evidence\n- {query}\n")
     return tool_step(("artifacts.write", {"name": "analysis", "media_type": "text/markdown", "content": markdown}))
 
 
 def submit_analysis(context):
     query, _, _ = query_parts(context)
     artifact = re.findall(r"wrote artifact.+? as (art_[a-zA-Z0-9]+)", tool_text(context))[-1]
-    return result_step("Analysis completed.", {"analysis": artifact}, [query])
+    step = result_step("Analysis completed.", {"analysis": artifact}, [query])
+    if any(check.id == "analysis_time_evidence" for check in context.acceptance.checks):
+        # Both fixtures ask for a fresh calculation from the uploaded file.
+        step = step.model_copy(update={"candidate": step.candidate.model_copy(update={
+            "time_intent": "recompute", "memory_refs": []})})
+    return step
 
 
 def transform_steps(path):
@@ -88,10 +98,14 @@ def analysis_steps(case, path, *, prepared=False):
         ]
     measure = "seats" if prepared else "SUM(seats)::BIGINT AS seats"
     query = "SELECT '2030-04' AS period, " + measure + " FROM ledger"
+    workbook = case.id == "worksheet-sum"
+    if workbook:
+        query = ("SELECT 'sample' AS period, SUM(amount) AS amount FROM "
+                 "(SELECT amount FROM ledger UNION ALL SELECT amount FROM ledger_rest)")
     return [
         tool_step(("data.connect", {"path": path, "name": "ledger"})),
         tool_step(("data.query", {"sql": query})),
-        lambda context: draft(context, case.question, bad=case.id == "wrong-citation"),
+        lambda context: draft(context, case.question, bad=case.id == "wrong-citation", workbook=workbook),
         submit_analysis,
     ]
 

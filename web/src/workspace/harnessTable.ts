@@ -33,10 +33,10 @@ export function tablePreviewMessage(problem: unknown): string {
 }
 
 export async function loadTablePreview(client: HarnessClient, sourcePath: string, options?: {
-  revision?: number; requestKey?: string;
+  revision?: number; requestKey?: string; rank?: {column: number; descending: boolean};
 }): Promise<unknown> {
   const result = await client.write<{ task_id: string; revision?: number }>(
-    sourcePath + "/preview", "POST", undefined, options?.requestKey,
+    sourcePath + "/preview", "POST", options?.rank && {...options.rank, expected_revision: options.revision}, options?.requestKey,
   );
   if (options?.revision !== undefined && result.revision !== options.revision) {
     throw new TablePreviewError(result.revision === undefined ? "unavailable" : "changed");

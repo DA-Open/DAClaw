@@ -88,6 +88,14 @@ def _bind_sources(con, inputs, worksheets):
         if kind == "xlsx":
             workbooks.setdefault(path, {})[name] = worksheets.get(name)
             continue
+        elif kind == "sqlite":
+            from .sqlite_snapshot import read_tables
+
+            tables = read_tables(path)
+            if len(tables) != 1:
+                raise ValueError(f"source {name} must be a single-table SQLite database")
+            con.register(f"_de_src_{name}", next(iter(tables.values())))
+            continue
         elif kind == "duckdb":
             database = _quoted(f"_de_db_{index}")
             con.execute(f"ATTACH {_literal(path)} AS {database} (READ_ONLY)")

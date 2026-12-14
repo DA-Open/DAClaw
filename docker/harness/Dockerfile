@@ -9,6 +9,10 @@ COPY pyproject.toml uv.lock README.md ./
 RUN uv sync --locked --extra harness --extra data --extra feishu --no-install-project \
     && .venv/bin/python -I -B -c "from importlib.metadata import version; from lark_oapi.ws import Client; assert version('lark-oapi') == '1.5.3'"
 COPY src ./src
+COPY environments/benchmarks/harness_product ./environments/benchmarks/harness_product
+COPY packaging/release/candidate-version.txt ./packaging/release/candidate-version.txt
+ARG DARA_EVAL_REVISION
+RUN if [ -n "$DARA_EVAL_REVISION" ]; then printf '%s\n' "$DARA_EVAL_REVISION" | grep -Exq '[0-9a-f]{40}' && printf '%s\n' "$DARA_EVAL_REVISION" > benchmark-revision.txt; fi
 COPY agent ./agent
 COPY tools ./tools
 COPY daclaw_constants.py ./

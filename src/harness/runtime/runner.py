@@ -58,6 +58,7 @@ from ..contracts import (
     HarnessError,
     InvalidRequest,
     InvalidTransition,
+    Limits,
     NotFound,
     ModelBudgetSource,
     ModelCallErrorClass,
@@ -93,7 +94,7 @@ from ..results.checkers import successful_tool_results
 from ..storage.repositories import Repositories
 from . import context_sizes
 from ..personal.dialogue_memory import DIALOGUE_CAPABILITIES, eligible_turn, submission_for_preference
-from ..personal.memory_lookup import ANALYSIS_V5, analysis_pack
+from ..personal.memory_lookup import ANALYSIS_V5, VERSIONED_ANALYSIS, analysis_pack
 from . import messages as msg
 from ..personal.transform_types import TRANSFORM_CAPABILITY, TRANSFORM_TOOL
 from .budget import MIN_OUTPUT_TOKENS, BudgetReminders, ModelBudget, ModelReservation, ReminderState
@@ -217,6 +218,8 @@ class AgentRunner:
         )
         if configuration_error:
             return self._failed(run, ErrorCode.INVALID_REQUEST, configuration_error)
+        effective = analysis_pack(task.capability_ref, task.agent_role, self._features.get(task.scope_id, FeatureFlags()))
+        submission = msg.ANALYSIS_SUBMIT_RESULT_SPEC if effective == ANALYSIS_V5 else msg.SUBMIT_RESULT_SPEC
         if task.capability_ref == "table_preview@1":
             from ..project_preview import execute_preview
             return await execute_preview(self.dialogue, self._gateway, self._verifier, task, execution)
@@ -325,9 +328,12 @@ class AgentRunner:
                            and action.status is ActionStatus.SUCCEEDED for action in actions):
                     return self._failed(run, ErrorCode.BUDGET_EXHAUSTED,
                                         "tool budget exhausted before a transformation passed")
-            await self._remind(task, run, remaining)
-            wrap_up = self._reminders.is_wrap_up(remaining)
-            step = await self._call_model(task, run, remaining, wrap_up)
+            delivery_due, token_wrap_up = (False, False)
+            if effective in VERSIONED_ANALYSIS:
+                delivery_due, token_wrap_up = self._analysis_budget(run, remaining, submission, task.limits)
+            await self._remind(task, run, remaining, analysis_delivery_due=delivery_due, token_wrap_up=token_wrap_up)
+            wrap_up = token_wrap_up or self._reminders.is_wrap_up(remaining)
+            step = await self._call_model(task, run, remaining, wrap_up, submission)
             if run.verified_local_answer is not None:
                 # Optional advice may never suppress independently checked facts.
                 advice = _book_advice(step.candidate.summary) if isinstance(step, AssistantStep) and step.candidate else ""
@@ -386,8 +392,23 @@ class AgentRunner:
             f"budget used up ({', '.join(used) or 'limits'}) before a result was returned",
         )
 
-    async def _remind(self, task: Task, run: _Run, remaining: RemainingBudget) -> None:
-        reminder = self._reminders.check(remaining, task.limits, run.reminders)
+    def _analysis_budget(self, run: _Run, remaining: RemainingBudget, submission: ToolSpec,
+                         limits: Limits) -> tuple[bool, bool]:
+        min_output = min(int(getattr(run.model, "max_output_tokens", 4096)), MIN_OUTPUT_TOKENS)
+        wrap_notice = msg.user(self._reminders.text("wrap_up", remaining, limits), kind="budget_reminder")
+        submit_cost = context_sizes.measure([*run.messages, wrap_notice], [submission]).est_tokens + min_output
+        tool_cost = context_sizes.measure(run.messages, [*run.tools, submission]).est_tokens + min_output
+        delivery_due = (remaining.model_calls <= self._reminders.config.reserve_model_calls + 2
+                        or remaining.tool_calls <= 3 or remaining.total_tokens < 2 * tool_cost + submit_cost)
+        # A resumed run can compact its checkpoint history and keep using tools.
+        # For a live run, try the lighter submission if only that request fits.
+        token_wrap_up = run.context.checkpoint is None and submit_cost <= remaining.total_tokens < tool_cost
+        return delivery_due, token_wrap_up
+
+    async def _remind(self, task: Task, run: _Run, remaining: RemainingBudget, *,
+                      analysis_delivery_due: bool, token_wrap_up: bool) -> None:
+        reminder = self._reminders.check(remaining, task.limits, run.reminders,
+                                         analysis_delivery_due=analysis_delivery_due, token_wrap_up=token_wrap_up)
         if reminder is None:
             return
         run.messages.append(msg.user(reminder.text, kind="budget_reminder"))
@@ -397,7 +418,7 @@ class AgentRunner:
     # -- model call -----------------------------------------------------------
 
     async def _call_model(
-        self, task: Task, run: _Run, remaining: RemainingBudget, wrap_up: bool
+        self, task: Task, run: _Run, remaining: RemainingBudget, wrap_up: bool, submission: ToolSpec,
     ) -> AssistantStep | TaskOutcome | None:
         dialogue = getattr(self, "dialogue", None)
         images = []
@@ -407,8 +428,6 @@ class AgentRunner:
                 images = await dialogue.turn_images(task)
             except NotFound:
                 return self._failed(run, ErrorCode.FORBIDDEN, "dialogue source is no longer available")
-        effective = analysis_pack(task.capability_ref, task.agent_role, self._features.get(task.scope_id, FeatureFlags()))
-        submission = msg.ANALYSIS_SUBMIT_RESULT_SPEC if effective == ANALYSIS_V5 else msg.SUBMIT_RESULT_SPEC
         if dialogue is not None and task.capability_ref in DIALOGUE_CAPABILITIES and await eligible_turn(dialogue, task):
             submission = submission_for_preference(submission)
         tools = [submission] if wrap_up else [*run.tools, submission]
@@ -1030,7 +1049,12 @@ def _tool_text(outcome: ToolOutcome, *, spec: ToolSpec | None = None) -> str:
     error = f"error ({outcome.error.code}): {outcome.error.message}" if outcome.error is not None else ""
     artifacts = "artifacts: " + ", ".join(outcome.artifact_refs) if outcome.artifact_refs else ""
     action = f"action: {outcome.action_id}" if outcome.action_id else ""
-    text = "\n".join(part for part in (status, outcome.summary, error, artifacts, action) if part)
+    result_csv = ""
+    if (spec is not None and spec.name == "data.query" and outcome.status is ToolStatus.SUCCEEDED
+            and len(outcome.artifact_refs) == 2
+            and outcome.summary.partition("\n")[0] == f"query_ref: {outcome.artifact_refs[0]}"):
+        result_csv = f"csv_ref (result CSV): {outcome.artifact_refs[1]}"
+    text = "\n".join(part for part in (status, result_csv, outcome.summary, error, artifacts, action) if part)
     if len(text) <= MAX_TOOL_TEXT:
         return text
 
@@ -1039,7 +1063,8 @@ def _tool_text(outcome: ToolOutcome, *, spec: ToolSpec | None = None) -> str:
 
     receipt = f"receipt: {outcome.receipt_ref}" if outcome.receipt_ref else ""
     tail = [part for part in (artifacts, action, receipt, "[truncated]") if part]
-    metadata = "\n".join((status, *tail))
+    head = [part for part in (status, result_csv) if part]
+    metadata = "\n".join((*head, *tail))
     if len(metadata) > MAX_TOOL_TEXT:
         log.warning(
             "model-visible %s reference metadata is %d characters (budget %d)",
@@ -1055,4 +1080,4 @@ def _tool_text(outcome: ToolOutcome, *, spec: ToolSpec | None = None) -> str:
     if error_preview:
         room -= len(error_preview) + 1
     summary_preview = outcome.summary[:max(0, room - 1)]
-    return "\n".join(part for part in (status, summary_preview, error_preview, *tail) if part)
+    return "\n".join(part for part in (*head, summary_preview, error_preview, *tail) if part)

@@ -1031,6 +1031,8 @@ class Dialogue:
             user["inputs"] = inputs
         assistant |= {"status": task.status.value, "task_id": task.id, "text": content,
                       "created_at": task.updated_at} | preview
+        if formula := body.get("workbook_formula"):
+            assistant["workbook_formula"] = {key: formula[key] for key in ("source_id", "revision", "version_event")}
         if task.capability_ref in FOREGROUND_TRANSFORMS | ANALYSIS_CAPABILITIES:
             if not task.status.terminal and row["projection"].startswith("{"):
                 progress = json.loads(row["projection"]).get("progress")
@@ -1141,6 +1143,9 @@ class Dialogue:
         await self.task_guard(task)
         actor = Actor(scope_id=task.scope_id, actor_id=task.actor_id)
         entry = await self.store.run_entry(task.id)
+        if entry["body"].get("workbook_formula"):
+            from .workbook_formulas import model_context
+            return model_context(task, base)
         conversation, rows = await self.store.page(
             actor, entry["conversation_id"], before=entry["position"], limit=continuity.RECENT_ROWS)
         preferences = {}

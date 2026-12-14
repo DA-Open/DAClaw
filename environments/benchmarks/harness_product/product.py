@@ -5,28 +5,24 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import ipaddress
 import json
-import secrets
+import os
 import time
 from urllib.parse import urlsplit
 
 import httpx
 from openai import AsyncOpenAI
 
-from harness.api.app import create_app
-from harness.api.auth import TokenAuth, token_digest
-from harness.app import build_system
-from harness.config import HarnessConfig
-from harness.contracts import Limits
-from harness.runtime.models import ScriptedModelAdapter
+from harness.contracts import EventType, Limits
+from harness.evaluation_profile import FORMAL_EFFORT, FORMAL_MODEL, isolated_profile
+from harness.runtime.models import ScriptedModelAdapter, create_adapter
 from harness.runtime.models.base import ModelError
 from harness.runtime.models.config import ModelConfig
 from harness.runtime.models.openai_chat import OpenAIChatAdapter
 
 from . import demo
+from .session import ACTOR as ACTOR, SCOPE, product_session
 
 
-SCOPE = "harness-product-bench"
-ACTOR = "fixture-owner"
 LIMIT_TOOLS = 24
 LIMIT_SECONDS = 90
 LIMIT_TOKENS = 24_000
@@ -80,12 +76,35 @@ class RecordingModel:
             step = await self.adapter.next_step(context, max_output_tokens=max_output_tokens)
         except ModelError as exc:
             record["retryable_error"] = exc.retryable
+            record["http_status"] = exc.status_code
+            if exc.status_code == 429 and any(code in str(exc) for code in (
+                    "insufficient_quota", "credit_balance_exhausted")):
+                record["provider_failure"] = "insufficient_quota"
             raise
         return step
 
 
+def formal_config():
+    # Same explicit choice as the managed runner. Never switch accounts on failure.
+    key_env = os.environ.get("DARA_EVAL_FORMAL_KEY_ENV", "OPENAI_API_KEY")
+    if key_env not in {"OPENAI_API_KEY", "OPENAI_OFFICIAL_KEY"}:
+        raise ValueError("unsupported formal GPT credential selection")
+    return ModelConfig(provider="openai", api_key_env=key_env, model=FORMAL_MODEL, timeout_sec=60,
+                       max_output_tokens=4096, max_retries=0, reasoning_effort=FORMAL_EFFORT).resolved()
+
+
 @asynccontextmanager
-async def model_for(url, name, limit, fixture):
+async def model_for(url, name, limit, fixture, *, formal_gpt=False):
+    if formal_gpt:
+        if fixture or url is not None or name != FORMAL_MODEL:
+            raise ValueError("formal GPT requires a non-fixture case and the preset endpoint")
+        # The Responses adapter instruments transport only when it owns the SDK.
+        adapter = create_adapter(formal_config())
+        try:
+            yield RecordingModel(adapter, limit, ())
+        finally:
+            await adapter._client.close()
+        return
     if url is None:
         yield RecordingModel(ScriptedModelAdapter(), limit, demo.CANARIES if fixture else ())
         return
@@ -101,6 +120,12 @@ async def record_task(api, system, report):
     trace = (await api.get(f"/tasks/{report.task_id}/trace")).raise_for_status().json()
     record = trace["task"]
     verifications = await system.repos.verifications.list_for_task(report.task_id)
+    # Public traces omit native usage. Copy counters only from this isolated task.
+    measurements = []
+    for event in await system.repos.events.list(SCOPE, task_id=report.task_id, limit=1000):
+        if event.type == EventType.MODEL_CALL:
+            metrics = event.payload.get("measurement") or {}
+            measurements.append({key: metrics.get(key) for key in ("native_usage", "native_usage_attribution")})
     relevant = {"model_call", "tool_action", "tool_refused", "verification_recorded"}
     steps = [{k: v for k, v in step.items() if k != "error"} for step in trace["steps"] if step["type"] in relevant]
     error = record["error"]
@@ -110,6 +135,7 @@ async def record_task(api, system, report):
         "requested_capability": record["capability_ref"],
         "effective_capability": system.policy.effective_capability(
             SCOPE, record["agent_role"], record["capability_ref"]),
+        "model_measurements": measurements,
         "attempts": trace["attempts"], "usage": trace["usage"], "steps": steps,
         "verification": [{"status": v.status.value, "result_ref": v.result_ref,
                           "checks": [{"id": ck.id, "status": ck.status.value, "evidence_refs": ck.evidence_refs}
@@ -183,7 +209,7 @@ class ProductCase:
         return workflow
 
     async def turn(self, endpoint, sources, retries):
-        mode = "text" if self.case.suite == "longmemeval" else "analysis"
+        mode = "text" if self.case.suite in {"longmemeval", "trial-text"} else "analysis"
         post = await self.api.post(endpoint + "/messages", headers={"Idempotency-Key": "case-turn"},
                                    json={"mode": mode, "text": self.case.message(),
                                          "source_ids": [row["id"] for row in sources]})
@@ -193,6 +219,8 @@ class ProductCase:
                         else demo.analysis_steps(self.case, sources[0]["path"]))
         task = await self.perform(mode, published["task_id"])
         for attempt in range(retries):
+            if any(c.get("provider_failure") == "insufficient_quota" for c in self.model.calls):
+                break
             if not task["error"] or task["error"]["code"] != "model_error" or not task["error"]["retryable"]:
                 break
             retry_url = f"{endpoint}/messages/{published['reply_id']}/retry"
@@ -226,7 +254,7 @@ class ProductCase:
             text = response.content.decode("utf-8")
         if not isinstance(text, str) or not text.strip():
             raise RuntimeError("missing published reply text")
-        if self.case.suite == "longmemeval":
+        if self.case.suite in {"longmemeval", "trial-text"}:
             return receipt, None, text
         visible = text.encode("utf-8")
         self.out.joinpath("answer.txt").write_bytes(visible)
@@ -238,6 +266,10 @@ class ProductCase:
         )
         result = (await self.api.get(f"/artifacts/{last['result_ref']}")).raise_for_status()
         self.out.joinpath("report.md").write_bytes(result.content)
+        if self.case.export_csv:
+            from .data_delivery import export_table
+
+            receipt["export"] = await export_table(self.api, result.content, self.out)
         return receipt, {"ref": last["result_ref"], "file": "report.md",
                          "sha256": digest(result.content), "bytes": len(result.content)}, None
 
@@ -249,7 +281,8 @@ class ProductCase:
             conversation = {"project_id": project_id}
         else:
             project_id, sources = None, []
-            conversation = {"title": "Isolated timestamped history case"}
+            conversation = {"title": "Isolated benchmark" if self.case.suite == "trial-text"
+                            else "Isolated timestamped history case"}
         opened = (await self.api.post("/conversations", json=conversation)).raise_for_status().json()
         endpoint = f"/conversations/{opened['id']}"
         link = await self.workflow(endpoint, sources) if self.case.transform else await self.turn(endpoint, sources, retries)
@@ -258,33 +291,29 @@ class ProductCase:
                 "link": link, "report": report, "hypothesis": hypothesis}
 
 
-async def run_case(case, out, *, max_calls, retries, url, model_name):
+async def run_case(case, out, *, max_calls, retries, url, model_name, formal_gpt=False,
+                   token_budget=LIMIT_TOKENS, time_budget=LIMIT_SECONDS):
     started = time.monotonic()
     out.mkdir()
     input_hash, sources = case.fingerprint()
-    evidence = {"input_sha256": input_hash, "sources": sources, "cost_usd": None,
+    evidence = {"product_profile": isolated_profile().model_dump(mode="json"),
+                "input_sha256": input_hash, "sources": sources, "cost_usd": None,
                 "cost_status": "provider billing unavailable",
-                "track": "reference-text" if case.suite == "longmemeval" else "authorized-project-data"}
-    limits = Limits(max_model_calls=max_calls, max_total_tokens=LIMIT_TOKENS,
-                    max_tool_calls=LIMIT_TOOLS, timeout_sec=LIMIT_SECONDS)
+                "track": {"longmemeval": "reference-text", "trial-text": "benchmark-text"}.get(
+                    case.suite, "authorized-project-data")}
+    if formal_gpt:
+        evidence.update(model=FORMAL_MODEL, reasoning_effort=FORMAL_EFFORT,
+                        credential_env=formal_config().api_key_env)
+    limits = Limits(max_model_calls=max_calls, max_total_tokens=token_budget,
+                    max_tool_calls=LIMIT_TOOLS, timeout_sec=time_budget)
+    evidence["limits"] = limits.model_dump(mode="json")
     with TemporaryDirectory(prefix="runtime-", dir=out) as directory:
         root = Path(directory).resolve()
-        config = HarnessConfig(artifact_root=root / "artifacts", data_version_root=root / "versions",
-                               default_limits=limits, model_call_measurement=True, max_attempts=1,
-                               feishu_app_id_env="DARA_BENCH_UNUSED_FEISHU_ID",
-                               feishu_app_secret_env="DARA_BENCH_UNUSED_FEISHU_SECRET")
-        token = secrets.token_urlsafe(24)
-        auth = TokenAuth([{"scope_id": SCOPE, "actor_id": ACTOR, "sha256": token_digest(token)}])
-        async with model_for(url, model_name, max_calls, url is None) as model:
-            system = build_system(config, model, policy_spec={
-                "users": {SCOPE: {"main": {"paths": [str(root)]}}},
-                "disabled_tools": ["feishu.send_message"],
-            })
-            app = create_app(system, auth)
-            async with system.lifespan(), httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
-                base_url="http://product-benchmark.invalid", headers={"Authorization": f"Bearer {token}"},
-                trust_env=False) as api:
-                runner = ProductCase(case, api, system, model, out, fixture=url is None)
+        fixture = url is None and not formal_gpt
+        async with model_for(url, model_name, max_calls, fixture, formal_gpt=formal_gpt) as model:
+            async with product_session(root, model, limits=limits) as (system, api, routes):
+                evidence["product_routes"] = routes
+                runner = ProductCase(case, api, system, model, out, fixture=fixture)
                 try:
                     evidence.update(await runner.execute(retries))
                 except Exception as exc:
@@ -310,6 +339,13 @@ async def run_case(case, out, *, max_calls, retries, url, model_name):
 
 def result_status(evidence):
     if evidence.get("report") is not None or evidence.get("hypothesis") is not None:
+        routes = set(evidence.get("product_routes", ()))
+        submit = {"POST /conversations/{cid}/messages", "POST /conversations/{cid}/data-workflows"}
+        readback = {"POST /conversations", "GET /conversations/{cid}/messages", "GET /tasks/{task_id}/trace"}
+        tasks = evidence.get("tasks")
+        if (not routes.intersection(submit) or not readback <= routes or not tasks
+                or tasks[-1]["status"] != "succeeded" or not is_verified(tasks[-1])):
+            return "failed"
         return "delivered"
     last = evidence["tasks"][-1] if evidence["tasks"] else None
     if last and last["status"] == "cancelled":

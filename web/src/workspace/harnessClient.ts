@@ -32,6 +32,7 @@ export type SearchTrace = {
 };
 export type Message = WorkspaceMessageFields & {
   search_trace?: SearchTrace;
+  workbook_formula?: { source_id: string; revision: number; version_event: string };
   fixed_job?: FixedJob;
   inputs?: MessageInput[];
   reused_from_message_id?: string;
@@ -183,6 +184,16 @@ export class HarnessClient {
     } catch (problem) {
       if (!(problem instanceof HarnessError) || ![401, 404, 405].includes(problem.status)) throw problem;
     }
+  }
+
+  async formulaCopy(path: string, request: object) {
+    const response = await this.request(path + "/copy", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(request),
+    });
+    if (!response.headers.get("Content-Type")?.startsWith("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")) {
+      throw new HarnessError(502, "未收到有效的 Excel 副本。");
+    }
+    return response.blob();
   }
 
   async researchFile(rows: Record<string, unknown>[], format: string) {

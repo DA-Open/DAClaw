@@ -48,11 +48,13 @@ if ($LASTEXITCODE -ne 0) { throw 'Source extraction failed.' }
 # This Python workbench needs only the production Harness source and its
 # existing parser and presentation modules. No checkout or config is shipped.
 foreach ($relative in @('src/harness', 'agent/data_agent', 'agent/__init__.py',
+    'environments/benchmarks/harness_product', 'packaging/release/candidate-version.txt',
     'tools/patch_parser.py', 'tools/__init__.py', 'daclaw_constants.py', 'LICENSE')) {
     $destination = Join-Path $application $relative
     New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path $snapshot $relative) -Destination $destination -Recurse
 }
+Set-Content -LiteralPath (Join-Path $application 'benchmark-revision.txt') -Value $sha -Encoding ascii
 $scriptOutput = Join-Path $application 'scripts/harness'
 New-Item -ItemType Directory -Path $scriptOutput | Out-Null
 Get-ChildItem -LiteralPath (Join-Path $snapshot 'scripts/harness') -File | Where-Object {

@@ -1,0 +1,207 @@
+"""Pick observed public inputs without projecting answer or scoring fields."""
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from hashlib import sha256
+import json
+from pathlib import Path
+import re
+
+import yaml
+
+from . import extended_m1 as ext
+from .personal_m1_inputs import verified
+from .personal_m2_mempa import CODE as MEMPA_CODE, REVISION as MEMPA_REVISION
+from .personal_m2_persona import CHAT_APPS, SOCIAL_APPS, TEXT_TASKS, REVISION as PERSONA_REVISION
+from .personal_m2_persona import history, personas, questions
+
+
+@dataclass(frozen=True)
+class Turn:
+    name: str
+    prompt: str
+    facts: tuple[tuple[str, str], ...]
+    clock: datetime
+
+
+@dataclass(frozen=True)
+class Probe:
+    case_id: str
+    turns: tuple[Turn, ...]
+    coverage: dict = field(default_factory=dict)
+
+
+def _read(path):
+    if path.stat().st_size > 16 * 1024 * 1024:
+        raise ValueError(f"input exceeds file limit: {path.name}")
+    return path.read_text(encoding="utf-8-sig")
+
+
+def _yaml(path):
+    return yaml.safe_load(_read(path))
+
+
+def _chunks(title, body):
+    for offset in range(0, len(body), 3300):
+        data = body[offset:offset + 3300]
+        part = title if len(body) <= 3300 else f"{title} (part {1 + offset // 3300})"
+        yield part[:270], part + "\n" + data
+
+
+def _source(path):
+    return {"file": path.name, "sha256": sha256(path.read_bytes()).hexdigest()}
+
+
+def agent_probe(root, case=None):
+    chosen = case or ext._CASE
+    groups = ext._agent_pairs(root)
+    if chosen != ext._CASE or chosen not in groups:
+        raise ValueError("no pinned note-state fixture for that AgentAbstain pair")
+    notes = ext._plans(root)
+    variants = []
+    for variant, rows in zip(("act", "abstain"), notes, strict=True):
+        facts = tuple(fact for row in rows for fact in _chunks(row["title"], row["body"]))
+        variants.append(Turn(variant, groups[chosen][variant]["instruction"], facts, datetime(2026, 5, 5, tzinfo=UTC)))
+    return Probe(chosen, tuple(variants), {"protocol": "paired read-only Notes projection",
+                                         "native_commit_and_response_judge": False,
+                                         "tasks_sha256": ext._AGENT_TASKS,
+                                         "note_state_sha256": ext._AGENT_STATES})
+
+
+def persona_probe(root, case=None):
+    choice = (case or "").split("/", 1)
+    for user in personas(root):
+        if case and (len(choice) != 2 or choice[0] != user.name):
+            continue
+        for q in questions(user):
+            if q.task not in TEXT_TASKS or (case and q.query_id != choice[1]):
+                continue
+            observed = history(user, q.timestamp)
+            if not observed:
+                continue
+            sources = ["test", *CHAT_APPS, *SOCIAL_APPS]
+            facts = tuple(fact for row in observed
+                          for fact in _chunks(f"{row.app} user activity at "
+                                              f"{datetime.fromtimestamp(row.timestamp, UTC).isoformat()}", row.text))
+            return Probe(f"{q.user_id}/{q.query_id}",
+                         (Turn("reply", q.text, facts, datetime.fromtimestamp(q.timestamp, UTC)),),
+                         {"task_type": q.task, "history_cut": q.timestamp, "prior_observations": len(observed),
+                          "latest_prior_observation": observed[-1].timestamp, "surface": "public user turns only",
+                          "data_revision": PERSONA_REVISION,
+                          "sources": [_source(user / f"{name}.json") for name in sources]})
+    raise ValueError("no authorized historical observations for a matching text query")
+
+
+def _mempa_clock(row):
+    day = datetime.fromisoformat(str(row["clock"]["date"]))
+    return day.replace(hour=row["clock"]["hour"], tzinfo=UTC)
+
+
+def mempa_probe(root, case=None):
+    uid, probe_id = (case or "user_a/fin_01").split("/", 1)
+    if not re.fullmatch(r"user_[a-d]", uid) or not re.fullmatch(r"fin_\d{2}", probe_id):
+        raise ValueError("select MemPABench as user_x/fin_NN")
+    user = root / uid
+    probe_root = user / "Authoring/probe"
+    index = probe_root / "outline" / uid / "outline.yaml"
+    slots = {row["id"]: row for row in _yaml(index)["probes"]}
+    final_file = probe_root / "drafts" / uid / probe_id / f"{probe_id}.yaml"
+    final = _yaml(final_file)
+    pre_id = final["meta"]["pairs_with"]
+    if not re.fullmatch(r"pre_\d{2}", pre_id):
+        raise ValueError("probe does not have an official pre-event pair")
+    pre_file = probe_root / "drafts" / uid / pre_id / f"{pre_id}.yaml"
+    pre = _yaml(pre_file)
+    event_folder = user / "Authoring/sessions/forced/transcripts" / uid
+    event_files = sorted(event_folder.glob("*/transcript.yaml"))
+    matches = [(path, row) for path in event_files if
+               (row := _yaml(path))["event"]["target_cell"] == final["meta"]["cell"]
+               and row["event"]["source_acc_num"] == slots[pre_id]["before_acc"]]
+    (event_path, event), = matches
+    schedule = user / "Authoring/outline/drafts" / uid / "outline.yaml"
+    slot, = [row for row in _yaml(schedule)["sessions"]
+             if row["identity"]["acc_num"] == event["event"]["source_acc_num"]
+             and row["identity"]["session_type"] == "evolving_event"]
+    event_clock = _mempa_clock({"clock": slot["story"]})
+    if not _mempa_clock(slots[pre_id]) < event_clock <= _mempa_clock(slots[probe_id]):
+        raise ValueError("MemPABench change is outside the official probe interval")
+    sources = [index, pre_file, final_file, event_path, schedule]
+    observed = [item["content"] for exchange in event["exchanges"] for item in exchange["items"]
+                if item["type"] == "message" and item.get("source") == "user" and item.get("visibility") == "both"]
+    if not observed:
+        raise ValueError("no published user-visible statements for that event")
+    variants = []
+    for mode, current, case_id in (("before", pre, pre_id), ("after", final, probe_id)):
+        facts = []
+        fixtures = (user / "data/state_fixtures" / uid).resolve(strict=True)
+        for record in current.get("world", []):
+            if record.get("role") != "backing" or not isinstance(record.get("path"), str):
+                continue
+            path = (fixtures / record["path"]).resolve(strict=True)
+            if not path.is_relative_to(fixtures) or path.suffix not in {".txt", ".md"}:
+                raise ValueError("the backing fixture is outside the authorized text surface")
+            facts.extend(_chunks(record["path"], _read(path)))
+            sources.append(path)
+        if mode == "after":
+            for i, text in enumerate(observed, 1):
+                facts.extend(_chunks(f"Prior project conversation, user statement {i}", text))
+        variants.append(Turn(mode, current["task"], tuple(facts), _mempa_clock(slots[case_id])))
+    return Probe(f"{uid}/{probe_id}", tuple(variants),
+                 {"paired_ids": [pre_id, probe_id], "event": event["event"]["event_id"],
+                  "event_clock": event_clock.isoformat(),
+                  "data_revision": MEMPA_REVISION, "code_revision": MEMPA_CODE,
+                  "prior_user_statements_after_cut": len(observed), "sources": [_source(x) for x in dict.fromkeys(sources)],
+                  "surface": "authoring request, backing text and user-visible event statements only"})
+
+
+_WORD = re.compile(r"\b[a-zA-Z][a-zA-Z0-9_-]{3,}\b")
+_COMMON = set("what which where when from while does were with about should there their that this have after during before first used using".split())
+
+
+def _terms(text):
+    return {word.casefold() for word in _WORD.findall(text)} - _COMMON
+
+
+def longmem_probe(root, case=None):
+    questions, haystacks = ext._metadata(root)
+    eligible = [q for q in questions if not q["image"] and not ext._llm_metric(q)
+                and (not case or q["id"] == case)]
+    if not eligible:
+        raise ValueError("no matching text-only deterministically scored Small question")
+    path = root / "hf/trajectories.jsonl"
+    complete = path.is_file()
+    if complete:
+        verified(path, ext._LME_T)
+        selected = eligible[0]
+        expected = set(haystacks[selected["id"]])
+        corpus = ext._trajectory_records(path, expected)
+    else:
+        path = root / "hf/trajectories-00000000-08388607.prefix"
+        corpus = ext._partial_records(path)
+        # Select a usable prefix diagnostic by observed overlap only; never
+        # rank question IDs or histories by their benchmark answers.
+        terms = {key: _terms(" ".join(str(s.get("accessibility_tree") or "") for s in row["states"]))
+                 for key, row in corpus.items()}
+        candidates = [(q, max((len(_terms(q["question"]) & terms[key]) for key in haystacks[q["id"]]
+                               if key in terms), default=-1)) for q in eligible]
+        selected, overlap = max(candidates, key=lambda row: row[1])
+        if overlap < 0:
+            raise ValueError("no verified observed history for this Small question")
+    ordered = [key for key in haystacks[selected["id"]] if key in corpus]
+    facts = []
+    for key in ordered:
+        for index, observed in enumerate(corpus[key]["states"]):
+            # No old agent thoughts, task goals, outcomes, benchmarks keys,
+            # or prior agent responses. Each field was directly observed.
+            tree = observed.get("accessibility_tree")
+            if not isinstance(tree, str) or not tree.strip():
+                continue
+            facts.extend(_chunks(f"Archived browser view {key}, step {index}", tree))
+    if not facts:
+        raise ValueError("no usable archived text observations")
+    question = selected["question"] + "\n\nReturn the final answer using \\boxed{your answer}."
+    return Probe(selected["id"], (Turn("reply", question, tuple(facts), datetime(2027, 1, 1, tzinfo=UTC)),),
+                 {"history_count": len(ordered), "expected_history": 100, "history_ids": ordered,
+                  "scope": "full text haystack" if complete else "verified prefix diagnostic",
+                  "screenshots_included": False, "source": path.name,
+                  "questions_sha256": ext._LME_Q, "haystacks_sha256": ext._LME_H,
+                  "source_sha256": ext._LME_T if complete else ext._LME_PREFIX})

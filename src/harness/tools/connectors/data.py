@@ -79,7 +79,8 @@ LIST_DEPTH = 3
 LIST_LIMIT = 50
 LIST_MAX_SCAN = 5000
 
-_SUFFIXES = {".csv": "csv", ".tsv": "tsv", ".xlsx": "xlsx", ".parquet": "parquet", ".duckdb": "duckdb", ".ddb": "duckdb"}
+_SUFFIXES = {".csv": "csv", ".tsv": "tsv", ".xlsx": "xlsx", ".parquet": "parquet", ".duckdb": "duckdb", ".ddb": "duckdb",
+             ".sqlite": "sqlite", ".sqlite3": "sqlite"}
 _WORKSHEET_KEY = "sheet:"
 # Keywords that parse as SELECT in DuckDB but are not reads (PRAGMA can change
 # settings such as enable_external_access). Refused before the query runs.
@@ -225,6 +226,15 @@ def _create_source_views(con: duckdb.DuckDBPyConnection, source: ReadonlySource,
     if source.kind == "xlsx":
         _bind_recorded_workbook(con, source)
         return
+    if source.kind == "sqlite":
+        from ..sqlite_snapshot import read_tables
+
+        snapshots = read_tables(source.path)
+        if not source.tables or snapshots.keys() != source.tables.keys():
+            raise ValueError("SQLite source tables changed")
+        for label, view in source.tables.items():
+            con.register(view, snapshots[label])
+        return
     if source.kind == "duckdb":
         alias = f"source_db_{index}"
         con.execute(f"ATTACH {_literal(source.path)} AS {alias} (READ_ONLY)")
@@ -323,6 +333,16 @@ def register_source(path: Path, kind: str, hint: str, catalog: list[dict], regis
             worksheets = _bind_recorded_workbook(con, ReadonlySource(path, kind, name, tables))
             if worksheets is not None:
                 workbook = {"worksheets": worksheets, "worksheet_list_limited": False}
+        elif kind == "sqlite":
+            from ..sqlite_snapshot import read_tables
+
+            snapshots = read_tables(path)
+            tables = {label: _view_name(f"{name}_{label}", used) if i else name
+                      for i, label in enumerate(snapshots)}
+            if registration is not None and tables != registration["tables"]:
+                raise ValueError("SQLite source tables changed")
+            for label, view in tables.items():
+                con.register(view, snapshots[label])
         elif kind == "duckdb":
             alias = f"source_db_{index}"
             con.execute(f"ATTACH {_literal(path)} AS {alias} (READ_ONLY)")

@@ -1,0 +1,58 @@
+.dara-evaluation .dara-formal-grid {
+  grid-template-columns: minmax(0, 1.32fr) minmax(0, 1fr);
+}
+
+.dara-formal-filter, .dara-formal-start, .dara-formal-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+}
+
+.dara-formal-filter, .dara-formal-card-head { justify-content: space-between; }
+.dara-formal-filter label { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; font-size: 13px; }
+.dara-formal-filter select {
+  min-height: 36px;
+  padding: 5px 8px;
+  border: 1px solid var(--dara-line);
+  border-radius: 8px;
+  background: var(--dara-card);
+  color: var(--dara-ink);
+}
+
+.dara-formal-cards {
+  max-height: min(530px, 58dvh);
+  overflow: auto;
+  padding: 3px;
+  margin: -3px;
+  scrollbar-width: thin;
+}
+
+.dara-formal-card-body { display: grid; flex: 1; min-width: 0; gap: 3px; overflow-wrap: anywhere; }
+.dara-formal-availability {
+  padding: 2px 7px;
+  color: var(--dara-muted);
+  background: var(--dara-side);
+  border-radius: 6px;
+  font-size: 12px;
+}
+.dara-formal-availability[data-ready="true"] { color: var(--dara-accent); }
+.dara-formal-card small.dara-formal-card-meta { display: flex; flex-wrap: wrap; gap: 3px 12px; }
+.dara-formal-card-meta span + span::before { content: "·"; margin-inline-end: 7px; }
+.dara-formal-card .dara-formal-reason { border-inline-start: 2px solid var(--dara-line); padding-inline-start: 7px; }
+
+.dara-formal-start {
+  padding-top: 4px;
+  overflow-wrap: anywhere;
+}
+.dara-formal-evaluation :is(button, select, input):focus-visible {
+  outline: 2px solid var(--dara-accent);
+  outline-offset: 2px;
+}
+.dara-formal-confirm .dara-dialog-form { overflow-wrap: anywhere; }
+.dara-formal-confirm .dara-dialog-form footer { flex-wrap: wrap; }
+
+@media (max-width: 840px) {
+  .dara-evaluation .dara-formal-grid { grid-template-columns: minmax(0, 1fr); }
+  .dara-formal-cards { max-height: min(480px, 52dvh); }
+}

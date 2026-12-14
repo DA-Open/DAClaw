@@ -9,7 +9,7 @@ from tempfile import NamedTemporaryFile
 from .contracts import AgentRole, IdempotencyConflict, InvalidRequest, NotFound
 from .personal.dataset_versions import _finish_file
 
-TABLES = {".csv", ".tsv", ".xlsx", ".parquet", ".duckdb", ".ddb"}
+TABLES = {".csv", ".tsv", ".xlsx", ".parquet", ".duckdb", ".ddb", ".sqlite", ".sqlite3"}
 MEDIA = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
 NAMESPACE = "private-uploads"
 IMAGE_LIMIT = 4 * 1024 * 1024
