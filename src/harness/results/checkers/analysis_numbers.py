@@ -23,7 +23,7 @@ _COMMENT = re.compile(r"<!--.*?-->")
 _REFERENCE_MARKER = re.compile(r"<!--\s*da-(?:ref|history)(?![\w-])", re.I)
 _REFERENCE_PLACEMENT = ("[invalid_reference] [misplaced_reference] Place da-ref: immediately after the numeric value "
                         "or its unit, inside any closing Markdown emphasis.")
-_CHOICE_REFERENCE = re.compile(r"[ \t]*[A-Z][ \t]*<!--\s*da-ref:(?:(?!-->)[^\r\n])*-->[ \t]*")
+_CHOICE_REFERENCE = re.compile(r"[ \t]*[A-Za-z][ \t]*<!--\s*da-ref:(?:(?!-->)[^\r\n])*-->[ \t]*")
 _CHOICE_REFERENCE_HINT = ("[invalid_reference] [misplaced_reference] Keep the choice label plain "
                           "and cite the query in result evidence.")
 _PLACEHOLDER = re.compile(r"\{\{([a-zA-Z_][a-zA-Z_0-9]*)\}\}")

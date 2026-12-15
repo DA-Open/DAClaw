@@ -4,6 +4,8 @@
 }
 .dara-formal-evaluation .dara-formal-intro h1 { font-size: clamp(28px, 3vw, 34px); line-height: 1.25; }
 .dara-formal-evaluation .dara-formal-intro p { font-size: 14px; }
+.dara-formal-intro .dara-evaluation-modes { margin-inline-start: auto; background: var(--dara-card); }
+.dara-formal-evaluation .dara-evaluation-panel { box-shadow: 0 3px 12px -9px var(--dara-line); }
 .dara-evaluation .dara-formal-grid {
   grid-template-columns: minmax(0, 1fr) minmax(220px, 27%);
   grid-template-areas: "tasks overview" "tasks runs";
@@ -27,8 +29,13 @@
   font-size: 13px;
 }
 .dara-formal-overview button { justify-content: space-between; text-align: start; }
-.dara-formal-overview .dara-formal-overview-total { padding-inline: 10px; }
-.dara-formal-overview-scopes button { flex: 1 0 auto; gap: 5px; padding-inline: 5px; }
+.dara-formal-overview .dara-formal-overview-total {
+  padding: 7px 10px;
+  background: var(--dara-side);
+  border-color: transparent;
+}
+.dara-formal-overview-total:enabled strong { color: var(--dara-brand-accent); }
+.dara-formal-overview-scopes button { flex: 1 0 auto; gap: 5px; padding-inline: 5px; border-color: transparent; }
 .dara-formal-overview-scopes button span { white-space: nowrap; }
 .dara-formal-overview strong { font-size: 16px; line-height: 1.3; font-variant-numeric: tabular-nums; }
 .dara-formal-overview-total strong { font-size: 23px; }
@@ -74,7 +81,10 @@
 
 .dara-formal-cards {
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 275px), 1fr));
+  gap: 12px;
 }
+.dara-formal-cards .dara-formal-card { border-radius: 11px; padding-block: 14px; }
+.dara-formal-cards .dara-formal-card:not(:has(:disabled)):hover { border-color: var(--dara-brand-accent); }
 .dara-formal-cards .dara-evaluation-card.dara-formal-card:has(:checked) {
   border-color: var(--dara-brand-accent);
   background: var(--dara-brand-tint);
@@ -83,22 +93,31 @@
 .dara-formal-card input { accent-color: var(--dara-brand-accent); }
 .dara-formal-card input:focus-visible { outline: none; }
 
-.dara-formal-card-body { display: grid; flex: 1; min-width: 0; gap: 4px; overflow-wrap: anywhere; }
+.dara-formal-card-body { display: flex; flex-direction: column; align-self: stretch; flex: 1; min-width: 0; gap: 6px; overflow-wrap: anywhere; }
 .dara-formal-card-head { flex-wrap: nowrap; }
 .dara-formal-card-head strong { min-width: 0; font-size: 16px; font-weight: 650; line-height: 1.4; }
-.dara-formal-card-description { color: var(--dara-ink); font-size: 14px; line-height: 1.55; }
+.dara-formal-card-description { flex: 1; color: var(--dara-muted); font-size: 14px; line-height: 1.55; }
 .dara-formal-availability {
+  display: inline-flex;
   flex: none;
-  padding: 2px 7px;
+  gap: 5px;
+  align-items: center;
+  line-height: 1.7;
   color: var(--dara-muted);
-  background: var(--dara-side);
-  border-radius: 6px;
   font-size: 13px;
 }
-.dara-formal-availability[data-ready="true"] { color: var(--dara-brand-accent); background: var(--dara-brand-tint); }
+.dara-formal-availability::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.dara-formal-availability[data-ready="true"] { color: var(--dara-brand-accent); }
 .dara-formal-card .dara-formal-expected { color: var(--dara-ink); font-weight: 550; }
 .dara-formal-card small.dara-formal-card-meta { display: flex; flex-wrap: wrap; gap: 1px 9px; }
-.dara-formal-card small.dara-formal-task-id { display: flex; align-items: baseline; gap: 6px; line-height: 1.45; }
+.dara-formal-card small.dara-formal-task-id {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding-block-start: 6px;
+  border-block-start: 1px solid var(--dara-line);
+  line-height: 1.45;
+}
 .dara-formal-task-id > span { flex: none; }
 .dara-formal-task-id bdi { min-width: 0; font-variant-numeric: tabular-nums; }
 .dara-formal-card-meta [data-inputs="missing"] { color: var(--dara-error); }
@@ -130,6 +149,12 @@
 .dara-formal-start-actions { flex: 0 0 auto; max-width: 100%; flex-direction: column; align-items: flex-start; }
 .dara-formal-start-actions a { font-size: 12px; }
 .dara-formal-start-actions button { min-height: 40px; text-align: start; }
+.dara-formal-start-actions button:disabled {
+  opacity: 1;
+  color: var(--dara-muted);
+  background: var(--dara-side);
+  border-color: var(--dara-line);
+}
 .dara-formal-start .dara-formal-quota { color: var(--dara-ink); font-variant-numeric: tabular-nums; }
 .dara-formal-empty { display: grid; justify-items: start; gap: 8px; }
 .dara-evaluation .dara-formal-grid .dara-evaluation-history { max-height: 235px; }
@@ -180,7 +205,7 @@
 
 @media (min-height: 480px) {
   .dara-research-content:has(.dara-formal-evaluation) { scroll-padding-block-start: 112px; }
-  .dara-formal-start { position: sticky; inset-block-start: 0; z-index: 2; box-shadow: 0 4px 12px -8px var(--dara-muted); }
+  .dara-formal-start { position: sticky; inset-block-start: 0; z-index: 2; box-shadow: var(--dara-shadow); }
 }
 
 @container formal-evaluation (max-width: 780px) {

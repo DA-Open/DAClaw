@@ -154,7 +154,7 @@ python -m "$mod.personal_cli" smoke longmemeval --data "$bank/longmemeval" --out
 python -m "$mod.extended_cli" smoke tau2 --data "$bank/tau2" --out retail-check --limit 1
 ```
 
-- data_suites 的输入目录为 official。使用 solve、--case 和 --formal-gpt 才会调用正式产品模型，单题上限 12 次。AgenticDataBench 仅接单个 output.csv，要求已核验报告引用一个完整查询，导出后检查 SHA-256。grade 另进程运行，须清除模型环境变量。用 DARA_METRIC_PYTHON 指向已装 pandas、NumPy、SciPy 的独立 Python。仅解析白名单字面参数，使用固定上游 compare_csv。DAComp-DA 导出 Markdown 与任务记录。图表打包与官方 rubric、GSB 评分还要独立核对。
+- data_suites 的输入目录为 official。使用 solve、--case 和 --formal-gpt 才会调用正式产品模型，单题上限 12 次。AgenticDataBench 仅接单个 output.csv，要求已核验报告引用一个完整查询，导出后检查 SHA-256。grade 另进程运行，须清除模型环境变量。命令行和正式工作台可用 DARA_METRIC_PYTHON 指向已装 pandas、NumPy、SciPy 的独立 Python 可执行文件绝对路径。工作台只将它传给 AgenticDataBench 的评分进程。未指定时使用服务自带的依赖。如依赖缺失或路径无效，仍可生成 CSV，标记待评。仅解析白名单字面参数，使用固定上游 compare_csv。DAComp-DA 导出 Markdown 与任务记录。图表打包与官方 rubric、GSB 评分还要独立核对。
 - MiuLifeBench Lite 使用 Node 24 和固定源码 0ff9685a。smoke 通过真实模拟器查店、回读商品，使用脚本模型，禁用外部裁判。solve、grade 均要求 --formal-gpt，且官方模拟用户和裁判使用独立 PA_LLM_API_KEY。控制台退出状态、done 和任务实际成功必须分开看。工具选择有独立上限，模拟用户与评分调用另计。未接通正式运行时不启动付费。
 - personal_cli 覆盖 longmemeval、memoryagentbench、mempabench、personamem-v3、pare、halo。extended_cli 覆盖 longmemeval-v2、agentabstain、tau2、dabstep、dv-world、bird-interact。使用各自同名题库目录。只有具备完整协议的入口才允许 formal。smoke 得到的组件分、官方历史回放、负对照与模型成绩分开保存。
 - 共享路径包括普通项目连接、对话、记忆和计划任务。协调器使用同一逐步决策循环。每天使用 Dara 不会加载模拟世界、裁判或官方金标。评测不取得真实账号的外部应用权限。网页付费目录仍限原有固定任务，批量和额外 CLI 的能力不会自动发布到网页。

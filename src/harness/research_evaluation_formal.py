@@ -2,6 +2,7 @@
 
 import asyncio
 from hashlib import sha256
+from importlib.util import find_spec
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -430,6 +431,16 @@ class FormalEvaluationRunner:
             return {}, "服务端缺少固定表格样例或上游评分素材。"
         return {"DARA_EVAL_SOFFICE": str(office)}, None
 
+    def _csv_grader(self) -> dict[str, str] | None:
+        """Only the independent comparison process uses this optional interpreter."""
+        python = self.environ.get("DARA_METRIC_PYTHON")
+        if python:
+            path = Path(python)
+            if path.is_absolute() and _check_path(path) and os.access(path, os.X_OK):
+                return {"DARA_METRIC_PYTHON": python}
+            return None
+        return {} if all(find_spec(name) for name in ("numpy", "pandas", "scipy")) else None
+
     def configured(self) -> bool:
         root, problem = self._setup()
         return problem is None and any(self._dependency(root, suite)[1] is None for suite in (*FORMAL_SUITES, *SAMPLES))
@@ -454,8 +465,11 @@ class FormalEvaluationRunner:
             mode = "inspect" if spec.blocked or not spec.calls else ("graded" if suite == "dabstep" else "sample")
             replay = suite == "spider2" and not reason and spider_replay_available(root / "official" / suite)
             kind = assessment_kind(suite, isolated_datasci=isolated, replay=replay)
+            description = spec.description
+            if suite == "agenticdatabench" and not problem and self._csv_grader() is None:
+                kind, description = "pending", "可生成 CSV。服务端需配置独立表格评分环境。"
             benchmarks.append(dict(id=suite, group=spec.group, label=spec.label, task=spec.task,
-                                   description=spec.description, available=problem is None, reason=problem,
+                                   description=description, available=problem is None, reason=problem,
                                    mode=mode, inputs=input_scope(suite, inputs, replay=replay), max_model_calls=spec.calls,
                                    assessment_kind=kind))
         enabled = any(card["available"] for card in benchmarks)
@@ -518,6 +532,12 @@ class FormalEvaluationRunner:
         dependencies = {}
         if suite == "datascibench" and self.environ.get("DARA_EVAL_DATASCI_RUNTIME") == "wsl-ubuntu-docker":
             dependencies["DARA_EVAL_DATASCI_RUNTIME"] = "wsl-ubuntu-docker"
+        if suite == "agenticdatabench":
+            grader = self._csv_grader()
+            if grader is None:
+                result["assessment"]["detail"] = "已保留 CSV，服务端需配置独立表格评分环境。"
+                return
+            dependencies.update(grader)
         if suite == "memoryagentbench":
             python = self.environ.get("DARA_EVAL_MAB_PYTHON")
             if python and Path(python).is_absolute() and _check_path(Path(python)):

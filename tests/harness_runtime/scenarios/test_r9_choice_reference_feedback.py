@@ -17,7 +17,8 @@ from .test_data_analysis_end_to_end import query_refs, written_artifact
 @pytest.mark.parametrize(("goal", "chosen", "other"), [
     ("Choose a greenhouse fan based on its airflow. Give only the choice label.", "J", "K"),
     ("选择承载量较高的起重设备，只填写选项字母。", "M", "N"),
-], ids=["ventilation", "materials-handling"])
+    ("选择每小时发电量更高的机型，只写小写选项。", "p", "q"),
+], ids=["ventilation", "materials-handling", "lowercase"])
 async def test_choice_feedback_repairs_the_artifact_with_the_same_query(tmp_path, goal, chosen, other):
     readings = tmp_path / "readings.csv"
     readings.write_text(f"choice,reading\n{chosen},29\n{other},13\n", encoding="utf-8")

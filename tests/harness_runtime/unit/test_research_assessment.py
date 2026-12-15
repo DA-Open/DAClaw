@@ -2,10 +2,13 @@
 
 from hashlib import sha256
 import json
+from pathlib import Path
+import sys
 
 import pytest
 
 from harness import research_evaluation_formal as formal
+from harness.contracts import Actor
 from harness.research_assessment import pending, project
 from harness.research_benchmarks import check_files, SAMPLES
 
@@ -106,3 +109,43 @@ def test_interrupted_agent_and_user_share_one_budget(tmp_path):
     user.write_text("user\n" * 3)
     formal._recover_attempts(tmp_path, suite, result)
     assert result["model_calls"] == 6
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode,ready", [("explicit", True), ("bundled", True), ("invalid", False), ("missing", False)])
+async def test_csv_grading_runtime_is_grade_only(tmp_path, monkeypatch, mode, ready):
+    suite = "agenticdatabench"
+    interpreter = str(Path(sys.executable).resolve())
+    config = {"explicit": interpreter, "invalid": "wrong/python"}
+    environment = {"OPENAI_API_KEY": "dummy"}
+    if mode in config:
+        environment["DARA_METRIC_PYTHON"] = config[mode]
+    runner = formal.FormalEvaluationRunner(environ=environment)
+    monkeypatch.setattr(formal, "find_spec", lambda name: name != "scipy" or mode in {"bundled", "invalid"})
+    monkeypatch.setattr(runner, "_setup", lambda: (tmp_path, None))
+    monkeypatch.setattr(formal, "check_files", lambda *args: "present")
+    actor = Actor(scope_id="test", actor_id="demo")
+    card = next(row for row in runner.catalog(actor)["benchmarks"] if row["id"] == suite)
+    assert card["available"] and card["assessment_kind"] == ("task" if ready else "pending")
+    assert interpreter not in str(card)
+    solve, problem = runner._dependency(tmp_path, suite)
+    assert problem is None and "DARA_METRIC_PYTHON" not in runner._child_environment(str(tmp_path), solve)
+
+    path = tmp_path / "sample" / formal._sample_artifact(suite)
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"csv")
+    (tmp_path / "sample.json").write_bytes(b"{}")
+    result = formal._receipt(suite) | dict(submission_sha256=sha256(path.read_bytes()).hexdigest())
+
+    async def grade(root, folder, stage, args, env):
+        assert ready and stage == "grade" and not env.keys() & formal._CREDENTIAL_NAMES
+        assert env.get("DARA_METRIC_PYTHON") == config.get(mode)
+        record = verdict(result, False) | {"trial_sha256": formal._trial_digest(folder)}
+        (folder / "assessment.json").write_text(json.dumps(record))
+        return 0
+
+    monkeypatch.setattr(runner, "_invoke", grade)
+    await runner._assess(tmp_path, tmp_path, suite, result)
+    assert result["grading"] == ("failed" if ready else "ungraded")
+    if not ready:
+        assert "独立表格评分环境" in result["assessment"]["detail"]
