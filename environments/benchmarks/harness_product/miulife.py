@@ -280,7 +280,8 @@ async def solve(sim, work, case, budget, *, agent_only=False, role_budget=None, 
             initial += ('\n可用 wait {"minutes":1}、say {"text":"..."}、done {"summary":"..."}。'
                         '需要用户答复时选择 say，只有完成后才选择 done。')
         if role_budget is not None:
-            initial += '\n每条 say 由用户模拟器处理，也从同一预算计费。用户可能不回复，继续按实际工具证据判断下一步。'
+            initial += (f'\n每次需要用户答复的 say 还需 {NATIVE_USER_VOTES} 次模型请求。请尽早合并必要问题，'
+                        '留出确认后执行和收尾的预算。用户可能不回复，按实际证据决定下一步。')
         if managed:
             initial += INLINE_EVIDENCE_INSTRUCTIONS
             initial += (' describe 可用 {"operations":["app.tool","app.tool"]} 读取最多 4 个真实工具签名。'
@@ -305,9 +306,12 @@ async def solve(sim, work, case, budget, *, agent_only=False, role_budget=None, 
                 return Action("stop", {"reason": "shared_model_budget_exhausted"} if role_budget else {})
             turn_limits = ClosingBudget(available, budget, reserved=limits.reserved)
             closing = managed and turn_limits.closing(len(model.calls), len(history))
+            left = available - len(model.calls)
+            closing_actions = 'done {"summary":"..."}, say {"text":"..."}, or stop'
+            if role_budget is not None and left <= NATIVE_USER_VOTES:
+                closing_actions = 'done {"summary":"..."} or stop'
             message = decision_prompt(initial, history, ledger=ledger if managed else None, closing=closing,
-                                      calls_left=available-len(model.calls) if managed else None,
-                                      closing_actions='done {"summary":"..."}, say {"text":"..."}, or stop',
+                                      calls_left=left if managed else None, closing_actions=closing_actions,
                                       worker_summary=managed, inline_evidence=managed)
             with turn_limits.permit(model, closing):
                 turn = await product_turn(system, api, cid, message, f"decision-{len(history)}")

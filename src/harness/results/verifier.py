@@ -25,7 +25,7 @@ the passed verification belongs to the same ``result_ref``.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol
@@ -315,6 +315,15 @@ class CapabilityVerifier:
         self._features = features or {}
 
     async def verify(self, result: CandidateResult, task: Task) -> VerificationResult:
+        verdict = await self.verify_with_repair(result, task, None)
+        assert verdict is not None
+        return verdict
+
+    async def verify_with_repair(
+        self, result: CandidateResult, task: Task,
+        repair: Callable[[list[CheckResult]], Awaitable[bool]] | None,
+    ) -> VerificationResult | None:
+        """Run the checks once. Only a scheduled correction defers recording the verdict."""
         checks: list[CheckResult] = []
         unverified: list[str] = []
         effective = analysis_pack(task.capability_ref, task.agent_role, self._features.get(task.scope_id, FeatureFlags()))
@@ -367,6 +376,13 @@ class CapabilityVerifier:
         # pass on the schema alone.
         if not (acceptance.required_artifacts or acceptance.checks or acceptance.required_actions):
             unverified.append("the task has no acceptance conditions to check")
+        if repair is not None:
+            eligible = {"required_artifacts", "result_schema", "query_evidence"}
+            if not any(c.status is FAILED and c.id in {"required_artifacts", "result_schema"} for c in checks):
+                eligible.update(("required_sections", "report_numbers"))
+            failures = [c for c in checks if c.status is FAILED and c.id in eligible]
+            if failures and await repair(failures):
+                return None
         status = _overall(checks)
         if unverified and status is PASSED:
             status = INCONCLUSIVE
@@ -399,26 +415,6 @@ class CapabilityVerifier:
             )
         )
         return stored
-
-    async def preflight_analysis(self, result: CandidateResult, task: Task) -> list[CheckResult]:
-        """Check repairable delivery errors without recording a terminal verdict."""
-        effective = analysis_pack(task.capability_ref, task.agent_role, self._features.get(task.scope_id, FeatureFlags()))
-        pack = self._capabilities.resolve(effective)
-        structural = (await _required_artifacts(task, result, self._artifacts), _result_schema(pack, result))
-        failures = [check for check in structural if check is not None and check.status is FAILED]
-        ctx = CheckContext(
-            task=task, candidate=result, pack=pack, actor=Actor(scope_id=task.scope_id, actor_id=task.actor_id),
-            artifacts=self._artifacts, actions=await self._repos.actions.list_for_task(task.id),
-            artifact_records=self._repos.artifacts,
-        )
-        acceptance = effective_acceptance(task.acceptance, task.capability_ref, effective)
-        independent = {"query_evidence"}
-        checked = independent if failures else independent | {"required_sections", "report_numbers"}
-        specs = [spec for spec in acceptance.checks if spec.id in checked]
-        scheduled = {spec.id for spec in specs}
-        specs.extend(CheckSpec(id=key) for key in pack.required_checks if key in checked and key not in scheduled)
-        failures.extend([check for spec in specs if (check := await self._run(spec, ctx, pack, [])).status is FAILED])
-        return failures
 
     async def _run(self, spec: CheckSpec, ctx: CheckContext, pack: CapabilityPack, unverified: list[str]) -> CheckResult:
         if spec.id not in pack.verifiers:

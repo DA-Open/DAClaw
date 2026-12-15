@@ -118,6 +118,9 @@
 .dara-formal-start .dara-formal-quota { color: var(--dara-ink); font-variant-numeric: tabular-nums; }
 .dara-formal-empty { display: grid; justify-items: start; gap: 8px; }
 .dara-evaluation .dara-formal-grid .dara-evaluation-history { max-height: 235px; }
+.dara-formal-runs .dara-evaluation-history strong { overflow-wrap: anywhere; }
+.dara-formal-runs .dara-evaluation-history button:focus-visible { outline-offset: -2px; }
+.dara-formal-receipt .dara-formal-build-note { margin-inline-start: 7px; }
 .dara-formal-receipt:focus-visible, .dara-formal-filter select:focus-visible {
   outline: 2px solid var(--dara-accent); outline-offset: 2px;
 }

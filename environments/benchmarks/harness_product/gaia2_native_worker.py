@@ -27,6 +27,7 @@ _EVENT_LABEL = re.compile(r"[A-Za-z0-9_.-]{1,120}")
 _PAUSE = 0.5
 _OBSERVATION_LIMIT = 3200
 _EMPTY_COLLECTION_FIELDS = {"rent-a-flat.search-apartments": {"record_id", "apartment_id", "price", "bedrooms", "name", "saved"}}
+_SAVED_APARTMENTS = "rent-a-flat.list-saved-apartments"
 
 
 class _Unavailable(ValueError):
@@ -188,8 +189,20 @@ def _collection_snapshot(source, arguments, rows):
     return sha256(json.dumps([source, arguments, rows], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
+def _complete_saved_collection(source, arguments, result):
+    # This pinned CLI returns the whole current user's saved list as a keyed
+    # map. Search with saved_only uses the same set and applies name substring matching.
+    if (source != _SAVED_APARTMENTS or arguments or not isinstance(result, dict)
+            or result.keys() != {"status", "data"} or result["status"] != "success"
+            or not isinstance(result["data"], dict)):
+        return False
+    return all(isinstance(key, str) and isinstance(row, dict) and row.get("apartment_id") == key
+               and isinstance(row.get("name"), str) and row["name"] and row.get("saved") is True
+               for key, row in result["data"].items())
+
+
 def _collection_current(ref, schemas):
-    if ref["source"] != "rent-a-flat.search-apartments":
+    if ref["source"] not in {"rent-a-flat.search-apartments", _SAVED_APARTMENTS}:
         return False
     app, _, name = ref["source"].partition(".")
     argv = command_line(app, name, schemas[app][name]["parameters"], ref["arguments"])
@@ -198,6 +211,9 @@ def _collection_current(ref, schemas):
     except (subprocess.TimeoutExpired, OSError):
         return False
     if not isinstance(response, dict) or response.get("status") != "success":
+        return False
+    if ref["source"] == _SAVED_APARTMENTS and not (
+            ref.get("complete") and _complete_saved_collection(ref["source"], ref["arguments"], response)):
         return False
     rows = _collection(response)
     return rows is not None and _collection_snapshot(ref["source"], ref["arguments"], rows) == ref["snapshot"]
@@ -463,12 +479,17 @@ def _live_agent(public, channel, thread, apps, emit):
                 identifier = f"r{result_number}"
                 columns = ({name for row in rows for name in row}
                            if rows else set(_EMPTY_COLLECTION_FIELDS.get(action, ())))
+                complete = _complete_saved_collection(action, args, result)
+                if complete and not rows:
+                    columns = {"record_id", "apartment_id", "name", "saved"}
                 if len(collections) == 8:
                     evicted = next(iter(collections))
                     del collections[evicted], refs[evicted]
                 collections[identifier] = rows, columns
                 ref = {"id": identifier, "source": action, "arguments": args,
                        "snapshot": _collection_snapshot(action, args, rows)}
+                if complete:
+                    ref["complete"] = True
                 refs[identifier] = ref
                 choices = _field_choices(columns)
                 content = json.dumps({"result_id": identifier, "total": len(rows), "fields": choices["available_fields"],

@@ -12,7 +12,7 @@ from harness.action_planner import (
     INLINE_EVIDENCE_INSTRUCTIONS, Action, ClosingBudget, CollectionRef, CompletionCheck, GoalLedger, Observation, Page,
     RequiredGoal, Step, decision_prompt, decode_action, verified_progress,
 )
-from harness.cross_app import ComparisonRequest
+from harness.cross_app import CollectionLookup, ComparisonRequest
 from harness.evaluation_profile import FORMAL_EFFORT, FORMAL_MODEL
 
 from .gaia2_native_data import DATA_REVISION, PARTITIONS, SOURCE_COMMIT
@@ -101,6 +101,7 @@ def _completion_policy(goal, payload):
 
 
 _RENT_QUERY = "rent-a-flat.search-apartments"
+_RENT_LIST = "rent-a-flat.list-saved-apartments"
 _RENT_SAVE = "rent-a-flat.save-apartment"
 _RENT_REMOVE = "rent-a-flat.remove-saved-apartment"
 _BEDROOMS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6}
@@ -124,7 +125,8 @@ _ASK_IF_TIED = re.compile(
 def _removal_goals(name):
     return (
         RequiredGoal("locate_existing", "Identify the named saved property", "read", _RENT_QUERY,
-                     {"name": name, "saved_only": True}, identify=("apartment_id", "name", name)),
+                     {"name": name, "saved_only": True}, identify=("apartment_id", "name", name),
+                     lookup_from=CollectionLookup(_RENT_LIST, {}, contains=True)),
         RequiredGoal("remove_existing", "Verify removal from the saved list", "write", _RENT_REMOVE, {},
                      ("locate_existing",), selected_from="locate_existing", selected_arg="apartment_id"),
     )
@@ -137,7 +139,7 @@ def bind_public_request(request, apps):
     match = _RENT_CHANGE.fullmatch(request)
     comparative = re.search(r"\b(?:cheapest|lowest[- ]priced|most expensive|highest[- ]priced)\b", request, re.I)
     rental = re.search(r"\b(?:apartments?|propert(?:y|ies)|rentals?|bedrooms?)\b", request, re.I)
-    allowed_reads = frozenset({_RENT_QUERY, "rent-a-flat.list-saved-apartments"})
+    allowed_reads = frozenset({_RENT_QUERY, _RENT_LIST})
     if not match or (match["tail"].strip() and not _ASK_IF_TIED.fullmatch(match["tail"].strip())):
         if not (comparative and rental):
             return None, frozenset(), (), ""
@@ -368,7 +370,10 @@ async def solve(root, out, partition, scenario, clock, assets, native_python, ma
                     if (action.name not in allowed_reads and not managed
                             or managed and (request_changed or not completion.permits_write(action, tuple(history)))):
                         record["rejection"] = "condition_or_scope_unverified"
-                        history.append(Step(action, Observation("No operation ran. Recheck the requested object and prerequisite evidence.")))
+                        hint = "Recheck the requested object and prerequisite evidence."
+                        if managed and not request_changed:
+                            hint = completion.write_hint(action, tuple(history)) or hint
+                        history.append(Step(action, Observation("No operation ran. " + hint)))
                         write_json(out / "progress.json", trace)
                         continue
                 if action.name == "finish":
@@ -399,7 +404,9 @@ async def solve(root, out, partition, scenario, clock, assets, native_python, ma
                                 summary.update(status="incomplete", stop_reason="comparison_snapshot_unavailable")
                                 write_json(out / "progress.json", trace)
                                 break
-                        if any(g.collection_from == (action.name, action.arguments) for g in completion.goals):
+                        if any(g.collection_from == (action.name, action.arguments)
+                               or (g.lookup_from is not None and g.lookup_from.matches(action.name, action.arguments))
+                               for g in completion.goals):
                             controls.update(capture_collection=True, fence=True)
                     result = await _send(process, action, **controls)
                 except (TimeoutError, ConnectionError):
@@ -429,7 +436,6 @@ async def solve(root, out, partition, scenario, clock, assets, native_python, ma
                     observation += "\nResult truncated. Use narrower filters if available."
                 if result["messages"]:
                     observation += "\nNew user messages: " + json.dumps(result["messages"], ensure_ascii=False)
-                record["observation_sha256"] = digest(observation.encode())
                 payload = _observation_payload(result)
                 record.update(read_verified=result["read_verified"] is True and not (payload or {}).get("error"),
                               verified_write=result["verified_write"] is True and not (payload or {}).get("error"))
@@ -443,6 +449,22 @@ async def solve(root, out, partition, scenario, clock, assets, native_python, ma
                 ref = CollectionRef(**result["collection"]) if result.get("collection") and not result["truncated"] else None
                 if ref is not None:
                     record["collection"] = {"id": ref.id, "snapshot": ref.snapshot, "source": ref.source}
+                    if ref.complete:
+                        record["collection"]["complete"] = True
+                    if ref.complete and completion is not None:
+                        for requirement in completion.goals:
+                            if requirement.lookup_from and requirement.lookup_from.matches(ref.source, ref.arguments):
+                                identity, field, _ = requirement.identify
+                                if record["read_verified"] and action.name == "read_result":
+                                    fields = action.arguments.get("fields", ())
+                                    record["lookup_projection"] = {
+                                        "unfiltered": action.arguments.get("where", {}) == {},
+                                        "identity_fields": [key for key in (identity, field) if key in fields],
+                                    }
+                                elif not record["read_verified"]:
+                                    observation += f"\nTo establish uniqueness from this list, read all unfiltered pages with {identity} and {field}."
+                                break
+                record["observation_sha256"] = digest(observation.encode())
                 history.append(Step(action, Observation(observation, read_verified=record["read_verified"],
                                                        verified_write=record["verified_write"],
                                                        page=Page(**result["page"]) if result["page"] else None,

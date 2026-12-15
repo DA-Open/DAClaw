@@ -35,7 +35,7 @@ class CallBudget:
 
     def __post_init__(self):
         if (any(type(value) is not int or value < 0 for value in (self.total, self.solver, self.simulator, self.judge))
-                or self.solver + self.simulator + self.judge > self.total or not self.solver):
+                or self.total > 8 or self.solver + self.simulator + self.judge > self.total or not self.solver):
             raise ValueError("role allocations must fit the existing model call limit")
 
     def remaining(self, role):

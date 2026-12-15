@@ -82,6 +82,7 @@ async def solve(suite, root, out):
     turns = ProductTurns(out)
     start = time.monotonic()
     result = {"denominator": 1, "suite": suite, "task": TASKS[suite], "model": FORMAL_MODEL,
+              "run_sha256": digest((out / "run.json").read_bytes()),
               "reasoning_effort": meta["reasoning_effort"], "status": "failed", "steps": turns.trace, "score": None}
     try:
         with track_attempts(out):

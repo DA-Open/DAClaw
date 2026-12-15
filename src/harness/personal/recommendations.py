@@ -72,9 +72,11 @@ def choice_guidance(goal):
         return ""
     return (
         "For choices, apply relevant evidence before shortlisting. Say which constraint changes the choice. "
-        "For someone else, do not disclose or transfer the requester's preferences. Passive exposure alone "
-        "does not establish a preference. When using saved facts about a named subject, narrow the search "
-        "to that subject. If evidence is insufficient, offer a conditional option without inventing preferences."
+        "For someone else, apply the requester's budget or logistics when relevant. Establish the recipient's preferences "
+        "from evidence about them and keep the requester's preferences private. Narrow saved facts to a named subject. "
+        "Check the subject and relevance of recent_context_only facts. Passive activity alone does not establish a preference. "
+        "Apply feedback to its original choice and stated scope. If applicable evidence conflicts, use a current explicit "
+        "correction or clarify a material conflict. If evidence is insufficient, offer a conditional option."
     )
 
 

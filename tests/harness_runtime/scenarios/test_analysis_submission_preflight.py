@@ -1,6 +1,7 @@
 """Exercise repair and final verification through the production task and tool path."""
 
 import json
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -20,7 +21,7 @@ SQL = "SELECT period, SUM(units) AS units FROM sales GROUP BY 1 ORDER BY 1"
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["schema", "markdown", "still_wrong", "compact"])
-async def test_analysis_submission_preflight(tmp_path, case):
+async def test_analysis_submission_preflight(tmp_path, case, monkeypatch):
     data = tmp_path / "sales.csv"
     data.write_text("period,units\nNorth quarter,2\nNorth quarter,3\n", encoding="utf-8")
     compact = case == "compact"
@@ -94,6 +95,8 @@ async def test_analysis_submission_preflight(tmp_path, case):
     model = ScriptedModelAdapter(script, max_output_tokens=8192)
     repos = InMemoryRepositories()
     system = make_system(tmp_path, repos, model)
+    numbers = AsyncMock(wraps=system.verifier._checkers["report_numbers"])
+    monkeypatch.setitem(system.verifier._checkers, "report_numbers", numbers)
     async with system.lifespan(), api_client(system) as api:
         created = await api.post("/tasks", headers={"Idempotency-Key": "submission-preflight"}, json={
             "goal": "Use the input table to report units sold in the North quarter.", "capability_ref": "data_analysis@5",
@@ -115,5 +118,7 @@ async def test_analysis_submission_preflight(tmp_path, case):
     assert {check.id: check.status for check in terminal.checks}["report_numbers"] == (
         "failed" if case == "still_wrong" else "passed"
     )
+    # A corrected submission must be rechecked, a valid one must not be read a second time.
+    assert numbers.await_count == (1 if compact else 2)
     events = await repos.events.list(ACTOR.scope_id, task_id=task_id)
     assert sum(event.type is EventType.VERIFICATION_RECORDED for event in events) == 1

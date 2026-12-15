@@ -39,8 +39,9 @@ def revision():
         return subprocess.check_output([binary, *args], cwd=root, env=env, timeout=15)
 
     sha, *tree = git("rev-parse", "HEAD", "HEAD^{tree}").decode("ascii").splitlines()
-    diff = git("diff", "--binary", "HEAD", "--", "src/harness")
-    untracked = git("ls-files", "-z", "--others", "--exclude-standard", "src/harness")
+    inputs = ("src/harness", "environments/benchmarks/harness_product", "packaging/release/candidate-version.txt")
+    diff = git("diff", "--binary", "HEAD", "--", *inputs)
+    untracked = git("ls-files", "-z", "--others", "--exclude-standard", *inputs)
     additions = {name: digest((root / name).read_bytes()) for name in untracked.decode().split("\0") if name}
     adapter = {path.name: digest(path.read_bytes()) for path in sorted(Path(__file__).parent.glob("*.py"))}
     return {"candidate_version": (root / "packaging/release/candidate-version.txt").read_text().strip(),

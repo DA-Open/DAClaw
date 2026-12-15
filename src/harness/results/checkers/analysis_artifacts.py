@@ -308,7 +308,7 @@ def _answer(text: str) -> str:
         if active:
             answer.append(line)
     if not "\n".join(answer).strip():
-        raise AnalysisEvidenceError("the analysis needs a nonempty Markdown Answer section")
+        raise AnalysisEvidenceError("analysis Answer: [invalid_reference] [answer_section] Add a nonempty Markdown Answer section.")
     return "\n".join(answer)
 
 
@@ -343,9 +343,12 @@ async def report_numbers(spec, ctx, *, check_text=_current_text,
                     raise AnalysisEvidenceError(
                         f"evidence[{index}]: CSV append is unverified ({reason}). {stack_review_guidance(reason)}"
                     )
-        text, problem = await ctx.read_text("analysis")
+        text, _ = await ctx.read_text("analysis")
         if text is None:
-            raise AnalysisEvidenceError("the analysis Markdown is unavailable: " + problem)
+            raise AnalysisEvidenceError(
+                "analysis Answer: [invalid_reference] [analysis_artifact_unavailable] "
+                "Submit the readable Markdown artifact from this task."
+            )
         # A Markdown answer is the deliverable, even if a chart or brief was also requested.
         refs.extend(await _number_location("analysis Answer", check_text(evidence, _answer(text), answer=True)))
         refs.extend(await _number_location("summary", check_text(evidence, ctx.candidate.summary)))

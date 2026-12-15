@@ -30,7 +30,9 @@ function stepTitle(step: Step) {
 }
 const ended = (status: string) => ["succeeded", "failed", "cancelled"].includes(status);
 
-export function HarnessTaskPanel({ client, id, close }: {client: HarnessClient; id: string; close: () => void}) {
+export function HarnessTaskPanel({ client, id, close, failureTitle }: {
+  client: HarnessClient; id: string; close: () => void; failureTitle?: string;
+}) {
   const [task, setTask] = useState<Task>();
   const [details, setDetails] = useState<{request: string; text: string}>();
   const [feedback, setFeedback] = useState("");
@@ -51,12 +53,15 @@ export function HarnessTaskPanel({ client, id, close }: {client: HarnessClient; 
         setTask(fresh);
         if (!ended(fresh.status) || fresh.unsettled_actions.length) timer = window.setTimeout(read, 3500);
       } catch (e) {
-        if (!ctrl.signal.aborted) { setError(String(e)); setTask(undefined); setDetails(undefined); setSteps(undefined); }
+        if (!ctrl.signal.aborted) {
+          setError(failureTitle ? "暂时无法读取任务详情，请稍后再试。" : String(e));
+          setTask(undefined); setDetails(undefined); setSteps(undefined);
+        }
       }
     }
     void read();
     return () => { ctrl.abort(); window.clearTimeout(timer); };
-  }, [busy, client, path, refresh]);
+  }, [busy, client, failureTitle, path, refresh]);
   async function act(operation: () => Promise<unknown>, success = "") {
     if (inFlight.current) return;
     inFlight.current = true;
@@ -66,7 +71,8 @@ export function HarnessTaskPanel({ client, id, close }: {client: HarnessClient; 
       setFeedback(success);
     } catch (problem) {
       setError(problem instanceof HarnessError && problem.status === 409
-        ? "任务状态已变化，已重新读取。请核对最新信息后再操作。" : String(problem));
+        ? "任务状态已变化，已重新读取。请核对最新信息后再操作。"
+        : failureTitle ? "暂时无法完成此操作，请稍后再试。" : String(problem));
     } finally {
       inFlight.current = false;
       setBusy(false);
@@ -79,7 +85,7 @@ export function HarnessTaskPanel({ client, id, close }: {client: HarnessClient; 
     {task && <><div className="dara-panel-line dara-task-heading"><h3>{task.goal}</h3>
       <p role="status" className="dara-task-status" data-state={task.status}>{task.cancel_requested && !ended(task.status)
       ? "已请求取消，等待任务停止" : waits[task.wait_condition ?? ""] ?? statuses[task.status] ?? task.status}</p></div>
-      {task.error && <p>{task.error.message}</p>}
+      {failureTitle ? task.status === "failed" && <p>{failureTitle}</p> : task.error && <p>{task.error.message}</p>}
       {task.pending_approvals.map(a => <article key={a.action_id}><h3>待审批 · {a.tool}</h3>
         {a.args_ref && <button type="button" className="dara-secondary" disabled={busy} onClick={() => void act(async () =>
           setDetails({request: a.request_hash, text: await client.artifact("/artifacts/" + pathId(a.args_ref!))}))}>查看请求参数</button>}

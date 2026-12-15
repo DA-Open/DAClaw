@@ -143,6 +143,11 @@ def _check_receipt(check):
         r"\[(uncited_(?:number|percentage|derived_statistic):(?:ambiguous_cell|no_same_period_cell|no_matching_value)"
         r"|(?:number|percentage|derived_statistic)_value_mismatch|period_mismatch|invalid_reference"
         r"|percentage_scale|rounding_difference)\]", text)
+    subcode = re.search(
+        r"\[(misplaced_reference|spelled_out_quantity|answer_section|placeholder_binding|query_evidence_unavailable"
+        r"|reference_column|reference_row|reference_period_column|non_numeric_cell)\]", text)
+    if subcode:
+        row["cause"] = subcode[1]
     location = re.match(r"(analysis Answer|summary|evidence\[\d{1,5}\]|report)(?=:| )", text)
     position = re.search(r"\bline (\d{1,7})(?:, column (\d{1,7}))?:", text)
     row["reason"] = code[1] if code else "unclassified"

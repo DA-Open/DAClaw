@@ -42,6 +42,8 @@ FAILURES = {
     "report_numbers": "报告中有数字无法由引用的查询结果核实，未评分。",
     "verification_failed": "交付未通过产品核验，未评分。",
     "model_budget_exhausted": "达到模型调用上限，任务尚未完成。",
+    "shared_model_budget_exhausted": "剩余请求不足以完成下一回合，已保留进度，未评分。",
+    "unverified_worker_decision": "本轮操作未通过核验，任务未提交。",
     "awaiting_simulator": "仍需模拟用户回复，未代替用户作出决定。",
     "model_error": "模型调用未完成，未取得可评分的终态。",
 }

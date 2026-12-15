@@ -307,8 +307,9 @@ def task_brief(task: Task, artifacts: Sequence[Artifact]) -> str:
     if task.capability_ref.startswith("data_analysis@") and _entity_review(task.goal):
         parts.append(
             "## Entity checks\nFor entity totals compare raw and normalized groups, preferably in one query. "
-            "Check source identifiers and join counts. Preserve non-Latin letters and digits. Never merge on "
-            "empty keys. Keep ambiguous matches separate. Count each transaction once and report the rule."
+            "Check source IDs and join counts. Prefer lower, trim and literal replacements to path-like escapes. "
+            "Preserve non-Latin letters and digits. Never merge on empty keys. Keep ambiguous matches separate. "
+            "Count each transaction once and report the rule."
         )
     if task.checkpoint_ref:
         parts.append(

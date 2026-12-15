@@ -62,7 +62,7 @@ def test_two_source_worker_recovers_and_exports_unicode_group_totals(tmp_path, m
     def write(ctx, *, repair=False):
         if repair:
             feedback, = [message["content"] for message in ctx.messages if message.get("kind") == "analysis_preflight"]
-            assert "Recheck CSV " in feedback and "data row 0 (zero-based), column 'total'" in feedback
+            assert "Recheck CSV " in feedback and "data row 0 (zero-based), column 3 (one-based)" in feedback
         actual = re.search(r"\| All rows \| αθήνα \| (\d+) \|", demo.tool_text(ctx))[1]
         shown = actual if repair else str(int(actual) + 1)
         citation = json.dumps({"label": "top_total", "query_ref": query_ref(ctx), "column": "total", "row": 0,

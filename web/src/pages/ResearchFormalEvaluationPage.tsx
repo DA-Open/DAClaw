@@ -43,6 +43,7 @@ type Receipt = {
   submission_sha256: string | null;
   grading: "passed" | "failed" | "ungraded";
   assessment?: Assessment;
+  build?: { version: string; revision: string; modified: boolean } | null;
   product_worker?: boolean;
   judge: string | null;
   official_environment: boolean | null;
@@ -89,7 +90,8 @@ const copy = {
     empty: "暂无正式评测记录。", chooseTask: "查找评测任务",
     receipt: "正式评测回执", waiting: "正在等待运行回执。", reading: "正在读取运行回执…",
     cancel: "取消运行", cancelling: "取消中", failNote: "本次运行尚无有效评分。",
-    by: "评分器", calls: "模型请求", elapsed: "耗时", environment: "评分环境",
+    by: "评分器", calls: "模型请求", callsUnknown: "次数未记录", elapsed: "耗时", environment: "评分环境",
+    runVersion: "运行版本", modifiedBuild: "含本地改动",
     official: "官方", local: "本地环境", digest: "提交文件摘要",
     execution: "执行状态", review: "评估结果", executionPath: "执行路径",
     worker: "产品 Worker", noWorker: "未使用产品 Worker",
@@ -138,7 +140,8 @@ const copy = {
     empty: "There are no formal evaluation runs for this account.", chooseTask: "Find a benchmark", receipt: "Formal evaluation receipt",
     waiting: "Waiting for the run receipt.", reading: "Loading the run receipt…",
     cancel: "Cancel run", cancelling: "Cancelling", failNote: "No valid score is available for this run.",
-    by: "Judge", calls: "Model requests", elapsed: "Duration", environment: "Grading environment",
+    by: "Judge", calls: "Model requests", callsUnknown: "Count not recorded", elapsed: "Duration", environment: "Grading environment",
+    runVersion: "Run version", modifiedBuild: "Includes local changes",
     official: "Official", local: "Local environment", digest: "Submission digest",
     execution: "Execution status", review: "Assessment result", executionPath: "Execution path",
     worker: "Product Worker", noWorker: "Product Worker not used",
@@ -359,12 +362,22 @@ export default function ResearchFormalEvaluationPage({ account, client }: { acco
   const receipt = selected?.result;
   const terminal = selected && !active(selected);
   const reading = terminal && !receipt && !detailsLoaded && detailError?.id !== selected.id;
-  const assessment = terminal ? receipt?.assessment : undefined;
-  const legacyGrade = terminal && !assessment ? receipt?.grading : undefined;
+  const reportedAssessment = terminal ? receipt?.assessment : undefined;
+  const completed = selected?.status === "completed";
+  // A whole-task verdict must match the recorded grade for a completed run.
+  const assessment: Assessment | undefined = reportedAssessment?.kind === "task" && reportedAssessment.outcome !== "pending"
+    && (!completed || reportedAssessment.outcome !== receipt?.grading)
+    ? { kind: "task", outcome: "pending", label: "", detail: "" } : reportedAssessment;
+  const legacyGrade = completed && !assessment ? receipt?.grading : undefined;
   const ungraded = terminal && !assessment && !reading && (!legacyGrade || legacyGrade === "ungraded");
-  const completedUngraded = selected?.status === "completed" && receipt?.grading === "ungraded";
+  const completedUngraded = completed && receipt?.grading === "ungraded";
   const taskScored = assessment ? assessment.kind === "task" && assessment.outcome !== "pending"
     : legacyGrade === "passed" || legacyGrade === "failed";
+  const build = receipt?.build;
+  const version = typeof build?.version === "string" && build.version.trim();
+  const revision = typeof build?.revision === "string" && build.revision.trim();
+  const modelCalls = reportedCount(receipt?.model_calls ?? undefined);
+  const model = [receipt?.model, receipt?.reasoning_effort].filter(Boolean).join(" · ");
   const confirmRun = confirmation?.max_model_calls === 0 ? t.confirmNoModel : t.confirm;
   const quota = remaining !== undefined ? t.quota(remaining, limit) : limit !== undefined ? t.limitOnly(limit) : undefined;
   const focusSearch = () => search.current?.focus();
@@ -519,7 +532,7 @@ export default function ResearchFormalEvaluationPage({ account, client }: { acco
             <h2 id="dara-formal-receipt">{t.receipt}</h2>
             <span className="dara-formal-execution" aria-live="polite">{t.execution}<strong>{status(selected)}</strong></span>
           </div>
-          <p>{label(selected.suite)}{receipt && <> · {receipt.task}</>}</p>
+          <p className="dara-formal-receipt-text">{label(selected.suite)}{receipt && <> · {receipt.task}</>}</p>
           {selected.problem && <p className="dara-evaluation-error dara-formal-receipt-text">{selected.problem}</p>}
           {detailError?.id === selected.id && <p role="alert" className="dara-evaluation-error">{detailError.message}</p>}
           {active(selected) && <p>{t.waiting}</p>}
@@ -540,6 +553,9 @@ export default function ResearchFormalEvaluationPage({ account, client }: { acco
             {t.grading[legacyGrade]}
           </strong>}
           {receipt && <dl className="dara-evaluation-metrics">
+            {version && revision && <div><dt>{t.runVersion}</dt>
+              <dd><bdi>{version} · {revision}</bdi>{build?.modified === true && <small className="dara-formal-build-note">{t.modifiedBuild}</small>}</dd>
+            </div>}
             {receipt.mode && <div><dt>{t.purpose}</dt><dd>{t.modes[receipt.mode]}</dd></div>}
             {typeof receipt.product_worker === "boolean" && <div><dt>{t.executionPath}</dt>
               <dd>{receipt.product_worker ? t.worker : t.noWorker}</dd>
@@ -548,7 +564,7 @@ export default function ResearchFormalEvaluationPage({ account, client }: { acco
             {taskScored && (receipt.official_environment != null || receipt.recalc_method) && <div><dt>{t.environment}</dt>
               <dd>{receipt.official_environment == null ? "" : receipt.official_environment ? t.official : t.local}
                 {receipt.official_environment != null && receipt.recalc_method && " · "}{receipt.recalc_method}</dd></div>}
-            {receipt.model_calls != null && <div><dt>{t.calls}</dt><dd>{receipt.model_calls} · {[receipt.model, receipt.reasoning_effort].filter(Boolean).join(" · ")}</dd></div>}
+            <div><dt>{t.calls}</dt><dd>{modelCalls ?? t.callsUnknown}{model && <> · {model}</>}</dd></div>
             {receipt.elapsed_seconds != null && <div><dt>{t.elapsed}</dt><dd>{receipt.elapsed_seconds} s</dd></div>}
           </dl>}
           {receipt?.submission_sha256 && <details className="dara-evaluation-digest">

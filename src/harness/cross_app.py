@@ -49,6 +49,22 @@ View = Mapping[str, Snapshot]
 
 
 @dataclass(frozen=True)
+class CollectionLookup:
+    """An authorized full source and the direct lookup's candidate matching rule."""
+
+    source: str
+    arguments: dict
+    contains: bool = False
+
+    def __post_init__(self):
+        if not self.source or not isinstance(self.arguments, dict) or type(self.contains) is not bool:
+            raise ValueError("invalid collection lookup")
+
+    def matches(self, source, arguments):
+        return source == self.source and canonical_hash(arguments) == canonical_hash(self.arguments)
+
+
+@dataclass(frozen=True)
 class ComparisonRequest:
     version: str
     source: str

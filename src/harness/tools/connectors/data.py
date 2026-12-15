@@ -788,7 +788,9 @@ class DataConnector(_Base):
             )
         )
         # The model needs the reference to cite it; the preview alone does not carry it.
-        summary = (f"query_ref: {json_ref.id}\n" + _grain_summary(grain) + _quality_summary(quality)
+        export = ("Full CSV ready. To deliver it, use this query_ref as the sole submit_result.evidence entry.\n"
+                  if full_csv else "")
+        summary = (f"query_ref: {json_ref.id}\n" + export + _grain_summary(grain) + _quality_summary(quality)
                    + _normalization_note(sql) + result["preview"])
         if len(summary) > INLINE_CHARS:
             summary = summary[:INLINE_CHARS] + "\n[preview truncated; read the csv artifact for the rows]"

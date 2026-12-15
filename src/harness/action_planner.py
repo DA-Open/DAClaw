@@ -9,7 +9,7 @@ import json
 import re
 
 from .contracts import Actor, canonical_hash
-from .cross_app import Conflict, Unconfirmed
+from .cross_app import CollectionLookup, Conflict, Unconfirmed
 
 
 class PlanningBudgetExhausted(RuntimeError):
@@ -42,10 +42,11 @@ class CollectionRef:
     snapshot: str
     source: str
     arguments: dict
+    complete: bool = False  # The connector certifies the source returned its whole authorized scope.
 
     def __post_init__(self):
         if (any(not isinstance(value, str) or not value for value in (self.id, self.snapshot, self.source))
-                or not isinstance(self.arguments, dict)):
+                or not isinstance(self.arguments, dict) or type(self.complete) is not bool):
             raise ValueError("invalid collection receipt")
 
 
@@ -96,6 +97,7 @@ class RequiredGoal:
     identify: tuple[str, str, str] | None = None
     require_collection: bool = False
     candidate_constraints: dict | None = None
+    lookup_from: CollectionLookup | None = None
 
     def matches(self, step: Step) -> bool:
         if step.action.name != self.action or step.observation.blocked:
@@ -145,6 +147,7 @@ class CompletionCheck:
                     or (goal.require_collection and goal.collection_from is None)
                     or (goal.candidate_constraints is not None and goal.minimum is None)
                     or (goal.identify is not None and goal.proof != "read")
+                    or (goal.lookup_from is not None and goal.identify is None)
                     or (goal.collection_from is not None and goal.proof != "scan")
                     or (bool(goal.selected_arg) != bool(goal.selected_from))
                     or (goal.selected_from is not None and (goal.proof != "write" or goal.selected_from not in goal.after))):
@@ -211,10 +214,8 @@ class CompletionCheck:
         return max(position for position, _ in stream), ()
 
     @staticmethod
-    def _comparison(goal, stream):
-        # Candidate IDs and ordering values must be present in full, typed pages.
-        # The caller binds the immutable collection and filter on this requirement.
-        identifier, value_key = goal.minimum
+    def _complete_rows(stream, project):
+        """Rebuild full, consistent coverage by absolute offset from one snapshot and ordering."""
         pages, totals = {}, set()
         for _, step in stream:
             page = step.observation.page
@@ -223,30 +224,136 @@ class CompletionCheck:
                 body = step.observation.data if step.observation.data is not None else json.loads(step.observation.text)
                 items, total = body["items"], body["total"]
                 if type(total) is not int or not 0 <= total <= 5000 or not isinstance(items, list):
-                    return None, ()
+                    return None
                 end = min((page.index + 1) * page.size, total)
                 if len(items) != end - start * page.size or (page.next_index is None) != (end == total):
-                    return None, ()
+                    return None
                 totals.add(total)
                 for offset, item in enumerate(items, start * page.size):
-                    key, value = item[identifier], item[value_key]
-                    if any(field not in item or canonical_hash(item[field]) != canonical_hash(expected)
-                           for field, expected in (goal.candidate_constraints or {}).items()):
-                        return None, ()
-                    if (not isinstance(key, str) or not key or len(key) > 120
-                            or type(value) not in {int, float} or not -float("inf") < value < float("inf")):
-                        return None, ()
-                    pair = (key, value)
+                    pair = project(item)
                     if offset in pages and pages[offset] != pair:
-                        return None, ()
+                        return None
                     pages[offset] = pair
             except (KeyError, TypeError, ValueError):
-                return None, ()
+                return None
         if len(totals) != 1 or len(pages) != next(iter(totals)) or len({key for key, _ in pages.values()}) != len(pages):
+            return None
+        return pages.values()
+
+    @staticmethod
+    def _comparison(goal, stream):
+        identifier, value_key = goal.minimum
+
+        def project(item):
+            key, value = item[identifier], item[value_key]
+            if (not isinstance(key, str) or not key or len(key) > 120
+                    or type(value) not in {int, float} or not -float("inf") < value < float("inf")
+                    or any(field not in item or canonical_hash(item[field]) != canonical_hash(expected)
+                           for field, expected in (goal.candidate_constraints or {}).items())):
+                raise EvidenceMismatch("invalid comparison record")
+            return key, value
+
+        rows = CompletionCheck._complete_rows(stream, project)
+        if rows is None:
             return None, ()
-        best = (max if goal.maximize else min)((value for _, value in pages.values()), default=None)
-        winners = tuple(sorted(key for key, value in pages.values() if value == best))
+        best = (max if goal.maximize else min)((value for _, value in rows), default=None)
+        winners = tuple(sorted(key for key, value in rows if value == best))
         return max(position for position, _ in stream), winners
+
+    @staticmethod
+    def _named_lookup(goal, history, cutoff):
+        lookup = goal.lookup_from
+        identity, field, expected = goal.identify
+        origin = None
+        for index in range(cutoff + 1, len(history)):
+            step = history[index]
+            if lookup.matches(step.action.name, step.action.arguments):
+                origin = index
+        if origin is None:
+            return None, ()
+        source = history[origin].observation
+        ref = source.collection
+        if source.blocked or ref is None or not ref.complete or not lookup.matches(ref.source, ref.arguments):
+            return None, ()
+
+        streams = {}
+        for index in range(origin + 1, len(history)):
+            step = history[index]
+            obs, args = step.observation, step.action.arguments
+            if (step.action.name != "read_result" or obs.blocked or not obs.read_verified or obs.page is None
+                    or obs.collection != ref or args.get("result_id") != ref.id or args.get("where", {}) != {}):
+                continue
+            fields = args.get("fields")
+            if not isinstance(fields, list) or identity not in fields or field not in fields:
+                continue
+            stream = canonical_hash([args.get("order_by"), args.get("descending", False)])
+            streams.setdefault(stream, []).append((index, step))
+
+        def project(item):
+            key, name = item[identity], item[field]
+            if not isinstance(key, str) or not key or len(key) > 120 or not isinstance(name, str) or not name:
+                raise EvidenceMismatch("invalid identity record")
+            return key, name
+
+        proofs = []
+        for stream in streams.values():
+            rows = CompletionCheck._complete_rows(stream, project)
+            if rows is None:
+                continue
+            # The original direct query may return multiple substring matches.
+            # Exact naming and uniqueness both have to hold before a write.
+            matches = [(key, name) for key, name in rows if (
+                expected.lower() in name.lower() if lookup.contains else expected.casefold() == name.casefold())]
+            selected = (matches[0][0],) if len(matches) == 1 and matches[0][1].casefold() == expected.casefold() else ()
+            proofs.append((stream[-1][0], selected))
+        if not proofs:
+            return None, ()
+        if len({selected for _, selected in proofs}) != 1:
+            return max(position for position, _ in proofs), ()
+        return max(proofs)
+
+    @staticmethod
+    def _identity(goal, history, cutoff):
+        identity, field, expected = goal.identify
+        direct_at, winner = cutoff, ()
+        for index in range(cutoff + 1, len(history)):
+            step = history[index]
+            if not goal.matches(step) or not step.observation.read_verified:
+                continue
+            direct_at, winner = index, ()
+            records = (step.observation.data or {}).get("data")
+            if isinstance(records, dict):
+                records = list(records.values())
+            if not isinstance(records, list) or len(records) != 1 or not isinstance(records[0], dict):
+                continue
+            record = records[0]
+            selected, name = record.get(identity), record.get(field)
+            if (isinstance(selected, str) and 0 < len(selected) <= 120
+                    and isinstance(name, str) and name.casefold() == expected.casefold()):
+                winner = (selected,)
+                if goal.lookup_from is None:
+                    break
+        if goal.lookup_from is not None:
+            position, alternative = CompletionCheck._named_lookup(goal, history, cutoff)
+            if position is not None and position > direct_at:
+                return (position, alternative) if alternative else (None, ())
+        return (direct_at, winner) if winner else (None, ())
+
+    def _identity_for_write(self, goal, history, cutoff):
+        if goal.lookup_from is not None:
+            dependents = [item for item in self.goals if item.selected_from == goal.id and item.after == (goal.id,)]
+            for index in range(cutoff + 1, len(history)):
+                step = history[index]
+                if not step.observation.verified_write:
+                    continue
+                for dependent in dependents:
+                    if dependent.matches(step):
+                        at, choice = self._identity(goal, history[:index], cutoff)
+                        if choice == (step.action.arguments.get(dependent.selected_arg),):
+                            # A verified change consumes its pre-change evidence, even
+                            # if a later observation sees the collection after the change.
+                            return at, choice
+        return self._identity(goal, history, cutoff)
 
     def snapshot(self, history: tuple[Step, ...]) -> list[dict]:
         resolved = {}
@@ -265,25 +372,15 @@ class CompletionCheck:
                                   "ambiguity" if len(winners) > 1 and goal.allow_ambiguity else "pending")
                 elif goal.selected_from and resolved[goal.selected_from]["state"] in {"ambiguity", "empty"}:
                     status = "not_applicable"
+                elif goal.identify is not None:
+                    at, winners = self._identity_for_write(goal, history, cutoff)
+                    if at is not None:
+                        status = "verified"
                 else:
                     choice = resolved[goal.selected_from]["winners"] if goal.selected_from else ()
                     for index, step in entries:
                         present = (step.observation.verified_write if goal.proof == "write"
                                    else step.observation.read_verified)
-                        if present and goal.identify is not None:
-                            identity, field, expected = goal.identify
-                            data = step.observation.data or {}
-                            records = data.get("data")
-                            if isinstance(records, dict):
-                                records = list(records.values())
-                            if not isinstance(records, list) or len(records) != 1 or not isinstance(records[0], dict):
-                                continue
-                            record = records[0]
-                            selected = record.get(identity)
-                            if (not isinstance(selected, str) or not selected or len(selected) > 120
-                                    or not isinstance(record.get(field), str) or record[field].casefold() != expected.casefold()):
-                                continue
-                            winners = (selected,)
                         if present and (not goal.selected_from or (
                                 len(choice) == 1 and step.action.arguments.get(goal.selected_arg) == choice[0])):
                             status, at = "verified", index
@@ -314,6 +411,28 @@ class CompletionCheck:
 
     def manages_write(self, action: str) -> bool:
         return any(goal.proof == "write" and goal.action == action for goal in self.goals)
+
+    def write_hint(self, action: Action, history: tuple[Step, ...]) -> str | None:
+        rows = {row["id"]: row for row in self.snapshot(history)}
+        for goal in self.goals:
+            if goal.proof != "write" or goal.action != action.name or goal.selected_from is None:
+                continue
+            prerequisite = next(item for item in self.goals if item.id == goal.selected_from)
+            if prerequisite.lookup_from is None:
+                continue
+            selected = rows[prerequisite.id]
+            if selected["state"] == "verified":
+                if selected["winners"] != (action.arguments.get(goal.selected_arg),):
+                    return "Use the ID from the verified unique match."
+                continue
+            identity, field, _ = prerequisite.identify
+            if not any(rows[key]["state"] != "verified" for key in prerequisite.after):
+                cutoff = max((rows[key]["receipt"] for key in prerequisite.after), default=self.start - 1)
+                position, matches = self._named_lookup(prerequisite, history, cutoff)
+                if position is not None and not matches:
+                    return "The full list did not establish one exact match. Ask which record the user intends."
+            return f"Use an exact lookup or read every unfiltered page with {identity} and {field} from the same list."
+        return None
 
     def comparison_guard(self, action: Action, history: tuple[Step, ...]) -> CollectionRef | None:
         rows = {row["id"]: row for row in self.snapshot(history)}

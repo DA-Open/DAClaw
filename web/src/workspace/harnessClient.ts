@@ -38,6 +38,7 @@ export type Message = WorkspaceMessageFields & {
   reused_from_message_id?: string;
   id: string; position: number; version: number; kind: "user" | "assistant" | "reminder";
   status?: Status; text?: string; task_id?: string; reply_to?: string; result_ref?: string; workflow_id?: string;
+  failure_code?: "verification_failed" | "model_error" | "budget_exhausted";
   mode?: "text" | "transform" | "analysis";
   channel?: "feishu";
   notice?: { kind?: string; summary?: string; title?: string; topic?: string; status?: string; delivery?: { channel: string; status: string } };

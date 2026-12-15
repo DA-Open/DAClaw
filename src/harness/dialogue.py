@@ -1034,6 +1034,10 @@ class Dialogue:
         if formula := body.get("workbook_formula"):
             assistant["workbook_formula"] = {key: formula[key] for key in ("source_id", "revision", "version_event")}
         if task.capability_ref in FOREGROUND_TRANSFORMS | ANALYSIS_CAPABILITIES:
+            if task.status is TaskStatus.FAILED and task.error and task.error.code in {
+                ErrorCode.VERIFICATION_FAILED, ErrorCode.MODEL_ERROR, ErrorCode.BUDGET_EXHAUSTED,
+            }:
+                assistant["failure_code"] = task.error.code.value
             if not task.status.terminal and row["projection"].startswith("{"):
                 progress = json.loads(row["projection"]).get("progress")
                 if progress:

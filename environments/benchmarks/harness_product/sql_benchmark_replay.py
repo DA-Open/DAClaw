@@ -107,8 +107,10 @@ def _sqlite_csv(snapshot: Path, sql: str) -> bytes:
         connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1024 * 1024)
         connection.set_authorizer(_authorizer)
         deadline = monotonic() + 8
-        steps = iter(range(10_000))
-        connection.set_progress_handler(lambda: next(steps, None) is None or monotonic() > deadline, 1000)
+        # A 100k-row calendar join can take 20M+ VM instructions in under a
+        # second. Bound work separately from the unchanged wall-clock limit.
+        ticks = iter(range(10_000))
+        connection.set_progress_handler(lambda: next(ticks, None) is None or monotonic() > deadline, 4_000)
         result = connection.execute(sql)
         if result.description is None:
             raise ValueError("SQLite candidate did not produce a table")

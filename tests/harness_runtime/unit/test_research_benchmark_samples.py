@@ -93,11 +93,15 @@ def test_interrupted_run_binds_attempts_to_identity_and_budget_without_scoring(t
 def test_run_digest_rejects_replaced_provenance(tmp_path):
     suite = "longmemeval"
     receipt = formal._receipt(suite)
-    meta = dict(receipt, max_calls=SAMPLES[suite].calls, commit="a" * 40)
+    meta = dict(receipt, max_calls=SAMPLES[suite].calls, commit="a" * 40,
+                candidate_version="1.2.3", tracked_harness_dirty=False,
+                untracked_harness_sha256={"private/fixture.py": "b" * 64})
     payload = json.dumps(meta).encode()
     (tmp_path / "run.json").write_bytes(payload)
     _write_run(tmp_path, suite, {"prediction": "ok"}, run_sha256=sha256(payload).hexdigest())
     assert formal._sample_receipt(tmp_path, suite, receipt)[0] == "completed"
+    assert receipt["build"] == {"version": "1.2.3", "revision": "a" * 12, "modified": True}
+    assert "private" not in json.dumps(receipt)
     (tmp_path / "run.json").write_text(json.dumps(dict(meta, commit="b" * 40)))
     with pytest.raises(ValueError, match="different run"):
         formal._sample_receipt(tmp_path, suite, receipt)
@@ -133,3 +137,12 @@ def test_development_judge_must_match_verified_answer(tmp_path):
     predictions.write_text(json.dumps(dict(task_id="5", agent_answer="two")))
     with pytest.raises(ValueError):
         formal._sample_receipt(tmp_path, "dabstep", formal._receipt("dabstep"))
+
+def test_only_typed_build_fields_project_from_package():
+    result = {}
+    meta = dict(candidate_version="1.2.3", source="packaged_snapshot", commit="c" * 40)
+    for values in [dict(commit="local-path"), dict(candidate_version="/private"), dict(candidate_version=["1.0.0"])]:
+        formal._project_build(meta | values, result)
+    assert not result
+    formal._project_build(meta, result)
+    assert result == {"build": dict(version="1.2.3", revision="c" * 12, modified=False)}

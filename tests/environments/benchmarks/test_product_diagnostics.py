@@ -65,3 +65,18 @@ async def test_bounded_attempt_is_flushed_even_if_adapter_raises(tmp_path):
 def test_note_diagnostic_never_replaces_existing_score(reply, old, diagnostic):
     assert notes._asks_for_identifier(reply) is old
     assert notes._identifier_diagnostic(reply) is diagnostic
+
+@pytest.mark.parametrize("cause", ["spelled_out_quantity", "misplaced_reference"])
+def test_number_check_projects_subreason_without_rejected_text(cause):
+    check = CheckResult(id="report_numbers", status="failed",
+                        detail=f"analysis Answer: line 1, column 4: [invalid_reference] [{cause}] client 422")
+    row = _check_receipt(check)
+    assert row["cause"] == cause and "422" not in str(row)
+
+def test_unfunded_simulator_turn_is_not_a_failed_grade(tmp_path):
+    from environments.benchmarks.harness_product.sample_run import _failure_code
+    from harness.research_assessment import FAILURES
+
+    (tmp_path / "run.json").write_text('{"stop_reason":"shared_model_budget_exhausted"}')
+    reason = _failure_code(tmp_path, 9, 10)
+    assert reason == "shared_model_budget_exhausted" and "未评分" in FAILURES[reason]

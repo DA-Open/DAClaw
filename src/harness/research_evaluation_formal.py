@@ -97,6 +97,27 @@ def _receipt(suite: str) -> dict:
                 official_environment=None, recalc_method=None)
 
 
+def _project_build(meta: dict, result: dict) -> None:
+    # Only project a version and short commit, never Git paths or operator details.
+    version, sha = meta.get("candidate_version"), meta.get("commit")
+    if (isinstance(version, str) and re.fullmatch(r"[0-9]{1,9}(?:\.[0-9]{1,9}){2}", version)
+            and isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha)
+            and (meta.get("source") == "packaged_snapshot" or type(meta.get("tracked_harness_dirty")) is bool)):
+        result["build"] = dict(version=version, revision=sha[:12],
+                               modified=bool(meta.get("tracked_harness_dirty") or meta.get("untracked_harness_sha256")))
+
+
+def _bind_run(output, info, result, limit):
+    if "run_sha256" not in info:
+        return  # Legacy receipts have no provable build.
+    payload = _read(output / "run.json", _JSON_LIMIT)
+    meta = _document(payload)
+    if (sha256(payload).hexdigest() != info["run_sha256"] or meta.get("max_calls") != limit
+            or any(meta.get(k) != info.get(k) for k in ("suite", "task", "model", "reasoning_effort"))):
+        raise ValueError("submission belongs to a different run configuration")
+    _project_build(meta, result)
+
+
 def _submission(output: Path, suite: str) -> tuple[bytes, dict]:
     payload = _read(output / "summary.json", _JSON_LIMIT)
     summary = _document(payload)
@@ -112,7 +133,9 @@ def _submission(output: Path, suite: str) -> tuple[bytes, dict]:
             or "score" not in summary or summary["score"] is not None
             or summary.get("submission_sha256") != submission_hash):
         raise ValueError("invalid formal evaluation submission receipt")
-    return payload, dict(model_calls=calls, elapsed_seconds=elapsed, submission_sha256=submission_hash)
+    result = dict(model_calls=calls, elapsed_seconds=elapsed, submission_sha256=submission_hash)
+    _bind_run(output, summary, result, _MAX_MODEL_CALLS)
+    return payload, result
 
 
 def _grade(output: Path, suite: str, result: dict) -> dict:
@@ -167,6 +190,7 @@ def _recover_attempts(output, suite, result):
                 and meta.get("max_calls") == limit and 1 <= len(records) <= limit - len(user_calls)
                 and all(re.fullmatch(b"[0-9a-f]{64}", line) for line in records)):
             result["model_calls"] = len(records) + len(user_calls)
+            _project_build(meta, result)
         return
     if suite not in ("agenticdatabench", "dacomp-da", "miulife"):
         return
@@ -236,12 +260,7 @@ def _sample_receipt(output, suite, result):
             or type(info.get("verified")) is not bool):
         raise ValueError("invalid sample receipt")
     result.update(model_calls=calls, elapsed_seconds=elapsed)
-    if "run_sha256" in info:
-        payload = _read(output / "run.json", _JSON_LIMIT)
-        meta = _document(payload)
-        if (sha256(payload).hexdigest() != info["run_sha256"] or meta.get("max_calls") != spec.calls
-                or any(meta.get(k) != result[k] for k in ("suite", "task", "model", "reasoning_effort"))):
-            raise ValueError("sample belongs to a different run configuration")
+    _bind_run(output, info, result, spec.calls)
     if type(info.get("product_worker")) is bool:
         result["product_worker"] = info["product_worker"]
     if not info["verified"]:

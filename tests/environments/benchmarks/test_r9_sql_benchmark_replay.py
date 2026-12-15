@@ -75,3 +75,19 @@ def test_bird_material_inventory_does_not_mistake_public_data_for_scored_run(tmp
     assert result["with_dump_layout"] == ["example"]
     assert result["with_solution_sql"] == result["with_executable_test_cases"] == result["simulator_calls"] == 0
     assert result["official_scored"] is False
+
+def test_calendar_rollup_and_deadline_are_both_supported(sqlite_snapshot, monkeypatch):
+    # A real-sized complete scan with empty bins, independent of any benchmark answer.
+    with sqlite3.connect(sqlite_snapshot) as con:
+        con.execute("CREATE TABLE events AS WITH RECURSIVE seq(n) AS "
+                    "(VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<100000) SELECT n FROM seq")
+    con.close()
+    report = """WITH slots(i) AS (VALUES(0),(1),(2),(3),(4),(5),(6),(7),(8),(9),(10),(11))
+        SELECT i, count(DISTINCT CASE WHEN n % 2 = 0 THEN n END) AS evens
+          FROM slots LEFT JOIN events ON events.n % 10 = slots.i GROUP BY i ORDER BY i"""
+    rows = replay._sqlite_csv(sqlite_snapshot, report).splitlines()
+    assert len(rows) == 13 and rows[1] == b"0,10000" and rows[-1] == b"11,0"
+    times = iter((0., 9.))
+    monkeypatch.setattr(replay, "monotonic", lambda: next(times, 9.))
+    with pytest.raises(sqlite3.OperationalError, match="interrupted"):
+        replay._sqlite_csv(sqlite_snapshot, report)

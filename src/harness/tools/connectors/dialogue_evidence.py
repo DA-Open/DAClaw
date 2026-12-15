@@ -366,7 +366,7 @@ async def _search_facts(dialogue, actor, task, args, current):
     if len(rows) == 1 and not explicit and not multiple:
         # A search narrowed using a name copied from this turn's directory
         # cannot stand in for the user's clarification.
-        _, _, needs_choice = await _fact_catalogs(dialogue, actor, task)
+        _, _, needs_choice, _ = await _fact_catalogs(dialogue, actor, task)
     if needs_choice:
         selected = [{"kind": row["kind"], "title": row["title"], "next": "ask_user_to_choose"} for row in rows]
     else:
@@ -384,15 +384,25 @@ async def _fact_catalogs(dialogue, actor, task):
     catalogs = await successful_tool_results(
         actions, dialogue.delivery.artifacts, actor, task.id, "dialogue.search_facts")
     candidates, user_selected = set(), set()
+    recent_context, matched = set(), set()
     ambiguous = False
     for _, result in catalogs:
         data = result.data or {}
-        candidates.update(data.get("fact_candidates", ()))
-        user_selected.update(data.get("fact_user_selected", ()))
-        ambiguous |= data.get("fact_choice_required") is True
+        refs = data.get("fact_candidates", ())
+        explicitly_selected = data.get("fact_user_selected", ())
+        requires_choice = data.get("fact_choice_required") is True
+        candidates.update(refs)
+        user_selected.update(explicitly_selected)
+        ambiguous |= requires_choice
+        if data.get("recent_context_only") is True:
+            recent_context.update(refs)
+        else:
+            # A directory that asks the user to choose exposes no readable match
+            # beyond any fact the user has already selected.
+            matched.update(explicitly_selected if requires_choice else refs)
     # Repeating a search with a guessed title cannot resolve an earlier
     # ambiguity. Only the user's selection or request for multiple facts can.
-    return candidates, user_selected, ambiguous
+    return candidates, user_selected, ambiguous, recent_context - matched
 
 
 async def _fact_text(dialogue, actor, ref):
@@ -583,10 +593,12 @@ class DialogueEvidenceConnector(_Base):
                 await dialogue.task_guard(task)
                 return result
             elif name == "dialogue.read_fact":
-                candidates, user_selected, ambiguous = await _fact_catalogs(dialogue, actor, task)
+                candidates, user_selected, ambiguous, recent_only = await _fact_catalogs(dialogue, actor, task)
                 if ambiguous and args.ref in candidates and args.ref not in user_selected:
                     return _failed(ErrorCode.INVALID_REQUEST, _FACT_CLARIFY)
                 result = await _read_fact(dialogue, actor, task, args)
+                if args.ref in recent_only:
+                    result["scope"] = "recent_context_only"
             elif name == "dialogue.read_preference":
                 if args.ref not in entry["body"].get("personal_refs", ()):
                     raise NotFound("memory not found")

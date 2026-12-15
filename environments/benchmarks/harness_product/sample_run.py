@@ -164,7 +164,8 @@ def _failure_code(out, calls, limit):
         if not isinstance(evidence, dict):
             continue
         if evidence.get("stop_reason") in ("awaiting_simulator", "format_recovery_exhausted",
-                                           "goals_pending", "dispatch_failed", "closed_without_submission"):
+                                           "goals_pending", "dispatch_failed", "closed_without_submission",
+                                           "shared_model_budget_exhausted", "unverified_worker_decision"):
             return evidence["stop_reason"]
         attempts = evidence.get("model_calls")
         if (isinstance(attempts, list) and attempts and isinstance(attempts[-1], dict)

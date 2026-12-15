@@ -51,6 +51,8 @@ def test_role_limits_are_shared_across_probes_and_require_a_distinct_solver():
         budget.use("solver")
     with pytest.raises(ValueError, match="existing model call limit"):
         CallBudget(total=8, solver=4, simulator=3, judge=2)
+    with pytest.raises(ValueError, match="existing model call limit"):
+        CallBudget(total=9, solver=4, simulator=3, judge=2)
     with pytest.raises(ValueError, match="distinct"):
         separate_models("openai/gpt-6.2-sol", "gpt-6.2-sol")
     assert separate_models("openai/gpt-6.2-sol", "gpt-6.2-sol", allow_same_backbone=True) == "same_backbone_diagnostic"

@@ -131,14 +131,14 @@ class QueryTable:
 
     def number(self, reference: NumberReference) -> str:
         if reference.row >= len(self.rows):
-            raise AnalysisEvidenceError("[reference_row] number reference row is outside the query result")
+            raise AnalysisEvidenceError("[invalid_reference] [reference_row] Choose an existing zero-based data row.")
         if reference.column not in self.record.series_numeric_columns or self.columns.count(reference.column) != 1:
-            raise AnalysisEvidenceError("[reference_column] number reference column must be a unique numeric output")
+            raise AnalysisEvidenceError("[invalid_reference] [reference_column] Choose a unique numeric output column.")
         if self.columns.count("period") != 1:
-            raise AnalysisEvidenceError("[reference_period_column] number reference requires a unique period column")
+            raise AnalysisEvidenceError("[invalid_reference] [reference_period_column] Use a query with one period column.")
         row = self.rows[reference.row]
         if row[self.columns.index("period")] != reference.period:
-            raise AnalysisEvidenceError("[reference_period] number reference period does not match the selected query row")
+            raise AnalysisEvidenceError("[period_mismatch] [reference_period] Use the selected row's exact period.")
         value = row[self.columns.index(reference.column)]
         decimal(value)
         return value
@@ -148,9 +148,9 @@ def decimal(value: str) -> Decimal:
     try:
         number = Decimal(value.replace(",", "").replace("−", "-"))
     except InvalidOperation:
-        raise AnalysisEvidenceError("refer to a finite numeric cell") from None
+        raise AnalysisEvidenceError("[invalid_reference] [non_numeric_cell] Refer to a finite numeric cell.") from None
     if not number.is_finite():
-        raise AnalysisEvidenceError("refer to a finite numeric cell")
+        raise AnalysisEvidenceError("[invalid_reference] [non_numeric_cell] Refer to a finite numeric cell.")
     return number
 
 

@@ -48,6 +48,7 @@ from ..contracts import (
     BudgetReminderRecord,
     CandidateResult,
     Checkpoint,
+    CheckResult,
     ContextBuiltRecord,
     ContextBundle,
     ErrorCode,
@@ -353,9 +354,16 @@ class AgentRunner:
             if step is None:
                 continue  # retryable model failure, budget permitting
             if step.kind is StepKind.CANDIDATE_RESULT:
-                if effective in VERSIONED_ANALYSIS and await self._retry_analysis_submission(task, run, step, submission):
+                verify = getattr(self._verifier, "verify_with_repair", None)
+                if effective not in VERSIONED_ANALYSIS or verify is None:
+                    return await self._finish(task, run, step.candidate)
+                candidate = step.candidate.model_copy(update={"personal_preference": None})
+                verdict = await verify(candidate, task, lambda failures: self._retry_analysis_submission(
+                    task, run, candidate, submission, failures))
+                if verdict is None:
                     continue
-                return await self._finish(task, run, step.candidate)
+                run.add_artifacts(list(candidate.artifact_refs.values()))
+                return self._verified_outcome(run, verdict)
             outcome = await self._tools(task, run, step, wrap_up, run.steps)
             if outcome is not None:
                 return outcome
@@ -824,16 +832,17 @@ class AgentRunner:
 
     # -- result -----------------------------------------------------------------
 
-    async def _retry_analysis_submission(self, task: Task, run: _Run, step: AssistantStep, submission: ToolSpec) -> bool:
+    async def _retry_analysis_submission(
+        self, task: Task, run: _Run, candidate: CandidateResult, submission: ToolSpec, failures: list[CheckResult],
+    ) -> bool:
         # A resumed task can lose its source permissions. A missing report in
         # that case is not a formatting defect the model should try to repair.
-        if run.context.checkpoint is not None and not step.candidate.artifact_refs and any(
+        if run.context.checkpoint is not None and not candidate.artifact_refs and any(
             m.get("role") == "tool" and m.get("name") == "memory.read" and m.get("is_error")
             for m in run.messages
         ):
             return False
-        preflight = getattr(self._verifier, "preflight_analysis", None)
-        if preflight is None or run.analysis_rejected is not None or any(
+        if run.analysis_rejected is not None or any(
             message.get("kind") == _ANALYSIS_PREFLIGHT for message in run.messages
         ):
             return False
@@ -841,14 +850,13 @@ class AgentRunner:
         remaining = RemainingBudget.for_task(task, self._clock())
         if remaining.model_calls < 1 or remaining.seconds <= 0:
             return False
-        failures = await preflight(step.candidate, task)
-        if not failures:
-            return False
         artifacts, evidence = _analysis_receipt_ids(run.messages)
         details = "\n".join(f"- {check.id}: {check.detail[:300]}" for check in failures[:5])
         text = ("Submission preflight found problems. Correct these using this task's existing evidence and tool receipts. "
                 "Reuse valid outputs. Write a corrected artifact only when needed, then call submit_result alone.\n" + details)
-        if "analysis" not in step.candidate.artifact_refs and "analysis" in artifacts:
+        if evidence and any(c.id in {"query_evidence", "result_schema"} for c in failures):
+            text += "\nUse only supporting query_ref IDs in submit_result.evidence. Recent receipts: " + ", ".join(evidence[-4:])
+        if "analysis" not in candidate.artifact_refs and "analysis" in artifacts:
             text += f"\nA successful Markdown write returned {artifacts['analysis']}; use artifacts.analysis if it answers the task."
         calls = run.messages[-1].get("tool_calls", [])
         feedback = (msg.tool_result(calls[0]["id"], msg.SUBMIT_RESULT, text, is_error=True) | {"kind": _ANALYSIS_PREFLIGHT}
@@ -868,7 +876,7 @@ class AgentRunner:
         if needs_tools:
             if self._reminders.is_wrap_up(remaining) or tool_cost + submit_cost > remaining.total_tokens:
                 return False
-        run.analysis_rejected = step.candidate
+        run.analysis_rejected = candidate
         run.messages.append(feedback)
         await self._checkpoint(task, run, run.steps, pending=[], stage=_ANALYSIS_PREFLIGHT, action_ids=[])
         return True
@@ -886,7 +894,9 @@ class AgentRunner:
                 media_type="text/plain", content=candidate.summary.encode()))
             candidate = candidate.model_copy(update={"artifact_refs": {"reply": ref.id}})
         run.add_artifacts(list(candidate.artifact_refs.values()))
-        verification: VerificationResult = await self._verifier.verify(candidate, task)
+        return self._verified_outcome(run, await self._verifier.verify(candidate, task), preference)
+
+    def _verified_outcome(self, run: _Run, verification: VerificationResult, preference=None) -> TaskOutcome:
         if verification.status is VerificationStatus.PASSED:
             return self._outcome(
                 run,

@@ -31,6 +31,7 @@ const records = [
   run("task", "completed", {
     assessment: { kind: "task", outcome: "passed", label: "单题裁判通过", detail: "目标及交付证据均已核对。" },
     product_worker: true, grading: "passed", judge: "fixture task judge",
+    build: { version: "0.2.16", revision: "353693ea3512", modified: true },
   }),
   run("human", "completed", {
     assessment: { kind: "human", outcome: "pending", label: "主动提醒待人工评审", detail: "等待评价提醒的时机和帮助性。" },
@@ -41,6 +42,12 @@ const records = [
     product_worker: false,
   }, "数据源请求超时。\n证据读取阶段未完成。"),
   run("legacy", "completed", { grading: "passed", judge: "Legacy judge" }),
+  run("interrupted", "timed_out", {
+    model_calls: null, build: { version: "0.2.15", revision: "a".repeat(40), modified: false },
+  }, "工作进程在写入完整回执前退出。"),
+  run("inconsistent-score", "completed", {
+    assessment: { kind: "task", outcome: "passed", label: "暂存评分通过", detail: "尚未记入最终回执。" },
+  }),
 ];
 let browser;
 
@@ -123,6 +130,37 @@ test("a completed run distinguishes component checks from task scores and render
   await receipt.getByText("Legacy judge", { exact: true }).waitFor();
   assert.equal(await assessment.count(), 0);
   assert.equal(await receipt.getByText("执行路径", { exact: true }).count(), 0);
+});
+
+test("receipt version follows the selected run, with unknown request counts and unscored outcomes preserved", async t => {
+  const page = await preview(t, true);
+  const history = page.getByRole("region", { name: "Formal evaluation history" });
+  const receipt = page.getByRole("region", { name: "Formal evaluation receipt" });
+  const build = receipt.locator("dl > div").filter({ has: page.getByText("Run version", { exact: true }) });
+  const requests = receipt.locator("dl > div").filter({ has: page.getByText("Model requests", { exact: true }) });
+
+  await history.getByRole("button", { name: /^task/ }).click();
+  await build.getByText("0.2.16 · 353693ea3512", { exact: true }).waitFor();
+  await build.getByText("Includes local changes", { exact: true }).waitFor();
+  await history.getByRole("button", { name: /^interrupted/ }).click();
+  await build.getByText("0.2.15 · " + "a".repeat(40), { exact: true }).waitFor();
+  assert.equal(await build.getByText("Includes local changes", { exact: true }).count(), 0);
+  await requests.getByText(/^Count not recorded/).waitFor();
+  await receipt.getByText("Timed out", { exact: true }).waitFor();
+  await receipt.getByText("Not scored", { exact: true }).waitFor();
+  assert.equal(await receipt.getByText("Passed", { exact: true }).count(), 0);
+  assert.ok(await page.locator(".dara-research-content").evaluate(el => el.scrollWidth <= el.clientWidth));
+  if (evidence) await receipt.screenshot({ path: join(evidence, "运行中断-长版本号.png") });
+
+  await history.getByRole("button", { name: /^inconsistent-score/ }).click();
+  await receipt.getByText("The task has no score yet.", { exact: true }).waitFor();
+  assert.equal(await receipt.getByText("Passed", { exact: true }).count(), 0);
+  assert.equal(await receipt.getByText("暂存评分通过", { exact: true }).count(), 0);
+  assert.equal(await build.count(), 0);
+
+  await history.getByRole("button", { name: /^legacy/ }).click();
+  await receipt.getByText("Legacy judge", { exact: true }).waitFor();
+  assert.equal(await build.count(), 0);
 });
 
 test("English narrow history shows pending human review separately from delivery failure", async t => {

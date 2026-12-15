@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass
 
 from .analysis_evidence import AnalysisEvidenceError
-from .analysis_numbers import _PERIOD, _period, _period_near
+from .analysis_numbers import ReportPeriod, _calendar_matches, _period, _period_near
 
 _COMMENT_BLOCK = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
 _PIPE = re.compile(r"\\.|(\|)")
@@ -13,7 +13,6 @@ _DELIMITER = re.compile(r":?-+:?")
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 _BLOCK_START = re.compile(r"^ {0,3}(?:>|#{1,6}(?:[ \t]|$)|[-+*][ \t]|\d{1,9}[.)][ \t]|</?[A-Za-z])")
 _RAW_BLOCK = re.compile(r"^ {0,3}<(pre|script|style|textarea)(?=[\s>]|$)", re.I)
-_MONTH = tuple[str, int]
 
 
 def _cells(line: str) -> list[tuple[int, int]]:
@@ -31,13 +30,14 @@ def _cells(line: str) -> list[tuple[int, int]]:
     return list(zip([start, *(bar + 1 for bar in bars)], [*bars, end])) if start < end else []
 
 
-def _merge_periods(periods: list[_MONTH], conflict: str) -> _MONTH | None:
-    months = {month for _, month in periods}
-    years = {year for year, _ in periods if year}
-    if len(months) > 1 or len(years) > 1:
-        raise AnalysisEvidenceError(conflict)
+def _merge_periods(periods: list[ReportPeriod], conflict: str) -> ReportPeriod | None:
+    months = {month for _, month, _ in periods}
+    years = {year for year, _, _ in periods if year}
+    days = {day for _, _, day in periods if day is not None}
+    if len(months) > 1 or len(years) > 1 or len(days) > 1:
+        raise AnalysisEvidenceError(f"[period_mismatch] {conflict}. State one unambiguous date or period.")
     if months:
-        return next(iter(years), ""), next(iter(months))
+        return next(iter(years), ""), next(iter(months)), next(iter(days), None)
     return None
 
 
@@ -96,15 +96,15 @@ class ReportPeriods:
             else:
                 headings = []
 
-    def at(self, index: int, visible: str, position: int) -> _MONTH | None:
+    def at(self, index: int, visible: str, position: int) -> ReportPeriod | None:
         row = self.rows.get(index)
         if row is None:
             return _period_near(visible, position)
         column = next((n for n, (start, end) in enumerate(row.cells) if start <= position < end), None)
         header = row.headers[column] if column is not None else ""
-        row_period = _merge_periods([_period(match) for match in _PERIOD.finditer(visible)],
+        row_period = _merge_periods([_period(match) for match in _calendar_matches(visible)],
                                     "a numeric table row has an ambiguous period")
-        header_period = _merge_periods([_period(match) for match in _PERIOD.finditer(header)],
+        header_period = _merge_periods([_period(match) for match in _calendar_matches(header)],
                                        "the numeric column header has an ambiguous period")
         return _merge_periods([period for period in (row_period, header_period) if period],
                               "the table row period conflicts with its column header period")
