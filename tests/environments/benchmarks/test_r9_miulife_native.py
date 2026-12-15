@@ -17,7 +17,7 @@ from harness.runtime.models import ScriptedModelAdapter, result_step
 
 
 @contextmanager
-def responses(reply):
+def responses(reply, usage=None):
     seen = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -27,7 +27,7 @@ def responses(reply):
         def do_POST(self):
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             seen.append((request, self.headers.get("Authorization")))
-            body = json.dumps({"choices": [{"message": {"content": json.dumps(reply(request))}}]}).encode()
+            body = json.dumps({"choices": [{"message": {"content": json.dumps(reply(request))}}], "usage": usage}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -50,7 +50,8 @@ def action(name, **arguments):
 
 def test_each_native_attempt_is_charged_and_explicit_variant_required():
     budget = RoleBudget(5, 2, used={"agent": 2, "user": 0, "judge": 0})
-    with responses(lambda _: {}) as (endpoint, calls):
+    usage = {"prompt_tokens": 40, "prompt_tokens_details": {"cached_tokens": 17}, "comment": "private-field"}
+    with responses(lambda _: {}, usage) as (endpoint, calls):
         with pytest.raises(ValueError, match="authorized"):
             endpoint.validate("upstream_default")
         with native_role(endpoint, "loopback_test", "user", budget) as role:
@@ -63,6 +64,9 @@ def test_each_native_attempt_is_charged_and_explicit_variant_required():
                 assert client.post(url, json=payload, headers=headers).status_code == 429
     assert len(calls) == 1 and calls[0][1] is None
     assert budget.denied and budget.evidence()["model_calls_by_role"] == {"agent": 2, "user": 1, "judge": 0}
+    meter, = budget.evidence()["native_measurements"]
+    assert meter["role"] == "user" and "private-field" not in str(meter)
+    assert meter["native_usage"]["fields"]["prompt_tokens_details.cached_tokens"]["value"] == 17
 
 
 @pytest.fixture
@@ -105,6 +109,9 @@ async def test_pinned_cli_user_worker_state_and_independent_grade(tmp_path, arch
     assert result["status"] == "submitted" and result["completed"] is True
     assert result["actions"] == ["say", "say", "phone.get_location", "done"] and len(result["receipts"]) == 4
     assert len(user_requests) == 6 and result["model_calls_by_role"] == {"agent": 4, "user": 6, "judge": 0}
+    assert len(result["model_measurements"]) == 4
+    assert len(result["native_measurements"]) == 6
+    assert all(m["native_usage"]["status"] == "unknown" for m in result["native_measurements"])
     assert (out / "native-user-attempts.txt").read_bytes().splitlines() == [b"user"] * 6
     state_path = out / "scenario" / "meta.json"
     state = json.loads(state_path.read_bytes())

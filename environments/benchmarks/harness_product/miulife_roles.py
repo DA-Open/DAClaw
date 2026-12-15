@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from harness.contracts import ModelNativeUsage
 from harness.evaluation_profile import FORMAL_MODEL
 
 UPSTREAM_ROLE_MODEL = "gpt-6.2-sol"
@@ -52,13 +53,21 @@ class RoleBudget:
         self.judge = 0
         self.denied = False
         self.attempt_log = attempt_log
+        self.measurements = []
         self._lock = Lock()
 
     def evidence(self):
         with self._lock:
             counts = {"agent": self.agent_calls(), "user": self.user, "judge": self.judge}
             return {"model_calls": sum(counts.values()), "model_calls_by_role": counts,
+                    "native_measurements": list(self.measurements),
                     "max_model_calls": self.maximum, "judge_reserve": self.judge_reserve}
+
+    def measure(self, role, response):
+        raw = response.get("usage") if isinstance(response, dict) else None
+        usage = ModelNativeUsage.from_report("openai_chat", raw if isinstance(raw, dict) else None)
+        with self._lock:
+            self.measurements.append({"role": role, "native_usage": usage.model_dump(mode="json")})
 
     @property
     def solve_limit(self):
@@ -129,6 +138,7 @@ def native_role(endpoint, variant, role, budget):
                 return self.respond(400, {"error": {"message": "invalid native role request"}})
             if not budget.take(role):
                 return self.respond(429, {"error": {"message": "shared MiuLife model budget exhausted"}})
+            value = None
             try:
                 headers = {"Authorization": f"Bearer {endpoint.api_key}"} if endpoint.api_key else {}
                 response = client.post(endpoint.base_url.rstrip("/") + "/chat/completions",
@@ -137,6 +147,8 @@ def native_role(endpoint, variant, role, budget):
                 value = response.json()
             except (ValueError, httpx.HTTPError):
                 return self.respond(502, {"error": {"message": "configured native role service failed"}})
+            finally:
+                budget.measure(role, value)
             self.respond(200, value)
 
     with httpx.Client(timeout=55, trust_env=False, follow_redirects=False) as client:

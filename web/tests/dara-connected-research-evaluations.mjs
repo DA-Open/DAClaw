@@ -582,3 +582,34 @@ test("English dark narrow layout keeps status independent from material availabi
   assert.equal(await tasks.getByRole("radio").count(), 0);
   assert.equal(await tasks.getByRole("button", { name: "Submit formal evaluation" }).isDisabled(), true);
 });
+
+test("a full task ID is searchable and its confirmation stays usable in a short narrow window", async t => {
+  const task = "task_079_enterprise_industry_analysis_easy_easy009/review:cross-source-check";
+  const longTask = { ...sample, task, group: "data" };
+  const page = await makePage(t, "formal-short-window", ({ path, request }) => {
+    assert.equal(request.method(), "GET");
+    if (path === formal + "/catalog") return { json: { ...extendedCatalog, benchmarks: [longTask] } };
+    if (path === formalRuns) return { json: { items: [] } };
+  }, { width: 390, height: 430 }, { locale: "en", dark: true });
+  await page.goto(origin + formal);
+  const tasks = page.getByRole("region", { name: "Benchmark tasks" });
+  await tasks.getByRole("searchbox", { name: "Search benchmarks" }).fill(task);
+  const radio = tasks.getByRole("radio", { name: /Memory sample/ });
+  const card = tasks.locator("label").filter({ has: page.getByRole("radio", { name: /Memory sample/ }) });
+  assert.equal(await card.locator("bdi").textContent(), task);
+  assert.ok(await card.locator("bdi wbr").count() > 0);
+  await radio.focus();
+  await radio.press("Space");
+  assert.equal(await radio.isChecked(), true);
+  assert.equal(await radio.evaluate(el => el.matches(":focus-visible")), true);
+  await tasks.getByRole("button", { name: "Submit formal evaluation" }).click();
+  const confirmation = page.getByRole("dialog", { name: "Confirm paid run" });
+  assert.equal(await confirmation.locator("bdi").textContent(), task);
+  const confirm = confirmation.getByRole("button", { name: "Confirm paid run" });
+  const box = await confirm.boundingBox();
+  assert.ok(box && box.y >= 0 && box.y + box.height <= 430);
+  assert.ok(await page.locator(".dara-research-content").evaluate(el => el.clientWidth >= el.scrollWidth));
+  await confirmation.press("Escape");
+  await confirmation.waitFor({ state: "hidden" });
+  assert.equal(await radio.isChecked(), true);
+});

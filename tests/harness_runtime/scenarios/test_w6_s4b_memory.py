@@ -212,8 +212,11 @@ HISTORY_GOAL = "上次那份报告里 2027-03 净销售额是多少？"
     ("历史值按归档查询范围", None, "2027-03", False),
     ("历史值 2027-03", ("2027", 3), "2027-03", True),
     ("历史值 2028-03", ("2028", 3), "2027-03", False),
+    ("历史值 2028-03-08", ("2028", 3, 8), "2028-03-08", True),
+    ("历史值 2028-03-08", ("2028", 3, 8), "2028-03-07", False),
+    ("历史值 2028-03-08", ("2028", 3, 8), "2028-03", False),
 ])
-def test_historical_period_keeps_a_noncalendar_archive_label_verifiable(visible, period, citation, accepted):
+async def test_historical_period_keeps_a_noncalendar_archive_label_verifiable(visible, period, citation, accepted):
     from harness.results.checkers.analysis_time import _historical_period_matches
 
     assert _historical_period_matches(period, citation, visible) is accepted

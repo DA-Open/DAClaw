@@ -266,6 +266,7 @@ async def solve(sim, work, case, budget, *, agent_only=False, role_budget=None, 
     attempted = []
     format_streak = 0
     last_diagnostic = {}
+    measurements = []
     def usage(model):
         return role_budget.evidence() if role_budget is not None else {"model_calls": len(model.calls)}
 
@@ -296,7 +297,8 @@ async def solve(sim, work, case, budget, *, agent_only=False, role_budget=None, 
             if agent_only:
                 write_json(sim.out / "progress.json", dict(case=case, status=status, action=action,
                            stop_reason=stop_reason, completed=status == "agent_finished",
-                           receipts=receipts, official_score=None, diagnostic=last_diagnostic, **usage(model)))
+                           receipts=receipts, official_score=None, diagnostic=last_diagnostic,
+                           model_measurements=measurements, **usage(model)))
 
         async def decide(history):
             nonlocal latest_history
@@ -318,6 +320,7 @@ async def solve(sim, work, case, budget, *, agent_only=False, role_budget=None, 
             receipts.append(turn["receipt"]["task_id"])
             reply = turn["reply"]
             if agent_only:
+                measurements.extend(turn["task"].get("model_measurements", ()))
                 record("decision_received", diagnostic={
                     "prompt_chars": len(message), "verified": turn["verified"], "reply_status": reply["status"],
                     "preview_truncated": bool(reply.get("preview_truncated")), "task_error": turn["task"]["error"],
@@ -495,7 +498,8 @@ async def solve(sim, work, case, budget, *, agent_only=False, role_budget=None, 
             record(status, action, reason)
         return {"actions": attempted, "receipts": receipts, "route_count": len(routes), "status": status,
                 "stop_reason": reason, "completed": not reason, "goals": ledger.snapshot(latest_history),
-                **({**usage(model), "official_score": None, "diagnostic": last_diagnostic}
+                **({**usage(model), "official_score": None, "diagnostic": last_diagnostic,
+                    "model_measurements": measurements}
                    if agent_only else {})}
 
 

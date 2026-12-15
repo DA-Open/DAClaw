@@ -23,6 +23,9 @@ _COMMENT = re.compile(r"<!--.*?-->")
 _REFERENCE_MARKER = re.compile(r"<!--\s*da-(?:ref|history)(?![\w-])", re.I)
 _REFERENCE_PLACEMENT = ("[invalid_reference] [misplaced_reference] Place da-ref: immediately after the numeric value "
                         "or its unit, inside any closing Markdown emphasis.")
+_CHOICE_REFERENCE = re.compile(r"[ \t]*[A-Z][ \t]*<!--\s*da-ref:(?:(?!-->)[^\r\n])*-->[ \t]*")
+_CHOICE_REFERENCE_HINT = ("[invalid_reference] [misplaced_reference] Keep the choice label plain "
+                          "and cite the query in result evidence.")
 _PLACEHOLDER = re.compile(r"\{\{([a-zA-Z_][a-zA-Z_0-9]*)\}\}")
 _DAY = r"0?[1-9]|[12]\d|3[01]"
 _EN_MONTH = (r"Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?"
@@ -236,6 +239,10 @@ def _mask_calendar(line: str) -> str:
     return line
 
 
+def _reference_placement_hint(line: str, default: str = _REFERENCE_PLACEMENT) -> str:
+    return _CHOICE_REFERENCE_HINT if _CHOICE_REFERENCE.fullmatch(line) else default
+
+
 def _line_period(_: int, text: str, start: int) -> ReportPeriod | None:
     return _period_near(text, start)
 
@@ -305,7 +312,8 @@ async def verify_numbers(
             used.append(ref.query_ref)
         remaining = _CITATION.sub(lambda m: " " * len(m[0]), line)
         if marker := _REFERENCE_MARKER.search(remaining):
-            raise AnalysisEvidenceError(f"line {index + 1}, column {marker.start() + 1}: {_REFERENCE_PLACEMENT}")
+            hint = _reference_placement_hint(remaining)
+            raise AnalysisEvidenceError(f"line {index + 1}, column {marker.start() + 1}: {hint}")
         if labels:
             remaining = _mask_proven_labels(remaining, labels, proved)
         remaining = _NON_AMOUNT.sub(lambda m: " " * len(m[0]), remaining)

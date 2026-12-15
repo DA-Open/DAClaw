@@ -4,11 +4,13 @@ import asyncio
 from contextlib import AsyncExitStack
 from pathlib import Path
 
+from harness.runtime.model_measurement import CallObservation, observe_call
 from harness.runtime.models.base import ModelError
 
 from .interactive_worker import native_worker, quota_exhausted
 from .personal_common import formal_model
 from .product import formal_config, write_json
+from .session import ACTOR, SCOPE
 
 
 PARE_FORMAT = ('This is a simulator turn. Return one action in the specified format only. '
@@ -55,7 +57,7 @@ async def execute(args):
                   status="failed", product_worker=False, leaderboard=False,
                   worker_roles=sorted(worker_roles), native_roles=sorted(set(roles) - worker_roles),
                   native_path="native/tau2-text.json" if args.dataset == "tau2" else "native/run.json",
-                  worker_turns=[], worker_routes=[], native_retries=[])
+                  worker_turns=[], worker_routes=[], native_retries=[], native_measurements=[])
     models = {}
     if args.dataset == "pare":
         report["format_reminder"] = PARE_FORMAT
@@ -78,6 +80,19 @@ async def execute(args):
 
             def callback(role):
                 decide = factory(models[role])
+
+                async def native_decision(view):
+                    # Simulator calls bypass the Worker. Keep their counters separate,
+                    # including failed attempts, without storing any role conversation.
+                    observation = CallObservation(SCOPE, ACTOR)
+                    try:
+                        with observe_call(observation):
+                            return await decide(view)
+                    finally:
+                        usage = observation.native_usage
+                        report["native_measurements"].append(dict(
+                            role=role, native_usage=usage.model_dump(mode="json") if usage else None,
+                            native_usage_attribution=observation.attribution()))
 
                 def check_budget():
                     try:
@@ -106,14 +121,14 @@ async def execute(args):
                                 raise proactive.NativeBudgetExhausted("combined model call budget exhausted") from None
                             raise
                     try:
-                        return await decide(view)
+                        return await native_decision(view)
                     except ModelError as error:
                         if args.dataset != "pare" or role != "user" or not error.retryable or quota_exhausted(error):
                             raise
                         check_budget()
                         report["native_retries"].append({"role": role, "http_status": error.status_code,
                                                          "responded": error.details.get("responded")})
-                        return await decide(view)
+                        return await native_decision(view)
 
                 return choose
 

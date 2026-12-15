@@ -80,8 +80,8 @@ CURRENT_ANALYSIS_SUBMIT_RESULT_SPEC = SUBMIT_RESULT_SPEC.model_copy(update={
                 },
                 "required": ["analysis"], "additionalProperties": False,
             },
-            "evidence": {"type": "array", "items": {"type": "string"},
-                         "description": "Successful data.query receipt IDs used as current evidence."},
+            "evidence": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1},
+                         "description": "Use successful data.query query_ref IDs."},
         },
         "required": ["summary", "artifacts", "evidence"],
     },
@@ -92,6 +92,7 @@ ANALYSIS_SUBMIT_RESULT_SPEC = CURRENT_ANALYSIS_SUBMIT_RESULT_SPEC.model_copy(upd
     "input_schema": CURRENT_ANALYSIS_SUBMIT_RESULT_SPEC.input_schema | {
         "properties": CURRENT_ANALYSIS_SUBMIT_RESULT_SPEC.input_schema["properties"] | {
             "evidence": CURRENT_ANALYSIS_SUBMIT_RESULT_SPEC.input_schema["properties"]["evidence"] | {
+                "minItems": 0,
                 "description": "Successful current data.query receipt IDs. Use an empty list for a historical-only answer.",
             },
             "time_intent": {"type": "string", "enum": ["historical", "recompute", "compare"],

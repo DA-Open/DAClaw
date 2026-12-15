@@ -20,7 +20,7 @@ SQL = "SELECT period, SUM(units) AS units FROM sales GROUP BY 1 ORDER BY 1"
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["schema", "markdown", "still_wrong", "compact"])
+@pytest.mark.parametrize("case", ["schema", "missing_evidence", "markdown", "still_wrong", "compact"])
 async def test_analysis_submission_preflight(tmp_path, case, monkeypatch):
     data = tmp_path / "sales.csv"
     data.write_text("period,units\nNorth quarter,2\nNorth quarter,3\n", encoding="utf-8")
@@ -35,7 +35,7 @@ async def test_analysis_submission_preflight(tmp_path, case, monkeypatch):
     def write(ctx, *, correct=False):
         ref = query_refs(ctx)[-1]
         reference = json.dumps({"label": "north", "query_ref": ref, "column": "units", "row": 0, "period": "North quarter"})
-        value = 5 if correct or case in {"schema", "compact"} else 9
+        value = 5 if correct or case in {"schema", "missing_evidence", "compact"} else 9
         body = f"## Question\nUnits sold?\n## Answer\n{value}<!-- da-ref: {reference} --> units.\n## Evidence\n{ref}"
         artifact = ("artifacts.write", {"name": "analysis", "media_type": "text/markdown", "content": body})
         if compact:
@@ -62,6 +62,8 @@ async def test_analysis_submission_preflight(tmp_path, case, monkeypatch):
             artifacts, evidence = {"analysis": written_artifact(ctx)}, query_refs(ctx)
         if first and case == "schema":
             artifacts["table"] = artifacts["analysis"]
+        if first and case == "missing_evidence":
+            evidence = []
         return build_step(model="scripted", protocol="scripted", text="", usage=Usage(), calls=[messages.ToolCallPart(
             id="first_submission" if first else "final_submission", name="submit_result",
             args={"summary": "Analysis ready.", "artifacts": artifacts, "evidence": evidence},
@@ -78,7 +80,12 @@ async def test_analysis_submission_preflight(tmp_path, case, monkeypatch):
     def repair_schema(ctx):
         feedback, = [m for m in ctx.messages if m.get("kind") == "analysis_preflight"]
         assert feedback["role"] == "tool" and feedback["tool_call_id"] == "first_submission"
-        assert "result_schema" in feedback["content"] and "table" in feedback["content"]
+        assert "result_schema" in feedback["content"]
+        if case == "schema":
+            assert "table" in feedback["content"] and "CSV is selected through evidence" in feedback["content"]
+        else:
+            assert "submit_result.evidence" in feedback["content"]
+            assert query_refs(ctx)[-1] in feedback["content"]
         return submit(ctx)
 
     script = [tool_step(("data.connect", {"path": str(data), "name": "sales"})),
@@ -86,7 +93,7 @@ async def test_analysis_submission_preflight(tmp_path, case, monkeypatch):
     if compact:
         script.append(chart)
     script.extend([write, lambda ctx: submit(ctx, first=True)])
-    if case == "schema":
+    if case in {"schema", "missing_evidence"}:
         script.append(repair_schema)
     elif not compact:
         script.append(repair)

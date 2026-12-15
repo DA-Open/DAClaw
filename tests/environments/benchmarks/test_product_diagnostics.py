@@ -80,3 +80,17 @@ def test_unfunded_simulator_turn_is_not_a_failed_grade(tmp_path):
     (tmp_path / "run.json").write_text('{"stop_reason":"shared_model_budget_exhausted"}')
     reason = _failure_code(tmp_path, 9, 10)
     assert reason == "shared_model_budget_exhausted" and "未评分" in FAILURES[reason]
+
+
+@pytest.mark.parametrize(("name", "detail", "expected"), [
+    ("result_schema", "result does not match the pack schema at evidence_refs: private-value", "evidence_refs"),
+    ("result_schema", "result does not match the pack schema at artifact_refs/private: secret", "artifact_refs"),
+    ("result_schema", "result does not match the pack schema at private: secret", "unclassified"),
+    ("query_evidence", "the result cites no query evidence", "no_query_reference"),
+    ("query_evidence", "evidence secret was not returned by a successful data.query on this task", "invalid_query_evidence"),
+    ("report_numbers", "CSV output columns must be ['private'] in that order; got ['secret']", "csv_columns"),
+    ("report_numbers", "evidence[0]: CSV append is unverified (private).", "csv_append"),
+])
+def test_missing_evidence_and_schema_diagnostics_do_not_expose_content(name, detail, expected):
+    check = CheckResult(id=name, status="failed", detail=detail)
+    assert _check_receipt(check) == dict(id=name, status="failed", evidence_refs=[], reason=expected)

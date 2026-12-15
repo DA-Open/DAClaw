@@ -16,7 +16,8 @@ from .analysis_evidence import (
 )
 from .analysis_numbers import (
     _CITATION, _COMMENT, _NON_AMOUNT, _NUMBER, _NUMBER_TEXT, _PLACEHOLDER, _REFERENCE_MARKER, _UNIT,
-    _has_spelled_out_quantity, _mask_calendar, _matches_period, fill_numbers, verify_numbers,
+    ReportPeriod, _has_spelled_out_quantity, _mask_calendar, _matches_period, _reference_placement_hint,
+    fill_numbers, verify_numbers,
 )
 from .analysis_periods import ReportPeriods
 
@@ -260,12 +261,14 @@ class HistoricalNumbers:
         for index, line in enumerate(text.splitlines()):
             visible = _COMMENT.sub(lambda m: " " * len(m[0]), line)
             current = _HISTORY.sub(lambda m: " " * len(m[0]), line)
-            if marker := _REFERENCE_MARKER.search(_CITATION.sub(lambda m: " " * len(m[0]), current)):
-                raise AnalysisEvidenceError(
-                    f"line {index + 1}, column {marker.start() + 1}: [invalid_reference] [misplaced_reference] "
+            remaining = _CITATION.sub(lambda m: " " * len(m[0]), current)
+            if marker := _REFERENCE_MARKER.search(remaining):
+                hint = _reference_placement_hint(remaining, (
+                    "[invalid_reference] [misplaced_reference] "
                     "use <!-- da-ref: {...} --> or <!-- da-history: {...} --> immediately after the number or unit, "
                     "before any closing Markdown emphasis marks"
-                )
+                ))
+                raise AnalysisEvidenceError(f"line {index + 1}, column {marker.start() + 1}: {hint}")
             matches = list(_HISTORY.finditer(line))
             labels = []
             if matches:
@@ -335,9 +338,10 @@ def _mentions_number(text: str) -> bool:
                 or _has_spelled_out_quantity(text))
 
 
-def _historical_period_matches(period, cited_period: str, visible: str) -> bool:
+def _historical_period_matches(period: ReportPeriod | tuple[str, int] | None, cited_period: str, visible: str) -> bool:
     if period is not None:
-        return _matches_period(period, cited_period)
+        # Older month-only references have no day component.
+        return _matches_period((*period, None) if len(period) == 2 else period, cited_period)
     # Earlier whole-version overviews stored the non-calendar label "current".
     # That label proves no specific month, year, or other calendar span.
     return (cited_period == "current" and bool(_ARCHIVED_QUERY_RANGE.search(visible))

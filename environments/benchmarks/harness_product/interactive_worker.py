@@ -96,7 +96,8 @@ async def native_worker(model_name, guard, records, routes):
                     reply = turn["reply"]
                     row.update(task_id=task["id"], status=task["status"], result_ref=task["result_ref"],
                                capability=task["effective_capability"], verification=task["verification"],
-                               task_error=task["error"], usage=task["usage"])
+                               task_error=task["error"], usage=task["usage"],
+                               model_measurements=task["model_measurements"])
                     if not turn["verified"] or reply["status"] != "succeeded":
                         raise RuntimeError("Dara Worker did not verify the native decision")
                     body = reply.get("text")

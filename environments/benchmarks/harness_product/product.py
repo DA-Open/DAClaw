@@ -139,6 +139,26 @@ def _check_receipt(check):
     if check.status.value != "failed" or check.id not in {"report_numbers", "result_schema", "query_evidence"}:
         return row
     text = check.detail or ""
+    if check.id == "query_evidence":
+        row["reason"] = "no_query_reference" if text == "the result cites no query evidence" else "invalid_query_evidence"
+        return row
+    if check.id == "result_schema":
+        field = re.match(r"result does not match the pack schema at "
+                         r"(evidence_refs|artifact_refs|summary|time_intent|memory_refs)(?=[:/])", text)
+        row["reason"] = field[1] if field else "unclassified"
+        return row
+    problem = re.sub(r"^evidence\[\d{1,5}\]: ", "", text)
+    for prefix, reason in (
+        ("CSV output requires exactly one final result query", "csv_query_count"),
+        ("CSV output columns must be ", "csv_columns"),
+        ("CSV output is capped", "csv_truncated"),
+        ("CSV output column ", "csv_blank"),
+        ("CSV stack could not be verified", "csv_stack"),
+        ("CSV append is unverified", "csv_append"),
+    ):
+        if problem.startswith(prefix):
+            row["reason"] = reason
+            return row
     code = re.search(
         r"\[(uncited_(?:number|percentage|derived_statistic):(?:ambiguous_cell|no_same_period_cell|no_matching_value)"
         r"|(?:number|percentage|derived_statistic)_value_mismatch|period_mismatch|invalid_reference"

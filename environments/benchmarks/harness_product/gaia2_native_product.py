@@ -179,6 +179,26 @@ def _observation_payload(result):
     return value if isinstance(value, dict) else None
 
 
+def _scoped_description(payload, app, operations):
+    names = {name.partition(".")[2] for name in operations if name.partition(".")[0] == app}
+    if isinstance(payload.get("operations"), list):
+        return {**payload, "operations": [name for name in payload["operations"] if isinstance(name, str) and name in names]}
+    return {name: spec for name, spec in payload.items() if name in names}
+
+
+def _published_reads(history, app, allowed):
+    seen = set()
+    for step in history:
+        if (step.action.name == "describe" and step.action.arguments.get("app") == app
+                and not step.observation.blocked and step.observation.data):
+            catalog = step.observation.data
+            names = catalog.get("operations")
+            if not isinstance(names, list):
+                names = catalog
+            seen.update(f"{app}.{name}" for name in names if isinstance(name, str))
+    return sorted(seen & allowed)[:3]
+
+
 def _closing_text(completion, history, verdict):
     receipts = verified_progress(history, limit=850)
     if verdict == "clarification":
@@ -227,6 +247,8 @@ async def solve(root, out, partition, scenario, clock, assets, native_python, ma
         if completion_policy is None and bind_public_comparisons:
             completion, allowed_reads, protected_writes, scope = bind_public_request(public["goal"], public["apps"])
             auto_bound = completion is not None
+        managed_writes = {goal.action for goal in completion.goals if goal.proof == "write"} if completion else set()
+        visible_operations = (allowed_reads | managed_writes) - set(protected_writes)
         summary["binding"] = ("partial_public_request" if auto_bound and protected_writes else
                               "public_request" if auto_bound else "caller_policy" if completion
                               else "unresolved_comparison" if protected_writes else "unbound")
@@ -373,6 +395,12 @@ async def solve(root, out, partition, scenario, clock, assets, native_python, ma
                         hint = "Recheck the requested object and prerequisite evidence."
                         if managed and not request_changed:
                             hint = completion.write_hint(action, tuple(history)) or hint
+                        elif not managed and not request_changed:
+                            record["scope_reason"] = "operation_outside_bound_scope"
+                            documented = _published_reads(history, app, allowed_reads - set(protected_writes))
+                            hint = "Operation outside the request scope."
+                            if documented:
+                                hint += " Published reads in scope: " + ", ".join(documented) + "."
                         history.append(Step(action, Observation("No operation ran. " + hint)))
                         write_json(out / "progress.json", trace)
                         continue
@@ -429,16 +457,22 @@ async def solve(root, out, partition, scenario, clock, assets, native_python, ma
                 required = {"observation", "truncated", "messages", "read_verified", "verified_write", "blocked", "page"}
                 if not required <= result.keys() <= required | {"collection"}:
                     raise RuntimeError("unexpected Gaia2 observation")
+                payload = _observation_payload(result)
                 observation = result["observation"]
+                if (action.name == "describe" and completion and not request_changed and not result["messages"]
+                        and not result["blocked"] and payload is not None and "error" not in payload):
+                    payload = _scoped_description(payload, action.arguments.get("app"), visible_operations)
+                    observation = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
                 if record.get("evidence_binding") == "rejected":
                     observation += "\nEarlier receipt did not match the goal's proof type and was not credited."
                 if result["truncated"]:
                     observation += "\nResult truncated. Use narrower filters if available."
                 if result["messages"]:
                     observation += "\nNew user messages: " + json.dumps(result["messages"], ensure_ascii=False)
-                payload = _observation_payload(result)
                 record.update(read_verified=result["read_verified"] is True and not (payload or {}).get("error"),
                               verified_write=result["verified_write"] is True and not (payload or {}).get("error"))
+                if action.name == "read_result" and not record["read_verified"]:
+                    record["read_issue"] = (payload or {}).get("code", "truncated" if result["truncated"] else "unverified")
                 if managed:
                     record["dispatch_outcome"] = (
                         "verified" if record["verified_write"] and not result["blocked"] else

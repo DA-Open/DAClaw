@@ -132,9 +132,14 @@ async def test_pare_preserves_native_user_and_allows_read_then_write_after_accep
     audit = json.loads((out / "audit.json").read_bytes())
     assert audit["product_worker"] and audit["native_path"] == "native/run.json"
     assert [row["role"] for row in audit["worker_turns"]] == ["execute", "execute"]
+    assert all(len(row["model_measurements"]) == 1 for row in audit["worker_turns"])
+    assert [m["role"] for m in audit["native_measurements"]] == ["user", "user"]
+    assert all(m["native_usage"] is None for m in audit["native_measurements"])
     assert user_contexts[0] == user_contexts[1]
     assert audit["native_retries"] == [{"role": "user", "http_status": None, "responded": False}]
     assert {role: len(calls) for role, calls in audit["calls"].items()} == {"observe": 0, "user": 2, "execute": 2}
+
+
 def test_native_state_delta_is_separate_from_pare_write_counter():
     initial = [{"name": "Notes", "app_state": {"folders": ["Inbox"]}},
                {"name": "Other", "app_state": {"entries": []}}]

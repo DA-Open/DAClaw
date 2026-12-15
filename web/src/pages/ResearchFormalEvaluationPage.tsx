@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { ChevronRight, Clock3, Play, RefreshCw, Search, X } from "lucide-react";
 import { useI18n } from "@/i18n";
 import "./research-formal-evaluation.css";
@@ -158,6 +158,11 @@ const copy = {
 function scoringScope(kind?: Assessment["kind"]): ScoringScope | undefined {
   if (kind === "human" || kind === "pending") return "review";
   if (kind === "task" || kind === "component") return kind;
+}
+
+function taskIdentifier(task: string) {
+  return <bdi>{task.split(/(?<=[_/.:-])/).map((part, index) =>
+    <Fragment key={index}>{index > 0 && <wbr />}{part}</Fragment>)}</bdi>;
 }
 
 function catalogBenchmarks(catalog: Catalog): Benchmark[] {
@@ -396,7 +401,8 @@ export default function ResearchFormalEvaluationPage({ account, client }: { acco
   };
   const confirmationExpected = confirmation?.assessment_kind && t.expected[confirmation.assessment_kind];
 
-  return <section className="dara-evaluation dara-formal-evaluation" aria-labelledby="dara-formal-heading">
+  return <section className="dara-evaluation dara-formal-evaluation" lang={locale === "zh" ? "zh-CN" : "en"}
+    aria-labelledby="dara-formal-heading">
     <header className="dara-evaluation-intro dara-formal-intro">
       <h1 id="dara-formal-heading">{t.title}</h1>
       <ResearchEvaluationModes />
@@ -486,13 +492,13 @@ export default function ResearchFormalEvaluationPage({ account, client }: { acco
                 <span className="dara-formal-card-head"><strong>{card.label}</strong>
                   <span className="dara-formal-availability" data-ready={canRun}>{checking ? t.checking : canRun ? t.ready : t.blocked}</span>
                 </span>
+                {card.description && <span className="dara-formal-card-description">{card.description}</span>}
                 <small className="dara-formal-card-meta">
-                  <span>{expected ? t.caseId : t.task} <bdi>{card.task}</bdi></span>
                   <span className={expected ? "dara-formal-expected" : undefined}>{expected || t.modes[card.mode]}</span>
-                </small>
-                {card.description && <small>{card.description}</small>}
-                <small className="dara-formal-card-meta">
                   <span data-inputs={card.inputs}>{t.inputs[card.inputs]}</span><span>{t.callsLimit(card.max_model_calls)}</span>
+                </small>
+                <small className="dara-formal-task-id">
+                  <span>{expected ? t.caseId : t.task}</span>{" "}{taskIdentifier(card.task)}
                 </small>
                 {showReason && <small className="dara-formal-reason">{reason || t.cardDisabled}</small>}
               </span>
@@ -532,7 +538,7 @@ export default function ResearchFormalEvaluationPage({ account, client }: { acco
             <h2 id="dara-formal-receipt">{t.receipt}</h2>
             <span className="dara-formal-execution" aria-live="polite">{t.execution}<strong>{status(selected)}</strong></span>
           </div>
-          <p className="dara-formal-receipt-text">{label(selected.suite)}{receipt && <> · {receipt.task}</>}</p>
+          <p className="dara-formal-receipt-text">{label(selected.suite)}{receipt && <> · {taskIdentifier(receipt.task)}</>}</p>
           {selected.problem && <p className="dara-evaluation-error dara-formal-receipt-text">{selected.problem}</p>}
           {detailError?.id === selected.id && <p role="alert" className="dara-evaluation-error">{detailError.message}</p>}
           {active(selected) && <p>{t.waiting}</p>}
@@ -579,7 +585,7 @@ export default function ResearchFormalEvaluationPage({ account, client }: { acco
       <div className="dara-dialog-form">
         <div className="dara-formal-confirm-task">
           <strong>{confirmation.label}</strong>
-          <p>{confirmationExpected ? t.caseId : t.task} <bdi>{confirmation.task}</bdi> · <span>
+          <p>{confirmationExpected ? t.caseId : t.task} {taskIdentifier(confirmation.task)} · <span>
             {confirmationExpected || t.modes[confirmation.mode]}
           </span></p>
         </div>

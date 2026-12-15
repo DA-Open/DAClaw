@@ -855,7 +855,9 @@ class AgentRunner:
         text = ("Submission preflight found problems. Correct these using this task's existing evidence and tool receipts. "
                 "Reuse valid outputs. Write a corrected artifact only when needed, then call submit_result alone.\n" + details)
         if evidence and any(c.id in {"query_evidence", "result_schema"} for c in failures):
-            text += "\nUse only supporting query_ref IDs in submit_result.evidence. Recent receipts: " + ", ".join(evidence[-4:])
+            text += "\nPass only supporting query_ref IDs as submit_result.evidence (array). Recent IDs: " + ", ".join(evidence[-4:])
+            if any(key not in {"analysis", "chart", "report"} for key in candidate.artifact_refs):
+                text += "\nartifacts accepts only analysis plus optional chart/report. A CSV is selected through evidence."
         if "analysis" not in candidate.artifact_refs and "analysis" in artifacts:
             text += f"\nA successful Markdown write returned {artifacts['analysis']}; use artifacts.analysis if it answers the task."
         calls = run.messages[-1].get("tool_calls", [])
