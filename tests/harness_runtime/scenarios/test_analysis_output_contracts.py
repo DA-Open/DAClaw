@@ -6,7 +6,7 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 
 from environments.benchmarks.harness_product.data_suites import _public_csv_schema
-from environments.benchmarks.harness_product.native_data import _with_entity_review
+from harness.context.builder import _entity_review
 from harness.contracts import RunLane, TaskStatus, Usage
 from harness.runtime import context_sizes
 from harness.runtime.models import ScriptedModelAdapter, result_step, tool_step
@@ -28,8 +28,10 @@ def test_public_output_schema_and_entity_review_use_user_request_only():
     assert _public_csv_schema("The input contains a column named score. Export the result.") is None
     assert _public_csv_schema('Export a CSV containing columns "ID", score and note.') is None
     aliases = "Rank locations by total revenue. Duplicate records from different sources can describe the same location."
-    assert "Keep ambiguous matches separate" in _with_entity_review(aliases)
-    assert _with_entity_review("Count imported rows by date.") == "Count imported rows by date."
+    assert _entity_review(aliases)
+    assert _entity_review("按供应商别名归并后给出总额排名。")
+    assert not _entity_review("Count imported rows by date.")
+    assert not _entity_review("List possible aliases in a note.")
 
 
 def test_formula_copy_preserves_styles_and_keeps_formula_cells_editable():
@@ -99,7 +101,11 @@ async def test_preflight_reports_missing_query_and_reuses_completed_write(tmp_pa
     draft = ("artifacts.write", {"name": "analysis", "media_type": "text/markdown", "content":
                                  "## Question\nPrepare the table.\n## Answer\nThe source table is available.\n## Evidence\nSee query receipt."})
 
+    goal = "Rank the total by item. There may be duplicate records."
+
     def repair(ctx):
+        initial = [m["content"] for m in ctx.messages if m["role"] == "user" and goal in m["content"]]
+        assert len(initial) == 1 and initial[0].count("Keep ambiguous matches separate") == 1
         feedback, = [m["content"] for m in ctx.messages if m.get("kind") == "analysis_preflight"]
         assert "the result cites no query evidence" in feedback
         assert written_artifact(ctx) in feedback
@@ -108,7 +114,8 @@ async def test_preflight_reports_missing_query_and_reuses_completed_write(tmp_pa
     script = [tool_step(("data.connect", {"path": str(source), "name": "records"})), tool_step(draft),
               result_step("Attempted submission."), repair,
               lambda ctx: result_step("Table ready.", {"analysis": written_artifact(ctx)}, query_refs(ctx))]
-    task, _, _ = await run_analysis(tmp_path, source, script, goal="Prepare the table.", required=["analysis"])
+    task, _, _ = await run_analysis(tmp_path, source, script, goal=goal, required=["analysis"])
+    assert task.goal == goal
     assert task.status is TaskStatus.SUCCEEDED, task.error
     assert task.usage.model_calls == 5 and task.usage.tool_calls == 3
 

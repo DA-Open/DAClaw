@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
+import { join } from "node:path";
 import process from "node:process";
 import { after, before, test } from "node:test";
 
@@ -314,6 +315,54 @@ test("Dara keeps its draft and selected attachments across skills, cancellation 
   assert.equal(flows[0].analysis, question);
   await page.getByRole("button", { name: "移除 seats.csv" }).waitFor({ state: "hidden" });
   await page.getByRole("button", { name: "移除 map.png" }).waitFor();
+});
+
+test("the homepage toolbar keeps web search and keyboard controls usable in a narrow dark window", async t => {
+  const posts = [];
+  const page = await fixture(t, ({ path, request }) => {
+    if (path === "/dialogue/skills") return { json: { items: [
+      { id: "table_analysis", label: "表格分析", mode: "analysis", enabled: true },
+      { id: "data_transform", label: "数据整理", mode: "transform", enabled: true },
+      { id: "charts", label: "图表展示", mode: "analysis", enabled: true },
+      { id: "image_read", label: "图片解读", mode: "text", enabled: true },
+      { id: "web_search", label: "网页搜索", mode: "text", enabled: true },
+    ] } };
+    if (request.method() === "POST") posts.push(path);
+  });
+  const evidence = process.env.DARA_FORMAL_EVIDENCE;
+  await page.setViewportSize({ width: 1366, height: 920 });
+  await page.goto(origin + "/");
+  await page.getByRole("heading", { name: "今天想聊些什么？" }).waitFor();
+  await page.getByRole("button", { name: "网页搜索", exact: true }).waitFor();
+  if (evidence) await page.screenshot({ path: join(evidence, "home-wide-light.png") });
+  await page.setViewportSize({ width: 320, height: 760 });
+  await page.getByRole("button", { name: "切换深色" }).click();
+  const workspace = page.locator(".dara-workspace");
+  assert.equal(await workspace.getAttribute("data-theme"), "dark");
+  assert.equal(await page.getByRole("button", { name: "网页搜索", exact: true }).isVisible(), false);
+  const editor = page.getByRole("textbox", { name: "消息" });
+  await editor.fill("保留这条草稿");
+  await editor.dispatchEvent("keydown", { key: "Enter", isComposing: true });
+  assert.equal(await editor.inputValue(), "保留这条草稿");
+  assert.deepEqual(posts, []);
+  const add = page.getByRole("button", { name: "添加附件" });
+  await editor.press("Tab");
+  assert.equal(await add.evaluate(el => el === document.activeElement), true);
+  await add.press("Enter");
+  const attachments = page.getByRole("dialog", { name: "添加附件" });
+  await attachments.getByRole("button", { name: "引用文本文件" }).waitFor();
+  if (evidence) await page.screenshot({ path: join(evidence, "home-narrow-attachments-dark.png") });
+  await attachments.press("Escape");
+  assert.equal(await add.evaluate(el => el === document.activeElement), true);
+  await page.getByRole("button", { name: "更多技能" }).click();
+  const more = page.getByRole("dialog", { name: "更多技能" });
+  await more.getByRole("searchbox").fill("网页");
+  await more.getByRole("button", { name: /网页搜索/ }).click();
+  await page.getByRole("button", { name: "清除已选技能" }).getByText("网页搜索").waitFor();
+  assert.equal(await editor.inputValue(), "保留这条草稿");
+  assert.ok(await page.locator(".dara-compose-actions").evaluate(el => el.scrollWidth <= el.clientWidth));
+  assert.deepEqual(posts, []);
+  if (evidence) await page.screenshot({ path: join(evidence, "home-narrow-dark.png") });
 });
 
 test("connected direct links resolve on navigation and browser reload replaces them with the homepage", async t => {

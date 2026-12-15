@@ -18,6 +18,7 @@ export function SkillList({ entries, selected, select, loading, error, retry, bu
   const groups = [
     { name: "数据", entries: matches.filter(skill => sourceKindFor(skill.id) === "table") },
     { name: "图片", entries: matches.filter(skill => sourceKindFor(skill.id) === "image") },
+    { name: "联网", entries: matches.filter(skill => skill.id === "web_search") },
     { name: "写作", entries: matches.filter(skill => skill.id === "writing") },
   ];
   return <div className="dara-harness-skill-list">

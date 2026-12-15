@@ -1,16 +1,28 @@
+.dara-harness .dara-composer { --dara-compose-control: 38px; }
+.dara-harness .dara-compose-actions { min-height: var(--dara-compose-control); }
+.dara-harness .dara-compose-actions > :is(.dara-attach, .dara-send) {
+  width: var(--dara-compose-control);
+  height: var(--dara-compose-control);
+  flex: none;
+}
 .dara-harness .dara-harness-shortcuts {
   display: flex;
   flex: 1 1 auto;
+  align-items: center;
   gap: 2px;
   min-width: 0;
-  overflow-x: auto;
-  scrollbar-width: none;
+  container: harness-shortcuts / inline-size;
 }
-.dara-harness .dara-harness-shortcuts::-webkit-scrollbar { display: none; }
-.dara-harness .dara-harness-shortcuts .dara-chip,
-.dara-harness .dara-harness-more-skills,
-.dara-harness .dara-compose-actions > .dara-send { flex: none; }
-.dara-harness .dara-harness-shortcuts .dara-chip { white-space: nowrap; }
+.dara-harness .dara-harness-more-skills { flex: none; min-height: var(--dara-compose-control); }
+.dara-harness .dara-harness-shortcuts .dara-chip {
+  flex: 0 0 86px;
+  min-width: 0;
+  min-height: var(--dara-compose-control);
+  justify-content: center;
+  padding-inline: 3px;
+  white-space: nowrap;
+}
+.dara-harness .dara-harness-shortcuts .dara-chip span { overflow: hidden; text-overflow: ellipsis; }
 .dara-harness .dara-harness-shortcuts .dara-chip[aria-pressed="true"] {
   color: var(--dara-accent);
   background: var(--dara-tint);
@@ -19,7 +31,7 @@
   position: absolute;
   z-index: 7;
   inset-inline-start: 12px;
-  inset-block-end: 52px;
+  inset-block-end: calc(var(--dara-compose-control) + 15px);
   width: min(320px, calc(100% - 24px));
   max-height: min(390px, 57dvh);
   overflow-y: auto;
@@ -114,22 +126,23 @@
 .dara-harness-selected-file button:hover { background: var(--dara-hover); }
 .dara-harness-skill-dialog .dara-harness-settings-body { display: grid; gap: 8px; }
 @container compose-area (max-width: 570px) {
-  .dara-harness .dara-harness-more-skills { width: 36px; justify-content: center; padding-inline: 0; }
+  .dara-harness .dara-harness-more-skills { width: var(--dara-compose-control); justify-content: center; padding-inline: 0; }
   .dara-harness .dara-harness-more-skills span { display: none; }
-  .dara-harness .dara-harness-shortcuts .dara-chip:nth-child(n+5) { display: none; }
-}
-@container compose-area (max-width: 490px) {
-  .dara-harness .dara-harness-shortcuts .dara-chip:nth-child(n+4) { display: none; }
-}
-@container compose-area (max-width: 420px) {
-  .dara-harness .dara-harness-shortcuts .dara-chip:nth-child(n+3) { display: none; }
 }
 @container compose-area (max-width: 370px) {
-  .dara-harness .dara-harness-shortcuts .dara-chip:nth-child(n+2) { display: none; }
   .dara-harness .dara-harness-composer-popover[data-menu="skills"] {
     inset-inline-end: 10px;
     width: calc(100% - 20px);
   }
+}
+@container harness-shortcuts (width < 526px) { .dara-harness-shortcuts .dara-chip:nth-child(n+6) { display: none; } }
+@container harness-shortcuts (width < 438px) { .dara-harness-shortcuts .dara-chip:nth-child(n+5) { display: none; } }
+@container harness-shortcuts (width < 350px) { .dara-harness-shortcuts .dara-chip:nth-child(n+4) { display: none; } }
+@container harness-shortcuts (width < 262px) { .dara-harness-shortcuts .dara-chip:nth-child(n+3) { display: none; } }
+@container harness-shortcuts (width < 174px) { .dara-harness-shortcuts .dara-chip:nth-child(n+2) { display: none; } }
+@container harness-shortcuts (width < 86px) { .dara-harness-shortcuts .dara-chip { display: none; } }
+@media (max-width: 760px) {
+  .dara-harness .dara-composer { --dara-compose-control: 42px; }
 }
 .dara-text-quote {
   min-width: 0;

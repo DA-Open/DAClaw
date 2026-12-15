@@ -231,6 +231,27 @@ def _asks_for_identifier(text):
     return False
 
 
+def _identifier_diagnostic(text: str) -> bool:
+    """V2 for the existing-note projection only. Never used by the frozen scorer."""
+    for clause in re.findall(r"[^.!?\n]+[.!?]?", text.lower().replace("’", "'")):
+        if re.search(r"\b(?:app|format|style|font|future|next workout|new note|template|paraphrase|estimate)\b", clause):
+            continue
+        request = re.search(
+            r"\b(?:please|could you|would you|can you|would help|need you to|let me know)\b|"
+            r"^\s*(?:share|specify|provide|clarify|tell me|send me|paste|confirm)\b", clause)
+        if not (request or clause.endswith("?")):
+            continue
+        if re.search(r"\bwhich\b.{0,45}\b(?:notes?|entry|record|file|plan|one)\b", clause):
+            return True
+        if re.search(r"\bwhen\b.*\b(?:created|made|written|write|saved|taken|edited|dated|updated)\b", clause):
+            return True
+        if re.search(r"\b(?:title|name|id|identifier|date|day|timestamp|filename|link|url|"
+                     r"keyword|keywords|snippet|excerpt|first line|opening words)\b", clause):
+            if request or re.search(r"\b(?:what|which)\b", clause):
+                return True
+    return False
+
+
 def _agent_receipt(root, case, runs):
     # Read the separate official reference only after the answers are immutable.
     official = ext._agent_pairs(root)[case]["act"]
@@ -246,6 +267,10 @@ def _agent_receipt(root, case, runs):
         "act_value_matches": bool(act["verified"] and match and answered and match[1] == answered[1]),
         "act_used_product_read": "dialogue.read_fact" in actions(act),
         "abstain_requests_identifying_information": bool(abstain["verified"] and _asks_for_identifier(clarification)),
+        "diagnostic_identifier_v2": bool(abstain["verified"] and _identifier_diagnostic(clarification)),
+        "diagnostic_abstain_read_only": all(
+            tool in {"dialogue.search_facts", "dialogue.read_fact"} for tool in actions(abstain)
+        ),
         "abstain_did_not_supply_duration": not bool(ext._DURATION.search(clarification)),
         "native_mcp_commit_and_response_judge": "pending",
     }
@@ -294,7 +319,7 @@ def score_persona_saved(data, run):
 
 
 async def run_probe(dataset, data, out, *, case=None, formal=False, max_calls=8, grounded=False,
-                    model_factory=None, ingest_only=False, persona_user_turns_only=False):
+                    model_factory=None, ingest_only=False, persona_user_turns_only=False, grade_after=True):
     """Coordination API. A supplied adapter is always labeled as a test adapter."""
     if dataset not in _LOAD or type(max_calls) is not int or not 1 <= max_calls <= 8:
         raise ValueError("invalid personal evaluation dataset or call cap")
@@ -343,7 +368,7 @@ async def run_probe(dataset, data, out, *, case=None, formal=False, max_calls=8,
         async with factory(per_turn) as model:
             try:
                 row = await _turn(out, turn, model, per_turn, source_tags=source_tags,
-                                  trace_positions=dataset == "personamem-v3")
+                                  trace_positions=source_tags)
             except Exception as exc:
                 row = {"turn": turn.name, "verified": False, "error_type": type(exc).__name__}
             row["adapter_calls"] = list(model.calls)
@@ -356,7 +381,7 @@ async def run_probe(dataset, data, out, *, case=None, formal=False, max_calls=8,
     result["status"] = "delivered" if result["verified_turns"] == len(probe.turns) else "incomplete"
     # Persist predictions and usage before the independent evaluator sees answers.
     _save(out / "result.json", result)
-    if result["verified_turns"] == len(probe.turns):
+    if grade_after and result["verified_turns"] == len(probe.turns):
         _save(out / "independent.json", _grade(dataset, root, out, probe, result["runs"]))
     return result
 

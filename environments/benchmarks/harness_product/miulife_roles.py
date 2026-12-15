@@ -1,0 +1,150 @@
+"""Provider boundary for the pinned MiuLife user and judge processes."""
+
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import secrets
+from threading import Lock, Thread
+from urllib.parse import urlsplit
+
+import httpx
+
+from harness.evaluation_profile import FORMAL_MODEL
+
+UPSTREAM_ROLE_MODEL = "gpt-6.2-sol"
+UPSTREAM_URL = "https://api.openai.com/v1"
+ROLE_MODELS = {"upstream_default": UPSTREAM_ROLE_MODEL, "same_model_low": FORMAL_MODEL}
+MAX_BODY = 2 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class RoleEndpoint:
+    base_url: str
+    api_key: str = field(default="", repr=False)
+
+    def validate(self, variant):
+        if variant in ROLE_MODELS and self.base_url == UPSTREAM_URL and self.api_key:
+            return
+        url = urlsplit(self.base_url)
+        if (variant == "loopback_test" and not self.api_key and url.scheme == "http"
+                and url.hostname in {"127.0.0.1", "::1"} and url.port
+                and url.path.rstrip("/") == "/v1" and url.username is None
+                and not url.query and not url.fragment):
+            return
+        raise ValueError("MiuLife requires an authorized Chat Completions role endpoint")
+
+
+class RoleBudget:
+    def __init__(self, maximum, judge_reserve, *, used=None, attempt_log=None):
+        if (type(maximum) is not int or maximum < 1 or type(judge_reserve) is not int
+                or not 0 <= judge_reserve < maximum):
+            raise ValueError("invalid MiuLife model budget")
+        counts = dict.fromkeys(("agent", "user", "judge"), 0) if used is None else used.copy()
+        if (counts.keys() != {"agent", "user", "judge"}
+                or any(type(n) is not int or n < 0 for n in counts.values())
+                or counts["judge"] or counts["agent"] + counts["user"] > maximum - judge_reserve):
+            raise ValueError("invalid MiuLife submission usage")
+        self.maximum = maximum
+        self.judge_reserve = judge_reserve
+        self.agent_calls = lambda: counts["agent"]
+        self.user = counts["user"]
+        self.judge = 0
+        self.denied = False
+        self.attempt_log = attempt_log
+        self._lock = Lock()
+
+    def evidence(self):
+        with self._lock:
+            counts = {"agent": self.agent_calls(), "user": self.user, "judge": self.judge}
+            return {"model_calls": sum(counts.values()), "model_calls_by_role": counts,
+                    "max_model_calls": self.maximum, "judge_reserve": self.judge_reserve}
+
+    @property
+    def solve_limit(self):
+        return self.maximum - self.judge_reserve
+
+    def take(self, role):
+        with self._lock:
+            total = self.agent_calls() + self.user + self.judge
+            if total >= (self.solve_limit if role == "user" else self.maximum):
+                self.denied = True
+                return False
+            if self.attempt_log is not None:
+                with self.attempt_log.open("ab") as stream:
+                    stream.write(role.encode("ascii") + b"\n")
+            if role == "user":
+                self.user += 1
+            else:
+                self.judge += 1
+            return True
+
+
+@dataclass(frozen=True)
+class NativeProcessRole:
+    url: str
+    token: str = field(repr=False)
+    model: str
+
+    def environment(self, operation):
+        return {"PA_LLM": "openai", "PA_LLM_BASE_URL": self.url, "PA_LLM_API_KEY": self.token,
+                "PA_LLM_EFFORT": "low", ("PA_SIM" if operation == "say" else "PA_JUDGE"): self.model}
+
+
+@contextmanager
+def native_role(endpoint, variant, role, budget):
+    """Count every native outbound attempt, including each vote and retry."""
+    if role not in {"user", "judge"}:
+        raise ValueError("unknown MiuLife role")
+    endpoint.validate(variant)
+    model = ROLE_MODELS.get(variant, UPSTREAM_ROLE_MODEL)
+    token = secrets.token_urlsafe()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass  # The private case facts and grading requests never enter logs.
+
+        def respond(self, status, value):
+            body = json.dumps(value).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            if (self.path != "/v1/chat/completions"
+                    or self.headers.get("Authorization") != f"Bearer {token}"):
+                return self.respond(403, {"error": {"message": "role route refused"}})
+            try:
+                size = int(self.headers["Content-Length"])
+                if not 0 < size <= MAX_BODY:
+                    raise ValueError
+                self.connection.settimeout(5)
+                request = json.loads(self.rfile.read(size))
+                if (not isinstance(request, dict) or request.get("model") != model
+                        or request.get("reasoning_effort") != "low"):
+                    raise ValueError
+            except (TypeError, ValueError, OSError):
+                return self.respond(400, {"error": {"message": "invalid native role request"}})
+            if not budget.take(role):
+                return self.respond(429, {"error": {"message": "shared MiuLife model budget exhausted"}})
+            try:
+                headers = {"Authorization": f"Bearer {endpoint.api_key}"} if endpoint.api_key else {}
+                response = client.post(endpoint.base_url.rstrip("/") + "/chat/completions",
+                                       json=request, headers=headers)
+                response.raise_for_status()
+                value = response.json()
+            except (ValueError, httpx.HTTPError):
+                return self.respond(502, {"error": {"message": "configured native role service failed"}})
+            self.respond(200, value)
+
+    with httpx.Client(timeout=55, trust_env=False, follow_redirects=False) as client:
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            thread.start()
+            try:
+                yield NativeProcessRole(f"http://127.0.0.1:{server.server_port}/v1", token, model)
+            finally:
+                server.shutdown()
+                thread.join()

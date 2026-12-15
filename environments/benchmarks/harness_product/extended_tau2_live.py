@@ -1,7 +1,7 @@
 """Callable autonomous tau2 lane. The owner injects models; no client is created here."""
 import asyncio
 from collections import Counter
-from hashlib import sha256
+from hashlib import file_digest, sha256
 import json
 import os
 from pathlib import Path
@@ -12,6 +12,7 @@ from harness.runtime.messages import Message
 
 from .extended_tau2 import _venv_python, inspect_source
 from .interactive_worker import native_context
+from .tau2_trial_evidence import PHASE_ROLES, TRIAL_EVIDENCE_VERSION, combine_phase_evidence
 
 
 _MAX_LINE = 2 * 1024 * 1024
@@ -27,17 +28,28 @@ class TrialFailed(RuntimeError):
     pass
 
 
+def _file_sha256(path):
+    with path.open("rb") as stream:
+        return file_digest(stream, "sha256").hexdigest()
+
+
 async def _phase(binary, upstream, phase, trial, callbacks, timeout):
+    if phase not in PHASE_ROLES or not callbacks.keys() <= PHASE_ROLES[phase]:
+        raise TrialFailed("callbacks do not match the native phase")
     output = trial / (phase + ".json")
+    calls_path = trial / (phase + "-calls.jsonl")
+    inputs = {"settings.json": _file_sha256(trial / "settings.json")}
     env = {key: os.environ[key] for key in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR") if key in os.environ}
     command = [str(binary), "-I", "-B", "-X", "utf8", str(_NATIVE), phase, str(upstream),
                str(trial / "settings.json"), str(output)]
     if phase == "grade":
-        command.extend(("--trajectory", str(trial / "simulate.json")))
+        trajectory = trial / "simulate.json"
+        inputs["simulate.json"] = _file_sha256(trajectory)
+        command.extend(("--trajectory", str(trajectory)))
     counts = Counter()
     with TemporaryDirectory(prefix="dara-tau2-live-") as cwd, (trial / (phase + ".log")).open("xb") as log, (
-        trial / (phase + "-calls.jsonl")
-    ).open("x", encoding="utf-8") as calls:
+        calls_path.open("x", encoding="utf-8")
+    ) as calls:
         child = await asyncio.create_subprocess_exec(
             *command, cwd=cwd, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=log, limit=_MAX_LINE,
@@ -46,8 +58,11 @@ async def _phase(binary, upstream, phase, trial, callbacks, timeout):
             async with asyncio.timeout(timeout):
                 while line := await child.stdout.readline():
                     view = json.loads(line)
-                    role = view.get("role")
-                    if view.get("type") != "turn" or role not in callbacks:
+                    role = view.get("role") if isinstance(view, dict) else None
+                    if (not isinstance(role, str) or role not in callbacks or view.get("type") != "turn"
+                            or set(view) != {"type", "role", "number", "messages", "tools",
+                                             "response_schema", "call_name", "seed"}
+                            or type(view["number"]) is not int or view["number"] < 1):
                         raise TrialFailed("unexpected or disallowed native model turn")
                     counts[role] += 1
                     audit = {"role": role, "number": counts[role], "provider_seed": view.get("seed"),
@@ -74,7 +89,14 @@ async def _phase(binary, upstream, phase, trial, callbacks, timeout):
                 await child.wait()
     if code or not output.is_file():
         raise TrialFailed(f"native {phase} exited {code}; see {phase}.log")
-    return json.loads(output.read_bytes()), dict(counts)
+    raw = output.read_bytes()
+    result = json.loads(raw)
+    if (not isinstance(result, dict) or result.get("input_sha256") != inputs
+            or any(_file_sha256(trial / name) != digest for name, digest in inputs.items())):
+        raise TrialFailed(f"native {phase} did not use the selected trial inputs")
+    result["_phase_evidence"] = inputs | {output.name: sha256(raw).hexdigest(),
+                                         calls_path.name: _file_sha256(calls_path)}
+    return result, dict(counts)
 
 
 async def run_text(data, out, *, domain, task_id, choose_agent, choose_user, choose_judge=None,
@@ -122,6 +144,9 @@ async def run_text(data, out, *, domain, task_id, choose_agent, choose_user, cho
             phase = "grade"
             judges = {"judge": choose_judge} if choose_judge is not None else {}
             grade, row["judge_calls"] = await _phase(binary, upstream, phase, trial, judges, timeout)
+            if "_phase_evidence" in native or "_phase_evidence" in grade:
+                row["evidence_sha256"] = combine_phase_evidence(
+                    native.get("_phase_evidence"), grade.get("_phase_evidence"))
             if grade["native_reward"] is not None:
                 row["native_reward"] = grade["native_reward"]["reward"]
             row["environment_reward"] = grade["components"]["environment"]["reward"]
@@ -135,7 +160,8 @@ async def run_text(data, out, *, domain, task_id, choose_agent, choose_user, cho
                 row["error"]["detail"] = str(exc)
         rows.append(row)
         _save(trial / "receipt.json", row)
-    result = version | {"domain": domain, "language": language, "task_id": task_id, "trials_requested": repeat,
+    result = version | {"domain": domain, "language": language, "task_id": task_id,
+                        "trial_evidence_version": TRIAL_EVIDENCE_VERSION, "trials_requested": repeat,
                         "trials_evaluated": sum(row["status"] == "evaluated" for row in rows),
                         "trials_without_full_score": sum(row["native_reward"] is None for row in rows),
                         "official_dara_score": None, "trials": rows}

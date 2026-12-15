@@ -7,6 +7,9 @@ import json
 from pathlib import Path
 import zipfile
 
+from harness.research_assessment import assessment_kind
+from harness.research_benchmarks import SAMPLES, check_files, input_scope, spider_replay_available
+
 from . import bank_audit, extended_cli, personal_cli
 from .native_data_inputs import DATASETS
 from .inputs import Unsupported
@@ -84,7 +87,14 @@ async def inspect_all(root, out, suites=SUITES):
             # Missing local assets should not hide coverage of other suites.
             records[suite] = {"state": "blocked", "error": type(exc).__name__}
         else:
-            records[suite] = {"state": "inspected", "summary": summary}
+            key = "sheet" if suite == "spreadsheet" else suite
+            files = check_files(root / "official" / suite, SAMPLES[key]) if key in SAMPLES else "unknown"
+            replay = key == "spider2" and spider_replay_available(root / "official" / suite)
+            records[suite] = {
+                "state": "inspected", "summary": summary, "suite": key,
+                "inputs": input_scope(key, files, replay=replay),
+                "assessment_without_optional_runtime": assessment_kind(key, replay=replay),
+            }
     report = {"scope": "offline_input_inspection_only", "model_calls": 0, "official_score": None,
               "datasets": records}
     (out / "inspection.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf8")
@@ -99,5 +109,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
     result = asyncio.run(inspect_all(args.root, args.out, args.suite or SUITES))
     blocked = [k for k, item in result["datasets"].items() if item["state"] == "blocked"]
-    print(json.dumps({"checked": len(result["datasets"]), "blocked": blocked, "scope": result["scope"]}))
+    inputs = {name: row.get("inputs", "unknown") for name, row in result["datasets"].items()}
+    print(json.dumps({"checked": len(inputs), "blocked": blocked, "inputs": inputs, "scope": result["scope"]}))
     raise SystemExit(2 if blocked else 0)

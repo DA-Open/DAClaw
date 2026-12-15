@@ -17,9 +17,9 @@ const subsections = [
 
 export function ResearchNav({ onNavigate }: { onNavigate?: () => void }) {
   const { locale } = useI18n();
-  return <nav className="dara-research-nav" aria-label="科研子页面">
+  return <nav className="dara-research-nav" aria-label={locale === "zh" ? "科研子页面" : "Research pages"}>
     {subsections.map(({ path, en, zh, icon: Icon }) => <NavLink key={path} to={path} onClick={onNavigate}>
-      <Icon size={15} />{locale === "zh" ? zh : en}
+      <Icon size={15} aria-hidden="true" />{locale === "zh" ? zh : en}
     </NavLink>)}
   </nav>;
 }

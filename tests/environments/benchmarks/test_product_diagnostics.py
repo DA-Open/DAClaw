@@ -1,0 +1,67 @@
+"""Diagnostic evidence is separate from the task verdict and raw notes."""
+from hashlib import sha256
+
+import pytest
+
+from environments.benchmarks.harness_product import personal_probes as notes
+from environments.benchmarks.harness_product.native_data import _query_diagnostic
+from environments.benchmarks.harness_product.product import RecordingModel, _check_receipt, track_attempts
+from harness.contracts import CheckResult
+from harness.runtime.models.base import ModelError
+
+
+@pytest.mark.parametrize("reason", [
+    "uncited_number:ambiguous_cell", "uncited_derived_statistic:no_matching_value",
+    "percentage_scale", "rounding_difference", "period_mismatch", "invalid_reference",
+])
+def test_number_check_location_excludes_contents(reason):
+    check = CheckResult(id="report_numbers", status="failed", detail=(
+        f"analysis Answer: line 3, column 6: [{reason}] details about customer account 10042"))
+    row = _check_receipt(check)
+    assert row == dict(id="report_numbers", status="failed", evidence_refs=[], reason=reason,
+                       location="analysis Answer", line=3, column=6)
+    unknown = _check_receipt(check.model_copy(update={"detail": "[account-10042] invalid"}))
+    assert unknown["reason"] == "unclassified" and "account" not in str(unknown)
+
+
+def test_diagnostic_distinguishes_query_success_from_resolution():
+    rows = [dict(tool="data.connect", status="succeeded"),
+            dict(tool="data.query", status="failed", result={
+                "error": {"message": "sql may not name a file path: query the tables registered by data.connect"}}),
+            dict(tool="data.query", status="succeeded")]
+    assert _query_diagnostic(rows) == dict(first_failure=1, reason="path_literal", later_query_succeeded=True)
+    assert not _query_diagnostic(rows[:-1])["later_query_succeeded"]
+    assert _query_diagnostic(rows[:1]) is None
+
+
+@pytest.mark.asyncio
+async def test_bounded_attempt_is_flushed_even_if_adapter_raises(tmp_path):
+    class Failing:
+        messages = tool_specs = []
+
+        def model_dump_json(self):
+            return "fixture-text"
+
+        async def next_step(self, *args, **kwargs):
+            raise ModelError("not delivered")
+
+    ctx = Failing()
+    model = RecordingModel(ctx, 1, ())
+    with track_attempts(tmp_path):
+        with pytest.raises(ModelError, match="not delivered"):
+            await model.next_step(ctx)
+        with pytest.raises(ModelError, match="cap"):
+            await model.next_step(ctx)
+        assert (tmp_path / "attempts.txt").read_text().splitlines() == [sha256(b"fixture-text").hexdigest()]
+
+
+@pytest.mark.parametrize(("reply", "old", "diagnostic"), [
+    ("When was the note created?", False, True),
+    ("What date is the plan for?", False, True),
+    ("Which note format would you like for the answer?", True, False),
+    ("Could you give me a link to your note?", False, True),
+    ("The title is missing.", False, False),
+])
+def test_note_diagnostic_never_replaces_existing_score(reply, old, diagnostic):
+    assert notes._asks_for_identifier(reply) is old
+    assert notes._identifier_diagnostic(reply) is diagnostic

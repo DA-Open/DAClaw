@@ -165,7 +165,17 @@ async def main(root, output, suite):
     _require(info["submission_sha256"] == fingerprint)
     metrics = {}
     with TemporaryDirectory() as workspace:
+        if suite == "tau2":
+            from .tau2_trial_evidence import verify_trial_evidence
+
+            verify_trial_evidence(output / "sample/native", json.loads(submission))
         passed = await assess(suite, root, submission, Path(workspace), metrics)
+        if suite == "spider2" and passed is True:
+            from harness.research_benchmarks import spider_replay_available
+            from .sql_benchmark_replay import evaluate_pinned_sample
+            folder = root / "official" / suite
+            if spider_replay_available(folder):
+                metrics["execution_match"] = evaluate_pinned_sample(folder, output)
     _require(passed is None or type(passed) is bool)
     report = dict(suite=suite, task=info["task"], submission_sha256=fingerprint, trial_sha256=binding, passed=passed)
     report.update(metrics)

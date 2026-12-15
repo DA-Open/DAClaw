@@ -26,6 +26,7 @@ _TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 _EVENT_LABEL = re.compile(r"[A-Za-z0-9_.-]{1,120}")
 _PAUSE = 0.5
 _OBSERVATION_LIMIT = 3200
+_EMPTY_COLLECTION_FIELDS = {"rent-a-flat.search-apartments": {"record_id", "apartment_id", "price", "bedrooms", "name", "saved"}}
 
 
 class _Unavailable(ValueError):
@@ -176,11 +177,30 @@ def _write_readback(app, cmd, args):
 
 def _collection(result):
     data = result.get("data") if isinstance(result, dict) and "data" in result else result
-    if isinstance(data, dict) and data and all(isinstance(row, dict) for row in data.values()):
-        return [{"record_id": key, **row} for key, row in data.items()]
-    if isinstance(data, list) and data and all(isinstance(row, dict) for row in data):
+    if isinstance(data, dict) and all(isinstance(row, dict) for row in data.values()):
+        return [{**row, "record_id": key} for key, row in data.items()]
+    if isinstance(data, list) and all(isinstance(row, dict) for row in data):
         return data
     return None
+
+
+def _collection_snapshot(source, arguments, rows):
+    return sha256(json.dumps([source, arguments, rows], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def _collection_current(ref, schemas):
+    if ref["source"] != "rent-a-flat.search-apartments":
+        return False
+    app, _, name = ref["source"].partition(".")
+    argv = command_line(app, name, schemas[app][name]["parameters"], ref["arguments"])
+    try:
+        response = _cli_result(argv)
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+    if not isinstance(response, dict) or response.get("status") != "success":
+        return False
+    rows = _collection(response)
+    return rows is not None and _collection_snapshot(ref["source"], ref["arguments"], rows) == ref["snapshot"]
 
 
 def _read_error(code, message, **details):
@@ -280,9 +300,20 @@ def _live_agent(public, channel, thread, apps, emit):
     schemas = {}
     dispatched = set()
     collections = {}
-    collection_apps = {}
+    refs = {}
     result_number = 0
     last_reply = None
+
+    def notifications():
+        return [row["content"][:500] for row in channel.read_notifications()
+                if row.get("type") == "user_message" and isinstance(row.get("content"), str)
+                and row["content"] != public]
+
+    def invalidate(app=None):
+        for identifier, ref in tuple(refs.items()):
+            if app is None or ref["source"].partition(".")[0] == app:
+                del refs[identifier], collections[identifier]
+
     emit({"goal": public, "apps": sorted(apps)})
     for _ in range(10):
         raw = sys.stdin.buffer.readline(12_001)
@@ -291,7 +322,8 @@ def _live_agent(public, channel, thread, apps, emit):
         if len(raw) > 12_000:
             raise _Unavailable("agent request exceeds command size")
         request = json.loads(raw)
-        if (not isinstance(request, dict) or set(request) != {"name", "arguments"}
+        if (not isinstance(request, dict) or not {"name", "arguments"} <= request.keys()
+                or request.keys() - {"name", "arguments", "capture_collection", "collection_guard", "fence"}
                 or not isinstance(request["name"], str) or not isinstance(request["arguments"], dict)):
             raise _Unavailable("invalid agent request")
         action, args = request["name"], request["arguments"]
@@ -299,8 +331,21 @@ def _live_agent(public, channel, thread, apps, emit):
         app = None
         blocked = None
         page = None
+        ref = None
+        before = notifications() if request.get("fence") else []
+        guard = request.get("collection_guard")
+        if before:
+            invalidate()
+        current = refs.get(guard.get("id")) if isinstance(guard, dict) and isinstance(guard.get("id"), str) else None
+        guard_ok = guard is None or bool(current and current["snapshot"] == guard.get("snapshot"))
         try:
-            if action == "finish":
+            if guard is not None and guard_ok and not before:
+                guard_ok = _collection_current(current, schemas)
+                before = notifications()
+            if before or not guard_ok:
+                blocked = "request_changed" if before else "snapshot_unavailable"
+                result = _read_error(blocked, "No operation ran. Reconfirm the request and refresh the source.")
+            elif action == "finish":
                 text = args.get("answer")
                 if set(args) != {"answer"} or not isinstance(text, str) or len(text) > 1800:
                     raise ValueError("invalid user response")
@@ -323,6 +368,7 @@ def _live_agent(public, channel, thread, apps, emit):
                 except _ResultReadError as error:
                     result = error.result
                 read_verified = page is not None
+                ref = refs.get(args["result_id"]) if read_verified else None
             elif action == "wait":
                 if args:
                     raise ValueError("wait takes no arguments")
@@ -363,7 +409,21 @@ def _live_agent(public, channel, thread, apps, emit):
                     if signature in dispatched:
                         result = {"duplicate_suppressed": True}
                     else:
-                        result = _cli_result(argv)
+                        try:
+                            result = _cli_result(argv)
+                        except (subprocess.TimeoutExpired, OSError):
+                            if (app != "rent-a-flat" or cmd not in {"save-apartment", "remove-saved-apartment"}):
+                                raise
+                            # The request can have reached the daemon. Only
+                            # the independent current state may settle it.
+                            dispatched.add(signature)
+                            invalidate(app)
+                            verified_write = _write_readback(app, cmd, args)
+                            if verified_write:
+                                result = {"effect_observed_after_missing_receipt": True}
+                            else:
+                                result = _read_error("operation_unconfirmed", "Check the operation before resuming.")
+                                blocked = "operation_unconfirmed"
                         function = schemas[app][cmd].get("oracle_function")
                         event = next((item for item in reversed(_jsonl(channel.events_jsonl_path)[origin:])
                                       if item.get("fn") == function and not item.get("event_id")), None)
@@ -373,12 +433,10 @@ def _live_agent(public, channel, thread, apps, emit):
                         if event is not None:
                             if event.get("w") is True:
                                 dispatched.add(signature)
-                                for identifier, owner in tuple(collection_apps.items()):
-                                    if owner == app:
-                                        del collections[identifier], collection_apps[identifier]
-                                if success:
+                                invalidate(app)
+                                if success and not verified_write:
                                     verified_write = _write_readback(app, cmd, args)
-                                else:
+                                elif not success:
                                     blocked = "operation_unconfirmed"
                             elif success and event.get("w") is False:
                                 read_verified = True
@@ -390,28 +448,28 @@ def _live_agent(public, channel, thread, apps, emit):
         if not thread.is_alive():
             return True
         # Only current simulator results and distinct user-facing notifications cross the boundary.
-        notifications = [row["content"][:500] for row in channel.read_notifications()
-                         if row.get("type") == "user_message" and isinstance(row.get("content"), str)
-                         and row["content"] != public]
-        if notifications:
+        messages = [*before, *notifications()]
+        if messages:
             last_reply = None
-            collections.clear()
-            collection_apps.clear()
+            invalidate()
             if action == "read_result" or read_verified:
                 result = _read_error("snapshot_unavailable", "A new user message invalidated the result. Recheck authorization and rerun the source read.")
-                read_verified, page = False, None
+                read_verified, page, ref = False, None, None
         content = json.dumps(result, ensure_ascii=False)
-        if app is not None and len(content) > _OBSERVATION_LIMIT and read_verified:
+        if app is not None and (request.get("capture_collection") is True or len(content) > _OBSERVATION_LIMIT) and read_verified:
             rows = _collection(result)
             if rows is not None and len(rows) <= 5000:
                 result_number += 1
                 identifier = f"r{result_number}"
-                columns = {name for row in rows for name in row}
+                columns = ({name for row in rows for name in row}
+                           if rows else set(_EMPTY_COLLECTION_FIELDS.get(action, ())))
                 if len(collections) == 8:
                     evicted = next(iter(collections))
-                    del collections[evicted], collection_apps[evicted]
+                    del collections[evicted], refs[evicted]
                 collections[identifier] = rows, columns
-                collection_apps[identifier] = app
+                ref = {"id": identifier, "source": action, "arguments": args,
+                       "snapshot": _collection_snapshot(action, args, rows)}
+                refs[identifier] = ref
                 choices = _field_choices(columns)
                 content = json.dumps({"result_id": identifier, "total": len(rows), "fields": choices["available_fields"],
                                       "field_count": choices["available_field_count"],
@@ -422,8 +480,9 @@ def _live_agent(public, channel, thread, apps, emit):
         if over_limit:
             content = json.dumps(_read_error("result_too_large", "No complete result is available at this size. Retry the original read with a narrower authorized projection if supported."))
         emit({"observation": content, "truncated": over_limit,
-              "messages": notifications[:3], "read_verified": read_verified and not over_limit,
-              "verified_write": verified_write, "blocked": blocked, "page": page})
+              "messages": messages[:3], "read_verified": read_verified and not over_limit,
+              "verified_write": verified_write, "blocked": blocked, "page": page,
+              **({"collection": ref} if ref and not over_limit else {})})
         if blocked:
             return False
     return False

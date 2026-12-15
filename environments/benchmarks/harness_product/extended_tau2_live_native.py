@@ -1,6 +1,7 @@
 """Keyless child for the pinned tau2 text simulation and independent evaluation."""
 import argparse
 from collections import Counter
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -145,7 +146,8 @@ def _grade(options, wire, trajectory):
     from tau2.evaluator.evaluator import EvaluationType, evaluate_simulation
 
     cell, task, seed, context, env_kwargs = _call(options)
-    saved = json.loads(trajectory.read_bytes())
+    trajectory_bytes = trajectory.read_bytes()
+    saved = json.loads(trajectory_bytes)
     simulation = SimulationRun.model_validate(saved["simulation"])
     if ((simulation.task_id, simulation.trial, simulation.seed) != (task.id, options["trial"], seed)
             or saved["canonical_task_id"] != options["task_id"]
@@ -179,7 +181,7 @@ def _grade(options, wire, trajectory):
         components["communication_substring_diagnostic"] = evaluate(EvaluationType.COMMUNICATE, substring)
     return {"reward_basis": [item.value for item in basis], "components": components,
             "native_reward": outcome, "pending_judge": pending if outcome is None else [],
-            "official_dara_score": None}
+            "official_dara_score": None, "input_sha256": {"simulate.json": sha256(trajectory_bytes).hexdigest()}}
 
 
 def main():
@@ -201,11 +203,13 @@ def main():
     os.environ["TAU2_DATA_DIR"] = str(args.upstream / "data")
     os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "true"
     sys.path.insert(0, str(args.upstream / "src"))
-    options = json.loads(args.settings.read_bytes())
+    settings_bytes = args.settings.read_bytes()
+    options = json.loads(settings_bytes)
     if args.phase == "simulate":
         result = _simulate(options, wire)
     else:
         result = _grade(options, wire, args.trajectory)
+    result.setdefault("input_sha256", {})["settings.json"] = sha256(settings_bytes).hexdigest()
     _write(args.output, result)
 
 

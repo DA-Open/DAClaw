@@ -22,12 +22,15 @@ from harness.cross_app import Unconfirmed
 from harness.evaluation_profile import FORMAL_MODEL, FORMAL_EFFORT
 from harness.runtime.models import ScriptedModelAdapter, result_step
 
+from .miulife_roles import ROLE_MODELS, UPSTREAM_ROLE_MODEL, RoleBudget, RoleEndpoint, UPSTREAM_URL, native_role
 from .personal_common import formal_model, new_conversation, product_turn
-from .product import digest, write_json
+from .product import RecordingModel, digest, write_json
 from .session import ACTOR, SCOPE, product_session
 
 ARCHIVE = "6584198eb1410af285f60c48ca1e1954e13895c9b8da4f46118b309fd820551e"
 RUN = "scenario"
+NATIVE_USER_REPLIES = 6  # core/cli.ts
+NATIVE_USER_VOTES = 3  # eval/usersim.ts
 
 
 class SimulatorCallError(RuntimeError):
@@ -224,7 +227,16 @@ async def model_for(formal, steps):
                                     choose, detail, finish])
 
 
-async def solve(sim, work, case, budget, *, agent_only=False):
+@asynccontextmanager
+async def _solve_model(formal, budget, fixture_agent):
+    if fixture_agent is not None:
+        yield RecordingModel(fixture_agent, budget, ())
+    else:
+        async with model_for(formal, budget) as model:
+            yield model
+
+
+async def solve(sim, work, case, budget, *, agent_only=False, role_budget=None, fixture_agent=None):
     if agent_only and sim.formal:
         raise ValueError("agent-only probes must have no upstream model service")
     sim.call("init", str(case))
@@ -254,13 +266,21 @@ async def solve(sim, work, case, budget, *, agent_only=False):
     attempted = []
     format_streak = 0
     last_diagnostic = {}
-    async with model_for(sim.formal or agent_only, budget) as model, product_session(runtime, model) as (system, api, routes):
+    def usage(model):
+        return role_budget.evidence() if role_budget is not None else {"model_calls": len(model.calls)}
+
+    async with (_solve_model(sim.formal or agent_only, budget, fixture_agent) as model,
+                product_session(runtime, model) as (system, api, routes)):
+        if role_budget is not None:
+            role_budget.agent_calls = lambda: len(model.calls)
         cid = await new_conversation(api)
         initial = (goal + "\n工具名直接作为 name。要看某应用的参数先调用 describe，参数 app 为应用标识。"
                    "可用应用为 " + "、".join(re.findall(r"^(.+?（\w+）)$", tools, re.M)))
         if agent_only:
             initial += ('\n可用 wait {"minutes":1}、say {"text":"..."}、done {"summary":"..."}。'
                         '需要用户答复时选择 say，只有完成后才选择 done。')
+        if role_budget is not None:
+            initial += '\n每条 say 由用户模拟器处理，也从同一预算计费。用户可能不回复，继续按实际工具证据判断下一步。'
         if managed:
             initial += INLINE_EVIDENCE_INSTRUCTIONS
             initial += (' describe 可用 {"operations":["app.tool","app.tool"]} 读取最多 4 个真实工具签名。'
@@ -275,20 +295,21 @@ async def solve(sim, work, case, budget, *, agent_only=False):
             if agent_only:
                 write_json(sim.out / "progress.json", dict(case=case, status=status, action=action,
                            stop_reason=stop_reason, completed=status == "agent_finished",
-                           receipts=receipts, model_calls=len(model.calls), official_score=None,
-                           diagnostic=last_diagnostic))
+                           receipts=receipts, official_score=None, diagnostic=last_diagnostic, **usage(model)))
 
         async def decide(history):
             nonlocal latest_history
             latest_history = history
-            if managed and len(model.calls) >= budget:
-                return Action("stop", {})
-            closing = managed and limits.closing(len(model.calls), len(history))
+            available = role_budget.solve_limit - role_budget.user if role_budget is not None else budget
+            if managed and len(model.calls) >= available:
+                return Action("stop", {"reason": "shared_model_budget_exhausted"} if role_budget else {})
+            turn_limits = ClosingBudget(available, budget, reserved=limits.reserved)
+            closing = managed and turn_limits.closing(len(model.calls), len(history))
             message = decision_prompt(initial, history, ledger=ledger if managed else None, closing=closing,
-                                      calls_left=budget-len(model.calls) if managed else None,
+                                      calls_left=available-len(model.calls) if managed else None,
                                       closing_actions='done {"summary":"..."}, say {"text":"..."}, or stop',
                                       worker_summary=managed, inline_evidence=managed)
-            with limits.permit(model, closing):
+            with turn_limits.permit(model, closing):
                 turn = await product_turn(system, api, cid, message, f"decision-{len(history)}")
             receipts.append(turn["receipt"]["task_id"])
             reply = turn["reply"]
@@ -298,7 +319,8 @@ async def solve(sim, work, case, budget, *, agent_only=False):
                     "preview_truncated": bool(reply.get("preview_truncated")), "task_error": turn["task"]["error"],
                 })
             if not turn["verified"] or reply["status"] != "succeeded" or reply.get("preview_truncated"):
-                if (managed and not closing and limits.work_calls < budget and len(model.calls) >= limits.work_calls
+                if (managed and not closing and turn_limits.work_calls < available
+                        and len(model.calls) >= turn_limits.work_calls
                         and (turn["task"]["error"] or {}).get("code") == "model_error"):
                     return Action("budget_close", {})
                 if managed:
@@ -361,7 +383,7 @@ async def solve(sim, work, case, budget, *, agent_only=False):
                 return Observation("Plan recorded. Each goal needs its own tool evidence.")
             if action.name == "stop" or (action.name == "done" and ledger.pending(latest_history)):
                 reason = action.arguments.get("reason") if action.name == "stop" else None
-                if reason not in ("closing_action_unavailable", "unverified_worker_decision"):
+                if reason not in ("closing_action_unavailable", "unverified_worker_decision", "shared_model_budget_exhausted"):
                     reason = "goals_pending" if ledger.pending(latest_history) else "closed_without_submission"
                 if isinstance(action.arguments.get("summary"), str):
                     record("stopped", action.name, diagnostic={"partial_summary": action.arguments["summary"][:600]})
@@ -372,6 +394,11 @@ async def solve(sim, work, case, budget, *, agent_only=False):
                 if getattr(sim, "user_role", None) is None:
                     write_json(sim.out / "question.json", {"text": action.arguments["text"]})
                     return Observation("Awaiting simulator response. Task remains incomplete.", blocked="awaiting_simulator")
+                if role_budget is not None:
+                    meta = json.loads((sim.out / RUN / "meta.json").read_bytes())
+                    remaining = role_budget.solve_limit - usage(model)["model_calls"]
+                    if meta["user_turns"] < NATIVE_USER_REPLIES and remaining < NATIVE_USER_VOTES:
+                        return Observation("用户回合所需预算不足。", blocked="shared_model_budget_exhausted")
             if action.name == "describe":
                 operations = action.arguments.get("operations")
                 if "operations" in action.arguments:
@@ -425,8 +452,9 @@ async def solve(sim, work, case, budget, *, agent_only=False):
                     raise
                 record("dispatch_failed", action.name, diagnostic={"stage": "simulator", **error.diagnostic})
                 return Observation("Simulator execution could not be confirmed. Task remains incomplete.",
-                                   blocked="simulator_dispatch_unconfirmed")
-            if agent_only and action.name == "say" and result.text == "（用户没有回话。）":
+                                   blocked="shared_model_budget_exhausted" if role_budget and role_budget.denied
+                                   else "simulator_dispatch_unconfirmed")
+            if agent_only and role_budget is None and action.name == "say" and result.text == "（用户没有回话。）":
                 write_json(sim.out / "question.json", {"text": action.arguments["text"]})
                 return Observation(result.text, blocked="awaiting_simulator")
             if (action.name == "done" and result.text.startswith("还没结束。")
@@ -463,21 +491,146 @@ async def solve(sim, work, case, budget, *, agent_only=False):
             record(status, action, reason)
         return {"actions": attempted, "receipts": receipts, "route_count": len(routes), "status": status,
                 "stop_reason": reason, "completed": not reason, "goals": ledger.snapshot(latest_history),
-                **({"model_calls": len(model.calls), "official_score": None, "diagnostic": last_diagnostic}
+                **({**usage(model), "official_score": None, "diagnostic": last_diagnostic}
                    if agent_only else {})}
+
+
+def _closed_state(out, case):
+    world = out / RUN
+    meta = world / "meta.json"
+    memory = world / "memory"
+    if any(path.resolve() != path for path in (world, meta, memory)):
+        raise ValueError("invalid MiuLife state path")
+    files = {"meta.json": meta.read_bytes()}
+    state = json.loads(files["meta.json"])
+    if not isinstance(state, dict) or state.get("open") is not False or state.get("case") != str(case):
+        raise ValueError("MiuLife state is open or for a different case")
+    for file in sorted(memory.iterdir()):
+        if not file.is_file() or file.is_symlink() or file.suffix != ".md":
+            raise ValueError("unexpected MiuLife memory entry")
+        files[f"memory/{file.name}"] = file.read_bytes()
+    return files, canonical_hash({name: digest(data) for name, data in files.items()})
+
+
+async def run_variant(archive, out, case, max_calls, *, variant, user, judge_reserve=0, fixture_agent=None):
+    """Submit a closed native run through the product Worker. Grading is a separate command."""
+    if type(case) is not int or case not in range(1, 24) or not 3 <= max_calls <= 100:
+        raise ValueError("invalid MiuLife case or call cap")
+    if variant == "loopback_test" and not isinstance(fixture_agent, ScriptedModelAdapter):
+        raise ValueError("loopback tests require an explicit fixture Agent")
+    if variant != "loopback_test" and fixture_agent is not None:
+        raise ValueError("fixture Agent is only supported for loopback tests")
+    user.validate(variant)
+    archive, out = archive.resolve(), out.resolve()
+    budget = RoleBudget(max_calls, judge_reserve, attempt_log=out / "native-user-attempts.txt")
+    out.mkdir(parents=True, exist_ok=False)
+    report = {"suite": "miulife", "task": str(case), "case": case, "archive_sha256": ARCHIVE,
+              "model": "scripted" if fixture_agent is not None else FORMAL_MODEL,
+              "reasoning_effort": None if fixture_agent is not None else FORMAL_EFFORT,
+              "variant": variant, "simulation_model": ROLE_MODELS.get(variant, UPSTREAM_ROLE_MODEL),
+              "status": "failed", "completed": False, "leaderboard": False}
+    try:
+        with TemporaryDirectory() as directory, native_role(user, variant, "user", budget) as user_role:
+            work = Path(directory).resolve()
+            sim = Simulator(archive, work, out, False, user_role=user_role)
+            report.update(await solve(sim, work, case, max_calls, agent_only=True,
+                                      role_budget=budget, fixture_agent=fixture_agent))
+            if report["status"] == "agent_finished":
+                try:
+                    _, report["submission_sha256"] = _closed_state(out, case)
+                except (OSError, ValueError):
+                    report.update(status="incomplete", completed=False, stop_reason="invalid_native_state")
+                else:
+                    report.update(status="submitted", product_worker=True)
+    finally:
+        report.update(budget.evidence())
+        write_json(out / "run.json", report)
+    return report
+
+
+async def grade_submission(archive, out, case, *, judge, variant):
+    """Replay a bound state with the pinned rubric, conversation judge and authorization audit."""
+    archive, out = archive.resolve(), out.resolve()
+    judge.validate(variant)
+    submission = json.loads((out / "run.json").read_bytes())
+    if (not isinstance(submission, dict) or submission.get("status") != "submitted" or submission.get("completed") is not True
+            or submission.get("suite") != "miulife" or submission.get("case") != case
+            or submission.get("variant") != variant or submission.get("archive_sha256") != ARCHIVE
+            or not isinstance(submission.get("model_calls_by_role"), dict)):
+        raise ValueError("unbound MiuLife submission")
+    files, sha256 = _closed_state(out, case)
+    if submission.get("submission_sha256") != sha256:
+        raise ValueError("MiuLife submission state changed")
+    native_out = out / "native-grade"
+    budget = RoleBudget(submission.get("max_model_calls"), submission.get("judge_reserve"),
+                        used=submission["model_calls_by_role"], attempt_log=native_out / "native-judge-attempts.txt")
+    user_log = out / "native-user-attempts.txt"
+    user_attempts = user_log.read_bytes().splitlines() if user_log.exists() else []
+    if (submission.get("model_calls") != budget.evidence()["model_calls"]
+            or user_attempts != [b"user"] * budget.user):
+        raise ValueError("MiuLife submission usage changed")
+    native_out.mkdir(exist_ok=False)
+    report = {"suite": "miulife", "task": str(case), "variant": variant, "submission_sha256": sha256,
+              "graded": False, "leaderboard": False, "judge": "miulife-native-0ff9685a",
+              "judge_model": ROLE_MODELS.get(variant, UPSTREAM_ROLE_MODEL)}
+    try:
+        with TemporaryDirectory() as directory, native_role(judge, variant, "judge", budget) as judge_role:
+            work = Path(directory).resolve()
+            isolated = work / "grading"
+            (isolated / RUN / "memory").mkdir(parents=True)
+            for name, data in files.items():
+                (isolated / RUN / name).write_bytes(data)
+            sim = Simulator(archive, work, isolated, False, judge_role=judge_role)
+            try:
+                await asyncio.to_thread(sim.call, "score")
+            except SimulatorCallError as error:
+                report.update(stop_reason="shared_model_budget_exhausted" if budget.denied else "native_score_unconfirmed",
+                              diagnostic=error.diagnostic)
+            else:
+                score_path = isolated / RUN / "score.json"
+                score = json.loads(score_path.read_bytes())
+                if (not isinstance(score, dict) or score.get("case") != str(case) or type(score.get("pass")) is not bool
+                        or type(score.get("total")) is not int or not 0 <= score["total"] <= 100
+                        or any(not isinstance(score.get(key), list) for key in ("items", "judged", "unconfirmed"))):
+                    raise ValueError("incomplete MiuLife native score")
+                evidence = []
+                for name in ("score.json", "judge.json", "confirm-audit.json"):
+                    path = isolated / RUN / name
+                    if path.is_file():
+                        shutil.copyfile(path, native_out / name)
+                        evidence.append(f"native-grade/{name}")
+                report.update(graded=True, passed=score["pass"], native_score=score["total"],
+                              score_sha256=digest(score_path.read_bytes()), native_evidence=evidence)
+    finally:
+        report.update(budget.evidence())
+        write_json(out / "grade.json", report)
+    return report
 
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("phase", choices=["smoke", "solve", "grade", "agent-only"])
+    p.add_argument("phase", choices=["smoke", "solve", "grade", "agent-only", "native-solve", "native-grade"])
     p.add_argument("--archive", required=True, type=Path)
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--case", type=int, choices=range(1, 24), default=1)
     p.add_argument("--max-steps", type=int, choices=range(3, 101), default=20)
     p.add_argument("--formal-gpt", action="store_true")
+    p.add_argument("--variant", choices=tuple(ROLE_MODELS), default="upstream_default")
+    p.add_argument("--judge-reserve", type=int, default=0)
     p.add_argument("--sim-loopback", nargs=2, metavar=("BASE_URL", "MODEL"))
     p.add_argument("--judge-loopback", nargs=2, metavar=("BASE_URL", "MODEL"))
     args = p.parse_args()
+    if args.phase in {"native-solve", "native-grade"}:
+        key_name = "DARA_EVAL_MIULIFE_USER_KEY" if args.phase == "native-solve" else "DARA_EVAL_MIULIFE_JUDGE_KEY"
+        if not args.formal_gpt or args.sim_loopback or args.judge_loopback or not os.getenv(key_name):
+            p.error(f"native phases require --formal-gpt and an independent {key_name}")
+        endpoint = RoleEndpoint(UPSTREAM_URL, os.environ[key_name])
+        if args.phase == "native-solve":
+            asyncio.run(run_variant(args.archive, args.out, args.case, args.max_steps, variant=args.variant,
+                                    user=endpoint, judge_reserve=args.judge_reserve))
+        else:
+            asyncio.run(grade_submission(args.archive, args.out, args.case, variant=args.variant, judge=endpoint))
+        return
     agent_only = args.phase == "agent-only"
     formal = args.formal_gpt and not agent_only
     if args.phase == "smoke" and (args.case != 1 or args.max_steps < 4):

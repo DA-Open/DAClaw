@@ -29,24 +29,10 @@ from ..storage.repositories import UsageRepository
 REMINDER_PREFIX = "[budget]"
 ANALYSIS_DELIVERY = "analysis_delivery"
 ANALYSIS_DELIVERY_TEXT = (
-    "When you have enough query or verified archive evidence, write the Markdown analysis. "
-    "Include Question, Answer, and Evidence headings. Cite each reported amount at its "
-    "exact value, row, and period. Put its da-ref or da-history comment immediately after the visible "
-    "number. Batch independent artifact and chart calls. In a requested HTML brief, use query tables "
-    "or chart references for measured values and use number_refs for quoted current amounts in prose. "
-    "Submit as soon as the requested artifacts are ready, leaving time to correct validation errors. "
-    "Use a short status and the actual artifact and evidence references. "
-    "For entity totals with aliases, reconcile observed names before ranking and check for double counting."
-)
-
-ENTITY_REVIEW_TEXT = (
-    "If the requested total or ranking is by entity, verify that keys and names have the right grain. "
-    "Use available source identifiers and context to check plausible aliases. Compare exact-label totals with totals "
-    "after defensible normalization when it can change the answer. When feasible, calculate both rankings and join "
-    "audit counts in one query. Preserve non-Latin letters and numeric identifiers during cleanup. Keep ambiguous matches separate. "
-    "Do not merge on empty keys. Inspect original labels and supporting keys in leading groups "
-    "for collisions across different entities. Count each transaction once and disclose the merge rule or "
-    "unresolved ambiguity in Evidence. Avoid repeating diagnostics once they support a conclusion."
+    "With query or verified archive evidence, write Markdown (Question, Answer, Evidence). "
+    "For each exact amount, cite row and period. Put its da-ref or da-history comment immediately after it. "
+    "Batch independent chart and file calls. HTML: use query tables or charts, number_refs for current amounts "
+    "in prose. Submit promptly with brief status and actual artifact and evidence refs. Reserve time for fixes."
 )
 
 # Output tokens a call needs at least to be worth making when the token

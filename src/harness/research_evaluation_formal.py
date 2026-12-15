@@ -15,8 +15,8 @@ from uuid import uuid4
 
 from .evaluation_profile import FORMAL_EFFORT, FORMAL_MODEL as _MODEL
 from .research_evaluation_runner import _office, _root, _stop
-from .research_benchmarks import PERSONAL, SAMPLES, check_files
-from .research_assessment import FAILURES, GRADERS, pending, project
+from .research_benchmarks import PERSONAL, SAMPLES, check_files, input_scope, spider_replay_available
+from .research_assessment import FAILURES, GRADERS, assessment_kind, pending, project
 
 
 _MODULE = "environments.benchmarks.harness_product.trial"
@@ -148,7 +148,27 @@ def _sample_artifact(suite):
 
 def _recover_attempts(output, suite, result):
     """Recover bounded usage only. An interrupted solver cannot attest a submission."""
-    if suite not in ("agenticdatabench", "dacomp-da", "miulife") or result["model_calls"] is not None:
+    if result["model_calls"] is not None:
+        return
+    limit = SAMPLES[suite].calls if suite in SAMPLES else _MAX_MODEL_CALLS
+    if os.path.lexists(output / "attempts.txt"):
+        try:
+            meta = _document(_read(output / "run.json", _JSON_LIMIT))
+            records = _read(output / "attempts.txt", limit * 66).splitlines()
+            user_log = output / "sample/native-user-attempts.txt"
+            user_calls = []
+            if suite == "miulife" and os.path.lexists(user_log):
+                user_calls = _read(user_log, limit * 6).splitlines()
+                if any(role != b"user" for role in user_calls):
+                    return
+        except (OSError, ValueError, RecursionError):
+            return
+        if (all(meta.get(k) == result[k] for k in ("suite", "task", "model", "reasoning_effort"))
+                and meta.get("max_calls") == limit and 1 <= len(records) <= limit - len(user_calls)
+                and all(re.fullmatch(b"[0-9a-f]{64}", line) for line in records)):
+            result["model_calls"] = len(records) + len(user_calls)
+        return
+    if suite not in ("agenticdatabench", "dacomp-da", "miulife"):
         return
     miu = suite == "miulife"
     path = output / "sample" / ("progress.json" if miu else "run.json")
@@ -216,6 +236,12 @@ def _sample_receipt(output, suite, result):
             or type(info.get("verified")) is not bool):
         raise ValueError("invalid sample receipt")
     result.update(model_calls=calls, elapsed_seconds=elapsed)
+    if "run_sha256" in info:
+        payload = _read(output / "run.json", _JSON_LIMIT)
+        meta = _document(payload)
+        if (sha256(payload).hexdigest() != info["run_sha256"] or meta.get("max_calls") != spec.calls
+                or any(meta.get(k) != result[k] for k in ("suite", "task", "model", "reasoning_effort"))):
+            raise ValueError("sample belongs to a different run configuration")
     if type(info.get("product_worker")) is bool:
         result["product_worker"] = info["product_worker"]
     if not info["verified"]:
@@ -319,14 +345,14 @@ class FormalEvaluationRunner:
         system = Path(value) if value else Path()
         return system / "System32" if system.is_absolute() else None
 
-    def _dependency(self, root: Path, suite: str) -> tuple[dict[str, str], str | None]:
+    def _dependency(self, root: Path, suite: str, *, inputs=None) -> tuple[dict[str, str], str | None]:
         if suite in SAMPLES:
             spec = SAMPLES[suite]
             if spec.blocked or not spec.calls:
                 return {}, spec.blocked or "此项仅支持材料检查。"
             if not _check_path(self.repo_root.joinpath(*_SAMPLE_MODULE.split(".")).with_suffix(".py")):
                 return {}, "当前安装包缺少评测入口。"
-            if check_files(root / "official" / suite, spec) != "present":
+            if (inputs or check_files(root / "official" / suite, spec)) != "present":
                 return {}, "需授权的 GAIA 验证集题目。" if suite == "gaia" else "服务端缺少该任务的输入材料。"
             if suite in PERSONAL and self._key_name() != "OPENAI_OFFICIAL_KEY":
                 return {}, "此样本需要在服务端明确配置指定模型的评测凭据。"
@@ -400,17 +426,19 @@ class FormalEvaluationRunner:
             cards.append(dict(id=suite, task=task, label=label, description=description,
                               available=problem is None, reason=problem))
         benchmarks = [dict(card, group="data" if card["id"] == "sheet" else "action",
-                           mode="graded", inputs="present" if card["available"] else "unknown",
+                           mode="graded", assessment_kind="task", inputs="present" if card["available"] else "unknown",
                            max_model_calls=_MAX_MODEL_CALLS) for card in cards]
+        isolated = not reason and self.environ.get("DARA_EVAL_DATASCI_RUNTIME") == "wsl-ubuntu-docker"
         for suite, spec in SAMPLES.items():
-            problem = reason or self._dependency(root, suite)[1]
             inputs = "unknown" if reason else check_files(root / "official" / suite, spec)
-            if inputs == "present" and suite in {"spider2", "bird-interact", "longmemeval-v2", "gaia2-cli"}:
-                inputs = "partial"
+            problem = reason or self._dependency(root, suite, inputs=inputs)[1]
             mode = "inspect" if spec.blocked or not spec.calls else ("graded" if suite == "dabstep" else "sample")
+            replay = suite == "spider2" and not reason and spider_replay_available(root / "official" / suite)
+            kind = assessment_kind(suite, isolated_datasci=isolated, replay=replay)
             benchmarks.append(dict(id=suite, group=spec.group, label=spec.label, task=spec.task,
                                    description=spec.description, available=problem is None, reason=problem,
-                                   mode=mode, inputs=inputs, max_model_calls=spec.calls))
+                                   mode=mode, inputs=input_scope(suite, inputs, replay=replay), max_model_calls=spec.calls,
+                                   assessment_kind=kind))
         enabled = any(card["available"] for card in benchmarks)
         return dict(enabled=enabled, benchmarks=benchmarks, reason=reason or (None if enabled else "正式评测依赖尚未就绪。"),
                     mode="formal", model=_MODEL, reasoning_effort=FORMAL_EFFORT,

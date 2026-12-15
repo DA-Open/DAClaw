@@ -11,7 +11,7 @@ from harness.evaluation_profile import isolated_profile
 from . import appworld_trial, workbook
 from .__main__ import revision
 from .inputs import Case
-from .product import FORMAL_MODEL, digest, formal_config, run_case, write_json
+from .product import FORMAL_MODEL, digest, formal_config, run_case, track_attempts, write_json
 
 TASKS = {"appworld": appworld_trial.TASK, "sheet": workbook.SAMPLE}
 FILES = {"appworld": "submission.json", "sheet": "submission.xlsx"}
@@ -59,6 +59,13 @@ def ensure_artifact(out, suite):
     return digest(path.read_bytes())
 
 
+def run_metadata(suite, task, limit):
+    config = formal_config()
+    return dict(**revision(), product_profile=isolated_profile().model_dump(mode="json"),
+                suite=suite, task=task, model=FORMAL_MODEL, reasoning_effort=config.reasoning_effort,
+                max_calls=limit, max_output_tokens=config.max_output_tokens, sdk_retries=config.max_retries)
+
+
 async def solve(suite, root, out):
     formal_config().api_key()
     if suite == "sheet":
@@ -67,11 +74,8 @@ async def solve(suite, root, out):
     else:
         backend = appworld_trial
     out.mkdir(mode=0o700, parents=True, exist_ok=False)
-    meta = revision()
-    meta.update(product_profile=isolated_profile().model_dump(mode="json"), suite=suite, task=TASKS[suite], model=FORMAL_MODEL, reasoning_effort=formal_config().reasoning_effort,
-                max_calls=MAX_CALLS,
-                max_output_tokens=formal_config().max_output_tokens, sdk_retries=0,
-                execution="isolated Harness API + Worker, bounded external tools",
+    meta = run_metadata(suite, TASKS[suite], MAX_CALLS)
+    meta.update(execution="isolated Harness API + Worker, bounded external tools",
                 bridge_sha256=digest(Path(appworld_trial.__file__).with_name("probes")
                                      .joinpath("appworld_trial.py").read_bytes()))
     write_json(out / "run.json", meta)
@@ -80,7 +84,8 @@ async def solve(suite, root, out):
     result = {"denominator": 1, "suite": suite, "task": TASKS[suite], "model": FORMAL_MODEL,
               "reasoning_effort": meta["reasoning_effort"], "status": "failed", "steps": turns.trace, "score": None}
     try:
-        path = await backend.solve(root, out, turns.ask)
+        with track_attempts(out):
+            path = await backend.solve(root, out, turns.ask)
         if path != out / FILES[suite] or not turns.trace:
             raise RuntimeError("missing model submission")
         result.update(status="submitted", submission_sha256=ensure_artifact(out, suite))

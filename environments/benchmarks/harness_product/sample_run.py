@@ -9,7 +9,8 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 from harness.research_benchmarks import PERSONAL, SAMPLES
-from .product import FORMAL_MODEL, digest, formal_config, run_case, write_json
+from .product import FORMAL_MODEL, digest, formal_config, run_case, track_attempts, write_json
+from .trial import run_metadata
 
 
 def read(path):
@@ -62,19 +63,16 @@ async def _interactive(suite, bank, out, spec):
 
 
 async def _miu(bank, out, spec):
-    from . import miulife
-    with TemporaryDirectory() as directory:
-        work = Path(directory).resolve()
-        sim = miulife.Simulator(bank / "official/miulife/source.zip", work, out, False)
-        out.mkdir()
-        try:
-            result = await miulife.solve(sim, work, int(spec.task), spec.calls, agent_only=True)
-        except (RuntimeError, ValueError):
-            if not (out / "progress.json").is_file():
-                raise
-            return read(out / "progress.json")["model_calls"], False, "progress.json"
-        write_json(out / "run.json", result)
-        return result["model_calls"], result["status"] == "agent_finished" and result.get("completed") is True, "run.json"
+    from .miulife import run_variant
+    from .miulife_roles import RoleEndpoint
+
+    config = formal_config()
+    result = await run_variant(
+        bank / "official/miulife/source.zip", out, int(spec.task), spec.calls,
+        variant="same_model_low", user=RoleEndpoint(config.base_url.rstrip("/"), config.api_key()),
+    )
+    verified = result["status"] == "submitted" and result["completed"] is True and bool(result.get("submission_sha256"))
+    return result["model_calls"], verified, "run.json"
 
 
 async def _text_only(suite, bank, out, spec):
@@ -113,13 +111,14 @@ async def generate(suite, bank, out, spec):
         from .personal_probes import run_probe
         name = "longmemeval-v2-small" if suite == "longmemeval-v2" else suite
         result = await run_probe(name, bank / "official", out, case=spec.task, formal=True,
-                                 max_calls=spec.calls, grounded=True)
+                                 max_calls=spec.calls, grounded=True, grade_after=False)
         return result["calls"], result["status"] == "delivered" and result["case"] == spec.task, "result.json"
     if suite == "gaia2-cli":
         from .gaia2_native_product import solve
         assets = bank / "official/gaia2-cli/filesystem-132e26376f5e963bb59f64bcccdd02188cb08dee"
         await solve(bank, out, "ambiguity", spec.task, Path(os.environ["DARA_EVAL_GAIA2_CLOCK"]),
-                    assets if assets.is_dir() else None, os.environ["DARA_EVAL_GAIA2_PYTHON"], spec.calls)
+                    assets if assets.is_dir() else None, os.environ["DARA_EVAL_GAIA2_PYTHON"], spec.calls,
+                    bind_public_comparisons=True)
         result = read(out / "run.json")
         return result["model_calls"], result["status"] == "submitted" and result["scenario_id"] == spec.task, "run.json"
     if suite in {"gaia", "datascibench"}:
@@ -143,7 +142,7 @@ async def generate(suite, bank, out, spec):
         return result["model_calls"], ok, "case-" + spec.task + ".json"
     if suite in {"spider2", "bird-interact", "dataclawbench", "dv-world"}:
         from . import data_probes
-        result = await data_probes._run(args)
+        result = await data_probes._run(args, grade_after=False)
         return result["model_calls"], result["product_verified"] and result["id"] == spec.task, "product-evidence.json"
     if suite in {"dsbench", "dataagentbench"}:
         from . import native_data
@@ -151,7 +150,7 @@ async def generate(suite, bank, out, spec):
             # Reviewed one visible sales sheet, its exact file digest and the public question.
             args.reviewed_inputs = True
             args.reviewed_digest = "855a4c3948ba3aa3b97dcabd3c859db4493dc4425dc68fb407bad6cf76a432c6"
-        result = await native_data._run(args)
+        result = await native_data._run(args, grade_after=False)
         ok = result.get("id") == spec.task and result.get("product_verified") and result.get("successful_data_query")
         return result.get("model_calls", 0), bool(ok), "product-evidence.json"
     raise ValueError("unsupported sample")
@@ -196,15 +195,20 @@ async def run(suite, bank, target):
         raise ValueError("no executable sample")
     formal_config().api_key()
     target.mkdir(mode=0o700, exist_ok=False)
+    meta = run_metadata(suite, spec.task, spec.calls)
+    write_json(target / "run.json", meta)
+    run_digest = digest((target / "run.json").read_bytes())
     start = time.monotonic()
-    calls, ok, artifact = await generate(suite, bank, target / "sample", spec)
+    with track_attempts(target):
+        calls, ok, artifact = await generate(suite, bank, target / "sample", spec)
     if type(calls) is not int or not 1 <= calls <= spec.calls:
         raise ValueError("invalid model request count")
     out = target / "sample"
     data = (out / artifact).read_bytes() if ok else b""
     if ok and not data:
         raise ValueError("empty evidence")
-    receipt = dict(suite=suite, task=spec.task, denominator=1, model=FORMAL_MODEL, reasoning_effort="low",
+    receipt = dict(suite=suite, task=spec.task, denominator=1, model=FORMAL_MODEL,
+                   reasoning_effort=meta["reasoning_effort"], run_sha256=run_digest,
                    failure_code=None if ok else _failure_code(out, calls, spec.calls),
                    model_calls=calls, elapsed_seconds=round(time.monotonic()-start, 3),
                    verified=bool(ok), evidence=artifact, submission_sha256=digest(data) if ok else None)

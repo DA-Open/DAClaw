@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Awaitable, Callable
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation, ROUND_HALF_EVEN, ROUND_HALF_UP
 
 from pydantic import ValidationError
 
@@ -11,7 +11,8 @@ from .analysis_evidence import AnalysisEvidence, AnalysisEvidenceError, NumberRe
 
 _NUMBER_TEXT = r"[+−-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][+-]?\d+)?"
 _NUMBER = re.compile(rf"(?<![\d.]){_NUMBER_TEXT}(?!\d|\.\d)")
-_CITATION = re.compile(rf"(?<![\d.])(?P<value>{_NUMBER_TEXT})[ \t]*<!--\s*da-ref:\s*(?P<ref>\{{[^\r\n]*?\}})\s*-->")
+_CITATION = re.compile(rf"(?<![\d.])(?P<value>{_NUMBER_TEXT})(?:[ \t]*[%％])?[ \t]*"
+                       rf"<!--\s*da-ref:\s*(?P<ref>\{{[^\r\n]*?\}})\s*-->")
 _COMMENT = re.compile(r"<!--.*?-->")
 _PLACEHOLDER = re.compile(r"\{\{([a-zA-Z_][a-zA-Z_0-9]*)\}\}")
 _PERIOD = re.compile(
@@ -38,6 +39,9 @@ _HAN_SHARE_UNIT = re.compile(r"[ \t]*成(?=$|\W|[\u3400-\u4dbf\u4e00-\u9fff])")
 _HAN_WEEKDAY_NUMBER = re.compile(r"(?:(?<=周)|(?<=星期)|(?<=礼拜))[一二三四五六]")
 _TIME_WORDS_ENDING_IN_QIAN = ("目前", "当前", "此前", "先前", "从前", "以前", "之前")
 _HAN_FRACTION = re.compile(r"[百千万]分之[ \t]*" + _HAN_NUMBER.pattern)
+_SHARE_SUFFIX = re.compile(r"\s*(?:[%％]|percent\b|percentage points?\b|个百分点)", re.I)
+_STATISTIC_PREFIX = re.compile(r"(?:\b(?:mean|average|median|difference|standard deviation|ratio|growth|change)\b"
+                              r"|平均|中位数|标准差|差值|增长率|占比)[^,，;；\d]{0,14}$", re.I)
 
 
 def _period(match: re.Match) -> tuple[str, int]:
@@ -66,7 +70,7 @@ def _matches_period(period: tuple[str, int] | None, candidate: str) -> bool:
                for cy, cm in (_period(match) for match in _PERIOD.finditer(candidate)))
 
 
-def _fallback_evidence(value: str, period: tuple[str, int] | None, tables: list[QueryTable]) -> tuple[str, str] | None:
+def _fallback_evidence(value: str, period: tuple[str, int] | None, tables: list[QueryTable]) -> tuple[str, str] | str:
     cells: dict[tuple[str, int, int], tuple[str, Decimal]] = {}
     for table in tables:
         if table.columns.count("period") != 1:
@@ -83,11 +87,32 @@ def _fallback_evidence(value: str, period: tuple[str, int] | None, tables: list[
                     continue
                 cells[table.ref, row_index, col_index] = table.columns[col_index], measured
                 if len(cells) > 1:
-                    return None
+                    return "ambiguous_cell"
     if not cells:
-        return None
+        return "no_same_period_cell"
     (ref, _, _), (column, measured) = next(iter(cells.items()))
-    return (ref, column) if measured == decimal(value) else None
+    return (ref, column) if measured == decimal(value) else "no_matching_value"
+
+
+def _number_kind(text: str, start: int, end: int) -> str:
+    if _SHARE_SUFFIX.match(text, end):
+        return "percentage"
+    if _STATISTIC_PREFIX.search(text[max(0, start - 48):start]):
+        return "derived_statistic"
+    return "number"
+
+
+def _mismatch_kind(displayed: Decimal, cell: Decimal, kind: str) -> str:
+    try:
+        if kind == "percentage" and displayed == cell.scaleb(2):
+            return "percentage_scale"
+        if displayed.as_tuple().exponent > cell.as_tuple().exponent and any(
+            cell.quantize(displayed, rounding=mode) == displayed for mode in (ROUND_HALF_EVEN, ROUND_HALF_UP)
+        ):
+            return "rounding_difference"
+    except InvalidOperation:
+        pass
+    return f"{kind}_value_mismatch"
 
 
 def _has_share_unit(text: str, number: re.Match[str]) -> bool:
@@ -144,16 +169,19 @@ async def verify_numbers(
                 ref = NumberReference.model_validate_json(citation["ref"])
                 table = await evidence.table(ref.query_ref)
                 if not _matches_period(period_at(index, visible, citation.start()), ref.period):
-                    raise AnalysisEvidenceError("the stated period does not match the number reference")
-                if decimal(citation["value"]) != decimal(table.number(ref)):
+                    raise AnalysisEvidenceError("[period_mismatch] the stated date or period does not match the number reference")
+                displayed, measured = decimal(citation["value"]), decimal(table.number(ref))
+                if displayed != measured:
+                    kind = _number_kind(visible, citation.start("value"), citation.end("value"))
+                    cause = _mismatch_kind(displayed, measured, kind)
                     raise AnalysisEvidenceError(
-                        "a displayed number does not match its referenced query cell. "
+                        f"[{cause}] a displayed number does not match its referenced query cell. "
                         f"Recheck CSV {table.record.csv_ref}, data row {ref.row} (zero-based), "
-                        f"column {ref.column[:64]!r}; use the exact value and period."
+                        f"column {ref.column[:64]!r}; cite a cell containing the exact reported value and period."
                     )
             except ValidationError as error:
                 field = ".".join(map(str, error.errors()[0]["loc"]))
-                raise AnalysisEvidenceError(f"{location}: invalid da-ref {field or 'JSON'}") from error
+                raise AnalysisEvidenceError(f"{location}: [invalid_reference] invalid da-ref {field or 'JSON'}") from error
             except AnalysisEvidenceError as error:
                 raise AnalysisEvidenceError(f"{location}: {error}") from error
             evidence.use_columns(ref.query_ref, [ref.column])
@@ -167,9 +195,11 @@ async def verify_numbers(
             if tables is None:
                 tables = await evidence.valid_query_tables()
             matching = _fallback_evidence(literal[0], period_at(index, visible, literal.start()), tables)
-            if matching is None:
+            if isinstance(matching, str):
+                kind = _number_kind(visible, literal.start(), literal.end())
                 raise AnalysisEvidenceError(
-                    f"line {index + 1}, column {literal.start() + 1}: a number needs exactly one matching same-period evidence cell. "
+                    f"line {index + 1}, column {literal.start() + 1}: [uncited_{kind}:{matching}] "
+                    "a number needs exactly one matching same-period evidence cell. "
                     "Use da-ref in Markdown or number_refs in render text, with the query ID, column, zero-based row, and period."
                 )
             ref, column = matching

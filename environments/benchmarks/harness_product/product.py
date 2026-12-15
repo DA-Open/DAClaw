@@ -1,11 +1,13 @@
 """Send an unlabelled case through authenticated Harness API and Workers."""
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import ipaddress
 import json
 import os
+import re
 import time
 from urllib.parse import urlsplit
 
@@ -26,6 +28,19 @@ from .session import ACTOR as ACTOR, SCOPE, product_session
 LIMIT_TOOLS = 24
 LIMIT_SECONDS = 90
 LIMIT_TOKENS = 24_000
+
+_attempt_log = ContextVar("formal_attempt_log", default=None)
+
+
+@contextmanager
+def track_attempts(out):
+    """One solve can use several roles. Persist only request hashes across interruptions."""
+    with (out / "attempts.txt").open("x", encoding="ascii", buffering=1) as stream:
+        token = _attempt_log.set(stream)
+        try:
+            yield
+        finally:
+            _attempt_log.reset(token)
 
 
 def digest(body):
@@ -72,6 +87,8 @@ class RecordingModel:
         self.calls.append(record)
         if leaked:
             raise ModelError("benchmark labels must not reach model input")
+        if (stream := _attempt_log.get()) is not None:
+            stream.write(record["sha256"] + "\n")
         try:
             step = await self.adapter.next_step(context, max_output_tokens=max_output_tokens)
         except ModelError as exc:
@@ -116,6 +133,28 @@ async def model_for(url, name, limit, fixture, *, formal_gpt=False):
         yield RecordingModel(OpenAIChatAdapter(config, client=sdk), limit, ())
 
 
+def _check_receipt(check):
+    """Keep diagnostic positions, never raw checker messages, data or column names."""
+    row = {"id": check.id, "status": check.status.value, "evidence_refs": check.evidence_refs}
+    if check.status.value != "failed" or check.id not in {"report_numbers", "result_schema", "query_evidence"}:
+        return row
+    text = check.detail or ""
+    code = re.search(
+        r"\[(uncited_(?:number|percentage|derived_statistic):(?:ambiguous_cell|no_same_period_cell|no_matching_value)"
+        r"|(?:number|percentage|derived_statistic)_value_mismatch|period_mismatch|invalid_reference"
+        r"|percentage_scale|rounding_difference)\]", text)
+    location = re.match(r"(analysis Answer|summary|evidence\[\d{1,5}\]|report)(?=:| )", text)
+    position = re.search(r"\bline (\d{1,7})(?:, column (\d{1,7}))?:", text)
+    row["reason"] = code[1] if code else "unclassified"
+    if location:
+        row["location"] = location[1]
+    if position:
+        row["line"] = int(position[1])
+        if position[2]:
+            row["column"] = int(position[2])
+    return row
+
+
 async def record_task(api, system, report):
     trace = (await api.get(f"/tasks/{report.task_id}/trace")).raise_for_status().json()
     record = trace["task"]
@@ -138,8 +177,7 @@ async def record_task(api, system, report):
         "model_measurements": measurements,
         "attempts": trace["attempts"], "usage": trace["usage"], "steps": steps,
         "verification": [{"status": v.status.value, "result_ref": v.result_ref,
-                          "checks": [{"id": ck.id, "status": ck.status.value, "evidence_refs": ck.evidence_refs}
-                                     for ck in v.checks]} for v in verifications],
+                          "checks": [_check_receipt(ck) for ck in v.checks]} for v in verifications],
     }
 
 

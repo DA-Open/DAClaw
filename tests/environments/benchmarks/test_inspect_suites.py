@@ -20,6 +20,8 @@ async def test_metadata_only_and_missing_suite_are_distinct(tmp_path):
     summary = result["datasets"]["gaia"]["summary"]
     assert summary["tasks"] == summary["runner_candidates"] == 0
     assert summary["hub_manifest_files"] == 1
+    assert result["datasets"]["gaia"]["inputs"] == "missing"
+    assert result["datasets"]["gaia"]["assessment_without_optional_runtime"] == "pending"
     with pytest.raises(FileExistsError):
         await inspect_suites.inspect_all(root, out, ("gaia",))
     with pytest.raises(ValueError):

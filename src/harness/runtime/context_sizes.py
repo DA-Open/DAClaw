@@ -33,7 +33,7 @@ def _tokens(chars: int) -> int:
     return chars // 3
 
 
-def _message_chars(message: dict[str, Any]) -> int:
+def message_chars(message: dict[str, Any]) -> int:
     # These adapters replay the native assistant output or regenerate it from the
     # normalized transcript after a protocol change. They never send both.
     native = message.get("native")
@@ -44,6 +44,31 @@ def _message_chars(message: dict[str, Any]) -> int:
         normalized = {key: value for key, value in message.items() if key not in {"native", "reasoning"}}
         return max(len(canonical_json(normalized)), len(canonical_json(native)))
     return len(canonical_json(message))
+
+
+def tool_chars(tools: Iterable[ToolSpec]) -> int:
+    return sum(len(canonical_json(tool.model_dump(mode="json"))) for tool in tools)
+
+
+def total_chars(content: int, message_count: int) -> int:
+    # The enclosing JSON array contributes two brackets and a comma per gap.
+    return content + 2 + max(0, message_count - 1)
+
+
+def input_tokens(content: int, message_count: int) -> int:
+    return _tokens(total_chars(content, message_count)) + 1
+
+
+def analysis_costs(
+    messages: Sequence[dict[str, Any]], tools: Iterable[ToolSpec], submission: ToolSpec,
+    min_output: int, notice: dict[str, Any] | None = None,
+) -> tuple[int, int]:
+    """Estimate submission and tool turns from a single pass over the same history."""
+    common = sum(map(message_chars, messages)) + tool_chars([submission])
+    submit = input_tokens(common + (message_chars(notice) if notice is not None else 0),
+                          len(messages) + int(notice is not None))
+    full = input_tokens(common + tool_chars(tools), len(messages))
+    return submit + min_output, full + min_output
 
 
 def _section_of(index: int, message: dict[str, Any], brief_index: int | None) -> str:
@@ -72,11 +97,11 @@ def measure(messages: Sequence[dict[str, Any]], tools: Iterable[ToolSpec] = ()) 
     counts: dict[str, int] = {}
     for i, message in enumerate(messages):
         name = _section_of(i, message, brief_index)
-        chars[name] = chars.get(name, 0) + _message_chars(message)
+        chars[name] = chars.get(name, 0) + message_chars(message)
         counts[name] = counts.get(name, 0) + 1
     tool_list = list(tools)
     if tool_list:
-        chars[TOOL_SPECS] = sum(len(canonical_json(t.model_dump(mode="json"))) for t in tool_list)
+        chars[TOOL_SPECS] = tool_chars(tool_list)
         counts[TOOL_SPECS] = len(tool_list)
 
     sections = [
@@ -84,7 +109,5 @@ def measure(messages: Sequence[dict[str, Any]], tools: Iterable[ToolSpec] = ()) 
         for name in ORDER
         if name in chars
     ]
-    # Wrapping the message list in a JSON array adds brackets and commas; the
-    # budget estimate counts them, so the total does too.
-    total_chars = sum(chars.values()) + 2 + max(0, len(messages) - 1)
-    return ContextSizes(sections=sections, total_chars=total_chars, est_tokens=total_chars // 3 + 1)
+    size = total_chars(sum(chars.values()), len(messages))
+    return ContextSizes(sections=sections, total_chars=size, est_tokens=_tokens(size) + 1)

@@ -3,6 +3,7 @@ import re
 from hashlib import sha256
 
 from ..contracts import MemoryKind, MemoryStatus, NotFound
+from .selection_constraints import matching_terms
 
 _NO_MEMORY = re.compile(r"(?:别|不(?:要|用|许|必)?|禁止)(?:再)?(?:使用|读取|用|参考|调用)?(?:我的|个人|长期)?(?:记忆|偏好)|without (?:my )?memory", re.I)
 _WEATHER = re.compile(r"天气|气温|降雨|下雨|打球|洗车|气象|weather|forecast", re.I)
@@ -177,7 +178,8 @@ def activity_choices(values):
     choices = {}
     for value in values:
         for clause in reversed(re.split(r"[，,。；;\n]", value)):
-            for key, pattern in (("ball", "打球|篮球|羽毛球|网球|排球|足球|basketball"), ("wash", "洗车|没车|没有车"), ("read", "看书|阅读|读书")):
-                if re.search(pattern, clause, re.I):
+            for key, terms in (("ball", ("打球", "篮球", "羽毛球", "网球", "排球", "足球")),
+                               ("wash", ("洗车", "没车", "没有车")), ("read", ("看书", "阅读", "读书"))):
+                if matching_terms(terms, clause):
                     choices.setdefault(key, not _NEGATIVE.search(clause))
     return choices

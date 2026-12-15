@@ -32,7 +32,7 @@ SAMPLES = {
                        ("source.zip", "hf/DV-Evol"), 10),
     "bird-interact": Sample("BIRD-Interact", "data", "alien_1", "仅测试首次澄清，不运行数据库。",
                             ("hf/bird_interact_data.jsonl",), 1),
-    "spider2": Sample("Spider 2.0", "data", "local028", "基于表结构生成 SQL，不包含数据行。",
+    "spider2": Sample("Spider 2.0", "data", "local028", "根据表结构生成 SQL。有核验库时独立比对查询结果。",
                       ("spider2-lite.jsonl",), 1),
     "longmemeval": Sample("LongMemEval S", "memory", "e47becba", "导入历史后在另一会话提问，等待独立评分。",
                           ("longmemeval_s_cleaned.json",), 20),
@@ -50,7 +50,7 @@ SAMPLES = {
                    ("2023/validation/metadata.parquet",), 1),
     "gaia2-cli": Sample("Gaia2-CLI", "action", "scenario_universe_23_hd4ccm",
                         "隔离时钟下的交互任务，语义回退时不计分。", ("hf/data",), 10, runtime="GAIA2_PYTHON"),
-    "miulife": Sample("MiuLifeBench Lite", "action", "1", "只运行智能体。遇到需用户回答的步骤暂停，不自动确认。",
+    "miulife": Sample("MiuLifeBench Lite", "action", "1", "用户模拟与助手共享调用上限。仅评估模拟场景，结果需另行评分。",
                       ("source.zip",), 10, runtime="NODE"),
     "tau2": Sample("tau2 text", "action", "66", "零售场景。上游模拟器交互，单次复核。", ("upstream-text", "source.zip"),
                    24, runtime="TAU2_PYTHON"),
@@ -62,6 +62,24 @@ SAMPLES = {
 
 
 PERSONAL = frozenset(("longmemeval-v2", "mempabench", "personamem-v3", "agentabstain"))
+
+
+def spider_replay_available(folder: Path) -> bool:
+    base = folder / "replay"
+    names = ("Brazilian_E_Commerce.sqlite", "evaluate.py", "gold-sha256.json", "gold/spider2lite_eval.jsonl",
+             "gold/exec_result/local028_a.csv", "gold/exec_result/local028_b.csv")
+    try:
+        return all(p.is_file() and p.resolve(strict=True) == p and p.stat().st_size > 0 for p in map(base.joinpath, names))
+    except (OSError, RuntimeError):
+        return False
+
+
+def input_scope(suite: str, files: str, *, replay=False) -> str:
+    """The fixed probe may have enough files to run only part of its benchmark."""
+    if files == "present" and (suite in {"bird-interact", "longmemeval-v2", "gaia2-cli"}
+                               or (suite == "spider2" and not replay)):
+        return "partial"
+    return files
 
 
 def check_files(folder: Path, spec: Sample):

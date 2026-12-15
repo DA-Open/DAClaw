@@ -11,7 +11,8 @@ from uuid import NAMESPACE_URL, uuid5
 from pydantic import ValidationError
 
 from ..contracts import Acceptance, Actor, ContextBundle, HarnessError, InvalidTransition, RemainingBudget, canonical_json
-from ..personal.scheduled_preferences import PaperPreferences, paper_matches, paper_preferences, personal_paper_task
+from ..personal.scheduled_preferences import paper_matches, paper_preferences, personal_paper_task
+from ..personal.selection_constraints import permits_candidate
 from ..personal.web_page import evidence_excerpt, normalize_public_url
 from ..personal.web_search import search_web
 from ..personal.weather import forecast
@@ -20,7 +21,7 @@ from ..runtime.models.base import ModelError, estimate_tokens
 from ..runtime.models.personal import PersonalModel
 from ..tools.connectors.feishu import RECONCILE_WINDOW
 from ..storage.runtime_controls import pause_keys
-from ..storage.scheduled_tasks import SEEN_LIMIT, TaskSpec, first_due, paper_choice
+from ..storage.scheduled_tasks import SEEN_LIMIT, TaskSpec, first_due, paper_choice, paper_route_envelope, personal_paper_choice
 from ..storage.web_watches import SAMPLE_LIMIT, _summary
 
 
@@ -77,13 +78,13 @@ def _paper_evidence(value, paper):
     return text if any(text in " ".join(paper[key].split()) for key in ("title", "summary")) else ""
 
 
-def _paper_result(value, material, ranking, constrained):
+def _paper_result(value, material, ranking, constrained, *, exclusive=False):
     if not ranking:
         return [p["id"] for p in material], {p["id"]: _paper_evidence(value.get(p["id"]), p) for p in material}
     picks = value.get("picks")
     by_id = {p["id"]: p for p in material}
     if (set(value) != {"picks"} or not isinstance(picks, list) or len(picks) > min(_PAPER_LIMIT, len(material))
-            or (not constrained and len(picks) != min(_PAPER_LIMIT, len(material)))):
+            or ((exclusive or not constrained) and len(picks) != min(_PAPER_LIMIT, len(material)))):
         raise ValueError("invalid paper selection size")
     ids, evidence = [], {}
     for pick in picks:
@@ -176,6 +177,13 @@ class ScheduledTaskRunner:
         if personal:
             parts.append(route.selection_generation)
         return sha256(canonical_json(parts).encode()).hexdigest()
+
+    async def _scheduled_route(self, actor, *, personal):
+        if personal:
+            return await self.dispatcher.route_for_personal_schedule(actor)
+        if self.auto_dispatch:
+            return await self.dispatcher.route_for_actor(actor.scope_id, actor.actor_id)
+        return None
 
     async def personal_feishu_key(self, actor, *, required=False):
         route = await self.dispatcher.route_for_personal_schedule(actor)
@@ -326,9 +334,9 @@ class ScheduledTaskRunner:
                 "sources": [source], "observed": observed}
 
     async def _paper_preferences(self, actor, spec):
-        if not spec.use_preferences or not personal_paper_task(spec.instruction):
-            return PaperPreferences()
-        values = await self.preferences(actor) if self.preferences else []
+        values = []
+        if spec.use_preferences and self.preferences and personal_paper_task(spec.instruction):
+            values = await self.preferences(actor)
         return paper_preferences(values, instruction=spec.instruction, once=spec.schedule.kind == "once")
 
     async def _paper_publication_paused(self, actor):
@@ -339,7 +347,7 @@ class ScheduledTaskRunner:
         allowed, relevant = [], {}
         for paper in papers:
             evidence = paper["title"] + "\n" + str(paper.get("summary", ""))
-            if paper_matches(prefs.excluded, evidence):
+            if not permits_candidate(evidence, required=prefs.exclusive, excluded=prefs.excluded):
                 continue
             matched = paper_matches(prefs.preferred, evidence)
             if matched:
@@ -363,8 +371,16 @@ class ScheduledTaskRunner:
 
     async def _papers(self, actor, spec, claim):
         records = await self.search(spec.source.query, lookback_days=spec.source.lookback_days, limit=8)
+        profile = await self.store.store.profile(actor)
+        epoch = profile["memory_epoch"]
         prefs = await self._paper_preferences(actor, spec)
-        seen = await self.store.paper_seen(claim, prefs.digest)
+        route_key = None
+        if prefs.revisions and spec.delivery.feishu:
+            personal = self.personal_feishu_enabled(actor)
+            route = await self._scheduled_route(actor, personal=personal)
+            if route:
+                route_key = self._route_key(actor, route, personal=personal)
+        seen = await self.store.paper_seen(claim, prefs.digest, epoch)
         papers = []
         for item in records[:8]:
             if item["id"] in seen:
@@ -394,7 +410,7 @@ class ScheduledTaskRunner:
             "topic": spec.source.query, "preferences": preferences,
             **({"exclude": prefs.excluded, "only": prefs.exclusive} if constrained else {}), "papers": material,
         })
-        fallback = self._paper_fallback(allowed, prefs)
+        fallback = [paper["id"] for paper in allowed[:_PAPER_LIMIT]]
         delivered, reasons = fallback, {}
         observation = CallObservation(actor.scope_id, actor.actor_id)
         started, output, attempts, fallback_reason = monotonic(), "", 0, None
@@ -408,20 +424,24 @@ class ScheduledTaskRunner:
             if not isinstance(reply, str):
                 raise ValueError("paper response must be text")
             output = reply
-            delivered, reasons = _paper_result(_read_object(output), material, ranking, constrained)
+            delivered, reasons = _paper_result(_read_object(output), material, ranking, constrained,
+                                               exclusive=bool(prefs.exclusive))
         except (TimeoutError, ConnectionError, ModelError, HarnessError):
             fallback_reason = "model_unavailable"
         except (ValueError, TypeError, AttributeError):
             fallback_reason = fallback_reason or "invalid_model_output"
-        personalized = (delivered != [p["id"] for p in papers[:_PAPER_LIMIT]]
-                        or bool(preferences and any(reasons.values())))
-        if personalized or preferences:
+        personalized = bool(prefs.revisions and (constrained or preferences))
+        if personalized:
             live = await self._paper_preferences(actor, spec)
-            if live.digest != prefs.digest:
-                prefs = live
-                allowed, _ = self._eligible_papers(papers, live)
-                delivered, reasons = self._paper_fallback(allowed, live), {}
-                personalized = delivered != [p["id"] for p in papers[:_PAPER_LIMIT]]
+            current = await self.store.store.profile(actor)
+            if live.digest != prefs.digest or current["memory_epoch"] != epoch:
+                if current["use_memory"]:
+                    return {"status": "unchanged", "summary": "偏好授权在准备期间发生变化。本次未发布个性化推荐。"}
+                # A new public-only result can be produced without reusing the old ranking or reasons.
+                public = paper_preferences([], instruction=spec.instruction, once=spec.schedule.kind == "once")
+                allowed, _ = self._eligible_papers(papers, public)
+                delivered, reasons = [paper["id"] for paper in allowed[:_PAPER_LIMIT]], {}
+                personalized = False
                 fallback_reason = "preferences_changed"
         audit = {"candidates": len(material), "input_chars": len(prompt) + len(data), "output_chars": len(output),
                  "estimated_input_tokens": estimated_tokens,
@@ -442,23 +462,12 @@ class ScheduledTaskRunner:
             quote = reasons.get(identity)
             detail = f"标题或摘要提到「{quote}」。" if quote else "该论文由 arXiv 按此任务的检索主题返回。"
             summary.append(f"• {paper['title'][:180]}\n{detail}")
-        sources[0]["_paper"] = {"digest": prefs.digest if personalized else "", **audit}
+        sources[0]["_paper"] = {"digest": "", **audit}
+        if personalized:
+            sources[0]["_paper"].update(digest=prefs.digest, memory_epoch=epoch, revisions=list(prefs.revisions),
+                                        route_key=route_key, route_envelope=paper_route_envelope(profile),
+                                        source=spec.record()["source"])
         return {"status": "recommended", "summary": "\n\n".join(summary), "sources": sources}
-
-    @staticmethod
-    def _paper_fallback(allowed, prefs):
-        # Literal exclusions are already removed. Missing cross-language
-        # evidence cannot be recovered by falling back to source order.
-        languages = {term.isascii() for term in prefs.excluded}
-        result = []
-        for paper in allowed:
-            text = paper["title"] + "\n" + str(paper.get("summary", ""))
-            if prefs.exclusive and not paper_matches(prefs.exclusive, text):
-                continue
-            if languages and any(language != (re.search(r"[\u3400-\u9fff]", text) is None) for language in languages):
-                continue
-            result.append(paper["id"])
-        return result[:_PAPER_LIMIT]
 
     async def _weather(self, actor, spec, claim):
         # Every local occurrence has a new forecast, even at a stable URL.
@@ -606,12 +615,8 @@ class ScheduledTaskRunner:
                 or (paper_choice(row) and not await self.store.paper_authorized(actor, row))):
             return refused, None
 
-        async def current_route():
-            if personal:
-                return await self.dispatcher.route_for_personal_schedule(actor)
-            return await self.dispatcher.route_for_actor(actor.scope_id, actor.actor_id)
-
-        route = await current_route()
+        protected = personal_paper_choice(row)
+        route = await self._scheduled_route(actor, personal=personal)
         time_field = "scheduled_at" if personal else "created_at"
         if route is None or (route.selected_since is not None and row[time_field] < route.selected_since):
             return refused, None
@@ -637,9 +642,15 @@ class ScheduledTaskRunner:
                 live = (await self.store.visible_advice(actor, [row]))[0]
                 if live["notice_summary"] != notice["summary"]:
                     return False
-            return (not await self.unavailable_reason(actor, weather=weather)
-                    and await self.store.delivery_active(row, route_key, self.clock(), personal_feishu=personal)
-                    and await current_route() == route)
+            if await self.unavailable_reason(actor, weather=weather):
+                return False
+            profile = await self.store.store.profile(actor) if protected else {}
+            if await self._scheduled_route(actor, personal=personal) != route:
+                return False
+            if protected:
+                return await self.store.start_paper_delivery(row, actor, route_key, self.clock(),
+                    personal_feishu=personal, envelope=profile.get("feishu_envelope"))
+            return await self.store.delivery_active(row, route_key, self.clock(), personal_feishu=personal)
 
         links = [source["url"] for source in notice["sources"]][:5]
         if self.web_origin and row["web_notice"]:

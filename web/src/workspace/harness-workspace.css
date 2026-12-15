@@ -67,12 +67,7 @@
 }
 @media (max-width: 760px) {
   .dara-harness .dara-mobile-data-shortcut { display: block; }
-  .dara-harness .dara-harness-more-skills { padding-inline: 6px; }
   .dara-harness .dara-topbar-group { gap: 3px; }
-}
-@media (max-width: 360px) {
-  .dara-harness .dara-harness-more-skills { width: 38px; justify-content: center; }
-  .dara-harness .dara-harness-more-skills span { display: none; }
 }
 .dara-account-settings { width: min(1120px, 96vw); height: min(780px, 92dvh); max-height: 96dvh; padding: 0; overflow: hidden; }
 .dara-account-settings > .dara-dialog-inner { display: grid; grid-template-columns: clamp(170px, 23%, 240px) minmax(0, 1fr); grid-template-rows: auto minmax(0,1fr); height: 100%; }

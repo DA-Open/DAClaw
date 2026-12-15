@@ -300,8 +300,15 @@ def create_app(
             if raw.startswith("//"):
                 raw = raw[2:]
             try:
-                path = Path(raw).expanduser().resolve()
-            except (ValueError, RuntimeError):
+                # Windows resolve(strict=False) tolerates NUL and expanduser can
+                # invent a sibling profile for a nonexistent named account.
+                if not raw or "\x00" in raw:
+                    raise ValueError
+                source = Path(raw)
+                if raw.startswith("~") and source.parts[0] != "~" and not Path(source.parts[0]).expanduser().is_dir():
+                    raise ValueError
+                path = source.expanduser().resolve()
+            except (ValueError, RuntimeError, OSError):
                 raise ApiError(400, ErrorCode.INVALID_REQUEST, f"input {ref!r}: invalid file path") from None
             decision = system.policy.check_path(
                 path, scope_id=who.scope_id, role=AgentRole.MAIN

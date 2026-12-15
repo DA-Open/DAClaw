@@ -6,6 +6,7 @@ import re
 
 from ..contracts import MemoryKind, MemoryStatus, NotFound, canonical_json
 from .dialogue_profile import personal_preference
+from .selection_constraints import matching_terms
 
 
 _THIRD_PARTY = re.compile(
@@ -24,10 +25,8 @@ _PREFER = re.compile(r"(?:研究方向(?:是|为|[：:])|关注|优先(?:关注|
                      r"\b(?:research (?:focus|interest) (?:is|in)|prefer|focus on|prioriti[sz]e)\b)\s*", re.I)
 _TERM = re.compile(r"[a-z][a-z0-9-]+(?:[ \t]+[a-z][a-z0-9-]+)*|[\u3400-\u9fff]{2,}", re.I)
 _STOP = {"the", "and", "for", "are", "with", "about", "only", "paper", "papers", "articles", "research"}
-_EXCLUSIVE = re.compile(r"只关注|仅关注|只推荐|仅推荐|只看|只选|仅选|\bonly (?:focus on|recommend|consider|select)\b", re.I)
-_PAPER_TYPES = {"综述": ("survey", "systematic review", "literature review"),
-                "survey": ("综述", "systematic review", "literature review"),
-                "预印本": ("preprint", "pre-print"), "preprint": ("预印本", "pre-print")}
+_EXCLUSIVE = re.compile(r"只关注|仅关注|只推荐|仅推荐|只接受|仅限|只限|只要|只看|只选|仅选|"
+                        r"\bonly (?:focus on|recommend|consider|select|include|accept|want)\b", re.I)
 
 
 @dataclass(frozen=True)
@@ -69,49 +68,47 @@ def personal_paper_task(instruction):
 
 
 def paper_preferences(values, *, instruction, once):
-    if not personal_paper_task(instruction):
-        return PaperPreferences()
-    # A one-run correction comes from the already confirmed schedule, not a memory mutation.
-    local = _TEMPORARY.search(instruction)
-    texts = [(instruction, "")] if local and once and not _CONDITIONAL.search(instruction) else []
-    for value in values:
+    # The confirmed instruction can constrain any beneficiary. Stored actor
+    # preferences are used only for the actor and never changed by this parse.
+    temporary = bool(_TEMPORARY.search(instruction))
+    local = (not temporary or once) and not _CONDITIONAL.search(instruction)
+    texts = [(instruction, "", True)] if local else []
+    for value in values if personal_paper_task(instruction) else ():
         text = value.text if isinstance(value, ManualPaperPreference) else value
         if (isinstance(text, str) and not _TEMPORARY.search(text) and not _CONDITIONAL.search(text)
                 and not _THIRD_PARTY.search(text) and (_PAPER.search(text) or _RESEARCH.search(text))):
-            texts.append((text, value.revision if isinstance(value, ManualPaperPreference) else ""))
+            texts.append((text, value.revision if isinstance(value, ManualPaperPreference) else "", False))
     terms, exclusive, revisions = {}, (), []
+    explicit_only = set()
     override = ()
-    for text, revision in texts:
+    for text, revision, explicit in texts:
         local_terms = []
         used = False
         for clause in re.split(r"[。；;，,\n]|\bbut\b", text):
             avoid = bool(_AVOID.search(clause))
             focused = _EXCLUSIVE.search(clause)
+            if explicit and not temporary and not (avoid or focused):
+                continue
             matched = _matches(_AVOID if avoid else _EXCLUSIVE if focused else _PREFER, clause)
             used = used or bool(matched)
             for term in matched:
-                terms.setdefault(term, not avoid)
+                if explicit or not matching_terms(terms, term):
+                    terms.setdefault(term, not avoid)
             if not avoid and matched:
                 if focused and not exclusive and not override:
                     exclusive = matched
+                    if explicit and not temporary:
+                        explicit_only.update(matched)
                 local_terms.extend(matched)
-        if local and once and text == instruction and local_terms:
+        if explicit and temporary and local_terms:
             override = tuple(local_terms)
         if used and revision:
             revisions.append(revision)
-    return PaperPreferences(override or tuple(term for term, keep in terms.items() if keep)[:12],
+    return PaperPreferences(override or tuple(term for term, keep in terms.items() if keep and term not in explicit_only)[:12],
                             tuple(term for term, keep in terms.items() if not keep), exclusive, tuple(revisions))
 
 
-def paper_matches(terms, text):
-    folded = " ".join(text.casefold().split())
-
-    def contains(term):
-        if term.isascii():
-            return bool(re.search(r"(?<![a-z0-9_-])" + re.escape(term) + r"(?![a-z0-9_-])", folded))
-        return term in folded
-
-    return tuple(term for term in terms if any(contains(v) for v in (term, *_PAPER_TYPES.get(term, ()))))
+paper_matches = matching_terms
 
 
 async def scheduled_preferences(dialogue, actor):

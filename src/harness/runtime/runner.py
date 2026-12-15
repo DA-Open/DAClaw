@@ -409,14 +409,13 @@ class AgentRunner:
         max_output = int(getattr(run.model, "max_output_tokens", 4096))
         min_output = min(max_output, MIN_OUTPUT_TOKENS)
         wrap_notice = msg.user(self._reminders.text("wrap_up", remaining, task.limits), kind="budget_reminder")
-        submit_cost = context_sizes.measure([*run.messages, wrap_notice], [submission]).est_tokens + min_output
-        tool_cost = context_sizes.measure(run.messages, [*run.tools, submission]).est_tokens + min_output
+        submit_cost, tool_cost = context_sizes.analysis_costs(run.messages, run.tools, submission, min_output, wrap_notice)
         if remaining.total_tokens < 2 * tool_cost + submit_cost:
             compacted = _compact_superseded_query_errors(run.messages)
             if compacted is not None:
                 run.messages = compacted
-                submit_cost = context_sizes.measure([*run.messages, wrap_notice], [submission]).est_tokens + min_output
-                tool_cost = context_sizes.measure(run.messages, [*run.tools, submission]).est_tokens + min_output
+                submit_cost, tool_cost = context_sizes.analysis_costs(
+                    run.messages, run.tools, submission, min_output, wrap_notice)
         delivery_due = (remaining.model_calls <= self._reminders.config.reserve_model_calls + 4
                         or remaining.tool_calls <= 3 or remaining.total_tokens < 2 * tool_cost + submit_cost)
         # A resumed run can compact its checkpoint history and keep using tools.
@@ -856,7 +855,7 @@ class AgentRunner:
                     if calls else msg.user(text, kind=_ANALYSIS_PREFLIGHT))
         messages = [*run.messages, feedback]
         min_output = min(int(getattr(run.model, "max_output_tokens", 4096)), MIN_OUTPUT_TOKENS)
-        submit_cost = context_sizes.measure(messages, [submission]).est_tokens + min_output
+        submit_cost, tool_cost = context_sizes.analysis_costs(messages, run.tools, submission, min_output)
         if submit_cost > remaining.total_tokens:
             return False
         needs_tools = any(check.id == "required_sections" or (
@@ -867,7 +866,6 @@ class AgentRunner:
             or (check.id == "query_evidence" and not evidence) for check in failures
         )
         if needs_tools:
-            tool_cost = context_sizes.measure(messages, [*run.tools, submission]).est_tokens + min_output
             if self._reminders.is_wrap_up(remaining) or tool_cost + submit_cost > remaining.total_tokens:
                 return False
         run.analysis_rejected = step.candidate
@@ -1059,17 +1057,19 @@ def _trim_resumed_history(
         if message["role"] in ("system", "user") and message.get("kind") != "budget_reminder"
     }
     base = [message for i, message in enumerate(history) if i in required]
-
-    def fits(candidate):
-        return context_sizes.measure(candidate, tools).est_tokens <= input_limit
-
-    if not fits(base):
+    # Grow by whole rounds. Size each frame once within this invocation only.
+    used = context_sizes.tool_chars(tools) + sum(map(context_sizes.message_chars, base))
+    count = len(base)
+    if context_sizes.input_tokens(used, count) > input_limit:
         return base  # Let normal budget reservation refuse the call.
 
     end = len(history)
-    best = base
-    if history and history[-1].get("kind") == "budget_reminder" and fits([*base, history[-1]]):
-        best = [*base, history[-1]]
+    reminders = reminder_count = 0
+    first, best_chars, keep_reminders = end, used, True
+    trailing = (context_sizes.message_chars(history[-1])
+                if history and history[-1].get("kind") == "budget_reminder" else 0)
+    if trailing and context_sizes.input_tokens(used + trailing, count + 1) <= input_limit:
+        first, best_chars = end - 1, used + trailing
     # Grow a suffix of complete assistant rounds, never separating a
     # proposal from any of its tool replies. Pending calls were replayed first.
     for start in range(len(history) - 1, -1, -1):
@@ -1079,20 +1079,33 @@ def _trim_resumed_history(
         replies = [message.get("tool_call_id") for message in history[start + 1:end] if message["role"] == "tool"]
         if calls != replies:
             break
-        candidate = [message for i, message in enumerate(history) if i in required or i >= start]
-        if not fits(candidate):
-            candidate = [message for message in candidate if message.get("kind") != "budget_reminder"]
-            if not fits(candidate):
-                break
-        best, end = candidate, start
+        for i in range(start, end):
+            if i in required:
+                continue
+            width = trailing if trailing and i == len(history) - 1 else context_sizes.message_chars(history[i])
+            if history[i].get("kind") == "budget_reminder":
+                reminders += width
+                reminder_count += 1
+            else:
+                used += width
+                count += 1
+        if context_sizes.input_tokens(used, count) > input_limit:
+            break
+        keep_reminders = context_sizes.input_tokens(used + reminders, count + reminder_count) <= input_limit
+        end = first = start
+        best_chars = used + (reminders if keep_reminders else 0)
+
+    best = [message for i, message in enumerate(history)
+            if i in required or (i >= first and (keep_reminders or message.get("kind") != "budget_reminder"))]
 
     # Keep the notice outside initial context and let a whole round take
     # precedence when the remaining budget cannot fit both.
     prefix_end = next((i for i, message in enumerate(best)
                        if message["role"] in ("assistant", "tool") or message.get("kind") == "budget_reminder"), len(best))
     notice = msg.user(_TRIM_NOTICE_TEXT, kind=_TRIM_NOTICE_KIND)
-    with_notice = [*best[:prefix_end], notice, *best[prefix_end:]]
-    return with_notice if fits(with_notice) else best
+    if context_sizes.input_tokens(best_chars + context_sizes.message_chars(notice), len(best) + 1) <= input_limit:
+        best.insert(prefix_end, notice)
+    return best
 
 
 def _analysis_submission_receipts(messages: list[dict[str, Any]], required: list[str]) -> dict[str, Any] | None:

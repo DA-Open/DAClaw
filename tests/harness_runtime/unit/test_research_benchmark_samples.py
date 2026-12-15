@@ -21,6 +21,26 @@ def test_disabled_catalog_preserves_legacy_and_cannot_expose_local_inputs():
     assert all(0 < row["max_model_calls"] <= 24 for row in all_cards)
 
 
+def test_declared_scoring_scope_does_not_disclose_disabled_runtime(monkeypatch, tmp_path):
+    actor = Actor(scope_id="test", actor_id="demo")
+    runner = formal.FormalEvaluationRunner(environ={})
+    before = runner.catalog(actor)
+    assert all("assessment_kind" not in row for row in before["cards"])
+    kinds = {row["id"]: row["assessment_kind"] for row in before["benchmarks"]}
+    assert {name for name, kind in kinds.items() if kind == "task"} == {
+        "appworld", "sheet", "dabstep", "agenticdatabench", "dataagentbench",
+        "memoryagentbench", "gaia2-cli", "tau2", "pare",
+    }
+    assert kinds["halo"] == "human"
+    assert kinds["longmemeval-v2"] == "component"
+    assert kinds["dacomp-da"] == kinds["datascibench"] == "pending"
+    runner.environ["DARA_EVAL_DATASCI_RUNTIME"] = "wsl-ubuntu-docker"
+    assert runner.catalog(actor) == before
+    monkeypatch.setattr(runner, "_setup", lambda: (tmp_path, None))
+    data = next(row for row in runner.catalog(actor)["benchmarks"] if row["id"] == "datascibench")
+    assert data["assessment_kind"] == "component" and not data["available"]
+
+
 def test_metadata_is_not_a_gaia_task(tmp_path):
     folder = tmp_path / "official/gaia"
     folder.mkdir(parents=True)
@@ -49,6 +69,38 @@ def _write_run(tmp_path, suite, data, **override):
     record = formal._receipt(suite) | dict(model_calls=1, elapsed_seconds=0.2, verified=True,
                                           evidence=evidence, submission_sha256=sha256(payload).hexdigest())
     (tmp_path / "sample.json").write_text(json.dumps(record | override))
+
+
+def test_interrupted_run_binds_attempts_to_identity_and_budget_without_scoring(tmp_path):
+    suite = "longmemeval"
+    receipt = formal._receipt(suite)
+    metadata = dict(receipt, max_calls=SAMPLES[suite].calls)
+    (tmp_path / "run.json").write_text(json.dumps(metadata))
+    log = tmp_path / "attempts.txt"
+    one = "0" * 64 + "\n"
+    for content in ["", "not a digest", one * (SAMPLES[suite].calls + 1)]:
+        log.write_text(content)
+        formal._recover_attempts(tmp_path, suite, receipt)
+        assert receipt["model_calls"] is None
+    log.write_text(one)
+    other = dict(receipt, task="different")
+    formal._recover_attempts(tmp_path, suite, other)
+    assert other["model_calls"] is None
+    formal._recover_attempts(tmp_path, suite, receipt)
+    assert receipt == formal._receipt(suite) | {"model_calls": 1}
+
+
+def test_run_digest_rejects_replaced_provenance(tmp_path):
+    suite = "longmemeval"
+    receipt = formal._receipt(suite)
+    meta = dict(receipt, max_calls=SAMPLES[suite].calls, commit="a" * 40)
+    payload = json.dumps(meta).encode()
+    (tmp_path / "run.json").write_bytes(payload)
+    _write_run(tmp_path, suite, {"prediction": "ok"}, run_sha256=sha256(payload).hexdigest())
+    assert formal._sample_receipt(tmp_path, suite, receipt)[0] == "completed"
+    (tmp_path / "run.json").write_text(json.dumps(dict(meta, commit="b" * 40)))
+    with pytest.raises(ValueError, match="different run"):
+        formal._sample_receipt(tmp_path, suite, receipt)
 
 
 def test_successful_generation_is_not_a_grade(tmp_path):

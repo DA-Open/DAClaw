@@ -65,6 +65,7 @@ from ...personal.memory_lookup import VERSIONED_ANALYSIS
 from ...order_refunds_recipe import ANALYSIS_CAPABILITY as ORDER_REFUND_ANALYSIS
 from ...personal.transform_types import TRANSFORM_CAPABILITY
 from ...results.checkers.analysis_evidence import AnalysisEvidenceError, CsvOutputSchema
+from ...results.checkers.analysis_stack import StackSource, resolve_stack, stack_intent_id
 from ...storage.repositories import TaskRepository
 from ..local_process import LocalProcessTerminated, run_local_module
 from ..parse_client import ParserContainerOOM, parser_image, run_parser
@@ -545,10 +546,11 @@ class DataConnector(_Base):
 
     spec = DATA_CONNECT
 
-    def __init__(self, artifacts: ArtifactStore, *, tasks: TaskRepository | None = None, versions=None) -> None:
+    def __init__(self, artifacts: ArtifactStore, *, tasks: TaskRepository | None = None, versions=None, dialogue=None) -> None:
         self._artifacts = artifacts
         self._tasks = tasks
         self._versions = versions
+        self._dialogue = dialogue
         self._sessions: dict[tuple[str, str, str], _Session] = {}
 
     # -- session -----------------------------------------------------------
@@ -638,6 +640,30 @@ class DataConnector(_Base):
 
     # -- data.query --------------------------------------------------------
 
+    async def _stack_sources(self, task, views):
+        selected = list(dict.fromkeys(str(Path(ref.removeprefix("file:")).expanduser().resolve())
+                                      for ref in task.input_refs if ref.startswith("file:")))
+        if not 2 <= len(selected) <= 12:
+            raise AnalysisEvidenceError("select_two_to_twelve_tabular_inputs")
+        sources = []
+        for path in selected:
+            matches = [view for view in views if path in (view["path"], view.get("logical_source"))]
+            if len(matches) != 1:
+                raise AnalysisEvidenceError("connect_each_selected_source_once")
+            view = matches[0]
+            if len(view["tables"]) != 1:
+                raise AnalysisEvidenceError("confirm_sheet_or_table_for_each_source")
+            filename = Path(view.get("logical_source") or path).name
+            parts = self._versions.private_parts(path) if self._versions else ()
+            if parts:
+                row = await self._dialogue.lookup("attachments", parts[2]) if self._dialogue and len(parts) >= 4 else None
+                if (not row or not row["ready"] or row["scope_id"] != task.scope_id or row["actor_id"] != task.actor_id
+                        or (path != row["logical"] and Path(path).parent != Path(row["logical"]).parent)):
+                    raise AnalysisEvidenceError("source_names_unavailable")
+                filename = row["name"]
+            sources.append(StackSource(view["primary"], filename, tuple(col["name"] for col in view["columns"])))
+        return sources
+
     async def _query(self, call: AuthorizedCall) -> ToolResult:
         sql = str(call.args.get("sql", "")).strip()
         try:
@@ -670,12 +696,20 @@ class DataConnector(_Base):
         if type(full_csv) is not bool or (full_csv and not versions):
             return _failed(ErrorCode.INVALID_REQUEST, "full_csv requires a boolean and a version-locked analysis task")
         review_options = {}
+        stack_intent, stack_problem = None, None
+        schema = None
         if versions:
             review_options["quality_review"] = True
             try:
                 schema = CsvOutputSchema.from_goal(task.goal)
             except AnalysisEvidenceError:
                 schema = None  # The final verifier rejects malformed output declarations.
+            if not (schema and schema.stack) and (stack_intent := stack_intent_id(task.goal)):
+                try:
+                    schema = resolve_stack(task.goal, await self._stack_sources(task, session.views.values()),
+                                           output_columns=schema.columns if schema else None)
+                except AnalysisEvidenceError as exc:
+                    stack_problem = str(exc)
             if schema is not None and schema.stack is not None:
                 review_options["stack_schema"] = schema.model_dump(mode="json")
         try:
@@ -696,6 +730,13 @@ class DataConnector(_Base):
             return _failed(ErrorCode.LIMITS_EXCEEDED, str(exc))
         except (duckdb.Error, OSError) as exc:
             return _failed(ErrorCode.TOOL_ERROR, _short(f"query failed: {exc}"))
+        if stack_intent:
+            review = result.get("stack_review")
+            if schema and review and review.get("contract") == schema.stack_digest():
+                result["stack_review"] = review | {"intent": stack_intent}
+            else:
+                result["stack_review"] = {"intent": stack_intent, "status": "unknown",
+                                          "reason": stack_problem or "parser_has_no_matching_review"}
         columns, total, capped = result["columns"], result["row_count"], result["capped"]
         csv_bytes = result["csv"].encode("utf-8")
         if full_csv and (result.get("full_csv") is not True or capped
@@ -775,6 +816,7 @@ class DataQueryConnector(DataConnector):
         self._artifacts = connect._artifacts
         self._tasks = connect._tasks
         self._versions = connect._versions
+        self._dialogue = connect._dialogue
 
 
 class DataListConnector(DataConnector):
@@ -837,9 +879,9 @@ class DataListConnector(DataConnector):
         )
 
 
-def data_connectors(artifacts: ArtifactStore, *, tasks: TaskRepository | None = None, versions=None) -> list:
+def data_connectors(artifacts: ArtifactStore, *, tasks: TaskRepository | None = None, versions=None, dialogue=None) -> list:
     """The data tools, sharing one session registry."""
-    connect = DataConnector(artifacts, tasks=tasks, versions=versions)
+    connect = DataConnector(artifacts, tasks=tasks, versions=versions, dialogue=dialogue)
     return [connect, DataQueryConnector(connect), DataListConnector(connect)]
 
 

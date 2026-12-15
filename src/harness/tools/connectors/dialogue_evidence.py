@@ -1,5 +1,6 @@
 """Version-addressed dialogue evidence and bounded public lookups."""
 import asyncio
+from datetime import date
 from hashlib import sha256
 import re
 import unicodedata
@@ -71,6 +72,9 @@ _FACT_FILLER = frozenset(
     "a an the is are was were do does did can could would should have has had my your i me we it "
     "what which who where when how of for to in on about".split()
 )
+_FACT_DAY = re.compile(r"(?<!\d)(\d{4})(?:-(\d{1,2})-(\d{1,2})|年\s*(\d{1,2})月\s*(\d{1,2})日)(?!\d)")
+_ON_FACT_DAY = re.compile(r"\b(?:on|dated)\s+\d{4}-|\d{4}年\s*\d{1,2}月\s*\d{1,2}日(?:当[天日]|那[次天]|这次|的)", re.I)
+_FACT_RANGE = re.compile(r"\b(?:before|after|until|since|between|as of)\b|截至|之前|之后|以前|以后|之间|起至", re.I)
 
 
 def _fact_name(text):
@@ -111,6 +115,28 @@ def _fact_subject(subject):
     start = r"(?<![a-z0-9])" if re.match(r"[a-z0-9]", name) else ""
     end = r"(?![a-z0-9])" if re.search(r"[a-z0-9]$", name) else ""
     return re.compile(start + re.escape(name) + end)
+
+
+def _fact_days(text):
+    days = set()
+    for year, m1, d1, m2, d2 in _FACT_DAY.findall(text):
+        try:
+            days.add(date(int(year), int(m1 or m2), int(d1 or d2)))
+        except ValueError:
+            continue
+    return days
+
+
+def _requested_fact_days(current, query, synthesis):
+    current = _fact_name(current)
+    days = _fact_days(current)
+    if not 1 <= len(days) <= 3 or _FACT_RANGE.search(current):
+        return set()
+    # Calendar days must come from the user's turn. Storage write timestamps are
+    # only a relevance tie-break and don't say when the recorded event happened.
+    if (len(days) > 1 and synthesis) or (len(days) == 1 and _ON_FACT_DAY.search(current)):
+        return days
+    return days & _fact_days(_fact_name(query)) if len(days) == 1 else set()
 
 
 class HistoryRead(BaseModel):
@@ -198,16 +224,23 @@ async def _search_facts(dialogue, actor, task, args, current):
         return ToolResult(status=ToolStatus.SUCCEEDED, summary="[]")
     filters = dict(now=dialogue.clock(), limit=32, kinds=[MemoryKind.FACT],
                    statuses=[MemoryStatus.CONFIRMED], source_ref=f"user:{actor.actor_id}")
-    terms = _fact_terms(args.query)
-    matchers = _fact_matchers(terms)
-    subject = _fact_subject(args.subject) if args.subject else None
     synthesis = (args.multiple and not _SINGLE_FACT.search(current)
                  and bool(_MULTIPLE_FACTS.search(current) or _REVIEW_FACTS.search(current)))
+    days = _requested_fact_days(current, args.query, synthesis)
+    query = _FACT_DAY.sub(" ", _fact_name(args.query)) if days else args.query
+    terms = _fact_terms(query) or _fact_terms(args.query)
+    matchers = _fact_matchers(terms)
+    subject = _fact_subject(args.subject) if args.subject else None
     # Match before applying the candidate limit. Keep the old partial-tag
     # matches for recent records even though storage only indexes whole tags.
     scoped_terms = _fact_terms(args.subject) if subject else []
     index_terms = dict.fromkeys(form for term in [*terms, *scoped_terms] for form in _fact_forms(term))
+    for day in sorted(days):
+        for term in (day.isoformat(), f"{day.year}-{day.month}-{day.day}", f"{day.year}年{day.month}月{day.day}日",
+                     f"{day.year}年{day.month:02d}月{day.day:02d}日"):
+            index_terms[term] = None
     records = await dialogue.repos.memories.search(actor.scope_id, " ".join(index_terms), **filters) if terms else []
+    recent = None
     if len(records) < 5:
         seen = {r.id for r in records}
         recent = await dialogue.repos.memories.list(actor.scope_id, **filters)
@@ -216,31 +249,47 @@ async def _search_facts(dialogue, actor, task, args, current):
              for match in _QUOTED_FACT.finditer(current)}
     named.add(_fact_name(current))
     matches = {}
+    indexed_days = {}
+    indexed_matches = 0
     for record in records:
         title = _fact_name(record.summary)
         metadata = _fact_name(" ".join([record.summary, *record.tags]))
         facets = {i for i, pattern in enumerate(matchers) if pattern.search(metadata)}
+        matched_days = days & _fact_days(metadata) if days else set()
+        if days:
+            indexed_days[record.id] = matched_days
         if not facets or (subject and not subject.search(metadata)):
+            continue
+        indexed_matches += record.subject_ref is None
+        if days and not matched_days:
             continue
         ref = _fact_ref(record)
         try:
             await current_fact(dialogue, actor, ref)
         except NotFound:
             continue
-        matches[ref] = (record, facets, title in named)
-    if terms and (not matches or ((synthesis or subject) and len(matches) < 5)):
+        matches[ref] = (record, facets, title in named, matched_days)
+    missing_days = days.difference(*(match[3] for match in matches.values()))
+    if terms and (not matches or missing_days or ((synthesis or subject) and len(matches) < 5)):
         # Older confirmed facts may have generic summaries or no useful tags.
         # Search a bounded window of currently permitted owner text without
         # placing any of that text in the directory or a persistent index.
         body_matchers = [(i, pattern) for i, (term, pattern) in enumerate(zip(terms, matchers))
                          if len(term) >= 3 or (len(term) == 2 and not term.isascii())]
         if body_matchers:
-            candidates = await dialogue.repos.memories.list(
-                actor.scope_id, **(filters | {"limit": _FACT_BODY_CANDIDATES}))
-            if subject:
-                candidates = list({record.id: record for record in [*records, *candidates]}.values())[:_FACT_BODY_CANDIDATES]
+            if days and indexed_matches >= 5:
+                # An already dense index lookup doesn't warrant opening dozens
+                # of unrelated bodies simply because a requested day is scarce.
+                candidates = [record for record in records if indexed_days[record.id] & missing_days]
+            else:
+                candidates = await dialogue.repos.memories.list(
+                    actor.scope_id, **(filters | {"limit": _FACT_BODY_CANDIDATES}))
+                if subject or days:
+                    candidates = list({record.id: record for record in [*records, *candidates]}.values())[:_FACT_BODY_CANDIDATES]
             for candidate in candidates:
                 ref = _fact_ref(candidate)
+                if ref in matches and len(matches[ref][1]) == len(matchers) and not missing_days:
+                    continue
                 try:
                     record, text = await _fact_text(dialogue, actor, ref)
                 except NotFound:
@@ -249,26 +298,39 @@ async def _search_facts(dialogue, actor, task, args, current):
                 if subject and not subject.search(_fact_name(record.summary)) and not subject.search(content):
                     continue
                 facets = {i for i, pattern in body_matchers if pattern.search(content)}
-                if subject:
-                    metadata = _fact_name(" ".join([record.summary, *record.tags]))
+                metadata = _fact_name(" ".join([record.summary, *record.tags])) if subject or days else ""
+                matched_days = days & (_fact_days(metadata) | _fact_days(content)) if days else set()
+                if days and not matched_days:
+                    continue
+                if subject or days:
                     facets.update(i for i, pattern in enumerate(matchers) if pattern.search(metadata))
                 if facets:
                     if ref in matches:
                         facets.update(matches[ref][1])
-                    matches[ref] = (record, facets, _fact_name(record.summary) in named)
+                    matches[ref] = (record, facets, _fact_name(record.summary) in named, matched_days)
     # Within a named timeline prefer an exact step or heading phrase over
     # equally topical nearby entries. Preserve the existing unscoped order.
     phrase = _fact_subject(args.query) if subject and len(terms) > 1 else None
 
     def candidate_key(item):
-        record, total, named_match = item
+        record, total, named_match, _ = item
         heading_match = bool(phrase and phrase.search(_fact_name(record.summary)))
         return named_match, len(total), heading_match, record.updated_at, record.id
 
     ranked = sorted(matches.values(), key=candidate_key, reverse=True)
+    if len(days) > 1 and synthesis:
+        # Give each requested day a slot before spending remaining slots on
+        # repeated records for a single day. Recheck authorization at selection.
+        anchors = {}
+        for day in sorted(days):
+            for item in ranked:
+                if day in item[3]:
+                    anchors[_fact_ref(item[0])] = item
+                    break
+        ranked = [*anchors.values(), *(item for item in ranked if _fact_ref(item[0]) not in anchors)]
     rows = []
     explicit = set()
-    for record, _, named_match in ranked:
+    for record, _, named_match, _ in ranked:
         ref = _fact_ref(record)
         try:
             await current_fact(dialogue, actor, ref)
@@ -281,9 +343,9 @@ async def _search_facts(dialogue, actor, task, args, current):
             break
     refs = [row["ref"] for row in rows]
     recent_only = False
-    if (not rows and args.recent and synthesis and not subject
+    if (not rows and args.recent and synthesis and not subject and not days
             and _RECENT_REVIEW.search(current) and not _RECENT_REVIEW_DENIED.search(current)):
-        recent_records = await dialogue.repos.memories.list(actor.scope_id, **filters)
+        recent_records = recent if recent is not None else await dialogue.repos.memories.list(actor.scope_id, **filters)
         for candidate in recent_records:
             ref = _fact_ref(candidate)
             try:

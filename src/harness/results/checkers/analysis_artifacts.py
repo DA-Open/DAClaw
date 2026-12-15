@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from ...contracts import CheckResult, HarnessError, ToolResult, VerificationStatus
 from .analysis_evidence import AnalysisEvidence, AnalysisEvidenceError, CsvOutputSchema, NumberReference, QueryTable, decimal
+from .analysis_stack import stack_intent_id, stack_review_guidance
 from .analysis_numbers import fill_numbers, verify_numbers
 
 ChartType = Literal["bar", "bar_horizontal", "line", "area", "pie", "scatter", "heatmap"]
@@ -327,12 +328,21 @@ async def report_numbers(spec, ctx, *, check_text=_current_text,
         if metadata.task_id != ctx.task.id:
             raise AnalysisEvidenceError("analysis must be a Markdown artifact of this task")
         csv_schema = CsvOutputSchema.from_goal(ctx.task.goal)
-        if csv_schema and len(set(ctx.candidate.evidence_refs)) != 1:
+        stack_intent = stack_intent_id(ctx.task.goal) if not (csv_schema and csv_schema.stack) else None
+        if (csv_schema or stack_intent) and len(set(ctx.candidate.evidence_refs)) != 1:
             raise AnalysisEvidenceError("CSV output requires exactly one final result query as evidence")
         for index, ref in enumerate(ctx.candidate.evidence_refs):
             table = await _number_location(f"evidence[{index}]", evidence.table(ref))
             if csv_schema:
                 csv_schema.verify(table)
+            if stack_intent:
+                review = table.record.stack_review or {}
+                if review.get("intent") != stack_intent or review.get("status") != "matched" or table.record.row_count_capped:
+                    reason = review.get("reason") if review.get("intent") == stack_intent else None
+                    reason = reason or "parser_has_no_matching_review"
+                    raise AnalysisEvidenceError(
+                        f"evidence[{index}]: CSV append is unverified ({reason}). {stack_review_guidance(reason)}"
+                    )
         text, problem = await ctx.read_text("analysis")
         if text is None:
             raise AnalysisEvidenceError("the analysis Markdown is unavailable: " + problem)

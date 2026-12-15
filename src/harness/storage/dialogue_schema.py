@@ -68,6 +68,7 @@ def personal_profile(metadata):
         sa.Column("actor_id", sa.String, primary_key=True),
         sa.Column("nickname", sa.String, nullable=False),
         sa.Column("use_memory", sa.Boolean, nullable=False),
+        sa.Column("memory_epoch", sa.BigInteger, nullable=False, server_default=sa.text("0")),
         sa.Column("model_envelope", sa.LargeBinary),
         sa.Column("feishu_envelope", sa.LargeBinary),
         sa.Column("avatar", sa.Text))

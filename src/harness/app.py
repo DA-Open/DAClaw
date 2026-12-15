@@ -327,7 +327,7 @@ def build_system(
     feishu = FeishuSendConnector(config, artifacts, runtime_clock)
     versions = DatasetVersions(config.data_version_root, repos.subscriptions, policy, clock=clock) if config.data_version_root else None
     transform = TransformService(repos, artifacts, versions, clock=clock, runtime_clock=runtime_clock)
-    connect, *other_data = data_connectors(artifacts, tasks=repos.tasks, versions=versions)
+    connect, *other_data = data_connectors(artifacts, tasks=repos.tasks, versions=versions, dialogue=repos.dialogue)
     profile = DataProfileConnector(artifacts)
     from .tools.connectors.dialogue_evidence import dialogue_connectors
     connectors = [

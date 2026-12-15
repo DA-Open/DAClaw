@@ -35,6 +35,21 @@ class Page:
 
 
 @dataclass(frozen=True)
+class CollectionRef:
+    """Connector-produced identity and source receipt for an immutable collection."""
+
+    id: str
+    snapshot: str
+    source: str
+    arguments: dict
+
+    def __post_init__(self):
+        if (any(not isinstance(value, str) or not value for value in (self.id, self.snapshot, self.source))
+                or not isinstance(self.arguments, dict)):
+            raise ValueError("invalid collection receipt")
+
+
+@dataclass(frozen=True)
 class Observation:
     text: str
     # The connector, never the model, decides whether a terminal condition holds.
@@ -44,6 +59,7 @@ class Observation:
     read_verified: bool = False
     blocked: str | None = None
     data: dict | None = None
+    collection: CollectionRef | None = None
 
 
 @dataclass(frozen=True)
@@ -76,12 +92,39 @@ class RequiredGoal:
     selected_arg: str | None = None
     allow_ambiguity: bool = False
     collection_from: tuple[str, dict] | None = None
+    maximize: bool = False
+    identify: tuple[str, str, str] | None = None
+    require_collection: bool = False
+    candidate_constraints: dict | None = None
 
     def matches(self, step: Step) -> bool:
+        if step.action.name != self.action or step.observation.blocked:
+            return False
+        actual = step.action.arguments
+        if self.identify is not None:
+            return canonical_hash(actual) == canonical_hash(self.arguments)
+        if self.selected_arg is not None and actual.keys() != self.arguments.keys() | {self.selected_arg}:
+            return False
+        if self.minimum is not None:
+            # Omitting a filter in the request contract leaves scope unknown.
+            # read_result explicitly defines an omitted wire filter as empty.
+            default_filter = {} if self.action == "read_result" else None
+            display = {"result_id", "fields", "where", "page_index", "page_limit", "page_count",
+                       "allow_fewer_pages", "order_by", "descending"}
+            if actual.keys() - (display | self.arguments.keys()):
+                return False
+            if (not isinstance(self.arguments.get("where"), dict)
+                    or canonical_hash(actual.get("where", default_filter)) != canonical_hash(self.arguments["where"])):
+                return False
+            fields = actual.get("fields", [])
+            if not isinstance(fields, list) or not all(isinstance(name, str) for name in fields):
+                return False
+            if not (set(self.arguments.get("fields", ())) | set(self.minimum)) <= set(fields):
+                return False
+            return all(key in actual and canonical_hash(actual[key]) == canonical_hash(value)
+                       for key, value in self.arguments.items() if key not in {"where", "fields"})
         return (
-            step.action.name == self.action and not step.observation.blocked
-            and all(key in step.action.arguments
-                    and canonical_hash(step.action.arguments[key]) == canonical_hash(value)
+            all(key in actual and canonical_hash(actual[key]) == canonical_hash(value)
                     for key, value in self.arguments.items())
         )
 
@@ -98,6 +141,10 @@ class CompletionCheck:
                     or goal.proof not in {"read", "scan", "write"} or not set(goal.after) <= ids
                     or (goal.minimum is not None and (goal.proof != "scan" or not goal.arguments))
                     or (goal.allow_ambiguity and goal.minimum is None)
+                    or (goal.maximize and goal.minimum is None)
+                    or (goal.require_collection and goal.collection_from is None)
+                    or (goal.candidate_constraints is not None and goal.minimum is None)
+                    or (goal.identify is not None and goal.proof != "read")
                     or (goal.collection_from is not None and goal.proof != "scan")
                     or (bool(goal.selected_arg) != bool(goal.selected_from))
                     or (goal.selected_from is not None and (goal.proof != "write" or goal.selected_from not in goal.after))):
@@ -112,18 +159,48 @@ class CompletionCheck:
 
     @staticmethod
     def _scan(goal, entries, history, cutoff):
-        handles = None
+        if goal.minimum is not None and goal.collection_from is None:
+            return None, ()
+        origin = None
         if goal.collection_from:
             name, args = goal.collection_from
-            origin = RequiredGoal("", "", "read", name, args)
-            handles = {history[index].observation.data["result_id"]: index
-                       for index in range(cutoff + 1, len(history)) if origin.matches(history[index])
-                       and isinstance((history[index].observation.data or {}).get("result_id"), str)}
+            for index in range(cutoff + 1, len(history)):
+                step = history[index]
+                if step.action.name != name or canonical_hash(step.action.arguments) != canonical_hash(args):
+                    continue
+                origin = None
+                if step.observation.blocked:
+                    continue
+                data = step.observation.data or {}
+                ref = step.observation.collection
+                if ref is not None and (ref.source != name or canonical_hash(ref.arguments) != canonical_hash(args)):
+                    continue
+                identifier = ref.id if ref else data.get("result_id")
+                if isinstance(identifier, str) and (ref is not None or not goal.require_collection):
+                    origin = index, identifier, ref
+            if origin is None:
+                return None, ()
         streams = {}
         for position, step in entries:
-            if (step.observation.read_verified and step.observation.page is not None
-                    and (handles is None or handles.get(step.action.arguments.get("result_id"), position) < position)):
-                streams.setdefault(_page_scope(step)[0], []).append((position, step))
+            if not step.observation.read_verified or step.observation.page is None:
+                continue
+            args = step.action.arguments
+            if origin is not None:
+                index, identifier, ref = origin
+                if (position <= index or args.get("result_id") != identifier
+                        or (ref is not None and step.observation.collection != ref)):
+                    continue
+            if goal.minimum is None:
+                key = _page_scope(step)[0]
+            else:
+                key = canonical_hash([args.get("result_id"), args.get("order_by"), args.get("descending", False)])
+            streams.setdefault(key, []).append((position, step))
+        if goal.minimum is not None:
+            proven = [proof for stream in streams.values()
+                      if (proof := CompletionCheck._comparison(goal, stream))[0] is not None]
+            if not proven or len({winners for _, winners in proven}) != 1:
+                return None, ()
+            return max(proven)
         complete = []
         for stream in streams.values():
             if all(row["next_page_to_check"] is None for row in page_checklist(tuple(step for _, step in stream))):
@@ -131,8 +208,10 @@ class CompletionCheck:
         if len(complete) != 1:
             return None, ()
         stream, = complete
-        if goal.minimum is None:
-            return max(position for position, _ in stream), ()
+        return max(position for position, _ in stream), ()
+
+    @staticmethod
+    def _comparison(goal, stream):
         # Candidate IDs and ordering values must be present in full, typed pages.
         # The caller binds the immutable collection and filter on this requirement.
         identifier, value_key = goal.minimum
@@ -151,6 +230,9 @@ class CompletionCheck:
                 totals.add(total)
                 for offset, item in enumerate(items, start * page.size):
                     key, value = item[identifier], item[value_key]
+                    if any(field not in item or canonical_hash(item[field]) != canonical_hash(expected)
+                           for field, expected in (goal.candidate_constraints or {}).items()):
+                        return None, ()
                     if (not isinstance(key, str) or not key or len(key) > 120
                             or type(value) not in {int, float} or not -float("inf") < value < float("inf")):
                         return None, ()
@@ -162,7 +244,7 @@ class CompletionCheck:
                 return None, ()
         if len(totals) != 1 or len(pages) != next(iter(totals)) or len({key for key, _ in pages.values()}) != len(pages):
             return None, ()
-        best = min((value for _, value in pages.values()), default=None)
+        best = (max if goal.maximize else min)((value for _, value in pages.values()), default=None)
         winners = tuple(sorted(key for key, value in pages.values() if value == best))
         return max(position for position, _ in stream), winners
 
@@ -171,7 +253,7 @@ class CompletionCheck:
         for goal in self.goals:
             status, at, winners = "pending", None, ()
             upstream = [resolved[key] for key in goal.after]
-            if all(row["state"] in {"verified", "ambiguity"} for row in upstream):
+            if all(row["state"] in {"verified", "ambiguity", "empty"} for row in upstream):
                 cutoff = max((row["receipt"] for row in upstream), default=self.start - 1)
                 entries = [(index, history[index]) for index in range(cutoff + 1, len(history))
                            if goal.matches(history[index])]
@@ -179,14 +261,29 @@ class CompletionCheck:
                     at, winners = self._scan(goal, entries, history, cutoff)
                     if at is not None:
                         status = ("verified" if goal.minimum is None or len(winners) == 1 else
+                                  "empty" if not winners else
                                   "ambiguity" if len(winners) > 1 and goal.allow_ambiguity else "pending")
-                elif goal.selected_from and resolved[goal.selected_from]["state"] == "ambiguity":
+                elif goal.selected_from and resolved[goal.selected_from]["state"] in {"ambiguity", "empty"}:
                     status = "not_applicable"
                 else:
                     choice = resolved[goal.selected_from]["winners"] if goal.selected_from else ()
                     for index, step in entries:
                         present = (step.observation.verified_write if goal.proof == "write"
                                    else step.observation.read_verified)
+                        if present and goal.identify is not None:
+                            identity, field, expected = goal.identify
+                            data = step.observation.data or {}
+                            records = data.get("data")
+                            if isinstance(records, dict):
+                                records = list(records.values())
+                            if not isinstance(records, list) or len(records) != 1 or not isinstance(records[0], dict):
+                                continue
+                            record = records[0]
+                            selected = record.get(identity)
+                            if (not isinstance(selected, str) or not selected or len(selected) > 120
+                                    or not isinstance(record.get(field), str) or record[field].casefold() != expected.casefold()):
+                                continue
+                            winners = (selected,)
                         if present and (not goal.selected_from or (
                                 len(choice) == 1 and step.action.arguments.get(goal.selected_arg) == choice[0])):
                             status, at = "verified", index
@@ -199,7 +296,7 @@ class CompletionCheck:
         states = {row["state"] for row in self.snapshot(history)}
         if "pending" in states:
             return "incomplete"
-        return "clarification" if "ambiguity" in states else "complete"
+        return "clarification" if "ambiguity" in states else "no_match" if "empty" in states else "complete"
 
     def permits_write(self, action: Action, history: tuple[Step, ...]) -> bool:
         writes = [goal for goal in self.goals if goal.proof == "write" and goal.action == action.name]
@@ -217,6 +314,16 @@ class CompletionCheck:
 
     def manages_write(self, action: str) -> bool:
         return any(goal.proof == "write" and goal.action == action for goal in self.goals)
+
+    def comparison_guard(self, action: Action, history: tuple[Step, ...]) -> CollectionRef | None:
+        rows = {row["id"]: row for row in self.snapshot(history)}
+        for goal in self.goals:
+            if (goal.proof == "write" and goal.selected_from and goal.matches(Step(action, Observation("")))
+                    and rows[goal.selected_from]["winners"] == (action.arguments.get(goal.selected_arg),)):
+                receipt = rows[goal.selected_from]["receipt"]
+                if receipt is not None:
+                    return history[receipt].observation.collection
+        return None
 
 
 def verified_progress(history: tuple[Step, ...], *, limit: int = 600) -> str:

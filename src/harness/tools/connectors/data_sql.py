@@ -61,6 +61,7 @@ def _review_stack(con, sources, result, schema, digests, deadline):
                for name in (src.tables or {src.primary: src.primary}).values()}
     numeric = {name for item in stack.inputs for name in item.scale}
     observed = {}
+    seen = set()
     try:
         with localcontext() as context:
             context.prec = 96
@@ -75,7 +76,8 @@ def _review_stack(con, sources, result, schema, digests, deadline):
                 factors = [item.scale.get(name, 1) for name in schema.columns]
                 if monotonic() >= deadline:
                     return {"contract": contract, "status": "unknown", "reason": "time_budget"}
-                cursor = con.execute(f"SELECT {', '.join(fields)} FROM {_quoted(catalog[item.table.casefold()])}", [item.table])
+                labels = [item.label or item.table] if stack.source_column is not None else []
+                cursor = con.execute(f"SELECT {', '.join(fields)} FROM {_quoted(catalog[item.table.casefold()])}", labels)
                 count = 0
                 while batch := cursor.fetchmany(128):
                     if monotonic() >= deadline:
@@ -83,6 +85,10 @@ def _review_stack(con, sources, result, schema, digests, deadline):
                     for row in batch:
                         key = tuple(_stack_value(value, name in numeric, factor) for name, value, factor in
                                     zip(schema.columns, row, factors, strict=True))
+                        if stack.distinct:
+                            if key in seen:
+                                continue
+                            seen.add(key)
                         if balance[key] <= 0:
                             return {"contract": contract, "status": "mismatch", "reason": "row_values_or_multiplicity",
                                     "source": item.table}

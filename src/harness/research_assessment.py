@@ -25,7 +25,7 @@ PENDING = {
     "personamem-v3": "已导出可供独立回放的推荐，尚无完整推荐评分。",
     "datascibench": "仅生成候选函数。须在隔离环境执行测试。",
     "bird-interact": "完成首轮答复，仍需模拟用户、数据库与隐藏测试。",
-    "miulife": "智能体阶段结束。还需独立用户模拟和结果核验。",
+    "miulife": "已保存模拟场景的最终状态。还需独立核验执行结果与用户授权。",
     "dacomp-da": "报告已保存，尚需独立 rubric 和 GSB 评分。",
     "gaia": "须独立核实答案与任务依据。",
     "gaia2-cli": "语义裁判未完整运行，不能用硬规则结果代替。",
@@ -47,6 +47,15 @@ FAILURES = {
 }
 
 
+def assessment_kind(suite, *, isolated_datasci=False, replay=False):
+    """Strongest available check for a fixed sample, never a verdict."""
+    if suite in {"appworld", "sheet", "dabstep"} or (suite == "spider2" and replay):
+        return "task"
+    if suite == "datascibench" and not isolated_datasci:
+        return "pending"
+    return GRADERS[suite][0] if suite in GRADERS else pending(suite)["kind"]
+
+
 def pending(suite):
     human = suite == "halo"
     return dict(kind="human" if human else "pending", outcome="pending",
@@ -59,6 +68,8 @@ def project(result, assessment):
     fields = {"suite", "task", "submission_sha256", "passed"}
     if suite == "personamem-v3":
         fields.add("targets")
+    if suite == "spider2" and isinstance(assessment, dict) and "execution_match" in assessment:
+        fields.add("execution_match")
     if (not isinstance(assessment, dict) or set(assessment) != fields
             or any(assessment[k] != result[k] for k in ("suite", "task", "submission_sha256"))
             or not result["submission_sha256"]):
@@ -69,6 +80,12 @@ def project(result, assessment):
     if type(passed) is not bool or suite not in GRADERS:
         raise ValueError("invalid assessment")
     kind, label, detail = GRADERS[suite]
+    if suite == "spider2" and "execution_match" in assessment:
+        if not passed or type(assessment["execution_match"]) is not bool:
+            raise ValueError("invalid SQLite execution result")
+        passed = assessment["execution_match"]
+        kind, label = "task", "Spider2-Lite · SQLite 结果比对"
+        detail = "SQL 编译通过。已在只读数据库副本执行，并按该题上游规则比较输出。"
     if suite == "personamem-v3":
         targets = assessment["targets"]
         if (not isinstance(targets, list) or len(targets) != 2 or not all(type(n) is int for n in targets)

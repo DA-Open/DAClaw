@@ -198,7 +198,7 @@ def _usage(evidence):
             "output_tokens": sum(step.get("output_tokens") or 0 for step in steps)}
 
 
-async def _run(args):
+async def _run(args, *, grade_after=True):
     dataset = args.dataset
     root = (_data_root(args.data, dataset) if dataset in {"dv-world", "bird-interact"}
             else args.data / "official" / dataset).resolve()
@@ -234,7 +234,7 @@ async def _run(args):
         write_json(out / "product-evidence.json", evidence)
         summary.update(path=model_path(args), model=args.model, **_usage(evidence), product_verified=evidence["verified"])
         try:
-            score = await _score(root, dataset, args.case_id, evidence, out)
+            score = await _score(root, dataset, args.case_id, evidence, out) if grade_after else None
         except (RuntimeError, TimeoutError) as error:
             summary.update(status="scoring_failed", scoring_error=str(error))
         else:

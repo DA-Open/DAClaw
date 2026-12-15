@@ -365,7 +365,7 @@ test("formal authorization loss disables submissions and preserves an existing s
 
 const sample = {
   id: "new-memory-suite", label: "Memory sample", task: "memory-fixture-1", description: "Synthetic sample only.",
-  group: "memory", available: true, reason: null, max_model_calls: 7, mode: "sample", inputs: "partial",
+  group: "memory", available: true, reason: null, max_model_calls: 7, mode: "sample", inputs: "partial", assessment_kind: "component",
 };
 const inspectOnly = {
   id: "new-inspection-suite", label: "Proactive inspection", task: "inspection-fixture-1", description: "Synthetic input check.",
@@ -417,10 +417,12 @@ test("formal catalog deduplicates 24 suites, filters groups and confirms the sel
   await tasks.getByText("显示 1 / 24 项").waitFor();
   assert.equal(await tasks.getByRole("radio", { name: /AppWorld/ }).count(), 0);
   await tasks.getByText("材料部分就绪", { exact: true }).waitFor();
+  await tasks.getByText("预期局部核验", { exact: true }).waitFor();
   await tasks.getByRole("radio", { name: /Memory sample/ }).check();
   await tasks.getByRole("button", { name: "提交正式评测" }).click();
   const confirmation = page.getByRole("dialog", { name: "确认付费运行" });
   await confirmation.getByText(/最多发起 7 次 gpt-6.2-sol/).waitFor();
+  await confirmation.getByText("预期局部核验", { exact: true }).waitFor();
   assert.deepEqual(requests, []);
   await confirmation.getByRole("button", { name: "确认付费运行" }).click();
   const receipt = page.getByRole("region", { name: "正式评测回执" });
@@ -441,6 +443,120 @@ test("formal catalog deduplicates 24 suites, filters groups and confirms the sel
   await receipt.getByText("材料检查已完成，尚未评分。").waitFor();
   await history.getByRole("button", { name: /Memory sample/ }).click();
   await receipt.getByText("样本已生成，尚未评分。").waitFor();
+});
+
+test("catalog search and sticky submission keep assessment scope and quota visible on narrow screens", async t => {
+  const benchmarks = extendedCatalog.benchmarks.map(card => card.id === "new-inspection-suite"
+    ? { ...card, assessment_kind: "human" } : card);
+  const page = await makePage(t, "formal-layout", ({ path, request }) => {
+    if (path === formal + "/catalog") return { json: { ...extendedCatalog, benchmarks, runs_remaining: 2, run_limit: 3 } };
+    if (path === formalRuns && request.method() === "GET") return { json: { items: [] } };
+    assert.notEqual(request.method(), "POST");
+  }, { width: 1366, height: 920 });
+  await page.goto(origin + formal);
+  const tasks = page.getByRole("region", { name: "评测任务" });
+  const search = tasks.getByRole("searchbox", { name: "搜索基准" });
+  const group = tasks.getByRole("combobox", { name: "基准分组" });
+  await tasks.getByText("显示 24 / 24 项").waitFor();
+  await tasks.getByText("需人工评审", { exact: true }).waitFor();
+  const history = page.getByRole("region", { name: "正式评测历史" });
+  await history.getByRole("button", { name: "查找评测任务" }).click();
+  await search.fill("MEMORY fixture-1");
+  await tasks.getByText("显示 1 / 24 项").waitFor();
+  assert.equal(await tasks.getByRole("radio").count(), 1);
+  await group.selectOption("data");
+  await tasks.getByText("没有找到匹配的基准。").waitFor();
+  await tasks.getByRole("button", { name: "清除搜索" }).click();
+  assert.equal(await search.evaluate(input => input === document.activeElement), true);
+  await tasks.getByText("显示 11 / 24 项").waitFor();
+  await group.selectOption("all");
+  await tasks.getByRole("radio", { name: /Memory sample/ }).check();
+  if (evidence) await page.screenshot({ path: join(evidence, "formal-wide-light.png") });
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  const content = page.locator(".dara-research-content");
+  await content.evaluate(element => { element.scrollTop = 430; });
+  const panel = await content.boundingBox();
+  const action = tasks.getByRole("button", { name: "提交正式评测" });
+  const button = await action.boundingBox();
+  const quota = await tasks.getByText("本部署累计剩余 2 / 3 次", { exact: true }).boundingBox();
+  assert.ok(button.y >= panel.y && button.y + button.height <= panel.y + 119);
+  assert.ok(quota.y >= panel.y && quota.y + quota.height <= panel.y + 119);
+  assert.ok(await tasks.getByRole("radiogroup").evaluate(el => getComputedStyle(el).overflowY === "visible"));
+  assert.ok(await content.evaluate(el => el.scrollWidth <= el.clientWidth));
+  if (evidence) await page.screenshot({ path: join(evidence, "formal-narrow-sticky.png") });
+  await action.click();
+  const confirmation = page.getByRole("dialog", { name: "确认付费运行" });
+  await confirmation.getByText(/最多发起 7 次 gpt-6.2-sol/).waitFor();
+  if (evidence) await page.screenshot({ path: join(evidence, "formal-narrow-confirmation.png") });
+  await confirmation.press("Escape");
+  await confirmation.waitFor({ state: "hidden" });
+  assert.equal(await action.isEnabled(), true);
+});
+
+test("reloading formal evaluation restores an active receipt from the account without submitting again", async t => {
+  const run = { ...newFormalRun("eval_reload_running"), status: "running" };
+  const page = await makePage(t, "formal-active-reload", ({ path, request }) => {
+    assert.equal(request.method(), "GET");
+    if (path === formal + "/catalog") return { json: extendedCatalog };
+    if (path === formalRuns) return { json: { items: [summary(run)] } };
+    if (path === formalRuns + "/" + run.id) return { json: run };
+  }, { width: 390, height: 844 });
+  await page.goto(origin + formal);
+  const receipt = page.getByRole("region", { name: "正式评测回执" });
+  await receipt.getByText("执行中", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "刷新正式评测历史" }).click();
+  await receipt.getByText("执行中", { exact: true }).waitFor();
+  await page.reload();
+  await page.getByRole("heading", { name: "今天想聊些什么？" }).waitFor();
+  await page.goto(origin + formal);
+  await receipt.getByText("执行中", { exact: true }).waitFor();
+  await page.getByRole("link", { name: "查看当前回执" }).click();
+  assert.equal(await receipt.evaluate(element => element === document.activeElement), true);
+});
+
+test("assessment scope appears once and overview filters count only runnable tasks", async t => {
+  const benchmarks = extendedCatalog.benchmarks.map(card => {
+    if (card.id === "appworld") return { ...card, assessment_kind: "task", mode: "sample" };
+    if (card.id === "fixture-suite-0") return { ...card, assessment_kind: "pending", available: true };
+    if (card.id === "fixture-suite-1") return { ...card, assessment_kind: "human", available: true };
+    if (card.id === "fixture-suite-2") return { ...card, available: true };
+    if (card.id === "fixture-suite-3") return { ...card, assessment_kind: "task" };
+    return card;
+  });
+  let remaining = 1;
+  const page = await makePage(t, "formal-scoring-overview", ({ path, request }) => {
+    assert.equal(request.method(), "GET");
+    if (path === formal + "/catalog") return { json: { ...extendedCatalog, benchmarks, run_limit: 1, runs_remaining: remaining } };
+    if (path === formalRuns) return { json: { items: [] } };
+  }, { width: 390, height: 844 }, { dark: true });
+  await page.goto(origin + formal);
+  const tasks = page.getByRole("region", { name: "评测任务" });
+  const overview = page.getByRole("region", { name: "评测概览" });
+  await overview.getByRole("button", { name: "可启动 5" }).waitFor();
+  await overview.getByRole("button", { name: "整题评分 1" }).waitFor();
+  await overview.getByRole("button", { name: "局部核验 1" }).waitFor();
+  await overview.getByRole("button", { name: "待评 2" }).waitFor();
+  await overview.getByText("1 项评分范围未知").waitFor();
+  const appworld = tasks.locator("label").filter({ has: page.getByRole("radio", { name: /AppWorld/ }) });
+  assert.equal(await appworld.getByText("预期单题评分", { exact: true }).count(), 1);
+  assert.equal(await appworld.getByText(/单题样本/).count(), 0);
+  await tasks.getByRole("radio", { name: /SpreadsheetBench.*单题评分/ }).waitFor();
+  await tasks.getByRole("combobox", { name: "基准分组" }).selectOption("memory");
+  await tasks.getByRole("searchbox").fill("memory");
+  await overview.getByRole("button", { name: "待评 2" }).press("Enter");
+  await tasks.getByText("显示 2 / 24 项").waitFor();
+  assert.equal(await tasks.getByRole("heading").evaluate(el => el === document.activeElement), true);
+  assert.equal(await tasks.getByRole("searchbox").inputValue(), "");
+  await tasks.getByRole("radio", { name: /需另行评估/ }).waitFor();
+  await tasks.getByRole("radio", { name: /需人工评审/ }).waitFor();
+  await tasks.getByRole("button", { name: "清除可启动筛选" }).click();
+  await tasks.getByText("显示 24 / 24 项").waitFor();
+  remaining = 0;
+  await tasks.getByRole("button", { name: "刷新可用状态" }).click();
+  assert.equal(await overview.getByRole("button", { name: "可启动 0" }).isDisabled(), true);
+  assert.equal(await overview.getByRole("button", { name: "待评 0" }).isDisabled(), true);
+  assert.equal(await tasks.getByRole("button", { name: "提交正式评测" }).isDisabled(), true);
 });
 
 test("English dark narrow layout keeps status independent from material availability and honors an empty new catalog", async t => {

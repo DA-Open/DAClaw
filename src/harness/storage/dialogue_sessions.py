@@ -6,7 +6,8 @@ import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import DBAPIError
 
-from ..contracts import ActionStatus, HarnessError, InvalidTransition, NotFound, Subscription, TaskStatus
+from ..contracts import ActionStatus, HarnessError, InvalidTransition, MemoryKind, MemoryStatus, NotFound, Subscription, TaskStatus
+from .memory_store import is_current
 from ..workspace_evidence import consumed_evidence, consumed_evidence_matches
 from ..workspace_pages import claimed_snapshot_reference, consumed_snapshot, snapshot_matches
 from ..workspace_waits import WAIT_ENTRY, WAITING_LOCAL
@@ -283,17 +284,41 @@ class _Pg(_Owned):
         await self.conn.execute(schema.tasks.update().where(schema.tasks.c.id == task.id)
             .values(goal=goal, updated_at=now, version=task.version + 1))
 
-    async def profile(self, actor, changes):
+    async def profile(self, actor, changes, *, lock=False):
         table = schema.dialogue_profiles
         owner = {"scope_id": actor.scope_id, "actor_id": actor.actor_id}
+        defaults = {"nickname": "", "use_memory": True, "memory_epoch": 0}
         if changes:
-            values = owner | {"nickname": "", "use_memory": True} | changes
+            updates = dict(changes)
+            values = owner | defaults | changes
+            if "use_memory" in changes:
+                requested = changes["use_memory"]
+                values["memory_epoch"] = int(not requested)
+                updates["memory_epoch"] = table.c.memory_epoch + sa.case(
+                    (table.c.use_memory.is_distinct_from(requested), 1), else_=0)
             statement = insert(table).values(values).on_conflict_do_update(
-                index_elements=[table.c.scope_id, table.c.actor_id], set_=changes).returning(*table.c)
+                index_elements=[table.c.scope_id, table.c.actor_id], set_=updates).returning(*table.c)
         else:
             statement = sa.select(table).where(table.c.scope_id == actor.scope_id, table.c.actor_id == actor.actor_id)
+            if lock:
+                statement = statement.with_for_update()
         row = (await self.conn.execute(statement)).mappings().first()
-        return dict(row) if row else {"nickname": "", "use_memory": True}
+        if row is None and lock:
+            # Lock the implicit defaults too, including a racing first profile edit.
+            await self.conn.execute(insert(table).values(owner | defaults).on_conflict_do_nothing())
+            row = (await self.conn.execute(statement)).mappings().one()
+        return dict(row) if row else defaults
+
+    async def paper_revisions_current(self, actor, revisions, now):
+        table = schema.memories
+        ids = [ref.rpartition("@")[0] for ref in revisions]
+        rows = (await self.conn.execute(sa.select(table.c.id, table.c.version).where(
+            table.c.id.in_(ids), table.c.scope_id == actor.scope_id, table.c.source_ref == f"user:{actor.actor_id}",
+            table.c.kind == MemoryKind.PREFERENCE, table.c.status == MemoryStatus.CONFIRMED,
+            table.c.subject_ref.is_(None), table.c.ended_at.is_(None),
+            sa.or_(table.c.expires_at.is_(None), table.c.expires_at > now),
+        ).order_by(table.c.id).with_for_update())).all()
+        return {f"{row.id}@{row.version}" for row in rows} == set(revisions)
 
     async def create_task(self, task, *, replay=False):
         result = await self.tasks._create(self.conn, task)
@@ -590,14 +615,27 @@ class _Memory(_Owned):
         self.engine.store.tasks[task.id] = task.model_copy(update={
             "goal": goal, "updated_at": now, "version": task.version + 1})
 
-    async def profile(self, actor, changes):
+    async def profile(self, actor, changes, *, lock=False):
         key = (actor.scope_id, actor.actor_id)
         previous = self.engine.rows["profiles"].get(key)
-        value = (previous or {"nickname": "", "use_memory": True}) | changes
+        current = {"nickname": "", "use_memory": True, "memory_epoch": 0} | (previous or {})
+        value = current | changes
+        if value["use_memory"] != current["use_memory"]:
+            value["memory_epoch"] += 1
         if changes:
             self.undo.append(("profiles", key, previous))
             self.engine.rows["profiles"][key] = value
         return value
+
+    async def paper_revisions_current(self, actor, revisions, now):
+        for ref in revisions:
+            identity, _, version = ref.rpartition("@")
+            record = self.engine.store.memories.get(identity)
+            if (record is None or record.scope_id != actor.scope_id or record.source_ref != f"user:{actor.actor_id}"
+                    or record.kind != MemoryKind.PREFERENCE or record.status != MemoryStatus.CONFIRMED
+                    or record.subject_ref is not None or not is_current(record, now) or str(record.version) != version):
+                return False
+        return True
 
     async def create_task(self, task, *, replay=False):
         result = self.engine.tasks._create(task)

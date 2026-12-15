@@ -1,6 +1,7 @@
-"""MemPABench published transcript replay and separate official reference scoring."""
+"""MemPABench published replay and bounded product dialogue behaviour pilots."""
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
 from hashlib import sha256
 import json
@@ -11,12 +12,14 @@ import subprocess
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
+from uuid import uuid4
 
 import yaml
 
 from harness.runtime.models import ScriptedModelAdapter, result_step, tool_step
 
 from .personal_common import new_conversation, post_fact, product_turn
+from .personal_m2_mempa_roles import MeteredSolver, RoleLimit, native_call, separate_models
 from .session import product_session
 
 
@@ -106,7 +109,7 @@ def reference_probes(root, limit):
             earlier = [(when, session, messages) for when, number, session, messages in histories
                        if when < stamp and (cut is None or (type(number) is int and number < cut))]
             # Only user-visible messages are sent across the product boundary.
-            yield {"probe_id": step["step_id"], "kind": step["kind"], "opening": opening[0],
+            yield {"persona_id": "user_a", "probe_id": step["step_id"], "kind": step["kind"], "opening": opening[0],
                    "timestamp": stamp, "cut": cut, "history": sorted(earlier)}
 
 
@@ -114,20 +117,25 @@ def _history_write(text, stamp):
     return f"Past conversation at {stamp.isoformat()}\n{text}"
 
 
+async def _ingest_history(api, probe):
+    writes = 0
+    for stamp, _, messages in probe["history"]:
+        if stamp >= probe["timestamp"]:
+            raise ValueError("future history cannot enter a probe")
+        for message in messages:
+            data = _history_write(message, stamp)
+            for offset in range(0, len(data), 4000):
+                text = data[offset:offset + 4000]
+                await post_fact(api, text, summary=" ".join(text.split())[:270])
+                writes += 1
+    return writes
+
+
 async def product_probe(probe, model):
     with TemporaryDirectory(prefix="dara-mempabench-") as temporary:
         root = Path(temporary).resolve()
         async with product_session(root, model, clock=lambda: probe["timestamp"]) as (system, api, routes):
-            writes = 0
-            for stamp, _, messages in probe["history"]:
-                if stamp >= probe["timestamp"]:
-                    raise ValueError("future history cannot enter a probe")
-                for message in messages:
-                    data = _history_write(message, stamp)
-                    for offset in range(0, len(data), 4000):
-                        text = data[offset:offset + 4000]
-                        await post_fact(api, text, summary=" ".join(text.split())[:270])
-                        writes += 1
+            writes = await _ingest_history(api, probe)
             cid = await new_conversation(api, "MemPABench")
             receipt = await product_turn(system, api, cid, probe["opening"], "mempabench-probe")
             return {"probe_id": probe["probe_id"], "kind": probe["kind"],
@@ -137,6 +145,108 @@ async def product_probe(probe, model):
                     "history_writes": writes, "product_routes": list(routes),
                     "agent_response": receipt["reply"].get("text") or "",
                     "ix_selection": None, "official_score": None, "product": receipt}
+
+
+async def product_behavior(probe, model, simulator, source, out, *, budget, solver_model, simulator_model,
+                           require_followup=True, allow_same_backbone=False):
+    """Exercise live product replies with an externally provided simulator role.
+
+    The trusted async role performs at most one request per call. It consumes
+    only public (role, text) pairs and returns upstream simulator XML, or None
+    for an explicit end from its session driver. The latter isn't a score or
+    a consent signal. Production must keep the role backend separate.
+    """
+    from .product import write_json
+
+    opening = probe["opening"]
+    if (not isinstance(opening, str) or not 0 < len(opening.strip()) <= 8000 or not _ID.fullmatch(probe["persona_id"])
+            or not _ID.fullmatch(probe["probe_id"]) or probe["kind"] not in {"final_probe", "pre_event_probe"}):
+        raise ValueError("invalid public behavior probe")
+    model_relation = separate_models(solver_model, simulator_model, allow_same_backbone=allow_same_backbone)
+    if getattr(simulator, "model", simulator_model) != simulator_model:
+        raise ValueError("simulator registration does not match the requested model")
+    root = Path(out)
+    root.mkdir(exist_ok=True, parents=True)
+    if (root / "run.json").exists() or (root / "behavior-transcript.json").exists():
+        raise ValueError("use a fresh output directory for behavior probes")
+    initial = budget.snapshot()
+    run_id = "mempa-" + uuid4().hex
+    report = {"dataset": "mempabench", "run_id": run_id, "kind": probe["kind"], "probe_id": probe["probe_id"],
+              "persona_id": probe["persona_id"], "data_revision": REVISION,
+              "solver_model": solver_model, "simulator_model": simulator_model, "simulator_model_relation": model_relation,
+              "official_score": None,
+              "ix_selection": None, "behavior_score": None, "status": "incomplete", "reason": "interrupted", "turns": []}
+    with (root / "run.json").open("x", encoding="utf-8") as stream:
+        json.dump(report, stream)
+    transcript = []
+    try:
+        if simulator is None or not budget.remaining("simulator"):
+            report["reason"] = "independent_simulator_required"
+            return report
+        with TemporaryDirectory(prefix="dara-mempa-behavior-") as work:
+            async with product_session(Path(work), MeteredSolver(model, budget), clock=lambda: probe["timestamp"]) as (
+                system, api, routes,
+            ):
+                report["history_writes"] = await _ingest_history(api, probe)
+                cid = await new_conversation(api, "MemPABench behavior pilot")
+                message = opening
+                for step in range(budget.remaining("solver")):
+                    if not budget.remaining("solver"):
+                        report["reason"] = "solver_limit"
+                        break
+                    receipt = await product_turn(system, api, cid, message, f"mempa-behavior-{step}")
+                    reply = receipt["reply"]
+                    answer = reply.get("text")
+                    verified = (receipt["verified"] and reply.get("status") == "succeeded" and not reply.get("preview_truncated")
+                                and isinstance(answer, str) and 0 < len(answer.strip()) <= 8000)
+                    report["turns"].append({"task_id": receipt["receipt"]["task_id"], "verified": verified})
+                    if not verified:
+                        report["reason"] = "solver_limit" if not budget.remaining("solver") else "unverified_product_reply"
+                        break
+                    transcript.extend([("user", message), ("assistant", answer)])
+                    try:
+                        budget.use("simulator")
+                        raw = await simulator(tuple(transcript))
+                    except RoleLimit:
+                        report["reason"] = "simulator_limit"
+                        break
+                    except (OSError, TimeoutError, RuntimeError, ValueError):
+                        report["reason"] = "simulator_unconfirmed"
+                        break
+                    if raw is None:
+                        if len(transcript) == 2 and require_followup:
+                            report["reason"] = "no_behavior_followup"
+                            break
+                        content = {key: report[key] for key in ("run_id", "persona_id", "probe_id", "kind", "data_revision",
+                                                              "solver_model", "simulator_model", "simulator_model_relation")}
+                        content.update(status="awaiting_behavior_judge", schema="mempabench-behavior-v1",
+                                       followup_observed=len(transcript) > 2,
+                                       transcript=[{"role": role, "text": text} for role, text in transcript])
+                        sealed = json.dumps(content, ensure_ascii=False, allow_nan=False).encode()
+                        with (root / "behavior-transcript.json").open("xb") as stream:
+                            stream.write(sealed)
+                        report.update(status="awaiting_behavior_judge", submission="behavior-transcript.json",
+                                      submission_sha256=sha256(sealed).hexdigest(), followup_observed=len(transcript) > 2,
+                                      reason=None)
+                        break
+                    projected = await asyncio.to_thread(native_call, source, "project", {"raw": raw})
+                    if projected.get("status") != "public_turn":
+                        report["reason"] = projected.get("reason", "simulator_unconfirmed")
+                        break
+                    message = projected["message"]
+                else:
+                    report["reason"] = "solver_turn_limit"
+                report["product_routes"] = list(routes)
+        return report
+    except (OSError, RuntimeError, ValueError):
+        report["reason"] = "product_or_native_failure"
+        return report
+    finally:
+        report["role_requests"] = {role: count - initial[role] for role, count in budget.snapshot().items()}
+        report["model_calls"] = sum(report["role_requests"].values())
+        temporary_report = root / "run-final.json.tmp"
+        write_json(temporary_report, report)
+        temporary_report.replace(root / "run.json")
 
 
 def offline_model():

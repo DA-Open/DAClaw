@@ -12,7 +12,6 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 from harness.contracts import Limits
-from harness.runtime.budget import ENTITY_REVIEW_TEXT
 from harness.runtime.models import ScriptedModelAdapter, result_step, tool_step
 
 from .demo import tool_text
@@ -115,6 +114,21 @@ def _control_model(binding, source_count, sql):
                           LIMITS.max_model_calls, ())
 
 
+def _query_diagnostic(results):
+    queries = [r for r in results if r["tool"] == "data.query"]
+    for index, step in enumerate(queries):
+        if step["status"] == "succeeded":
+            continue
+        error = step["result"].get("error") or {}
+        message = (error.get("message") or "").lower()
+        patterns = (("sql may not name a file path", "path_literal"), ("column", "column"),
+                    ("parser error", "syntax"), ("table", "table"), ("conversion error", "conversion"))
+        reason = next((kind for marker, kind in patterns if marker in message), "unclassified")
+        return {"first_failure": index + 1, "reason": reason,
+                "later_query_succeeded": any(q["status"] == "succeeded" for q in queries[index + 1:])}
+    return None
+
+
 async def _project(runtime, model, prompt, files, binding, *, limits=LIMITS, query_columns=()):
     async with product_session(runtime, model, limits=limits) as (system, api, routes):
         project = (await api.post("/projects", json={"name": "Data analysis"})).raise_for_status().json()
@@ -123,7 +137,7 @@ async def _project(runtime, model, prompt, files, binding, *, limits=LIMITS, que
         binding.extend(sources_by_name[name] for name, _ in files)
         conversation = (await api.post("/conversations", json={"project_id": project["id"]})).raise_for_status().json()
         endpoint = f"/conversations/{conversation['id']}/messages"
-        request = {"mode": "analysis", "text": _with_entity_review(prompt), "source_ids": [item["id"] for item in binding]}
+        request = {"mode": "analysis", "text": prompt, "source_ids": [item["id"] for item in binding]}
         receipt = (await api.post(endpoint, json=request, headers={"Idempotency-Key": "analysis"})).raise_for_status().json()
         report = await system.worker().run_once()
         if report is None or report.task_id != receipt["task_id"]:
@@ -157,16 +171,9 @@ async def _project(runtime, model, prompt, files, binding, *, limits=LIMITS, que
         return {"receipt": receipt, "task": task, "routes": routes, "reply_status": reply["status"],
                 "verified": verified,
                 "model_calls": model.calls, "tool_results": tool_results, "answer": answer,
+                "query_diagnostic": _query_diagnostic(tool_results),
                 "operator_query_ref": query["query"] if query else None, "operator_query_csv": query_csv,
                 **({"query_component": component} if query_columns else {})}
-
-
-def _with_entity_review(prompt):
-    if (re.search(r"\b(?:duplicates?|duplicated|aliases?|variants?|multiple sources)\b", prompt, re.IGNORECASE)
-            and re.search(r"\b(?:total|sum|aggregate|ranking|highest|largest)\b", prompt, re.IGNORECASE)
-            and len(prompt) + len(ENTITY_REVIEW_TEXT) + 2 <= 8000):
-        return prompt + "\n\n" + ENTITY_REVIEW_TEXT
-    return prompt
 
 
 async def _query_component(api, results, columns, cited_queries=None):
@@ -226,7 +233,7 @@ async def _score(dataset, root, case_id, answer, out):
     return json.loads(result.read_bytes())
 
 
-async def _run(args):
+async def _run(args, *, grade_after=True):
     out = args.output.resolve()
     args.output = out
     if args.command == "inspect":
@@ -263,7 +270,7 @@ async def _run(args):
 
     result = await _execute(args, root, case, files)
     queried = any(call["tool"] == "data.query" and call["status"] == "succeeded" for call in result["tool_results"])
-    score = await _score(args.dataset, root, case.id, result["answer"], out) if result["verified"] and queried else None
+    score = await _score(args.dataset, root, case.id, result["answer"], out) if grade_after and result["verified"] and queried else None
     summary = {"dataset": args.dataset, "id": case.id, "status": "scored" if score and score["scored"] else
                "verified_unscored" if result["verified"] else "product_unverified",
                "path": "operator_sql_control" if args.command == "control" else model_path(args),

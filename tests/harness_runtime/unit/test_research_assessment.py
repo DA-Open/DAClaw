@@ -82,3 +82,27 @@ def test_prefix_is_not_full_trajectory(tmp_path):
         (folder / name).parent.mkdir(parents=True, exist_ok=True)
         (folder / name).write_bytes(b"test")
     assert check_files(folder, spec) == "partial"
+
+def test_spider_result_does_not_treat_compilation_as_execution():
+    result = formal._receipt("spider2") | {"submission_sha256": "a" * 64}
+    project(result, verdict(result, True))
+    assert result["grading"] == "ungraded" and result["assessment"]["kind"] == "component"
+    project(result, verdict(result, True) | {"execution_match": False})
+    assert result["grading"] == "failed" and result["assessment"]["kind"] == "task"
+    with pytest.raises(ValueError):
+        project(result, verdict(result, False) | {"execution_match": True})
+
+
+def test_interrupted_agent_and_user_share_one_budget(tmp_path):
+    suite = "miulife"
+    result = formal._receipt(suite)
+    (tmp_path / "run.json").write_text(json.dumps(dict(result, max_calls=SAMPLES[suite].calls)))
+    (tmp_path / "attempts.txt").write_text(("0" * 64 + "\n") * 3)
+    (tmp_path / "sample").mkdir()
+    user = tmp_path / "sample/native-user-attempts.txt"
+    user.write_text("user\n" * 8)
+    formal._recover_attempts(tmp_path, suite, result)
+    assert result["model_calls"] is None
+    user.write_text("user\n" * 3)
+    formal._recover_attempts(tmp_path, suite, result)
+    assert result["model_calls"] == 6

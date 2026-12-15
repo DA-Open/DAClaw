@@ -28,13 +28,15 @@ class AnalysisEvidenceError(ValueError):
 
 class CsvStackInput(BaseModel, extra="forbid"):
     table: str = Field(min_length=1, max_length=128)
+    label: str | None = Field(default=None, min_length=1, max_length=160)
     fields: dict[str, str | None] = Field(max_length=128)
     scale: dict[str, Decimal] = Field(default_factory=dict, max_length=128)
 
 
 class CsvStackSchema(BaseModel, extra="forbid"):
-    source_column: str = Field(min_length=1, max_length=128)
+    source_column: str | None = Field(default=None, min_length=1, max_length=128)
     inputs: list[CsvStackInput] = Field(min_length=2, max_length=12)
+    distinct: bool | None = None
 
 
 class CsvOutputSchema(BaseModel, extra="forbid"):
@@ -57,6 +59,8 @@ class CsvOutputSchema(BaseModel, extra="forbid"):
         if (any(not name.strip() for name in spec.columns) or len(set(spec.columns)) != len(spec.columns)
                 or not set(spec.nonempty).issubset(spec.columns)):
             raise AnalysisEvidenceError("CSV output columns must be unique; nonempty columns must be listed in columns")
+        if spec.stack is not None and spec.stack.source_column is None:
+            raise AnalysisEvidenceError("explicit CSV stack requires a source column")
         spec.validate_stack()
         return spec
 
@@ -64,8 +68,9 @@ class CsvOutputSchema(BaseModel, extra="forbid"):
         if self.stack is None:
             return
         source = self.stack.source_column
-        if source not in self.columns or len({item.table.casefold() for item in self.stack.inputs}) != len(self.stack.inputs):
-            raise AnalysisEvidenceError("CSV stack needs one output source column and distinct input table aliases")
+        if ((source is not None and source not in self.columns)
+                or len({item.table.casefold() for item in self.stack.inputs}) != len(self.stack.inputs)):
+            raise AnalysisEvidenceError("CSV stack needs distinct input table aliases and any source column must be in the output")
         projected = set(self.columns) - {source}
         for item in self.stack.inputs:
             if (set(item.fields) != projected or any(name is not None and not name.strip() for name in item.fields.values())
@@ -126,14 +131,14 @@ class QueryTable:
 
     def number(self, reference: NumberReference) -> str:
         if reference.row >= len(self.rows):
-            raise AnalysisEvidenceError("number reference row is outside the query result")
+            raise AnalysisEvidenceError("[reference_row] number reference row is outside the query result")
         if reference.column not in self.record.series_numeric_columns or self.columns.count(reference.column) != 1:
-            raise AnalysisEvidenceError("number reference column must be a unique numeric output")
+            raise AnalysisEvidenceError("[reference_column] number reference column must be a unique numeric output")
         if self.columns.count("period") != 1:
-            raise AnalysisEvidenceError("number reference requires a unique period column")
+            raise AnalysisEvidenceError("[reference_period_column] number reference requires a unique period column")
         row = self.rows[reference.row]
         if row[self.columns.index("period")] != reference.period:
-            raise AnalysisEvidenceError("number reference period does not match the selected query row")
+            raise AnalysisEvidenceError("[reference_period] number reference period does not match the selected query row")
         value = row[self.columns.index(reference.column)]
         decimal(value)
         return value
