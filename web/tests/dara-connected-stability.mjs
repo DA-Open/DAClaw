@@ -670,8 +670,11 @@ test("a pasted screenshot stays local until send and can be sent without a capti
   }, withImage);
   assert.equal(await paste(false), true);
   assert.equal(await paste(true), false);
-  await page.getByRole("img", { name: "待发送图片预览" }).waitFor();
+  const preview = page.getByRole("img", { name: "待发送图片预览" }).and(page.locator('img[src^="blob:"]'));
+  await preview.waitFor();
+  assert.equal(await preview.evaluate(async image => { await image.decode(); return image.naturalWidth; }), 1);
   await page.getByRole("button", { name: "移除 截图.png" }).click();
+  await preview.waitFor({ state: "detached" });
   assert.equal(uploads.length, 0);
   await paste(true);
   const sent = page.waitForRequest(r => r.url().includes("dara-1/messages") && r.method() === "POST");

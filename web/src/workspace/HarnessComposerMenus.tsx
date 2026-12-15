@@ -92,14 +92,16 @@ export function AttachmentMenu({ singleTable, canAddTable, canAddImage, hasProje
 }
 
 function PicturePreview({ file }: { file: File }) {
-  const [src, setSrc] = useState<string>();
+  const image = useRef<HTMLImageElement>(null);
   useEffect(() => {
+    const preview = image.current;
+    if (!preview) return;
     const url = URL.createObjectURL(file);
-    setSrc(url);
+    preview.src = url;
     return () => URL.revokeObjectURL(url);
   }, [file]);
-  return src ? <img alt="待发送图片预览" src={src} width={36} height={36}
-    style={{ objectFit: "contain", borderRadius: 5 }} /> : null;
+  return <img alt="待发送图片预览" ref={image} width={36} height={36}
+    style={{ objectFit: "contain", borderRadius: 5 }} />;
 }
 
 export function SelectedAttachments({ files, active, remove, retry, busy }: {

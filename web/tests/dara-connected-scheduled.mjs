@@ -613,6 +613,8 @@ test("a daily weather request in chat opens a draft using the weather-specific a
   await dialog.getByRole("region", { name: "每日天气预览" }).waitFor();
   await pick(dialog, "取消").click();
   await page.waitForURL(origin + "/scheduled");
+  // The router can replace the URL before React removes the editor.
+  await dialog.waitFor({ state: "detached" });
   assert.equal(await dialog.count(), 0);
   weatherAllowed = false;
   await page.goto(origin + "/chat/conv_ordinary");
