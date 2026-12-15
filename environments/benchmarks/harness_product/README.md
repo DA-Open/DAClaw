@@ -114,7 +114,7 @@ python -m environments.benchmarks.harness_product run --suite longmemeval --inpu
 
 ## H6 限量真题试跑
 
-命令行和科研页的正式评测区共用此入口。仅在已配置运行依赖的开发环境启用，需能通过 Git 读取源码版本。离线区不会触发付费。注册题仅有 `appworld` 的 train 82e2fac_1 和 `sheet` 的 Template/11_02。输入来自公开 benchmark。不要把私人工作簿或账号配置放进样题目录。
+本节的 `trial` 入口覆盖 `appworld` 的 train 82e2fac_1 和 `sheet` 的 Template/11_02。科研页还通过 `sample_run` 接入其余 22 项固定样本，详见下文。源码运行需可读取 Git 版本，桌面包使用内附的提交标记。离线区不会触发付费。输入来自公开 benchmark。不要把私人工作簿或账号配置放进样题目录。
 
 - 通过原有 Harness 的认证消息 API、Worker、可见回答回读及 Responses 适配器使用 gpt-6.2-sol。每题最多两次请求，每步独立会话、显式携带题面或观察结果，每步最多 8000 字符、4096 输出 token，SDK 与任务重试均为零。重复使用输出目录会拒绝执行。
 - AppWorld 使用前文 Python 3.11 环境，Windows 使用 WSL Ubuntu-22.04。设置 `DARA_APPWORLD_PYTHON` 为 Linux 中该环境 Python 的绝对路径，数据目录为评测根下 appworld/data。解题关闭 ground truth，由模型在只读音乐集合中选择查询、字段与排序，服务端通过模拟应用 API 批量执行，模型阅读精简结果并提交。模拟账号信息留在模拟器。评分在另一进程读取该实验的模拟器终态，保留 appworld/experiments/outputs 以供复核。当前接口只覆盖此类音乐查询。
@@ -172,15 +172,19 @@ python -m "$mod.extended_cli" smoke tau2 --data "$bank/tau2" --out retail-check 
 | data_suites | 在单题 solve 上可显式加 `--extended-budget` | 仅该次放宽为 96000 tokens、360 秒，仍限 12 次模型调用。单独报告预算变化。 |
 | personal_cli | `formal memoryagentbench --data BANK/official/memoryagentbench --out OUT --limit 1 --question-cap 2` | 限制前两个问题，保留原题号。另起进程用 score 读 OUT/upstream-format。用完整环境的所有问题时去掉 --question-cap。 |
 | longmem_judge | `--data BANK/official/longmemeval --predictions OUT/hypotheses.jsonl --out RESULT.jsonl --max-calls 2 --formal-gpt` | 需 backoff 2.2.1。仅使用固定版本官方提示，裁判换为 Sol，输出属于本地诊断。 |
-| interactive_generate | `tau2 --root BANK --out OUT --domain retail --case 66 --native-python PYTHON --repeat 1 --max-steps 20 --max-calls 24 --formal-gpt` | tau2、pare、halo 使用相同 Dara 模型适配器，原生协议控制交互，未经过日常 Worker。每个角色独立，调用上限跨重试、角色与轮次共享。HALO 的新轨迹需要人审。 |
+| interactive_generate | `tau2 --root BANK --out OUT --domain retail --case 66 --native-python PYTHON --repeat 1 --max-steps 20 --max-calls 24 --formal-gpt` | 原生协议控制交互。tau2、halo 的 `agent` 与 pare 的 `observe`、`execute` 由产品 Worker 执行。模拟用户等角色留在隔离环境。每个角色独立，调用上限跨重试、角色与轮次共享。HALO 的新轨迹需要人审。 |
 
 BANK 指 Dara-Benchmarks 根目录。任何单题通过都不等于整个题库可复现。要报告整套成绩，先锁定任务清单、源文件版本、允许的模型与工具、预算和重复数。逐题核对提交哈希、失败分母、原生裁判和运行环境。离线对照、开发集、改预算重跑和真人待审分别记录。
 
-### 24 项固定样本入口（0.2.11）
+### 24 项固定样本入口
 
-GET /research/evaluations/formal/catalog 返回 benchmarks，旧客户端可继续使用 cards。固定任务由 src/harness/research_benchmarks.py 和原有的两项 trial 定义。运行按钮只表示当前部署通过初步依赖检查。sample 产生单题回执，graded 还可调用指定单题裁判。两者都不代表全套成绩。POST /research/evaluations/formal/runs 仅接受 suite、confirm_paid=true 和幂等键。用户账号必须在服务端允许范围内，默认禁用。不可由浏览器指定命令、题目目录、模型地址或密钥。切勿把解题凭据传给评分器。
+[服务端启用与限额](../../../src/harness/README.md#formal-evaluation)要求 API 与调度器使用同一份配置。默认关闭。由获准的账号读取 `GET /research/evaluations/formal/catalog`。使用 `benchmarks` 的每项设置，兼容字段 `cards` 只列出上述两项。固定题见 [注册表](../../../src/harness/research_benchmarks.py)。`POST /research/evaluations/formal/runs` 使用 `Idempotency-Key` 请求头与仅含 `suite`、`confirm_paid=true` 的请求体。题库、指令、模型配置和凭据均由服务端管理。
 
-桌面包内附适配代码和 Git 提交标记。容器如需运行付费研究，构建时从固定的干净检出传 --build-arg DARA_EVAL_REVISION=$(git rev-parse HEAD)。题库、模拟器、模型凭据和外部评分服务另行配置，均不打包。DARA_EVAL_FORMAL_MAX_RUNS 按账号限制总启动次数，模型调用上限按套件单独展示。Gaia2 需要 DARA_EVAL_GAIA2_PYTHON 与 DARA_EVAL_GAIA2_CLOCK，MiuLife 使用 DARA_EVAL_NODE，PARE、HALO、tau2 各需 DARA_EVAL_PARE_PYTHON、DARA_EVAL_HALO_PYTHON、DARA_EVAL_TAU2_PYTHON。后面三项使用原生环境中的角色回调，尚未覆盖完整日常 Worker。题目、输入版本、实际调用、答复、独立评分和缺失条件应分别记录。
+- 提交前看 `available`、`inputs`、`assessment_kind` 和该项的 `max_model_calls`。材料状态仅针对登记的样本和输入范围。可启动只表示初步依赖检查通过。
+- 回读时先检查任务状态，再查 `result.grading`、`result.assessment` 与提交摘要。`sample` 也可能有单题判分。局部核验、待评或没有提交的结果须单列。旧回执可能没有 `result.build` 或用量信息，不能推断版本或填零。
+- Spider 2.0 的固定样本需要 `official/spider2/replay` 的 SQLite 副本、固定评估器和参考结果才能比对实际查询结果。缺少这些材料时最多验证编译。DataSciBench 需 `DARA_EVAL_DATASCI_RUNTIME=wsl-ubuntu-docker` 和对应的隔离环境才能评测候选函数。
+
+桌面包内附适配代码和 Git 提交标记。容器如需运行付费研究，构建时从固定的干净检出传 --build-arg DARA_EVAL_REVISION=$(git rev-parse HEAD)。题库、模拟器、模型凭据和外部评分服务另行配置，均不打包。`DARA_EVAL_FORMAL_MAX_RUNS` 限制同一部署数据库累计受理的正式任务数，所有账号共享，默认 2，允许 1 到 20。取消和失败仍计入。模型请求上限按套件区分。Gaia2 需要 DARA_EVAL_GAIA2_PYTHON 与 DARA_EVAL_GAIA2_CLOCK，MiuLife 使用 DARA_EVAL_NODE，PARE、HALO、tau2 各需 DARA_EVAL_PARE_PYTHON、DARA_EVAL_HALO_PYTHON、DARA_EVAL_TAU2_PYTHON。产品 Worker 处理被测助手的决策，模拟环境和外部裁判独立运行。题目、输入版本、实际调用、答复、独立评分和缺失条件应分别记录。
 
 ### 0.2.14 复核
 

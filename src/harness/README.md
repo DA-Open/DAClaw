@@ -987,22 +987,31 @@ Completed offline history contains scripted validation receipts.
 
 The separate formal tab uses `/research/evaluations/formal` with the same
 catalog, history, detail and cancel route shapes. Its POST `/runs` accepts
-only one `suite` (`appworld` or `sheet`) and a true `confirm_paid`, along
-with `Idempotency-Key`. It runs `gpt-6.2-sol` for at most two requests per
-accepted run. The result distinguishes a definitive failed grade from a missing
-grade. Migration 0030 adds an isolated formal table. Earlier API and Scheduler
-revisions can only access offline evaluations.
+one registered `suite`, `confirm_paid: true` and the `Idempotency-Key` header.
+Read `GET /research/evaluations/formal/catalog` as the signed-in user. Select
+from `benchmarks` and use that entry's `available`, `inputs`, `assessment_kind`
+and `max_model_calls`. The legacy `cards` list and top-level two-call limit
+cover only AppWorld and SpreadsheetBench. The other 22 fixed samples have
+their own limits in [research_benchmarks.py](research_benchmarks.py).
+The solver uses `gpt-6.2-sol` with low reasoning effort. A completed run can
+still have a failed or absent grade. Check `result.grading` for the task and
+`result.assessment` for component checks, pending reviews and their scope.
+Migration 0030 adds the separate formal table.
 
 Formal evaluation is disabled by default. On matching API and Scheduler
 deployments, set `DARA_EVAL_FORMAL_ENABLED=1`, a nonempty JSON array in
 `DARA_EVAL_FORMAL_ACTORS` containing objects with only `scope_id` and
 `actor_id`, and `DARA_EVAL_FORMAL_KEY_ENV` to the name
 `OPENAI_API_KEY` or `OPENAI_OFFICIAL_KEY`. The selected credential is mapped
-to `OPENAI_API_KEY` for the solve process only. Configure `DARA_EVAL_ROOT`,
-install Git for provenance, and supply `DARA_APPWORLD_PYTHON` for AppWorld or
+only into the solve process. The four samples in `PERSONAL` require the
+`OPENAI_OFFICIAL_KEY` selection. Configure an absolute `DARA_EVAL_ROOT`,
+provide Git in a checkout or the packaged revision marker, and supply
+`DARA_APPWORLD_PYTHON` for AppWorld or
 `DARA_EVAL_SOFFICE` for SpreadsheetBench. The API shows a fixed reason when
 the account or environment is ineligible. A configured Scheduler checks the
-actor allowlist again before execution.
+actor allowlist again before execution. See the [benchmark setup and assessment
+guide](../../environments/benchmarks/harness_product/README.md) for simulation
+runtimes, the optional `DARA_METRIC_PYTHON` CSV grader and data requirements.
 
 `DARA_EVAL_FORMAL_MAX_RUNS` defaults to 2 and accepts 1–20. It limits the
 number of distinct formal runs ever admitted by the database. A retry with
