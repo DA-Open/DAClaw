@@ -86,16 +86,10 @@ def _grounded_turn(dataset, turn):
                        "for the relevant earlier or later step, then read that observation before choosing the answer. "
                        "Do not combine sequences from different trajectories or treat a nearby but different event as the same one.")
         if dataset == "personamem-v3":
-            prompt += (" For a recommendation, use relevant evidence to change an actual option or condition in the answer, "
-                       "rather than merely listing unrelated interests. If the request concerns another person, "
-                       "use my established decision criteria where relevant but do not attribute my tastes to them. "
-                       "Say when the saved evidence does not support personalization. "
-                       "Look for earlier actions, occasions or constraints that bear on the choice. "
-                       "When a person is named, supply it as subject in the search. "
-                       "If targeted searches are empty, you may review a few recent saved records for context "
-                       "using multiple=true and recent=true. A post I saw is not something I said, and a passive "
-                       "interaction alone is not a preference. When helpful, offer a concrete conditional option "
-                       "grounded in an observed pattern while keeping the other person's likes uncertain.")
+            # Only the scope of authorized material belongs here. The same dialogue
+            # policy handles decisions, attribution and uncertainty in ordinary chat.
+            prompt += (" If targeted searches are empty, you may review a few recent saved records for context "
+                       "using multiple=true and recent=true.")
     if len(prompt) > 8000:
         raise ValueError("grounded user message exceeds normal dialogue input limit")
     return replace(turn, prompt=prompt)
@@ -123,7 +117,7 @@ def _source_terms(body, source_tags=()):
     return list(dict.fromkeys([*priority, *sorted(words, key=lambda word: (-words[word], word))]))[:16]
 
 
-async def _fact_search_trace(system, task_id):
+async def _fact_search_trace(system, task_id, *, evidence=None):
     actions = await system.repos.actions.list_for_task(task_id)
     catalogs = await successful_tool_results(actions, system.artifacts, Actor(actor_id=ACTOR, scope_id=SCOPE),
                                               task_id, "dialogue.search_facts")
@@ -135,6 +129,9 @@ async def _fact_search_trace(system, task_id):
                                            for entry in json.loads(result.summary))}
         if data.get("recent_context_only") is True:
             row["recent_context_only"] = True
+        if evidence is not None:
+            evidence["catalogs"].append([evidence["positions"].get(ref)
+                                         for ref in data.get("fact_candidates", ())])
         trace.append(row)
     return trace
 
@@ -145,7 +142,7 @@ def _literal_phrases(text):
             if sum(word not in _INDEX_COMMON for word in words[i:i + 4]) >= 3}
 
 
-async def _memory_read_trace(system, task_id, reply):
+async def _memory_read_trace(system, task_id, reply, *, evidence=None):
     actions = await system.repos.actions.list_for_task(task_id)
     actor = Actor(actor_id=ACTOR, scope_id=SCOPE)
     reply_phrases = _literal_phrases(reply)
@@ -157,13 +154,15 @@ async def _memory_read_trace(system, task_id, reply):
             data = json.loads(result.summary)
             if data.get("ref") and isinstance(data.get("text"), str):
                 excerpts.setdefault(data["ref"], []).append(data["text"])
+                if tool == "dialogue.read_fact" and evidence is not None:
+                    evidence["read_pages"].append(evidence["positions"].get(data["ref"]))
         trace[tool] = {"successful_reads": len(receipts), "distinct_refs": len(excerpts),
                        "reply_literal_overlap_refs": sum(any(reply_phrases & _literal_phrases(text) for text in pages)
                                                          for pages in excerpts.values())}
     return trace
 
 
-async def _turn(out, turn, model, cap, *, source_tags=False, ingest_only=False):
+async def _turn(out, turn, model, cap, *, source_tags=False, ingest_only=False, trace_positions=False):
     with TemporaryDirectory(prefix="runtime-", dir=out) as temporary:
         # Preserve ordering without moving the question across its time cut.
         if turn.fact_times and (len(turn.fact_times) != len(turn.facts)
@@ -183,13 +182,19 @@ async def _turn(out, turn, model, cap, *, source_tags=False, ingest_only=False):
             (await api.patch("/me", json={"use_memory": True})).raise_for_status()
             start = perf_counter()
             written = 0
+            # Task-local ordinals only. Never persist a memory ID, search text or a
+            # claim that the model used a fact just because the tool read a page.
+            evidence = {"positions": {}, "catalogs": [], "read_pages": []} if trace_positions else None
             for index, (title, body) in enumerate(turn.facts):
                 if turn.fact_times:
                     now = turn.fact_times[index]
                 event_tags = turn.fact_source_tags[index] if turn.fact_source_tags else ()
                 tags = _source_terms(body, event_tags) if source_tags else []
-                (await api.post("/memories", json={"kind": "fact", "text": body,
-                                                   "summary": title, "tags": tags})).raise_for_status()
+                response = (await api.post("/memories", json={"kind": "fact", "text": body,
+                                                              "summary": title, "tags": tags})).raise_for_status()
+                if evidence is not None:
+                    record = response.json()
+                    evidence["positions"][f"memory:{record['id']}@{record['version']}"] = index
                 written += 1
                 if not turn.fact_times:
                     now += timedelta(microseconds=1)
@@ -202,8 +207,12 @@ async def _turn(out, turn, model, cap, *, source_tags=False, ingest_only=False):
                         "import_seconds": import_seconds}
             cid = await new_conversation(api, "Public evaluation dialogue")
             result = await product_turn(system, api, cid, turn.prompt, "public-probe-" + turn.name)
-            searches = await _fact_search_trace(system, result["task"]["id"])
-            reads = await _memory_read_trace(system, result["task"]["id"], result["reply"].get("text") or "")
+            searches = await _fact_search_trace(system, result["task"]["id"], evidence=evidence)
+            reads = await _memory_read_trace(system, result["task"]["id"], result["reply"].get("text") or "",
+                                             evidence=evidence)
+            if evidence is not None:
+                result["fact_path"] = {"catalogs": evidence["catalogs"], "read_pages": evidence["read_pages"],
+                                       "decision_use": "unknown"}
             return {"turn": turn.name, "fact_records": written, "routes": dict(Counter(routes)),
                     "import_seconds": import_seconds, "fact_searches": searches, "memory_reads": reads, **result}
 
@@ -333,7 +342,8 @@ async def run_probe(dataset, data, out, *, case=None, formal=False, max_calls=8,
     for turn in probe.turns:
         async with factory(per_turn) as model:
             try:
-                row = await _turn(out, turn, model, per_turn, source_tags=source_tags)
+                row = await _turn(out, turn, model, per_turn, source_tags=source_tags,
+                                  trace_positions=dataset == "personamem-v3")
             except Exception as exc:
                 row = {"turn": turn.name, "verified": False, "error_type": type(exc).__name__}
             row["adapter_calls"] = list(model.calls)

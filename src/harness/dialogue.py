@@ -17,7 +17,7 @@ from .personal.search_trace import search_revision, search_trace
 from .personal.transform_types import FIXED_JOB_CAPABILITY, FOREGROUND_TRANSFORMS
 from .order_refunds_recipe import ANALYSIS_CAPABILITY as ORDER_REFUND_ANALYSIS
 from .personal.dialogue_memory import observations_available
-from .personal.recommendations import ADVICE_POLICY, advice_allowed, decision_request
+from .personal.recommendations import ADVICE_POLICY, advice_allowed, choice_guidance, decision_request
 from .personal.dialogue_profile import PreferenceCompactor, authorized_preference, current_fact, current_preference, prompt_preferences
 from .results.checkers.analysis_artifacts import GRAIN_OUTPUT_CHECK, GRAIN_REVIEW_CHECK, GRAIN_REVIEW_TEXT
 from .results.checkers.analysis_time import allowed_time_intents
@@ -1254,6 +1254,8 @@ class Dialogue:
                 # Attach guidance only to this turn, leaving cached history untouched.
                 if advice_allowed(goal):
                     brief["content"] += "\n\n" + ADVICE_POLICY
+                    if allow_memory and (guidance := choice_guidance(goal)):
+                        brief["content"] += " " + guidance
                 else:
                     brief["content"] += "\n\nReturn only the requested facts. Do not add recommendations."
                 if plan:

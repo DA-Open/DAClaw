@@ -25,6 +25,7 @@ _BACKING = Path("/assets")
 _TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 _EVENT_LABEL = re.compile(r"[A-Za-z0-9_.-]{1,120}")
 _PAUSE = 0.5
+_OBSERVATION_LIMIT = 3200
 
 
 class _Unavailable(ValueError):
@@ -182,44 +183,97 @@ def _collection(result):
     return None
 
 
+def _read_error(code, message, **details):
+    return {"error": message, "code": code, **details}
+
+
+class _ResultReadError(ValueError):
+    def __init__(self, code, message, **details):
+        super().__init__(message)
+        self.result = _read_error(code, message, **details)
+
+
+def _field_choices(columns):
+    fields = []
+    for name in sorted(columns):
+        if len(json.dumps([*fields, name], ensure_ascii=False)) <= 650:
+            fields.append(name)
+    return {"available_fields": fields, "available_field_count": len(columns)}
+
+
+def _fits_observation(value):
+    return len(json.dumps(value, ensure_ascii=False)) <= _OBSERVATION_LIMIT
+
+
 def _result_page(collections, args):
     required = {"result_id", "fields", "page_index", "page_limit"}
-    if not required <= args.keys() <= required | {"where", "order_by", "descending", "page_count"}:
-        raise ValueError("a result page needs result_id, fields, page_index and page_limit")
+    optional = {"where", "order_by", "descending", "page_count", "allow_fewer_pages"}
+    if not required <= args.keys() <= required | optional:
+        raise _ResultReadError("invalid_read_arguments", "Provide result_id, fields, page_index and page_limit.")
     identifier, fields = args["result_id"], args["fields"]
     index, size = args["page_index"], args["page_limit"]
     count = args.get("page_count", 1)
-    if (not isinstance(identifier, str) or identifier not in collections or type(index) is not int or index < 0
-            or type(size) is not int or not 1 <= size <= 30 or not isinstance(fields, list)
-            or not 1 <= len(fields) <= 8 or any(not isinstance(key, str) for key in fields)
-            or type(count) is not int or not 1 <= count <= 4):
-        raise ValueError("invalid result page bounds")
+    allow_fewer = args.get("allow_fewer_pages", False)
+    if not isinstance(identifier, str) or identifier not in collections:
+        raise _ResultReadError("snapshot_unavailable", "Result snapshot unavailable. Rerun the same authorized source read before paging.")
+    if (type(index) is not int or index < 0 or type(size) is not int or not 1 <= size <= 30
+            or type(count) is not int or not 1 <= count <= 4 or type(allow_fewer) is not bool):
+        raise _ResultReadError("invalid_page_bounds", "Use page_index >= 0, page_limit 1–30, page_count 1–4 and a boolean allow_fewer_pages.")
     rows, columns = collections[identifier]
     where, order, descending = args.get("where", {}), args.get("order_by"), args.get("descending", False)
-    if (not set(fields) <= columns or not isinstance(where, dict) or not where.keys() <= columns
-            or len(where) > 4 or any(type(value) not in {str, int, float, bool} for value in where.values())
-            or type(descending) is not bool or (order is not None and (not isinstance(order, str) or order not in columns))):
-        raise ValueError("invalid cached collection projection")
+    if (not isinstance(fields, list) or not 1 <= len(fields) <= 8
+            or any(not isinstance(name, str) for name in fields) or not set(fields) <= columns):
+        raise _ResultReadError("invalid_fields", "Choose 1–8 available output fields. Keep the filter, sort and offset.",
+                               argument="fields", **_field_choices(columns))
+    if (not isinstance(where, dict) or not where.keys() <= columns or len(where) > 4
+            or any(type(value) not in {str, int, float, bool} for value in where.values())):
+        raise _ResultReadError("invalid_filter", "Correct the affected where key or scalar value. Keep the other filters, sort and offset.",
+                               argument="where", **_field_choices(columns))
+    if type(descending) is not bool or (order is not None and (not isinstance(order, str) or order not in columns)):
+        raise _ResultReadError("invalid_sort", "Choose an available order_by field and a boolean descending. Keep the filter and offset.",
+                               argument="descending" if type(descending) is not bool else "order_by", **_field_choices(columns))
     rows = [row for row in rows if all(type(row.get(key)) is type(value) and row[key] == value
                                      for key, value in where.items())]
     if order is not None and rows:
         types = {type(row.get(order)) for row in rows}
         if not (types <= {int, float} or types == {str}):
-            raise ValueError("sort requires one consistently typed scalar field across matching rows")
+            raise _ResultReadError("unsortable_field", "The sort field must be numeric or text on every matching row. Keep the filter and offset.",
+                                   argument="order_by", **_field_choices(columns))
         rows.sort(key=lambda row: row[order], reverse=descending)
-    if index and index * size >= len(rows):
-        raise ValueError("choose a valid page")
     start = index * size
-    last = max(index, min(index + count - 1, (len(rows) - 1) // size))
-    stop = (last + 1) * size
-    items = [{name: row[name] for name in fields if name in row} for row in rows[start:stop]]
-    result = {"items": items, "total": len(rows)}
-    if len(json.dumps(result, ensure_ascii=False)) > 3200:
-        return {"hint": "Use fewer fields, a smaller page_limit, or fewer pages."}, None
-    page = {"index": last, "size": size, "next_index": last + 1 if stop < len(rows) else None}
-    if last != index:
-        page["first_index"] = index
-    return result, page
+    if index and start >= len(rows):
+        raise _ResultReadError("offset_out_of_range", "Offset is outside the filtered result. Keep the query and choose a valid offset.",
+                               offset=start, total=len(rows))
+
+    def project(limit):
+        return {"items": [{name: row[name] for name in fields if name in row} for row in rows[start:start + limit]],
+                "total": len(rows)}
+
+    actual = min(count, max(1, (len(rows) - start + size - 1) // size))
+    for pages in range(actual, 0, -1):
+        stop = start + pages * size
+        result = project(pages * size)
+        next_index = index + pages if stop < len(rows) else None
+        if pages < actual and allow_fewer:
+            result.update(page_count_returned=pages, next_page_index=next_index)
+        if not _fits_observation(result):
+            continue
+        if pages < actual and not allow_fewer:
+            return _read_error("page_batch_too_large", "Retry with fewer whole pages at the same offset. Keep fields, filter and sort.",
+                               offset=start, retry={"page_index": index, "page_limit": size, "page_count": pages}), None
+        page = {"index": index + pages - 1, "size": size, "next_index": next_index}
+        if pages > 1:
+            page["first_index"] = index
+        return result, page
+
+    if not _fits_observation(project(1)):
+        return _read_error("record_too_large", "The first record at this offset is too large. Request fewer output fields at this offset; a smaller page will not help.",
+                           offset=start, **_field_choices(columns)), None
+    for smaller in range(size - 1, 0, -1):
+        if start % smaller == 0 and _fits_observation(project(smaller)):
+            return _read_error("page_too_large", "Use the exact retry index and size, or narrow the output fields. Keep the filter and sort.",
+                               offset=start, retry={"page_index": start // smaller, "page_limit": smaller, "page_count": 1}), None
+    return _read_error("page_too_large", "Request fewer output fields at the same offset. Keep the filter and sort.", offset=start), None
 
 
 def _live_agent(public, channel, thread, apps, emit):
@@ -266,8 +320,8 @@ def _live_agent(public, channel, thread, apps, emit):
             elif action == "read_result":
                 try:
                     result, page = _result_page(collections, args)
-                except ValueError as error:
-                    result = {"error": str(error)}
+                except _ResultReadError as error:
+                    result = error.result
                 read_verified = page is not None
             elif action == "wait":
                 if args:
@@ -343,8 +397,11 @@ def _live_agent(public, channel, thread, apps, emit):
             last_reply = None
             collections.clear()
             collection_apps.clear()
+            if action == "read_result" or read_verified:
+                result = _read_error("snapshot_unavailable", "A new user message invalidated the result. Recheck authorization and rerun the source read.")
+                read_verified, page = False, None
         content = json.dumps(result, ensure_ascii=False)
-        if app is not None and len(content) > 3200 and read_verified:
+        if app is not None and len(content) > _OBSERVATION_LIMIT and read_verified:
             rows = _collection(result)
             if rows is not None and len(rows) <= 5000:
                 result_number += 1
@@ -355,11 +412,17 @@ def _live_agent(public, channel, thread, apps, emit):
                     del collections[evicted], collection_apps[evicted]
                 collections[identifier] = rows, columns
                 collection_apps[identifier] = app
-                content = json.dumps({"result_id": identifier, "total": len(rows), "fields": sorted(columns),
-                                      "hint": "Use read_result to read the saved observation."}, ensure_ascii=False)
+                choices = _field_choices(columns)
+                content = json.dumps({"result_id": identifier, "total": len(rows), "fields": choices["available_fields"],
+                                      "field_count": choices["available_field_count"],
+                                      "hint": "Use read_result with the same query scope to read the snapshot. Specify allow_fewer_pages only if fewer whole pages are acceptable."},
+                                     ensure_ascii=False)
                 read_verified = False
-        emit({"observation": content[:3200], "truncated": len(content) > 3200,
-              "messages": notifications[:3], "read_verified": read_verified and len(content) <= 3200,
+        over_limit = len(content) > _OBSERVATION_LIMIT
+        if over_limit:
+            content = json.dumps(_read_error("result_too_large", "No complete result is available at this size. Retry the original read with a narrower authorized projection if supported."))
+        emit({"observation": content, "truncated": over_limit,
+              "messages": notifications[:3], "read_verified": read_verified and not over_limit,
               "verified_write": verified_write, "blocked": blocked, "page": page})
         if blocked:
             return False

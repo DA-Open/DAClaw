@@ -11,7 +11,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
-from ...contracts import Action, Actor, HarnessError, MemoryRecord, NotFound, Task, TaskStatus, ToolResult
+from ...contracts import Action, Actor, HarnessError, MemoryRecord, NotFound, Task, TaskStatus, ToolResult, canonical_hash
 from ...interfaces import ArtifactStore
 from ...storage.repositories import ArtifactRepository, Repositories
 from . import successful_tool_results
@@ -26,9 +26,21 @@ class AnalysisEvidenceError(ValueError):
     """The output cannot be supported by the task's durable evidence."""
 
 
+class CsvStackInput(BaseModel, extra="forbid"):
+    table: str = Field(min_length=1, max_length=128)
+    fields: dict[str, str | None] = Field(max_length=128)
+    scale: dict[str, Decimal] = Field(default_factory=dict, max_length=128)
+
+
+class CsvStackSchema(BaseModel, extra="forbid"):
+    source_column: str = Field(min_length=1, max_length=128)
+    inputs: list[CsvStackInput] = Field(min_length=2, max_length=12)
+
+
 class CsvOutputSchema(BaseModel, extra="forbid"):
     columns: list[str] = Field(min_length=1, max_length=128)
     nonempty: list[str] = Field(default_factory=list, max_length=128)
+    stack: CsvStackSchema | None = None
 
     @classmethod
     def from_goal(cls, goal: str) -> CsvOutputSchema | None:
@@ -41,17 +53,40 @@ class CsvOutputSchema(BaseModel, extra="forbid"):
         try:
             spec = cls.model_validate_json(requested[0])
         except ValidationError as error:
-            raise AnalysisEvidenceError("CSV output schema must contain a columns list and an optional nonempty list") from error
+            raise AnalysisEvidenceError("CSV output schema has an invalid columns, nonempty, or stack declaration") from error
         if (any(not name.strip() for name in spec.columns) or len(set(spec.columns)) != len(spec.columns)
                 or not set(spec.nonempty).issubset(spec.columns)):
             raise AnalysisEvidenceError("CSV output columns must be unique; nonempty columns must be listed in columns")
+        spec.validate_stack()
         return spec
+
+    def validate_stack(self) -> None:
+        if self.stack is None:
+            return
+        source = self.stack.source_column
+        if source not in self.columns or len({item.table.casefold() for item in self.stack.inputs}) != len(self.stack.inputs):
+            raise AnalysisEvidenceError("CSV stack needs one output source column and distinct input table aliases")
+        projected = set(self.columns) - {source}
+        for item in self.stack.inputs:
+            if (set(item.fields) != projected or any(name is not None and not name.strip() for name in item.fields.values())
+                    or any(item.fields.get(name) is None or not factor.is_finite() or not 0 < factor <= 10**12
+                           or factor.adjusted() < -12 or len(factor.as_tuple().digits) > 24
+                           for name, factor in item.scale.items())):
+                raise AnalysisEvidenceError("CSV stack must map every output field to a source column or null and declare valid positive scales")
+
+    def stack_digest(self) -> str:
+        return canonical_hash(self.model_dump(mode="json", exclude_none=True))
 
     def verify(self, table: QueryTable) -> None:
         if table.record.row_count_capped:
             raise AnalysisEvidenceError("CSV output is capped; produce a complete result query")
         if table.columns != self.columns:
             raise AnalysisEvidenceError(f"CSV output columns must be {self.columns!r} in that order; got {table.columns!r}")
+        if self.stack is not None:
+            review = table.record.stack_review or {}
+            if review.get("contract") != self.stack_digest() or review.get("status") != "matched":
+                raise AnalysisEvidenceError("CSV stack could not be verified against the locked inputs and declared mappings. "
+                                            "Preserve source rows, duplicates and nulls, and apply only the declared unit scales.")
         for name in self.nonempty:
             index = table.columns.index(name)
             first_blank = next((i + 1 for i, row in enumerate(table.rows) if not row[index].strip()), None)
@@ -76,6 +111,7 @@ class _QueryRecord(BaseModel):
     source_versions: dict[str, str]
     series_numeric_columns: list[str]
     join_grain: dict | None = None
+    stack_review: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -224,6 +260,8 @@ class AnalysisEvidence:
         record = _QueryRecord.model_validate(raw)
         if record.csv_ref not in result.artifact_refs or metadata.source_refs != [record.csv_ref]:
             raise AnalysisEvidenceError("query record does not point to the CSV returned by its action")
+        if record.stack_review is not None and record.stack_review != (result.data or {}).get("stack_review"):
+            raise AnalysisEvidenceError("CSV stack review does not match its query action receipt")
 
         declared = {str(Path(path.removeprefix("file:")).expanduser().resolve())
                     for path in self.task.input_refs if path.startswith("file:")}

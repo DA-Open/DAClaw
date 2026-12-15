@@ -43,6 +43,7 @@ class Observation:
     verified_write: bool = False
     read_verified: bool = False
     blocked: str | None = None
+    data: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -58,6 +59,177 @@ class Action:
 class Step:
     action: Action
     observation: Observation
+
+
+@dataclass(frozen=True)
+class RequiredGoal:
+    """A caller's checked requirement. A model plan cannot create or revise it."""
+
+    id: str
+    label: str
+    proof: str
+    action: str
+    arguments: dict
+    after: tuple[str, ...] = ()
+    minimum: tuple[str, str] | None = None
+    selected_from: str | None = None
+    selected_arg: str | None = None
+    allow_ambiguity: bool = False
+    collection_from: tuple[str, dict] | None = None
+
+    def matches(self, step: Step) -> bool:
+        return (
+            step.action.name == self.action and not step.observation.blocked
+            and all(key in step.action.arguments
+                    and canonical_hash(step.action.arguments[key]) == canonical_hash(value)
+                    for key, value in self.arguments.items())
+        )
+
+
+class CompletionCheck:
+    """Check only caller-bound requirements and connector-observed evidence."""
+
+    def __init__(self, version: str, goals: tuple[RequiredGoal, ...], start: int = 0):
+        ids = set()
+        if not version or not 1 <= len(goals) <= 8 or start < 0:
+            raise ValueError("completion requirements must be bound to a request")
+        for goal in goals:
+            if (not goal.id or goal.id in ids or not goal.label or not goal.action
+                    or goal.proof not in {"read", "scan", "write"} or not set(goal.after) <= ids
+                    or (goal.minimum is not None and (goal.proof != "scan" or not goal.arguments))
+                    or (goal.allow_ambiguity and goal.minimum is None)
+                    or (goal.collection_from is not None and goal.proof != "scan")
+                    or (bool(goal.selected_arg) != bool(goal.selected_from))
+                    or (goal.selected_from is not None and (goal.proof != "write" or goal.selected_from not in goal.after))):
+                raise ValueError("invalid completion requirement")
+            ids.add(goal.id)
+        self.version, self.goals, self.start = version, goals, start
+
+    def revise(self, version: str, goals: tuple[RequiredGoal, ...], history: tuple[Step, ...], *, reason: str):
+        if version == self.version or not reason.strip() or len(history) < self.start:
+            raise ValueError("new user request version and reason required")
+        return CompletionCheck(version, goals, len(history))
+
+    @staticmethod
+    def _scan(goal, entries, history, cutoff):
+        handles = None
+        if goal.collection_from:
+            name, args = goal.collection_from
+            origin = RequiredGoal("", "", "read", name, args)
+            handles = {history[index].observation.data["result_id"]: index
+                       for index in range(cutoff + 1, len(history)) if origin.matches(history[index])
+                       and isinstance((history[index].observation.data or {}).get("result_id"), str)}
+        streams = {}
+        for position, step in entries:
+            if (step.observation.read_verified and step.observation.page is not None
+                    and (handles is None or handles.get(step.action.arguments.get("result_id"), position) < position)):
+                streams.setdefault(_page_scope(step)[0], []).append((position, step))
+        complete = []
+        for stream in streams.values():
+            if all(row["next_page_to_check"] is None for row in page_checklist(tuple(step for _, step in stream))):
+                complete.append(stream)
+        if len(complete) != 1:
+            return None, ()
+        stream, = complete
+        if goal.minimum is None:
+            return max(position for position, _ in stream), ()
+        # Candidate IDs and ordering values must be present in full, typed pages.
+        # The caller binds the immutable collection and filter on this requirement.
+        identifier, value_key = goal.minimum
+        pages, totals = {}, set()
+        for _, step in stream:
+            page = step.observation.page
+            start = page.index if page.first_index is None else page.first_index
+            try:
+                body = step.observation.data if step.observation.data is not None else json.loads(step.observation.text)
+                items, total = body["items"], body["total"]
+                if type(total) is not int or not 0 <= total <= 5000 or not isinstance(items, list):
+                    return None, ()
+                end = min((page.index + 1) * page.size, total)
+                if len(items) != end - start * page.size or (page.next_index is None) != (end == total):
+                    return None, ()
+                totals.add(total)
+                for offset, item in enumerate(items, start * page.size):
+                    key, value = item[identifier], item[value_key]
+                    if (not isinstance(key, str) or not key or len(key) > 120
+                            or type(value) not in {int, float} or not -float("inf") < value < float("inf")):
+                        return None, ()
+                    pair = (key, value)
+                    if offset in pages and pages[offset] != pair:
+                        return None, ()
+                    pages[offset] = pair
+            except (KeyError, TypeError, ValueError):
+                return None, ()
+        if len(totals) != 1 or len(pages) != next(iter(totals)) or len({key for key, _ in pages.values()}) != len(pages):
+            return None, ()
+        best = min((value for _, value in pages.values()), default=None)
+        winners = tuple(sorted(key for key, value in pages.values() if value == best))
+        return max(position for position, _ in stream), winners
+
+    def snapshot(self, history: tuple[Step, ...]) -> list[dict]:
+        resolved = {}
+        for goal in self.goals:
+            status, at, winners = "pending", None, ()
+            upstream = [resolved[key] for key in goal.after]
+            if all(row["state"] in {"verified", "ambiguity"} for row in upstream):
+                cutoff = max((row["receipt"] for row in upstream), default=self.start - 1)
+                entries = [(index, history[index]) for index in range(cutoff + 1, len(history))
+                           if goal.matches(history[index])]
+                if goal.proof == "scan":
+                    at, winners = self._scan(goal, entries, history, cutoff)
+                    if at is not None:
+                        status = ("verified" if goal.minimum is None or len(winners) == 1 else
+                                  "ambiguity" if len(winners) > 1 and goal.allow_ambiguity else "pending")
+                elif goal.selected_from and resolved[goal.selected_from]["state"] == "ambiguity":
+                    status = "not_applicable"
+                else:
+                    choice = resolved[goal.selected_from]["winners"] if goal.selected_from else ()
+                    for index, step in entries:
+                        present = (step.observation.verified_write if goal.proof == "write"
+                                   else step.observation.read_verified)
+                        if present and (not goal.selected_from or (
+                                len(choice) == 1 and step.action.arguments.get(goal.selected_arg) == choice[0])):
+                            status, at = "verified", index
+                            break
+            resolved[goal.id] = {"id": goal.id, "label": goal.label, "state": status, "receipt": at,
+                                 "winners": winners}
+        return list(resolved.values())
+
+    def verdict(self, history: tuple[Step, ...]) -> str:
+        states = {row["state"] for row in self.snapshot(history)}
+        if "pending" in states:
+            return "incomplete"
+        return "clarification" if "ambiguity" in states else "complete"
+
+    def permits_write(self, action: Action, history: tuple[Step, ...]) -> bool:
+        writes = [goal for goal in self.goals if goal.proof == "write" and goal.action == action.name]
+        if not writes:
+            return True
+        rows = {row["id"]: row for row in self.snapshot(history)}
+        for goal in writes:
+            if (rows[goal.id]["state"] != "pending" or not goal.matches(Step(action, Observation("")))
+                    or any(rows[key]["state"] != "verified" for key in goal.after)):
+                continue
+            if goal.selected_from and rows[goal.selected_from]["winners"] != (action.arguments.get(goal.selected_arg),):
+                continue
+            return True
+        return False
+
+    def manages_write(self, action: str) -> bool:
+        return any(goal.proof == "write" and goal.action == action for goal in self.goals)
+
+
+def verified_progress(history: tuple[Step, ...], *, limit: int = 600) -> str:
+    """Render verified operations from receipts, independent of model summaries."""
+    lines = []
+    for position, step in enumerate(history, 1):
+        if step.observation.verified_write and not step.observation.blocked:
+            keys = [value for key, value in step.action.arguments.items()
+                    if (key == "id" or key.endswith("_id")) and isinstance(value, (str, int))
+                    and re.fullmatch(r"[\w.:-]{1,100}", str(value))]
+            target = f" ({', '.join(str(key) for key in keys)})" if keys else ""
+            lines.append(f"Verified {step.action.name}{target} [e{position}].")
+    return " ".join(lines)[:limit]
 
 
 def _page_scope(step: Step) -> tuple[str, dict]:
@@ -103,7 +275,8 @@ def page_checklist(history: tuple[Step, ...]) -> list[dict]:
 class GoalLedger:
     """Track declared goals against observed execution evidence, never model verdicts."""
 
-    def __init__(self):
+    def __init__(self, start: int = 0):
+        self._start = start
         self._goals: dict[str, tuple[str, str]] = {}
         self._bindings: dict[int, str] = {}
 
@@ -134,14 +307,14 @@ class GoalLedger:
             if not self.accepts(action):
                 raise ValueError("unknown goal")
             return action
-        staged = GoalLedger()
+        staged = GoalLedger(self._start)
         staged._goals = self._goals.copy()
         staged._bindings = self._bindings.copy()
         if action.plan is not None:
             staged.declare({"goals": action.plan})
         for receipt, goal in (action.evidence or {}).items():
             index = int(receipt[1:]) - 1
-            if not 0 <= index < len(history) or goal not in staged._goals:
+            if not staged._start <= index < len(history) or goal not in staged._goals:
                 raise EvidenceMismatch("unknown receipt or goal")
             if staged._goal(history[index], index) not in (None, goal):
                 raise EvidenceMismatch("receipt already belongs to another goal")
@@ -164,6 +337,8 @@ class GoalLedger:
             return self.prepare(Action(action.name, action.arguments, action.goal, action.plan), history), False
 
     def _goal(self, step: Step, index: int) -> str | None:
+        if index < self._start:
+            return None
         return step.action.goal or self._bindings.get(index)
 
     def _scan_pages(self, history: tuple[Step, ...], key: str) -> list[dict]:
@@ -173,10 +348,10 @@ class GoalLedger:
             if owner and step.observation.page is not None:
                 owners.setdefault(_page_scope(step)[0], set()).add(owner)
         return page_checklist(tuple(
-            step for index, step in enumerate(history) if self._goal(step, index) == key or (
+            step for index, step in enumerate(history) if index >= self._start and (self._goal(step, index) == key or (
                 self._goal(step, index) is None and step.observation.page is not None
                 and owners.get(_page_scope(step)[0]) == {key}
-            )
+            ))
         ))
 
     def continuation(self, history: tuple[Step, ...], key: str) -> Action:
@@ -360,6 +535,7 @@ async def pursue(
     decide: Callable[[tuple[Step, ...]], Awaitable[Action]],
     dispatch: Callable[[Actor, Action, str], Awaitable[Observation]],
     permitted: Callable[[Actor, Action], bool], *, max_steps: int, timeout: float, stop_on_repeat: bool = True,
+    completion: CompletionCheck | None = None,
 ) -> tuple[Step, ...]:
     """Re-plan after each observation. Retry only explicit non-commit conflicts.
 
@@ -373,17 +549,25 @@ async def pursue(
     async with asyncio.timeout(timeout):
         for index in range(max_steps):
             action = await decide(tuple(history))
-            if action.name not in actions or not permitted(actor, action):
+            if (action.name not in actions or not permitted(actor, action)
+                    or (completion and not completion.permits_write(action, tuple(history)))):
                 raise PermissionError("action unavailable")
             key = canonical_hash([actor.account_id, intent, index, action.name, action.arguments])
+            known_conflict = False
             try:
                 result = await dispatch(actor, action, key)
             except Conflict:
+                known_conflict = True
                 result = Observation("State changed before commit. Refresh and reconsider the next action.")
             except (TimeoutError, ConnectionError) as exc:
                 raise Unconfirmed("check the operation before resuming") from exc
             step = Step(action, result)
             history.append(step)
+            if (completion and completion.manages_write(action.name) and not result.blocked
+                    and not result.verified_write and not known_conflict):
+                raise Unconfirmed("managed write lacks independent read-back")
+            if result.terminal and completion and completion.verdict(tuple(history)) != "complete":
+                raise Unconfirmed("terminal response did not satisfy the current requirements")
             if result.terminal or result.blocked:
                 return tuple(history)
             if stop_on_repeat and len(history) >= 3 and history[-1] == history[-2] == history[-3]:

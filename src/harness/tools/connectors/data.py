@@ -64,6 +64,7 @@ from ...interfaces import ArtifactStore
 from ...personal.memory_lookup import VERSIONED_ANALYSIS
 from ...order_refunds_recipe import ANALYSIS_CAPABILITY as ORDER_REFUND_ANALYSIS
 from ...personal.transform_types import TRANSFORM_CAPABILITY
+from ...results.checkers.analysis_evidence import AnalysisEvidenceError, CsvOutputSchema
 from ...storage.repositories import TaskRepository
 from ..local_process import LocalProcessTerminated, run_local_module
 from ..parse_client import ParserContainerOOM, parser_image, run_parser
@@ -416,7 +417,7 @@ def run_readonly(con: duckdb.DuckDBPyConnection, sql: str, *, full_csv: bool = F
 
 
 async def query_readonly(sources, statements, *, preview=None, rows=None, digests=None, series_columns=False,
-                         authority=None, full_csv=False):
+                         authority=None, full_csv=False, quality_review=False, stack_schema=None):
     request = {
         "sources": [asdict(source) | {"path": str(source.path)} for source in sources],
         "statements": statements, "preview": preview, "rows": rows, "digests": digests or {},
@@ -425,6 +426,10 @@ async def query_readonly(sources, statements, *, preview=None, rows=None, digest
         request["series_columns"] = True
     if full_csv:
         request["full_csv"] = True
+    if quality_review:
+        request["quality_review"] = True
+    if stack_schema is not None:
+        request["stack_schema"] = stack_schema
     return await _sql_process(request, authority)
 
 
@@ -664,10 +669,19 @@ class DataConnector(_Base):
         full_csv = call.args.get("full_csv", False)
         if type(full_csv) is not bool or (full_csv and not versions):
             return _failed(ErrorCode.INVALID_REQUEST, "full_csv requires a boolean and a version-locked analysis task")
+        review_options = {}
+        if versions:
+            review_options["quality_review"] = True
+            try:
+                schema = CsvOutputSchema.from_goal(task.goal)
+            except AnalysisEvidenceError:
+                schema = None  # The final verifier rejects malformed output declarations.
+            if schema is not None and schema.stack is not None:
+                review_options["stack_schema"] = schema.model_dump(mode="json")
         try:
             result, = await query_readonly([_source(meta) for meta in session.views.values()], [sql], preview=limit,
                                            digests=versions, series_columns=bool(versions), authority=call,
-                                           **({"full_csv": True} if full_csv else {}))
+                                           **({"full_csv": True} if full_csv else {}), **review_options)
             if versions and "series_numeric_columns" not in result:
                 return _failed(ErrorCode.TOOL_ERROR, "SQL executor did not return versioned query column metadata")
         except FullCsvLimit as exc:
@@ -720,6 +734,8 @@ class DataConnector(_Base):
         grain = result.get("join_grain")
         if grain:
             evidence["join_grain"] = grain
+        quality = {key: result[key] for key in ("data_quality", "stack_review", "join_coverage") if key in result}
+        evidence.update(quality)
         json_ref = await self._artifacts.put(
             ArtifactInput(
                 scope_id=call.scope_id,
@@ -731,7 +747,8 @@ class DataConnector(_Base):
             )
         )
         # The model needs the reference to cite it; the preview alone does not carry it.
-        summary = f"query_ref: {json_ref.id}\n" + _grain_summary(grain) + _normalization_note(sql) + result["preview"]
+        summary = (f"query_ref: {json_ref.id}\n" + _grain_summary(grain) + _quality_summary(quality)
+                   + _normalization_note(sql) + result["preview"])
         if len(summary) > INLINE_CHARS:
             summary = summary[:INLINE_CHARS] + "\n[preview truncated; read the csv artifact for the rows]"
         return ToolResult(
@@ -743,7 +760,7 @@ class DataConnector(_Base):
                 "columns": columns,
                 "row_count": total,
                 "row_count_capped": capped,
-            } | ({"join_grain": grain} if grain else {}) | ({"full_csv": True} if full_csv else {}),
+            } | ({"join_grain": grain} if grain else {}) | ({"full_csv": True} if full_csv else {}) | quality,
             artifact_refs=[json_ref.id, csv_ref.id],
         )
 
@@ -851,6 +868,30 @@ def _normalization_note(sql: str) -> str:
         return ("Identity review: an ASCII-only cleanup can merge unrelated non-Latin names or leave empty keys. "
                 "Check original labels and corroborating keys in the leading groups before using the ranking.\n")
     return ""
+
+
+def _quality_summary(quality):
+    lines = []
+    if review := quality.get("stack_review"):
+        detail = (f"source row counts {json.dumps(review['source_rows'], ensure_ascii=False)}"
+                  if review["status"] == "matched" else review["reason"])
+        lines.append(f"Declared CSV stack: {review['status']} ({detail}).")
+        if review["status"] != "matched":
+            lines.append("Keep source identity, legitimate repeats and missing values. Use only declared conversions.")
+    if profile := quality.get("data_quality"):
+        # Zero alone is a normal observation. Retain all counts on the receipt,
+        # but spend context on the distinction only where some data is absent.
+        if columns := [row for row in profile["columns"] if row["null"] or row["blank"]]:
+            shown = "; ".join(f"{row['name'][:48]!r} null={row['null']}, blank={row['blank']}, zero={row['zero']}"
+                              for row in columns[:4])
+            lines.append(f"Value counts in {profile['scope']} ({profile['rows']} rows): {shown}.")
+            lines.append("Do not infer zero from missing data without an explicit rule.")
+    if coverage := quality.get("join_coverage"):
+        counts = "; ".join(f"{side['table']} unmatched={side['unmatched_rows']}/{side['rows']}, "
+                           f"missing key={side['missing_key_rows']}, repeated keys={side['repeated_keys']}"
+                           for side in coverage["sides"])
+        lines.append(f"Join key coverage before the join: {counts}. Key matches alone do not prove entity identity.")
+    return "\n".join([*lines, ""]) if lines else ""
 
 
 def _describe(con: duckdb.DuckDBPyConnection, name: str) -> tuple[list[dict[str, str]], int]:

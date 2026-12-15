@@ -151,11 +151,23 @@ async def _read_history(dialogue, actor, conversation, entry, args):
         current = await dialogue.tasks.get(actor.scope_id, entry["task_id"])
         await dialogue.store.remember_context_refs(actor, current, dependencies)
     answer = answer or ""
+    user = row["body"]["text"]
+    question = user[:2500]
+    while len(canonical_json(question)) > 3000:
+        question = question[:len(question) // 2]
     route = "dara" if conversation["kind"] == "dara" else conversation["id"]
-    return {"ref": args.ref, "user": row["body"]["text"][:2500], "answer": answer[args.offset:end],
-            "next_offset": end if end < min(len(answer), _HISTORY_READ_LIMIT) else None,
-            "read_limit_reached": end == _HISTORY_READ_LIMIT < len(answer),
-            "message_path": f"/chat/{route}?message={row['id']}:assistant", "evidence": "stored_dialogue_turn"}
+    result = {"ref": args.ref, "user": question, "user_truncated": len(question) < len(user),
+              "message_path": f"/chat/{route}?message={row['id']}:assistant", "evidence": "stored_dialogue_turn"}
+    excerpt = answer[args.offset:end]
+    while True:
+        end = args.offset + len(excerpt)
+        result.update(answer=excerpt, next_offset=end if end < min(len(answer), _HISTORY_READ_LIMIT) else None,
+                      read_limit_reached=end == _HISTORY_READ_LIMIT < len(answer))
+        # Keep the complete JSON and cursor below the Worker tool-text limit even
+        # after escaping. The remaining room covers status and receipt metadata.
+        if len(canonical_json(result)) <= 7400:
+            return result
+        excerpt = excerpt[:len(excerpt) // 2]
 
 
 async def _search_history(dialogue, actor, conversation, entry, args):
@@ -587,7 +599,7 @@ class DialogueEvidenceConnector(_Base):
 def dialogue_connectors(access):
     specs = (
         ("dialogue.search_history", "用一至三个关键词找当前会话的旧问答候选。候选不是原文。", Query),
-        ("dialogue.read_history", "读取当前会话候选或滚动摘要中的版本引用。省略细节只能以实际读取为依据。", HistoryRead),
+        ("dialogue.read_history", "读取当前会话候选或滚动摘要中的版本引用。有 next_offset 时使用该偏移继续读取。省略细节只能以实际读取为依据。", HistoryRead),
         ("dialogue.search_facts", "用最多三个具体关键词找本人已确认事实的目录，例如事件、动作、主题或约束。指定的人或事件可填 subject。只有明确获准查阅多条记录时才用 multiple，只有获准查阅最近记录且搜索无结果时才用 recent；返回 ask_user_to_choose 时先澄清。", FactQuery),
         ("dialogue.read_fact", "读取本人已确认的事实正文，若有 next_offset 可继续读取。在建议中用能改变选择的证据，区分原话、主动互动与被动浏览。只提到某人无法证明其喜好，用户本人的历史不能当作他人的偏好。", MemoryRead),
         ("dialogue.read_preference", "读取本轮版本所指的已确认偏好原文，若有 next_offset 请继续读取。", MemoryRead),

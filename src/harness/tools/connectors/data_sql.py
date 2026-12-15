@@ -1,7 +1,8 @@
 """The disposable DuckDB executor. Receives only the admitted catalog and SQL."""
 import ctypes
 import errno
-from decimal import Decimal
+from collections import Counter
+from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
 import sys
 from time import monotonic
@@ -13,13 +14,86 @@ if sys.platform == "linux":
     import resource
 
 from ..local_process import load_seccomp, read_local_request
-from .data import FullCsvLimit, ReadonlySource, _render, _to_csv, file_digest, open_readonly, register_source, run_readonly
+from ...results.checkers.analysis_evidence import CsvOutputSchema
+from .data import FullCsvLimit, ReadonlySource, _quoted, _render, _to_csv, file_digest, open_readonly, register_source, run_readonly
 from .join_grain import review_join_grain
 
 REPLY = TypeAdapter(dict)
 MAX_REPLY_BYTES = 32 * 1024 * 1024
 SQL_ADDRESS_SPACE_BYTES = 1536 * 1024 * 1024
 REVIEW_START_LIMIT_SECONDS = 2
+
+
+def _data_quality(result):
+    counts = [[0, 0, 0] for _ in result.columns[:128]]
+    for row in result.rows:
+        for value, tally in zip(row, counts):
+            if value is None:
+                tally[0] += 1
+            elif isinstance(value, str) and not value.strip():
+                tally[1] += 1
+            elif type(value) in (int, float, Decimal) and value == 0:
+                tally[2] += 1
+    return {"scope": "captured_rows" if result.capped else "complete_result", "rows": len(result.rows),
+            "columns": [{"name": name, "null": null, "blank": blank, "zero": zero}
+                        for name, (null, blank, zero) in zip(result.columns, counts) if null or blank or zero]}
+
+
+def _stack_value(value, numeric, factor):
+    if value is None:
+        return None
+    if numeric:
+        value = Decimal(str(value))
+        if not value.is_finite():
+            raise ValueError("non-finite conversion input")
+        return value * factor
+    return str(value)
+
+
+def _review_stack(con, sources, result, schema, digests, deadline):
+    """Reconstruct a declared stack from admitted views, counting whole rows with duplicates."""
+    schema.validate_stack()
+    contract = schema.stack_digest()
+    stack = schema.stack
+    if result.capped or result.columns != schema.columns:
+        return {"contract": contract, "status": "unknown", "reason": "capped_or_output_columns"}
+    catalog = {name.casefold(): name for src in sources if str(src.path) in digests
+               for name in (src.tables or {src.primary: src.primary}).values()}
+    numeric = {name for item in stack.inputs for name in item.scale}
+    observed = {}
+    try:
+        with localcontext() as context:
+            context.prec = 96
+            balance = Counter(tuple(_stack_value(value, name in numeric, 1)
+                                    for name, value in zip(schema.columns, row, strict=True)) for row in result.rows)
+            for item in stack.inputs:
+                if item.table.casefold() not in catalog:
+                    return {"contract": contract, "status": "unknown", "reason": "unregistered_source"}
+                fields = ["?" if name == stack.source_column else
+                          _quoted(item.fields[name]) if item.fields[name] is not None else "NULL"
+                          for name in schema.columns]
+                factors = [item.scale.get(name, 1) for name in schema.columns]
+                if monotonic() >= deadline:
+                    return {"contract": contract, "status": "unknown", "reason": "time_budget"}
+                cursor = con.execute(f"SELECT {', '.join(fields)} FROM {_quoted(catalog[item.table.casefold()])}", [item.table])
+                count = 0
+                while batch := cursor.fetchmany(128):
+                    if monotonic() >= deadline:
+                        return {"contract": contract, "status": "unknown", "reason": "time_budget"}
+                    for row in batch:
+                        key = tuple(_stack_value(value, name in numeric, factor) for name, value, factor in
+                                    zip(schema.columns, row, factors, strict=True))
+                        if balance[key] <= 0:
+                            return {"contract": contract, "status": "mismatch", "reason": "row_values_or_multiplicity",
+                                    "source": item.table}
+                        balance[key] -= 1
+                    count += len(batch)
+                observed[item.table] = count
+    except (duckdb.Error, InvalidOperation, ValueError, TypeError):
+        return {"contract": contract, "status": "unknown", "reason": "source_column_or_conversion"}
+    if any(balance.values()):
+        return {"contract": contract, "status": "mismatch", "reason": "extra_output_rows"}
+    return {"contract": contract, "status": "matched", "source_rows": observed}
 
 
 def limit_address_space():
@@ -69,6 +143,10 @@ def execute(request):
     full_csv = request.get("full_csv", False)
     if full_csv and (not digests or len(request["statements"]) != 1 or request["preview"] is None):
         raise ValueError("full_csv requires one version-locked analysis query with a preview")
+    schema = CsvOutputSchema.model_validate(request["stack_schema"]) if request.get("stack_schema") is not None else None
+    if schema is not None and (schema.stack is None or not digests or len(request["statements"]) != 1
+                               or request["preview"] is None):
+        raise ValueError("stack review requires one version-locked analysis query and a declared stack")
     for path, digest in digests.items():
         if file_digest(Path(path)) != digest:
             raise ValueError("source changed again")
@@ -101,9 +179,17 @@ def execute(request):
             # data and rows-only replay unchanged.
             if request["preview"] is not None and digests:
                 review = review_join_grain(con, sources, statement, result.columns, digests,
-                                           budget_expired=monotonic() - started >= REVIEW_START_LIMIT_SECONDS)
+                                           budget_expired=monotonic() - started >= REVIEW_START_LIMIT_SECONDS,
+                                           coverage=bool(request.get("quality_review")))
                 if review:
+                    if coverage := review.pop("coverage", None):
+                        output["join_coverage"] = coverage
                     output["join_grain"] = review
+                if request.get("quality_review"):
+                    output["data_quality"] = _data_quality(result)
+                if schema is not None:
+                    output["stack_review"] = _review_stack(con, sources, result, schema, digests,
+                                                          monotonic() + REVIEW_START_LIMIT_SECONDS)
             results.append(output)
     for path, digest in digests.items():
         if file_digest(Path(path)) != digest:

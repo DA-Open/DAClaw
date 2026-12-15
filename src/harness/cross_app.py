@@ -80,8 +80,14 @@ async def reconcile(
 
     # The same bounded action loop also drives multi-application simulations.
     # Keep the revision-derived key here: a new planning turn must not replay a write.
-    from .action_planner import Action, Observation, pursue
+    from .action_planner import Action, CompletionCheck, Observation, RequiredGoal, pursue
 
+    # A fresh, authorized read can satisfy the request without a new write
+    # (including after a restart). A successful commit alone cannot.
+    scope = canonical_hash([owner, intent_id, sorted(registry)])
+    completion = CompletionCheck(scope, (
+        RequiredGoal("state", "Verify requested state", "read", "verify", {"scope": scope}),
+    ))
     view: View = {}
     change: Change | None = None
 
@@ -89,7 +95,9 @@ async def reconcile(
         nonlocal view, change
         view = await observe()
         if complete(view):
-            return Action("verify", {})
+            return Action("verify", {"scope": scope, "revisions": {
+                name: item.revision for name, item in view.items()
+            }})
         if len(history) == max_steps:
             raise RuntimeError("reconciliation step budget exhausted")
         change = await plan(view)
@@ -99,7 +107,9 @@ async def reconcile(
 
     async def dispatch(current_actor, action, operation):
         if action.name == "verify":
-            return Observation("complete", terminal=True)
+            for name in registry:
+                require(name, "read")
+            return Observation("complete", terminal=True, read_verified=True)
         assert change is not None
         target = change.target
         if await observe() != view:
@@ -127,9 +137,9 @@ async def reconcile(
         if actual.value != change.value or not actual.revision or actual.revision == version:
             raise Unconfirmed("write could not be verified")
         trace.append("verified")
-        return Observation("verified")
+        return Observation("verified", verified_write=True)
 
     await pursue(actor, intent_id, {"verify": "", "update": ""}, decide, dispatch,
                  lambda current, action: current.account_id == owner,
-                 max_steps=max_steps + 1, timeout=timeout, stop_on_repeat=False)
+                 max_steps=max_steps + 1, timeout=timeout, stop_on_repeat=False, completion=completion)
     return (*trace, "complete")

@@ -44,8 +44,10 @@ ADVICE_POLICY = (
 )
 _FACTS_ONLY = re.compile(r"(?:只|仅)(?:要|需|想知道|告诉我|报|说|看|给|回答|查|关心)|(?:不用|不要|别)(?:再)?(?:推荐|建议|给建议)|"
                          r"\b(?:no (?:advice|suggestions)|facts only|just the facts)\b", re.I)
-_DECISION = re.compile(r"如何|怎么|能否|选哪|值不值|是否|需要|适合|推荐|安排|对比|比较|建议|取舍|准备|"
-                       r"\b(?:should|recommend|which|plan|compare|advice|how to|decide)\b", re.I)
+_DECISION = re.compile(r"如何|怎么|能否|选哪|帮.{0,4}选|选一份|挑选|值不值|是否|需要|适合|推荐|安排|对比|比较|建议|取舍|准备|"
+                       r"选购|打算买|想买|挑一|考虑买|"
+                       r"\b(?:should|recommend(?:ations?)?|suggest(?:ions?)?|choos(?:e|ing)|pick|which|plan|compare|"
+                       r"advice|how to|decide|trying to buy|looking for|shopping for|considering)\b", re.I)
 
 
 def advice_allowed(goal):
@@ -54,6 +56,25 @@ def advice_allowed(goal):
 
 def decision_request(goal):
     return bool(_DECISION.search(goal)) and advice_allowed(goal)
+
+
+_PERSONAL_CHOICE = re.compile(
+    r"帮.{0,4}选|选哪|选一份|挑选|值不值|适合|推荐|建议|取舍|选购|打算买|想买|挑一|考虑买|"
+    r"\b(?:recommend(?:ations?)?|suggest(?:ions?)?|help me (?:choose|pick|decide)|"
+    r"should (?:i|we)|advice|trying to buy|looking for|shopping for|considering)\b", re.I)
+
+
+def choice_guidance(goal):
+    """Keep advice about choices in the current turn, never in the cached prefix."""
+    # A factual request about an old plan or a past choice needs no extra advice.
+    if not decision_request(goal) or not _PERSONAL_CHOICE.search(goal):
+        return ""
+    return (
+        "For choices, apply relevant evidence before shortlisting. Say which constraint changes the choice. "
+        "For someone else, do not disclose or transfer the requester's preferences. Passive exposure alone "
+        "does not establish a preference. When using saved facts about a named subject, narrow the search "
+        "to that subject. If evidence is insufficient, offer a conditional option without inventing preferences."
+    )
 
 
 def context_overlap(summary, goal):

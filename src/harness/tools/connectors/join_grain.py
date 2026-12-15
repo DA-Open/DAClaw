@@ -119,7 +119,7 @@ def _filters(where, sides, schemas):
     return filters
 
 
-def _profile(con, sides, keys, sums, filters):
+def _profile(con, sides, keys, sums, filters, *, coverage=False):
     ctes, params = [], []
     for index, table in enumerate(sides):
         prefix = ("l", "r")[index]
@@ -131,8 +131,9 @@ def _profile(con, sides, keys, sums, filters):
         counts = "".join(f", count(m{slot}) AS m{slot}" for slot in range(len(sums[index])))
         conditions = "".join(f" AND f{slot} = ?" for slot in range(len(filters[index])))
         params.extend(value for _, value in filters[index])
-        ctes.append(f"{prefix}_counts AS (SELECT k, count(*) AS n{counts} FROM {prefix}_sample "
-                    f"WHERE k IS NOT NULL{conditions} GROUP BY k)")
+        ctes.append(f"{prefix}_selected AS (SELECT * FROM {prefix}_sample WHERE true{conditions})")
+        ctes.append(f"{prefix}_counts AS (SELECT k, count(*) AS n{counts} FROM {prefix}_selected "
+                    "WHERE k IS NOT NULL GROUP BY k)")
 
     measures = []
     for index, columns in enumerate(sums):
@@ -140,10 +141,17 @@ def _profile(con, sides, keys, sums, filters):
         for slot in range(len(columns)):
             condition = f"{own}.m{slot} > 0 AND {other}.n > 1"
             measures.extend((f"count(*) FILTER (WHERE {condition})", f"max({other}.n) FILTER (WHERE {condition})"))
-    row = con.execute(
-        f"WITH {', '.join(ctes)} SELECT (SELECT count(*) FROM l_sample), (SELECT count(*) FROM r_sample), "
-        f"{', '.join(measures)} FROM l_counts l JOIN r_counts r ON l.k = r.k", params,
-    ).fetchone()
+    projections = ["(SELECT count(*) FROM l_sample)", "(SELECT count(*) FROM r_sample)", *measures]
+    if coverage:
+        for own, other in (("l", "r"), ("r", "l")):
+            projections.extend((f"(SELECT count(*) FROM {own}_selected)",
+                                f"(SELECT count(*) FROM {own}_selected WHERE k IS NULL)",
+                                f"(SELECT count(*) FROM {own}_selected WHERE trim(CAST(k AS VARCHAR)) = '')",
+                                f"(SELECT count(*) FROM {own}_counts WHERE n > 1)",
+                                f"(SELECT coalesce(sum(a.n), 0) FROM {own}_counts a LEFT JOIN {other}_counts b "
+                                "ON a.k=b.k WHERE b.k IS NULL)"))
+    row = con.execute(f"WITH {', '.join(ctes)} SELECT {', '.join(projections)}"
+                      + (" FROM l_counts l JOIN r_counts r ON l.k = r.k" if measures else ""), params).fetchone()
     if any(count > MAX_SIDE_ROWS for count in row[:2]):
         return _unknown("row_budget")
     findings = []
@@ -154,12 +162,19 @@ def _profile(con, sides, keys, sums, filters):
             if count:
                 findings.append({"table": sides[index].table, "column": column, "other_table": sides[1 - index].table,
                                  "output_columns": outputs, "matched_keys": count, "max_matches": largest})
-    if findings:
-        return {"status": "suspected", "findings": findings}
-    return {"status": "no_repeat_observed"}
+    review = {"status": "suspected", "findings": findings} if findings else {"status": "no_repeat_observed"}
+    if coverage:
+        observed = []
+        for side, key in zip(sides, keys):
+            total, null, blank, repeated, unmatched = (next(counts) for _ in range(5))
+            observed.append({"table": side.table, "key": key, "rows": total, "null_key_rows": null,
+                             "blank_key_rows": blank, "missing_key_rows": null + blank,
+                             "repeated_keys": repeated, "unmatched_rows": unmatched + null})
+        review["coverage"] = {"scope": "filtered_inputs", "sides": observed}
+    return review
 
 
-def review_join_grain(con, sources, statement, output_columns, locked_paths, *, budget_expired=False):
+def review_join_grain(con, sources, statement, output_columns, locked_paths, *, budget_expired=False, coverage=False):
     """Inspect the executed statement only; diagnostics never replace its rows."""
     if not _HAS_JOIN.search(statement):
         return None
@@ -188,7 +203,7 @@ def review_join_grain(con, sources, statement, output_columns, locked_paths, *, 
             return _unknown("output_shape")
         selected = [(output, col) for output, field in zip(output_columns, fields)
                     if (col := _sum_column(field)) is not None]
-        if not selected or len(selected) > MAX_SUMS:
+        if (not selected and not coverage) or len(selected) > MAX_SUMS:
             return _unknown("aggregate_shape")
         incomplete = any(_sum_column(field) is None and not _plain_projection(field) for field in fields)
 
@@ -222,9 +237,9 @@ def review_join_grain(con, sources, statement, output_columns, locked_paths, *, 
             if output_columns.count(output) != 1:
                 return _unknown("output_shape")
             sums[index].setdefault(column, []).append(output)
-        findings = _profile(con, sides, keys, sums, filters)
-        if findings["status"] == "no_repeat_observed" and incomplete:
-            return _unknown("aggregate_shape")
+        findings = _profile(con, sides, keys, sums, filters, coverage=coverage)
+        if findings["status"] == "no_repeat_observed" and (incomplete or not selected):
+            return _unknown("aggregate_shape") | ({"coverage": findings["coverage"]} if "coverage" in findings else {})
         return findings
     except (duckdb.Error, OSError, ValueError, KeyError, TypeError, RecursionError, MemoryError):
         return _unknown("diagnostic_unavailable")
