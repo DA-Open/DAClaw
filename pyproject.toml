@@ -189,6 +189,7 @@ testpaths = ["tests"]
 pythonpath = ["src"]
 markers = [
     "windows_ntfs: requires native Windows filesystem semantics",
+    "windows_process: requires native Windows subprocess semantics",
     "browser_bundle: requires production Web assets and Chromium",
     "integration: marks tests requiring external services (API keys, Modal, etc.)",
 ]

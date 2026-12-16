@@ -4,7 +4,7 @@ name: Harness tests
   push:
     branches: [DaraOS, hermes_demo]
   pull_request:
-    branches: [DaraOS, hermes_demo, feat/dara-workspace-v4]
+    branches: [DaraOS, hermes_demo, feat/dara-workspace-v4, feat/dara-local-folder-projects]
 
 permissions:
   contents: read
@@ -63,14 +63,14 @@ jobs:
           source .venv/bin/activate
           heads=$(PYTHONPATH=src python -m harness.storage.migrate heads)
           printf '%s\n' "$heads"
-          test "$heads" = 0028
+          test "$heads" = 0031
 
       - name: Run memory tests
         id: pytest
         run: |
           source .venv/bin/activate
           pytest_rc=0
-          PYTHONPATH=src python -m pytest tests/harness_runtime -q -n0 -o addopts="" -m "not integration and not windows_ntfs and not browser_bundle" --junitxml=junit-memory.xml || pytest_rc=$?
+          PYTHONPATH=src python -m pytest tests/harness_runtime -q -n0 -o addopts="" -m "not integration and not windows_ntfs and not windows_process and not browser_bundle" --junitxml=junit-memory.xml || pytest_rc=$?
           printf 'rc=%s\n' "$pytest_rc" >> "$GITHUB_OUTPUT"
           exit "$pytest_rc"
 
@@ -138,7 +138,7 @@ jobs:
         run: |
           source .venv/bin/activate
           pytest_rc=0
-          PYTHONPATH=src python -m pytest tests/harness_runtime -q -n0 -o addopts="" -m "integration and not windows_ntfs and not browser_bundle" --junitxml=junit-pg16.xml || pytest_rc=$?
+          PYTHONPATH=src python -m pytest tests/harness_runtime -q -n0 -o addopts="" -m "integration and not windows_ntfs and not windows_process and not browser_bundle" --junitxml=junit-pg16.xml || pytest_rc=$?
           printf 'rc=%s\n' "$pytest_rc" >> "$GITHUB_OUTPUT"
           exit "$pytest_rc"
 
@@ -181,12 +181,12 @@ jobs:
           & "$pg/initdb.exe" -D "$env:RUNNER_TEMP/pg-test" -A trust -U postgres -E UTF8 --locale=C
           & "$pg/pg_ctl.exe" -D "$env:RUNNER_TEMP/pg-test" -l "$env:RUNNER_TEMP/pg.log" -o "-h 127.0.0.1 -p 55432" -w start
           "DARAOS_HARNESS_TEST_DSN=postgresql+asyncpg://postgres@127.0.0.1:55432/postgres" >> $env:GITHUB_ENV
-      - name: Run native NTFS and browser tests
+      - name: Run native NTFS, process and browser tests
         id: pytest
         run: |
           source .venv/Scripts/activate
           pytest_rc=0
-          PYTHONPATH=src python -m pytest tests/harness_runtime -q -n0 -o addopts="" -m "windows_ntfs or browser_bundle" --junitxml=junit-windows.xml || pytest_rc=$?
+          PYTHONPATH=src python -m pytest tests/harness_runtime -q -n0 -o addopts="" -m "windows_ntfs or windows_process or browser_bundle" --junitxml=junit-windows.xml || pytest_rc=$?
           printf 'rc=%s\n' "$pytest_rc" >> "$GITHUB_OUTPUT"
           exit "$pytest_rc"
       - *test_summary

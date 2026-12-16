@@ -113,6 +113,7 @@ def test_office_lookup_rechecks_the_resolved_file_name(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.windows_process
 @pytest.mark.skipif(os.name != "nt", reason="Windows process termination race")
 async def test_windows_stop_reaps_child_after_termination_race(monkeypatch):
     child = SimpleNamespace(pid=123, returncode=None, wait=AsyncMock(side_effect=[TimeoutError, 0]),

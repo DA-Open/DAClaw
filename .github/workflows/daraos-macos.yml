@@ -1,7 +1,7 @@
 name: DaraOS macOS
 "on":
   pull_request:
-    branches: [DaraOS]
+    branches: [DaraOS, feat/dara-local-folder-projects]
     paths: ['desktop/**', 'packaging/macos/**', 'packaging/release/**', 'web/**', 'src/harness/**', 'scripts/harness/**', 'pyproject.toml', 'uv.lock', '.github/workflows/daraos-macos.yml']
   workflow_dispatch:
     inputs:
