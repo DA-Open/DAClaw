@@ -15,7 +15,7 @@ import httpx
 from openai import AsyncOpenAI
 
 from harness.contracts import EventType, Limits
-from harness.evaluation_profile import FORMAL_EFFORT, FORMAL_MODEL, isolated_profile
+from harness.evaluation_profile import isolated_profile, solver_relay, solver_settings
 from harness.runtime.models import ScriptedModelAdapter, create_adapter
 from harness.runtime.models.base import ModelError
 from harness.runtime.models.config import ModelConfig
@@ -101,12 +101,17 @@ class RecordingModel:
         return step
 
 
+FORMAL_MODEL, FORMAL_EFFORT = solver_settings()
+
+
 def formal_config():
     # Same explicit choice as the managed runner. Never switch accounts on failure.
     key_env = os.environ.get("DARA_EVAL_FORMAL_KEY_ENV", "OPENAI_API_KEY")
     if key_env not in {"OPENAI_API_KEY", "OPENAI_OFFICIAL_KEY"}:
         raise ValueError("unsupported formal GPT credential selection")
-    return ModelConfig(provider="openai", api_key_env=key_env, model=FORMAL_MODEL, timeout_sec=60,
+    relay = solver_relay()
+    return ModelConfig(provider="custom" if relay else "openai", base_url=relay,
+                       api_key_env=key_env, model=FORMAL_MODEL, timeout_sec=60,
                        max_output_tokens=4096, max_retries=0, reasoning_effort=FORMAL_EFFORT).resolved()
 
 

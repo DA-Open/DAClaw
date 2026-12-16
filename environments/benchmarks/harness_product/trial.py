@@ -12,7 +12,7 @@ from harness.research_benchmarks import SELECTED_APPWORLD_CALLS, checked_case_id
 from . import appworld_trial, workbook
 from .__main__ import revision
 from .inputs import Case
-from .product import FORMAL_MODEL, digest, formal_config, run_case, track_attempts, write_json
+from .product import FORMAL_EFFORT, FORMAL_MODEL, digest, formal_config, run_case, track_attempts, write_json
 
 TASKS = {"appworld": appworld_trial.TASK, "sheet": workbook.SAMPLE}
 FILES = {"appworld": "submission.json", "sheet": "submission.xlsx"}
@@ -158,7 +158,7 @@ async def grade(root, out, *, case_id=None, expected_suite=None):
     if selected:
         from harness.research_evaluation_formal import _document, _submission
 
-        summary, _ = _submission(out, suite, case_id)
+        summary, _ = _submission(out, suite, case_id, model=FORMAL_MODEL, effort=FORMAL_EFFORT)
         if _document(summary) != result:
             raise ValueError("submission changed before grading")
     if (out / "grade.json").exists():
@@ -177,7 +177,7 @@ async def grade(root, out, *, case_id=None, expected_suite=None):
     if ensure_artifact(out, suite) != result["submission_sha256"]:
         raise ValueError("judge changed submission")
     if selected:
-        if _submission(out, suite, case_id)[0] != summary:
+        if _submission(out, suite, case_id, model=FORMAL_MODEL, effort=FORMAL_EFFORT)[0] != summary:
             raise ValueError("judge changed the run binding")
         score["run_sha256"] = result["run_sha256"]
     score.update(task=task, suite=suite, denominator=denominator, leaderboard=False,

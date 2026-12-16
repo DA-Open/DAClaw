@@ -77,6 +77,13 @@ class ModelListIn(_Input):
     profile_id: str | None = Field(default=None, min_length=1, max_length=100)
 
 
+class EvaluationModelIn(_Input):
+    profile_id: str = Field(min_length=1, max_length=100)
+    revision: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    effort: Literal["low", "medium", "high"] = "low"
+    payload: dict | None = None
+
+
 class BotIn(_Input):
     name: str = Field(default="", max_length=80)
     app_id: str = Field(min_length=1, max_length=100)
@@ -169,6 +176,17 @@ def routes(system):
         secret = payload.api_key.get_secret_value() if payload.api_key is not None else None
         return {"items": await service.list_models(
             request.state.actor, payload.base_url, secret, payload.profile_id)}
+
+    @router.post("/me/model/evaluation")
+    async def evaluation_model(payload: EvaluationModelIn, request: Request):
+        if (not getattr(request.state, "native_evaluation", False) or not request.client
+                or request.client.host != "127.0.0.1"
+                or any(h in request.headers for h in ("origin", "cookie", "sec-fetch-site"))):
+            return JSONResponse({"message": "仅限本机评测。"}, status_code=403)
+        try:
+            return await require_models().evaluation(request.state.actor, **payload.model_dump())
+        except ModelError as exc:
+            return JSONResponse({"message": "评测模型请求失败。"}, status_code=exc.status_code or 502)
 
     @router.get("/me/model/profiles")
     async def model_profiles(request: Request):

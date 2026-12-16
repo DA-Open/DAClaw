@@ -212,7 +212,7 @@ async def _register_folder(scope, receive, lab):
         return Response(status_code=400)
 
 
-def _managed_browser(app, api, token: str, origin: str, browser_db, evaluations=None):
+def _managed_browser(app, api, token: str, origin: str, browser_db, evaluations=None, site=None):
     """Share the account with an explicitly paired browser, through the API alone."""
     authorization = ("Bearer " + token).encode("ascii")
     expected_host = origin.removeprefix("http://")
@@ -223,8 +223,8 @@ def _managed_browser(app, api, token: str, origin: str, browser_db, evaluations=
         else:
             await api(scope | {"dara.desktop_browser": True}, receive, send)
 
-    session = LoopbackPersonalSession(browser_api, browser_api, token, browser_db, expected_host,
-                                      browser_can_mint=False)
+    session = None if site else LoopbackPersonalSession(
+        browser_api, browser_api, token, browser_db, expected_host, browser_can_mint=False)
 
     async def guard(scope, receive, send):
         path = scope.get("path", "")
@@ -241,7 +241,8 @@ def _managed_browser(app, api, token: str, origin: str, browser_db, evaluations=
         if path == "/_dara/evaluation-folder":
             if (evaluations is None or not authorized or scope["method"] != "POST"
                     or headers.getlist("origin") != [origin] or scope.get("query_string")
-                    or "cookie" in headers or any(key.startswith("sec-fetch-") for key in headers)):
+                    or "cookie" in headers or any(key.startswith("sec-fetch-") for key in headers)
+                    or site and not await site.active()):
                 response = Response(status_code=403)
             else:
                 response = await _register_folder(scope, receive, evaluations)
@@ -256,6 +257,9 @@ def _managed_browser(app, api, token: str, origin: str, browser_db, evaluations=
                 await app(scope, receive, send)
             return
         if not supplied:
+            if site:
+                await site.browser(path, scope, receive, send)
+                return
             if scope["method"] in _MODIFY and headers.getlist("origin") != [origin]:
                 await Response(status_code=403)(scope, receive, send)
                 return
@@ -265,6 +269,8 @@ def _managed_browser(app, api, token: str, origin: str, browser_db, evaluations=
             return
         if not authorized or (scope["method"] in _MODIFY and headers.getlist("origin") != [origin]):
             await Response(status_code=401)(scope, receive, send)
+            return
+        if site and await site.handle(path, scope, receive, send):
             return
         if evaluations and path == _API_PREFIX + "/research/evaluations/workbench":
             stripped_path = path.removeprefix(_API_PREFIX)
@@ -279,6 +285,8 @@ def _managed_browser(app, api, token: str, origin: str, browser_db, evaluations=
         if result is not None:
             await JSONResponse(result, headers={"Cache-Control": "no-store"})(scope, receive, send)
             return
+        if site:
+            scope = site.authorize(scope)
         await app(scope, receive, send)
 
     return guard
@@ -380,6 +388,11 @@ async def _run(args, nonce, token):
     try:
         with state_lock(folder):
             _phase(folder, "state")
+            if (folder / "desktop-site.json").exists():
+                from scripts.harness.desktop_site import serve_shared
+                _phase(folder, "services")
+                await serve_shared(folder, args.web_dist, token, nonce, stop, evaluation_key)
+                return
             identity = LocalIdentity.load(folder)
             for child in ("versions", "artifacts", "device"):
                 private_directory(folder / child)

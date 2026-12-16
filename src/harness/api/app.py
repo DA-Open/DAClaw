@@ -231,7 +231,11 @@ def create_app(
     async def _request_id(request: Request, call_next):
         # Authentication comes before body validation, so a caller without a
         # token learns nothing about the request format (401, not 400).
-        if request.url.path != "/healthz" and not (web_login and request.url.path in LOGIN_PATHS):
+        desktop = getattr(web_login, "desktop", None)
+        login_path = request.url.path in LOGIN_PATHS or (desktop and request.url.path in {
+            "/auth/feishu/desktop", "/auth/feishu/desktop/access",
+        })
+        if request.url.path != "/healthz" and not (web_login and login_path):
             try:
                 authorization = request.headers.get("authorization")
                 operation = request.method, request.url.path
@@ -253,7 +257,13 @@ def create_app(
                     if browser_actor and request.method not in {"GET", "HEAD", "OPTIONS"} and request.headers.get("origin") != web_login.origin:
                         return JSONResponse({"message": "请从当前网站操作。"}, status_code=403)
                     request.state.actor = browser_actor or auth.actor(authorization)
-                    request.state.login_method = "feishu" if browser_actor else request.scope.get("dara.login_method", "bearer")
+                    native = desktop and desktop.enrolled(authorization or "")
+                    request.state.native_evaluation = bool(native)
+                    request.state.login_method = "feishu" if browser_actor or native else request.scope.get("dara.login_method", "bearer")
+                    if desktop and not native:
+                        request.scope["dara.desktop_browser"] = True
+                        if desktop.device_only(request.url.path):
+                            return JSONResponse({"message": "请在桌面应用中操作。"}, status_code=403)
             except HarnessError as exc:
                 response = JSONResponse(errors.body(request, exc.code, exc.message), status_code=401)
                 response.headers["X-Request-ID"] = errors.request_id(request)

@@ -2,6 +2,29 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { base, benchmarks, board, inspect, openSetup, origin, pickData, plan, preview, resource, row, screenshot } from "./researchWorkbenchFixture.mjs";
 
+test("desktop defaults to the active profile and previews a separate model and effort without starting", async t => {
+  const models = [{ id: "first", source: "account", name: "日常", model: "demo-a" },
+    { id: "second", source: "account", name: "实验", model: "demo-b" }];
+  const { page, calls } = await preview(t, { desktop: true, handle: ({ path, body }) => {
+    if (path !== resource) return;
+    if (!body) return { json: board({ models, default_profile: "second" }) };
+    if (body.action === "inspect") return { json: inspect(body.suite, body.dataset_ref) };
+    if (body.action === "prepare") return { json: { ...plan(body), model: "demo-a", effort: body.effort, profile_id: body.profile_id } };
+  } });
+  await page.goto(origin + base + "/formal");
+  const setup = await openSetup(page);
+  await setup.getByRole("combobox", { name: "基准" }).selectOption("tables");
+  const choice = setup.getByRole("combobox", { name: "评测模型" });
+  assert.equal(await choice.inputValue(), "second");
+  await choice.selectOption("first");
+  await setup.getByRole("combobox", { name: "推理强度" }).selectOption("medium");
+  await pickData(page, setup);
+  await setup.getByRole("button", { name: "查看运行确认" }).click();
+  await setup.getByText("demo-a medium · 日常").waitFor();
+  assert.equal(calls.find(item => item.body?.action === "prepare").body.profile_id, "first");
+  assert.equal(calls.filter(item => item.body?.action === "start").length, 0);
+});
+
 test("preflight retains history, discovers 24 suites, and refreshes unavailable model configuration", async t => {
   let model = false;
   const entries = [...benchmarks, ...Array.from({ length: 22 }, (_, i) => ({

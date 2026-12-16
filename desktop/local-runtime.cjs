@@ -40,6 +40,11 @@ function desktopLaunch(args, { packaged, executable, localAppData, environment, 
     if (environment[name]) env[name] = environment[name];
   }
   const evaluationKey = environment.DARA_EVAL_FORMAL_KEY_ENV;
+  // Carry the same explicit public hostname list as the web service, never its proxy or keys.
+  const modelHosts = environment.DARAOS_HARNESS_MODEL_PUBLIC_DNS_HOSTS;
+  if (modelHosts && /^[a-z0-9., -]{1,2048}$/i.test(modelHosts)) {
+    env.DARAOS_HARNESS_MODEL_PUBLIC_DNS_HOSTS = modelHosts;
+  }
   if (environment.DARA_EVAL_LOCAL_ENABLED === '1') {
     env.DARA_EVAL_LOCAL_ENABLED = '1';
     for (const name of evaluationPaths) {

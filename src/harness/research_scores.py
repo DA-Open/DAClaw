@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import re
 
-from .evaluation_profile import FORMAL_MODEL
+from .evaluation_profile import FORMAL_EFFORT, FORMAL_MODEL, validate_solver
 from .research_assessment import GRADERS, assessment_kind
 from .research_benchmarks import SAMPLES, SELECTED_APPWORLD_CALLS
 from .research_evaluation_formal import _MAX_MODEL_CALLS, _SPECS, _document, _read
@@ -84,8 +84,9 @@ def score_fields(item):
     if (status not in TERMINAL or kind not in allowed or not re.fullmatch(r"[a-f0-9]{32}", item["id"])
             or not (re.fullmatch(r"[\w ·-][\w .·-]{0,63}", item["split"])
                     or (suite == "tau2" and item["split"] == "retail/en"))
-            or item["model"] != FORMAL_MODEL):
+            or ("effort" not in item and item["model"] != FORMAL_MODEL)):
         raise ValueError
+    validate_solver(item["model"], item.get("effort", FORMAL_EFFORT))
     counts = {name: item[name] for name in ("planned", "finished", "submitted", "graded", "passed", "errors")}
     qty, total, calls = counts["planned"], item["total"], item["calls"]
     legacy = suite == "appworld" and item["split"] == "历史样例" and total is None
@@ -108,6 +109,8 @@ def score_fields(item):
     if not isinstance(revision, str) or (revision and not re.fullmatch("[a-f0-9]{7,40}", revision)):
         raise ValueError
     extras = {}
+    if "effort" in item:
+        extras["effort"] = item["effort"]
     if "metrics" in item:
         metrics = item["metrics"]
         if (suite != "memoryagentbench" or not isinstance(metrics, dict) or not metrics
@@ -122,7 +125,7 @@ def score_fields(item):
             raise ValueError("unequal metric totals")
         extras["metrics"] = metrics
     return dict(id=item["id"], suite=suite, split=item["split"],
-                model=FORMAL_MODEL, kind=kind, status=status,
+                model=item["model"], kind=kind, status=status,
                 created_at=created.isoformat(), updated_at=updated.isoformat(), total=total,
                 calls=calls, max_calls=qty * cap, **counts, **extras, **({"revision": revision} if revision else {}))
 

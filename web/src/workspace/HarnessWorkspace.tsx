@@ -115,6 +115,9 @@ export function HarnessWorkspace({ id, research, workspaceEntry }: { id?: string
   const [session, setSession] = useState<Session>();
   const [token, setToken] = useState("");
   const [feishuLogin, setFeishuLogin] = useState(false);
+  const [desktopLogin, setDesktopLogin] = useState(false);
+  const [sharedLogin, setSharedLogin] = useState(false);
+  const [waiting, setWaiting] = useState(false);
   const [advancedLogin, setAdvancedLogin] = useState(false);
   const [canRememberDesktop, setCanRememberDesktop] = useState(false);
   const [rememberDesktop, setRememberDesktop] = useState(false);
@@ -157,7 +160,28 @@ export function HarnessWorkspace({ id, research, workspaceEntry }: { id?: string
       const client = new HarnessClient("");
       const login = await client.feishuLogin(abort.signal).catch(() => undefined);
       if (abort.signal.aborted) return;
+      if (login?.site && !desktopBridge && /^http:\/\/127\.0\.0\.1:\d+$/.test(login.site)) {
+        window.location.replace(login.site);
+        return;
+      }
       setFeishuLogin(Boolean(login?.enabled));
+      setSharedLogin(Boolean(login?.shared));
+      if (login?.shared) {
+        rememberSession("");
+        if (login.remembered) await connect("", abort.signal);
+        else {
+          if (new URLSearchParams(window.location.search).get("login")) setError("飞书登录未完成，请重试。");
+          setBusy(false);
+        }
+        return;
+      }
+      if (login?.desktop && desktopBridge?.managedLocal) {
+        setDesktopLogin(true);
+        rememberSession("");
+        if (login.remembered) await connect("", abort.signal);
+        else setBusy(false);
+        return;
+      }
       let restored = sessionToken();
       if (desktopBridge?.credentialIsolation) {
         const capabilities = await desktopBridge.capabilities().catch(() => undefined);
@@ -184,6 +208,40 @@ export function HarnessWorkspace({ id, research, workspaceEntry }: { id?: string
     void restore();
     return () => abort.abort();
   }, [connect]);
+
+  useEffect(() => {
+    if (!waiting) return;
+    const abort = new AbortController();
+    const client = new HarnessClient("");
+    const deadline = Date.now() + 300_000;
+    let timer: number;
+    async function poll() {
+      const status = await client.feishuLogin(abort.signal).catch(() => undefined);
+      if (abort.signal.aborted) return;
+      if (status?.desktop && status.remembered) {
+        setWaiting(false);
+        await connect("");
+      } else if (Date.now() >= deadline) {
+        setWaiting(false);
+        setError("登录请求已过期，请重试。");
+      } else timer = window.setTimeout(poll, 1600);
+    }
+    void poll();
+    return () => { abort.abort(); window.clearTimeout(timer); };
+  }, [waiting, connect]);
+
+  async function startDesktopLogin() {
+    setBusy(true);
+    setError("");
+    try {
+      await new HarnessClient("").write("/auth/feishu/start", "POST");
+      setWaiting(true);
+    } catch (problem) {
+      setError(problem instanceof Error ? problem.message : "无法启动登录，请检查网页服务。");
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function pair(code: string) {
     setBusy(true);
@@ -222,12 +280,18 @@ export function HarnessWorkspace({ id, research, workspaceEntry }: { id?: string
     }} autoComplete="off">
       <Wordmark dark={false} />
       <h1>{feishuLogin ? "登录 DaraOS" : "连接 DaraOS"}</h1>
-      {feishuLogin && <>
+      {desktopLogin && <>
+        <p>{waiting ? "请在浏览器确认登录，完成后会自动进入。" : "使用网页版的飞书账号，继续已有对话和项目。"}</p>
+        <button type="button" className="dara-primary" disabled={busy} onClick={() => void startDesktopLogin()}>
+          {waiting ? "重新打开浏览器" : "使用飞书登录"}
+        </button>
+      </>}
+      {feishuLogin && !desktopLogin && <>
         <button type="button" className="dara-primary" disabled={busy} onClick={() => {
           rememberSession("");
           window.location.assign("/api/harness/auth/feishu/start");
         }}>使用飞书登录</button>
-        <button type="button" className="dara-secondary" aria-expanded={advancedLogin} onClick={() => setAdvancedLogin(!advancedLogin)}>其他登录方式</button>
+        {!sharedLogin && <button type="button" className="dara-secondary" aria-expanded={advancedLogin} onClick={() => setAdvancedLogin(!advancedLogin)}>其他登录方式</button>}
       </>}
       {(!feishuLogin || advancedLogin) && <>
       <label>{pairing ? "本人配对码" : "Harness 访问令牌"}<input type="password" autoComplete="off" value={token} required

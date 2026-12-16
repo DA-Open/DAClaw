@@ -2,6 +2,16 @@
 
 桌面壳启动现有的本人版 React 页面与 V1-A 本机 Python 桥。常驻 API、账号与项目仍由原服务负责。
 
+## 安装版与同机网页共用飞书账号
+
+适用于网页、API 和桌面端都在同一台电脑、同一系统用户下的个人部署。先配置网页飞书登录和唯一的账号绑定，API 只监听 `127.0.0.1`，启用 `remote_local_folders`。两端都使用现有网页服务的账号、数据库、Worker 和模型配置。App 通过系统浏览器让用户确认，授权有效期 30 天，可在「设置 → 个人信息」退出桌面登录。网页不能创建评测、选本机目录或写回原件。
+
+部署程序可在创建 API 时调用 `scripts.harness.desktop_site.configure_local_site(login, entries, runtime, api_origin)`，把返回的认证器和同一个 `login` 传给 `create_app`。也可在安装时一次调用 `enroll(runtime, owner, web_origin, api_origin)`，将返回的摘要设为 API 服务的 `DARAOS_LOGIN_DESKTOP_DIGEST`。两个地址使用各自的 `http://127.0.0.1:端口`。安装必须在桌面用户身份下运行。桌面数据目录传绝对路径，Windows 默认为 `%LOCALAPPDATA%\DaraOS-Desktop\runtime`，macOS 为 `~/Library/Application Support/DaraOS-Desktop/runtime`。
+
+安装信息 `desktop-site.json` 仅保存在该用户的运行目录，禁止打入安装包或提交仓库。已配置的共享模式在服务不可用时提示重试，不会转到其他账号。未登记的安装仍保留原本的独立模式。切换前请关闭 App，备份两端数据。旧本机数据库和目录授权不会自动并入飞书账号。
+
+「新建评测」默认选择当前账号模型，可以改选另一份配置和推理强度。只有确认用量后才发起推理。账号服务沿用聊天的 Chat Completions 接口，模型须支持所选推理强度。账号密钥留在服务端，求解进程只获得本题的临时调用权限。运行前或逐题调用时配置发生变更，需要重新确认。已配置的环境模型仍可单独选择，使用原预设的 Responses 接口。对比成绩时请核对模型、接口与强度。
+
 ## 试跑
 
 需要 Windows x64、Node.js 22.12 或更高版本，以及已可运行 Harness 的 Python 环境。从仓库根目录构建。

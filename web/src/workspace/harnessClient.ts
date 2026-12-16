@@ -169,7 +169,7 @@ export class HarnessClient {
 
   async feishuLogin(signal?: AbortSignal) {
     const timeout = AbortSignal.timeout(4000);
-    return this.json<{ enabled: boolean; remembered: boolean }>("/auth/feishu/session", {
+    return this.json<{ enabled: boolean; remembered?: boolean; desktop?: boolean; site?: string; shared?: boolean }>("/auth/feishu/session", {
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
   }

@@ -12,7 +12,8 @@ from harness.action_planner import (
     Step, decision_prompt, decode_action, pursue,
 )
 from harness.contracts import Actor
-from harness.evaluation_profile import FORMAL_EFFORT, FORMAL_MODEL, isolated_profile
+from harness.evaluation_profile import isolated_profile
+from .product import FORMAL_EFFORT, FORMAL_MODEL
 from .appworld_trial import bridge
 from .personal_common import formal_model, new_conversation, product_turn
 from .probes.appworld_actions import APPS, WRITES, tools

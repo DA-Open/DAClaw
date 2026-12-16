@@ -152,15 +152,15 @@ def _bind_run(output, info, result, limit, *, required=False):
     return fingerprint
 
 
-def _submission(output: Path, suite: str, case_id=None) -> tuple[bytes, dict]:
+def _submission(output: Path, suite: str, case_id=None, *, model=_MODEL, effort=FORMAL_EFFORT) -> tuple[bytes, dict]:
     payload = _read(output / "summary.json", _JSON_LIMIT)
     summary = _document(payload)
     calls, elapsed, steps = summary.get("model_calls"), summary.get("elapsed_sec"), summary.get("steps")
     submission_hash = sha256(_read(output / _SPECS[suite][3], _ARTIFACT_LIMIT)).hexdigest()
     actions = suite == "appworld" and case_id is not None
     limit = SELECTED_APPWORLD_CALLS if actions else _MAX_MODEL_CALLS
-    if (not _same_task(summary, suite, case_id) or summary.get("model") != _MODEL
-            or summary.get("reasoning_effort") != FORMAL_EFFORT or summary.get("status") != "submitted"
+    if (not _same_task(summary, suite, case_id) or summary.get("model") != model
+            or summary.get("reasoning_effort") != effort or summary.get("status") != "submitted"
             or type(calls) is not int or not 1 <= calls <= limit
             or type(elapsed) not in (float, int) or not 0 <= elapsed <= _TIMEOUT
             or not isinstance(steps, list) or not 1 <= len(steps) <= limit
@@ -695,18 +695,27 @@ class FormalEvaluationRunner:
 
     async def run_selected(self, suite, case_id, root, output, dependencies, key_at_dispatch, *, features):
         """Internal desktop call on an approved private snapshot, never an HTTP-selected ID."""
+        from .evaluation_profile import validate_solver
+
         result = _receipt(suite)
+        dependencies = dict(dependencies)
+        model, effort = validate_solver(dependencies.pop("DARA_EVAL_DESKTOP_MODEL", _MODEL),
+                                        dependencies.pop("DARA_EVAL_DESKTOP_EFFORT", FORMAL_EFFORT))
+        result.update(model=model, reasoning_effort=effort)
         result.update(task=checked_case_id(suite, case_id),
                       mode="sample" if suite in SAMPLES and suite != "dabstep" else "graded")
         if suite == "sheet":
             result["denominator"] = 0
-        return await self._execute(result, root, output, dependencies, key_at_dispatch, features, case_id)
+        relay = dependencies.pop("DARA_EVAL_DESKTOP_RELAY", None)
+        return await self._execute(result, root, output, dependencies, key_at_dispatch, features, case_id, relay)
 
-    async def _execute(self, result, root, output, dependencies, key_at_dispatch, features, case_id=None):
+    async def _execute(self, result, root, output, dependencies, key_at_dispatch, features, case_id=None, relay=None):
         from .evaluation_profile import product_environment
 
         suite, phase = result["suite"], "求解"
         extra = (f"--case-id={case_id}",) if case_id else ()
+        settings = dict(DARA_EVAL_DESKTOP_MODEL=result["model"],
+                        DARA_EVAL_DESKTOP_EFFORT=result["reasoning_effort"]) if case_id else {}
         try:
             runs = output.parent if output is not None else root / "runs"
             runs.mkdir(mode=0o700, exist_ok=True)
@@ -723,6 +732,9 @@ class FormalEvaluationRunner:
                 env = self._child_environment(home, solve_dependencies | ({"DARA_EVAL_GIT": str(git)} if git else {}))
                 await asyncio.sleep(0)
                 env.update(product_environment(features))
+                env.update(settings)
+                if relay:
+                    env["DARA_EVAL_DESKTOP_RELAY"] = relay
                 try:
                     key = await key_at_dispatch()
                 except PermissionError:
@@ -742,13 +754,14 @@ class FormalEvaluationRunner:
                     await self._assess(root, output, suite, result, case_id,
                                        selected_dependencies=dependencies if case_id is not None else None)
                 return status, problem, result
-            summary, proof = _submission(output, suite, case_id)
+            summary, proof = _submission(output, suite, case_id, model=result["model"], effort=result["reasoning_effort"])
             result.update(proof)
             phase = "评分"
             if os.path.lexists(output / "grade.json"):
                 raise ValueError("grade file predates the grading process")
             with TemporaryDirectory(prefix=".formal-grade-", dir=runs, ignore_cleanup_errors=True) as home:
                 env = self._child_environment(home, dependencies)
+                env.update(settings)
                 args = ("--suite", suite, *extra) if case_id else ()
                 if await self._invoke(root, output, "grade", args, env):
                     return "failed", "正式评测评分失败，未取得有效评分。", result

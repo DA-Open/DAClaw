@@ -38,6 +38,17 @@ test('installed launch uses only its payload and private Windows state', () => {
     path.resolve('tmp', 'profile'));
 });
 
+test('only explicit public DNS host names accompany an isolated launch', () => {
+  const key = 'DARAOS_HARNESS_MODEL_PUBLIC_DNS_HOSTS';
+  const launch = value => desktopLaunch([], {
+    packaged: true, platform: 'win32', executable: path.resolve('payload/shell/DaraOS.exe'),
+    localAppData: path.resolve('user'), environment: { SYSTEMROOT: path.resolve('Windows'), [key]: value },
+  }).config.python.env;
+  assert.equal(launch('api.example.com, model.example.org')[key], 'api.example.com, model.example.org');
+  assert.equal(launch('https://api.example.com/path')[key], undefined);
+  assert.equal(launch('*.example.org')[key], undefined);
+});
+
 test('only the active application top frame gets the managed account credential', () => {
   const origin = 'http://127.0.0.1:50101';
   const frame = { url: origin + '/projects' };

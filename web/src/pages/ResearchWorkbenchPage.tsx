@@ -213,6 +213,7 @@ export default function ResearchWorkbenchPage({ client, account }: { client: Har
           </div>)}
           <div><dt>{t.state}</dt><dd role={running(detail) ? "status" : undefined}>
             {t.status[active?.id === detail.id && activeStatus ? activeStatus : detail.status]}</dd></div>
+          {detail.model && <div><dt>{t.model}</dt><dd>{displayName(detail.model)} {detail.effort ?? ""}</dd></div>}
           <div><dt>{detail.status === "completed" ? t.finished : t.processed}</dt><dd>{pair(detail.finished, detail.planned)}</dd></div>
           <div><dt>{t.scope}</dt><dd>{pair(detail.planned, detail.total)}</dd></div>
           {!running(detail) && <>

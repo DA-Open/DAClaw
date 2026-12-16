@@ -13,11 +13,10 @@ from harness.action_planner import (
     RequiredGoal, Step, decision_prompt, decode_action, verified_progress,
 )
 from harness.cross_app import CollectionLookup, ComparisonRequest
-from harness.evaluation_profile import FORMAL_EFFORT, FORMAL_MODEL
 
 from .gaia2_native_data import DATA_REVISION, PARTITIONS, SOURCE_COMMIT
 from .personal_common import formal_model, new_conversation, product_turn
-from .product import digest, write_json
+from .product import FORMAL_EFFORT, FORMAL_MODEL, digest, write_json
 from .session import product_session
 
 

@@ -17,7 +17,10 @@ function publicLink(value?: string) {
 
 function preflightHint(suite: Suite | undefined, inspection: Inspection | undefined, t: WorkbenchCopy) {
   if (!suite) return;
-  if (inspection?.available === 0) return suite.suite === "gaia" ? t.gaiaDataset : t.noDatasetCases;
+  if (inspection?.available === 0) {
+    if (suite.suite === "gaia2-cli") return t.gaia2Folder;
+    return suite.suite === "gaia" ? t.gaiaDataset : t.noDatasetCases;
+  }
   if (!suite.reason && !inspection?.reason) return;
   const requirement = Object.entries(t.simulatorRequirements).find(([id]) => id === suite.suite)?.[1];
   return requirement ?? (inspection?.reason ? t.inspectBlocked : t.blockedSuite);
@@ -29,6 +32,8 @@ export default function ResearchWorkbenchSetup({ board, client, pick, copy: t, c
   pending?: Plan; rememberPlan: (plan: Plan | null) => void;
 }) {
   const [suiteId, setSuiteId] = useState(pending?.suite ?? "");
+  const [profile, setProfile] = useState(board.default_profile ?? "");
+  const [effort, setEffort] = useState(board.effort ?? "low");
   const [inspection, setInspection] = useState<Inspection>();
   const [folder, setFolder] = useState<Folder>();
   const [destination, setDestination] = useState<Folder>();
@@ -53,7 +58,9 @@ export default function ResearchWorkbenchSetup({ board, client, pick, copy: t, c
   const count = Number(amount);
   const available = inspection?.available ?? 0;
   const rangeOK = Number.isInteger(offset) && Number.isInteger(count) && offset >= 0 && count > 0 && offset + count <= available;
-  const planOK = Boolean(suite && inspection && !inspection.reason && !suite.reason && rangeOK && board.model_source);
+  const selected = board.models?.find(item => item.id === profile);
+  const hasModel = board.models ? Boolean(selected) : Boolean(board.model_source);
+  const planOK = Boolean(suite && inspection && !inspection.reason && !suite.reason && rangeOK && hasModel);
   const locked = busy === "start" || busy === "download";
   const knownPending = plan && knownPendingCount(plan);
 
@@ -158,6 +165,7 @@ export default function ResearchWorkbenchSetup({ board, client, pick, copy: t, c
     void run("prepare", async signal => {
       const next = await client.write<Plan>(workbenchPath, "POST", {
         action: "prepare", suite: suite.suite, dataset_ref: inspection.dataset_ref, offset, count,
+        ...(selected ? { profile_id: selected.id, effort } : {}),
         ...(folder ? { output_ref: folder.ref } : {}),
       }, undefined, signal);
       if (signal.aborted) return;
@@ -228,7 +236,8 @@ export default function ResearchWorkbenchSetup({ board, client, pick, copy: t, c
         <div><dt>{t.benchmark}</dt><dd>{displayName(suite?.label ?? plan.suite)} · {displayName(plan.split)}</dd></div>
         <div><dt>{t.coverage}</dt><dd>{pair(plan.planned, plan.total)}</dd></div>
         <div><dt>{t.type}</dt><dd>{t.kind[plan.kind]}{knownPending !== undefined && ` · ${t.knownPending(knownPending)}`}</dd></div>
-        <div><dt>{t.model}</dt><dd>{displayName(plan.model)} {displayName(plan.effort, "")} · {plan.model_source === "account" ? t.accountModel : t.configuredModel}</dd></div>
+        <div><dt>{t.model}</dt><dd>{displayName(plan.model)} {displayName(plan.effort, "")} · {plan.model_source === "account"
+          ? board.models?.find(item => item.id === plan.profile_id)?.name || t.accountModel : t.configuredModel}</dd></div>
         <div><dt>{t.maxCalls}</dt><dd>{plan.max_calls}</dd></div>
         <div><dt>{t.output}</dt><dd>{displayName(plan.output_label, t.defaultOutput)}</dd></div>
       </dl>
@@ -259,6 +268,21 @@ export default function ResearchWorkbenchSetup({ board, client, pick, copy: t, c
         </div>
       </div>
       {hint && <p className="dara-workbench-muted" role="status">{hint}</p>}
+      {board.models && board.models.length > 0 && <div className="dara-workbench-models">
+        <label className="dara-workbench-field">{t.evaluationModel}
+          <select value={selected?.id ?? ""} disabled={Boolean(busy)} onChange={event => setProfile(event.target.value)}>
+            {!selected && <option value="">{t.chooseModel}</option>}
+            {board.models.map(option => <option key={option.id} value={option.id}>
+              {option.source === "environment" ? t.configuredModel : option.name || t.accountModel} · {option.model}
+            </option>)}
+          </select>
+        </label>
+        <label className="dara-workbench-field">{t.effort}
+          <select value={effort} disabled={Boolean(busy)} onChange={event => setEffort(event.target.value)}>
+            {["low", "medium", "high"].map((value, i) => <option key={value} value={value}>{t.levels[i]}</option>)}
+          </select>
+        </label>
+      </div>}
       {inspection && available > 0 && <div className="dara-workbench-range">
         <label className="dara-workbench-field">{t.startAt}<input type="number" min="1" max={available} value={first}
           onChange={event => editRange(setFirst, event.target.value)} /></label>
@@ -276,7 +300,10 @@ export default function ResearchWorkbenchSetup({ board, client, pick, copy: t, c
           <button type="button" className="dara-secondary" disabled={!suite || busy === "output"} onClick={pickOutput}>{t.chooseOutput}</button>
         </div>
       </div>
-      {suite && !board.model_source && !hint && <p className="dara-workbench-muted">{t.noModel}</p>}
+      {suite && !hasModel && (!hint || board.models) && <p className="dara-workbench-muted">{board.models
+        ? board.models.length ? t.chooseModel : t.missingProfile : t.noModel}</p>}
+      {suite && !inspection && !hint && !busy && hasModel && <p className="dara-workbench-muted">{t.needDataset}</p>}
+      {available > 0 && !rangeOK && <p className="dara-workbench-error">{t.missingRange}</p>}
       <footer className="dara-workbench-actions">
         <button type="submit" className="dara-primary" disabled={!planOK || Boolean(busy)}>{busy === "prepare" ? t.checking : t.review}</button>
       </footer>

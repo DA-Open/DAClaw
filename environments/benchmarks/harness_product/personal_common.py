@@ -4,7 +4,6 @@ Benchmark parsing, selection, truth and judges belong to each adapter. These
 helpers only handle owner-authorized product input and actual reply evidence.
 """
 from contextlib import asynccontextmanager
-from dataclasses import replace
 
 from harness.runtime.models import create_adapter
 
@@ -41,8 +40,8 @@ async def formal_model(max_calls):
         raise ValueError("formal model calls require a positive limit")
     config = formal_config()
     if config.model != FORMAL_MODEL:
-        raise ValueError("the formal model must be gpt-6.2-sol")
-    adapter = create_adapter(replace(config, reasoning_effort="low"))
+        raise ValueError("unexpected formal model")
+    adapter = create_adapter(config)
     try:
         yield RecordingModel(adapter, max_calls, ())
     finally:

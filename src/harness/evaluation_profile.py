@@ -1,6 +1,7 @@
 """Portable behavior at execution time. No authority, device paths, accounts or credentials."""
 from dataclasses import asdict
 import os
+import re
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 
@@ -9,6 +10,29 @@ from .contracts import FeatureFlags
 
 FORMAL_MODEL = "gpt-6.2-sol"
 FORMAL_EFFORT = "low"
+
+
+def validate_solver(model, effort):
+    if (not isinstance(model, str) or len(model) > 200
+            or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)*", model)
+            or effort not in ("low", "medium", "high")):
+        raise ValueError("unsupported evaluation model or effort")
+    return model, effort
+
+
+def solver_settings():
+    """Only explicitly selected desktop subprocesses receive these two public fields."""
+    return validate_solver(os.getenv("DARA_EVAL_DESKTOP_MODEL", FORMAL_MODEL),
+                           os.getenv("DARA_EVAL_DESKTOP_EFFORT", FORMAL_EFFORT))
+
+
+def solver_relay():
+    url = os.environ.get("DARA_EVAL_DESKTOP_RELAY")
+    if url is not None and not re.fullmatch(r"http://127[.]0[.]0[.]1:[1-9][0-9]{0,4}/v1", url):
+        raise ValueError("invalid local solver transport")
+    return url
+
+
 PROFILE_ENV = "DARA_EVAL_PRODUCT_FEATURES"
 PORTABLE = frozenset({
     "guided_actions", "silent_digest", "pattern_in_observation",

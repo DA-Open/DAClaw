@@ -19,7 +19,7 @@ from harness.action_planner import (
 )
 from harness.contracts import Actor, canonical_hash
 from harness.cross_app import Unconfirmed
-from harness.evaluation_profile import FORMAL_MODEL, FORMAL_EFFORT
+from .product import FORMAL_MODEL, FORMAL_EFFORT
 from harness.runtime.models import ScriptedModelAdapter, result_step
 
 from .miulife_roles import ROLE_MODELS, UPSTREAM_ROLE_MODEL, RoleBudget, RoleEndpoint, UPSTREAM_URL, native_role

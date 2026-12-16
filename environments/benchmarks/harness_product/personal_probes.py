@@ -15,7 +15,7 @@ from tempfile import TemporaryDirectory
 from time import perf_counter
 
 from harness.contracts import Actor, Limits
-from harness.evaluation_profile import FORMAL_EFFORT, FORMAL_MODEL
+from .product import FORMAL_EFFORT, FORMAL_MODEL
 from harness.results.checkers import successful_tool_results
 from harness.runtime.models import ScriptedModelAdapter
 

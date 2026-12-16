@@ -11,7 +11,8 @@ from urllib.parse import urlsplit
 import httpx
 
 from harness.contracts import ModelNativeUsage
-from harness.evaluation_profile import FORMAL_MODEL
+from harness.evaluation_profile import solver_relay
+from .product import FORMAL_EFFORT, FORMAL_MODEL
 
 UPSTREAM_ROLE_MODEL = "gpt-6.2-sol"
 UPSTREAM_URL = "https://api.openai.com/v1"
@@ -25,6 +26,8 @@ class RoleEndpoint:
     api_key: str = field(default="", repr=False)
 
     def validate(self, variant):
+        if variant == "same_model_low" and self.api_key and self.base_url and self.base_url == solver_relay():
+            return
         if variant in ROLE_MODELS and self.base_url == UPSTREAM_URL and self.api_key:
             return
         url = urlsplit(self.base_url)
@@ -97,7 +100,7 @@ class NativeProcessRole:
 
     def environment(self, operation):
         return {"PA_LLM": "openai", "PA_LLM_BASE_URL": self.url, "PA_LLM_API_KEY": self.token,
-                "PA_LLM_EFFORT": "low", ("PA_SIM" if operation == "say" else "PA_JUDGE"): self.model}
+                "PA_LLM_EFFORT": FORMAL_EFFORT, ("PA_SIM" if operation == "say" else "PA_JUDGE"): self.model}
 
 
 @contextmanager
@@ -132,7 +135,7 @@ def native_role(endpoint, variant, role, budget):
                 self.connection.settimeout(5)
                 request = json.loads(self.rfile.read(size))
                 if (not isinstance(request, dict) or request.get("model") != model
-                        or request.get("reasoning_effort") != "low"):
+                        or request.get("reasoning_effort") != FORMAL_EFFORT):
                     raise ValueError
             except (TypeError, ValueError, OSError):
                 return self.respond(400, {"error": {"message": "invalid native role request"}})

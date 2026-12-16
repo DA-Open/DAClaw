@@ -1,5 +1,7 @@
 """One account and one local execution slot in the locked desktop runtime."""
 import asyncio
+import secrets
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -15,7 +17,9 @@ from time import monotonic
 from uuid import uuid4
 
 from harness.contracts import HarnessError, InvalidRequest, InvalidTransition, NotFound
-from harness.evaluation_profile import FORMAL_EFFORT, FORMAL_MODEL
+from fastapi import FastAPI, Request, Response
+
+from harness.evaluation_profile import FORMAL_EFFORT, FORMAL_MODEL, validate_solver
 from harness.research_assessment import assessment_kind
 from harness.research_evaluation_formal import FormalEvaluationRunner, _read, packaged_origin
 from harness.research_scores import LIVE, SUITES, archive_name, describe, score_fields, verdict
@@ -206,18 +210,98 @@ class DesktopEvaluations:
     async def _credential(self):
         if self._key:
             return "environment", self._key
-        profile = await self.models.get(self.owner) if self.models else None
+        profile = await self.models.get(self.owner) if self.models and not hasattr(self.models, "profiles") else None
         if (profile and profile.get("base_url", "").rstrip("/") == "https://api.openai.com/v1"
                 and profile.get("model") == FORMAL_MODEL and profile.get("api_key", "").strip()):
             return "account", profile["api_key"].strip()
         return None, None
 
+    async def _choices(self):
+        rows, active = [], None
+        if hasattr(self.models, "profiles"):
+            profiles = await self.models.profiles(self.owner)
+            active = profiles.get("active_id")
+            for item in profiles["items"]:
+                try:
+                    validate_solver(item["model"], FORMAL_EFFORT)
+                except ValueError:
+                    continue
+                rows.append(dict(id=item["id"], name=item["name"], model=item["model"], source="account"))
+        source, _ = await self._credential()
+        if source:
+            rows.append(dict(id=source, name="", model=FORMAL_MODEL, source=source))
+        default = next((r for r in rows if r["id"] == active), None)
+        if default is None and source:
+            default = rows[-1]
+        return rows, default
+
     async def _authorized(self, plan):
+        if profile_id := plan.public.get("profile_id"):
+            await self.models.evaluation(self.owner, profile_id, revision=plan.account_binding)
+            return None
         source, key = await self._credential()
         if (not key or source != plan.public["model_source"]
                 or sha256(key.encode()).hexdigest() != plan.account_binding):
             raise InvalidTransition("评测模型已变更，请重新确认。")
         return key
+
+    @asynccontextmanager
+    async def _case_model(self, plan):
+        """One temporary, capped chat endpoint per case. The grader never receives its token."""
+        from scripts.harness.desktop_local_runtime import _listener, _origin, _server
+
+        info = plan.public
+        deps = dict(plan.dependencies)
+        if (info["model"], info["effort"]) != (FORMAL_MODEL, FORMAL_EFFORT):
+            deps.update(DARA_EVAL_DESKTOP_MODEL=info["model"], DARA_EVAL_DESKTOP_EFFORT=info["effort"])
+        if not info.get("profile_id"):
+            yield deps, lambda: self._authorized(plan)
+            return
+        token = secrets.token_urlsafe(32)
+        remaining = describe(info["suite"])[2]
+        api = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
+
+        @api.post("/v1/chat/completions")
+        async def complete(request: Request):
+            nonlocal remaining
+            if (not secrets.compare_digest(request.headers.get("authorization", ""), "Bearer " + token)
+                    or "origin" in request.headers or "cookie" in request.headers):
+                return Response(status_code=403)
+            if remaining <= 0 or self._stop.is_set():
+                return Response(status_code=429)
+            remaining -= 1
+            try:
+                payload = await request.json()
+                if not isinstance(payload, dict) or payload.get("model") != info["model"]:
+                    return Response(status_code=400)
+                return await self.models.evaluation(self.owner, info["profile_id"], revision=plan.account_binding,
+                                                    effort=info["effort"], payload=payload)
+            except (HarnessError, ValueError):
+                return Response(status_code=502)
+
+        async def dispatch():
+            await self._authorized(plan)
+            return token
+
+        with _listener() as sock:
+            server = _server(api)
+            serving = asyncio.create_task(server.serve(sockets=[sock]))
+            try:
+                async with asyncio.timeout(10):
+                    while not server.started:
+                        if serving.done():
+                            raise InvalidTransition("本机评测模型服务未就绪。")
+                        await asyncio.sleep(.02)
+                deps["DARA_EVAL_DESKTOP_RELAY"] = _origin(sock) + "/v1"
+                yield deps, dispatch
+            finally:
+                server.should_exit = True
+                await asyncio.gather(serving, return_exceptions=True)
+
+    async def _case(self, plan, task, root, output):
+        async with self._case_model(plan) as (deps, dispatch):
+            return await self.runner.run_selected(plan.inputs.suite, task, root, output, deps, dispatch,
+                                                  features=self.features)
 
     def _dependencies(self, suite):
         deps, reason = self.runner.selected_dependencies(self.state, suite)
@@ -245,14 +329,16 @@ class DesktopEvaluations:
     async def board(self, *, desktop):
         board = dict(mode="desktop" if desktop else "viewer")
         if desktop:
-            source, _ = await self._credential()
+            choices, default = await self._choices()
             async with self._listing:
                 if self._cards is None or monotonic() >= self._refresh:
                     self._cards = await asyncio.to_thread(self._catalog)
                     self._refresh = monotonic() + 30
             active = self.active if self.active and self.active.row["status"] in LIVE else None
-            board.update(active=active.public(True) if active else None, model=FORMAL_MODEL,
-                         effort=FORMAL_EFFORT, model_source=source, benchmarks=self._cards)
+            board.update(active=active.public(True) if active else None,
+                         model=default["model"] if default else FORMAL_MODEL,
+                         effort=FORMAL_EFFORT, model_source=default and default["source"],
+                         models=choices, default_profile=default and default["id"], benchmarks=self._cards)
         finished = (r for r in self.records.values() if r.row["status"] not in LIVE)
         rows = sorted(finished, key=lambda r: r.row["updated_at"], reverse=True)
         board["results"] = [item.public(desktop) for item in rows]
@@ -287,7 +373,7 @@ class DesktopEvaluations:
         if not index.ids or reason:
             raise InvalidRequest(reason or index.reason or "未找到可运行的题目。")
         if not source:
-            raise InvalidRequest("请在模型设置中选择 gpt-6.2-sol。")
+            raise InvalidRequest("请选择可用的评测模型。")
         output = self._get("output", output_ref) if output_ref else Directory.open(self.outputs)
         output.checked()
         selection = Selection.select(suite, folder, index, offset, count)
@@ -342,10 +428,28 @@ class DesktopEvaluations:
                 if action == "inspect":
                     return await asyncio.to_thread(self._inspect, suite, args["dataset_ref"])
                 if action == "prepare":
-                    source, key = await self._credential()
-                    binding = sha256(key.encode()).hexdigest() if key else ""
+                    choices, default = await self._choices()
+                    pick = args.get("profile_id")
+                    selected = next((r for r in choices if r["id"] == pick), None) if pick else default
+                    if not selected:
+                        raise InvalidRequest("请选择可用的评测模型。")
+                    source = selected["source"]
+                    effort = args.get("effort", FORMAL_EFFORT)
+                    validate_solver(selected["model"], effort)
+                    account = source == "account" and hasattr(self.models, "profiles")
+                    if account:
+                        pinned = await self.models.evaluation(self.owner, selected["id"])
+                        if selected["model"] != pinned["model"]:
+                            raise InvalidTransition("评测模型已变更，请重新确认。")
+                        binding = pinned["revision"]
+                    else:
+                        _, key = await self._credential()
+                        binding = sha256(key.encode()).hexdigest() if key else ""
                     plan = await asyncio.to_thread(self._prepare, suite, args["dataset_ref"], args.get("output_ref"),
                                                    args["offset"], args["count"], source, binding)
+                    plan.public.update(model=selected["model"], effort=effort)
+                    if account:
+                        plan.public["profile_id"] = selected["id"]
                     response = dict(plan.public, plan_id=self._issue("plan", plan, seconds=300))
                     if plan.known_pending is not None:
                         response["known_pending"] = plan.known_pending
@@ -373,7 +477,7 @@ class DesktopEvaluations:
             raise InvalidTransition("请重新确认评测。")
         info = plan.public
         label = describe(info["suite"])[0]
-        row = {k: info[k] for k in ("suite", "split", "planned", "total", "kind", "model", "max_calls")}
+        row = {k: info[k] for k in ("suite", "split", "planned", "total", "kind", "model", "effort", "max_calls")}
         row.update(id=name, source="local", label=label, status="running", created_at=_now(),
                    submitted=0, graded=0, passed=0, finished=0, errors=0, calls=0)
         record = Record(row, plan.output.child(name))
@@ -431,9 +535,7 @@ class DesktopEvaluations:
                 if self._stop.is_set():
                     break
                 output = record.output.checked() / f"case-{i:06}"
-                self._child = asyncio.create_task(self.runner.run_selected(
-                    selected.suite, task, root, output, plan.dependencies,
-                    lambda: self._authorized(plan), features=self.features))
+                self._child = asyncio.create_task(self._case(plan, task, root, output))
                 try:
                     status, problem, result = await self._child
                 except asyncio.CancelledError:
