@@ -21,6 +21,12 @@ from environments.benchmarks.harness_product.personal_m2_mempa_roles import (
 )
 
 
+def test_unknown_role_is_rejected_before_opening_the_archive(tmp_path):
+    assert native_call(tmp_path / "absent.zip", "unknown", {}) == {
+        "status": "blocked", "reason": "invalid_role_materials",
+    }
+
+
 @pytest.fixture
 def upstream():
     path = os.environ.get("DARA_MEMPA_TEST_ARCHIVE")

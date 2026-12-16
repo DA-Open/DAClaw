@@ -133,8 +133,10 @@ def _unpack_code(archive_path, work):
 
 def native_call(source, operation, payload, *, timeout=30, python=None):
     """Execute only pinned source and pass no solver credentials to the process."""
-    encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode()
-    if len(encoded) > 200_000:
+    if operation not in ("project", "judge", "capabilities", "verify_evidence"):
+        return {"status": "blocked", "reason": "invalid_role_materials"}
+    request_json = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    if len(request_json) > 200_000:
         raise ValueError("MemPABench role input exceeds the protocol limit")
     with TemporaryDirectory(prefix="dara-mempa-native-") as tmp:
         work = Path(tmp)
@@ -143,8 +145,9 @@ def native_call(source, operation, payload, *, timeout=30, python=None):
         env.update(HOME=str(work), USERPROFILE=str(work), TMPDIR=str(work))
         try:
             executable = str(Path(python).resolve(strict=True)) if python else sys.executable
-            completed = subprocess.run([executable, "-I", "-B", str(_NATIVE), operation, str(work)], input=encoded,
-                                       capture_output=True, timeout=timeout, env=env, cwd=work, check=False)
+            command = [executable, "-I", "-B", str(_NATIVE), operation, str(work)]
+            completed = subprocess.run(command, input=request_json, capture_output=True,
+                                       timeout=timeout, env=env, cwd=work, check=False)
         except (OSError, subprocess.TimeoutExpired):
             return {"status": "blocked", "reason": "native_role_unavailable"}
         if completed.returncode or len(completed.stdout) > 32_000:

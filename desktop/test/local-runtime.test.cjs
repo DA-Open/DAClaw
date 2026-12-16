@@ -130,6 +130,7 @@ test('the real launcher forwards only the selected evaluation credential in the 
   const root = path.resolve('payload');
   const options = {
     packaged: true, executable: path.join(root, 'shell', 'DaraOS.exe'), localAppData: folder,
+    resourcesPath: path.join(root, 'Resources'),
     environment: {
       SYSTEMROOT: process.env.SYSTEMROOT,
       DARA_EVAL_LOCAL_ENABLED: '1', DARA_EVAL_FORMAL_KEY_ENV: 'OPENAI_OFFICIAL_KEY',
