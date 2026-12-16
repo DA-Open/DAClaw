@@ -1,4 +1,6 @@
 .dara-workbench {
+  /* Keep absolute screen-reader labels within the scrollable results pane. */
+  position: relative;
   container: research-workbench / inline-size;
   max-width: 1020px;
   margin-inline: auto;

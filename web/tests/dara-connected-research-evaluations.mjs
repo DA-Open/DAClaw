@@ -20,6 +20,29 @@ async function assertDisabledContrast(button) {
   assert.ok(contrast.ratio >= 4.5, `disabled contrast ${contrast.ratio}`);
 }
 
+test("long score lists scroll inside the research pane without moving the document", async t => {
+  const results = Array.from({ length: 35 }, (_, i) => row({ id: "score-" + i }));
+  const { page } = await preview(t, { handle: ({ path }) =>
+    path === resource ? { json: { mode: "viewer", results } } : undefined });
+  await page.goto(origin + base);
+  const last = page.locator(".dara-workbench-scores tbody tr").last();
+  await last.waitFor();
+  for (const width of [720, 1280, 390]) {
+    await page.setViewportSize({ width, height: 889 });
+    await last.scrollIntoViewIfNeeded();
+    const layout = await last.evaluate(el => {
+      const pane = el.closest(".dara-research-content");
+      const rect = el.getBoundingClientRect();
+      return {
+        pageOverflow: document.documentElement.scrollHeight - innerHeight,
+        scrolled: pane.scrollTop > 0,
+        visible: rect.top >= pane.getBoundingClientRect().top && rect.bottom <= innerHeight + 1,
+      };
+    });
+    assert.ok(layout.pageOverflow <= 1 && layout.scrolled && layout.visible, JSON.stringify({ width, ...layout }));
+  }
+});
+
 test("web and legacy URLs show authorized scores, a true zero, and no execution actions", async t => {
   const { page, calls } = await preview(t, { handle: ({ path }) => path === resource ? { json: {
     mode: "viewer", results: [row(), row({ id: "review", label: "待评分记录", kind: "human",
