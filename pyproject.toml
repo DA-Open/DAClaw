@@ -100,10 +100,12 @@ harness = [
 # The self-contained Windows desktop has neither system zoneinfo data nor the
 # full DataAgent extra. Keep its existing XLSX profile backend available.
 harness-windows = [
+  "lxml>=6,<7", "scipy>=1.15,<2",
   "pandas>=1.5.0,<3; sys_platform == 'win32'",
   "tzdata>=2025.3; sys_platform == 'win32'",
 ]
 harness-macos = [
+  "lxml>=6,<7", "scipy>=1.15,<2",
   "pandas>=1.5.0,<3; sys_platform == 'darwin'",
   "tzdata>=2025.3; sys_platform == 'darwin'",
 ]

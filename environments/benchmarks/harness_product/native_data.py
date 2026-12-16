@@ -14,10 +14,13 @@ from zipfile import ZipFile
 from harness.contracts import Limits
 from harness.runtime.models import ScriptedModelAdapter, result_step, tool_step
 
+from .data_delivery import TableExportUnavailable, verified_query_refs
 from .demo import tool_text
 from .extended_data import _independent_judge
-from .native_data_inputs import Archive, DATASETS, DS_ARCHIVE, LFS, disk_path, inspect_cases
-from .product import FORMAL_MODEL, RecordingModel, is_verified, loopback_url, model_for, record_task, upload_sources, write_json
+from .native_data_inputs import (Archive, DATASETS, DS_ARCHIVE, DS_REVIEWED_INPUTS, DS_SOURCE_SHA, LFS,
+                                 disk_path, inspect_cases, sha256_file)
+from .product import (FORMAL_MODEL, RecordingModel, is_verified, loopback_url, model_for, published_reply_text,
+                      record_task, upload_sources, write_json)
 from .session import product_session
 
 
@@ -145,7 +148,9 @@ async def _project(runtime, model, prompt, files, binding, *, limits=LIMITS, que
         task = await record_task(api, system, report)
         page = (await api.get(endpoint, params={"around": receipt["reply_id"]})).raise_for_status().json()
         reply, = (item for item in page["items"] if item["id"] == receipt["reply_id"])
-        answer = (reply.get("text") or "").strip()
+        published = reply["status"] == "succeeded" and task["status"] == "succeeded" and is_verified(task)
+        text = await published_reply_text(api, endpoint, reply, task["result_ref"]) if published else reply.get("text")
+        answer = (text or "").strip()
         tool_results = []
         for step in task["steps"]:
             if step["type"] == "tool_action" and (ref := step.get("result_ref")):
@@ -160,14 +165,15 @@ async def _project(runtime, model, prompt, files, binding, *, limits=LIMITS, que
             if (meta["row_count"] != 1 or meta["row_count_capped"] or
                     rows != [["period", "answer"], [query["period"], answer]] or query["answer"] != answer):
                 raise RuntimeError("operator control reply differs from the persisted scalar query result")
-        verified = reply["status"] == "succeeded" and bool(answer) and is_verified(task)
+        verified = published and bool(answer)
         component = None
         if query_columns:
-            cited_queries = ({ref for verdict in task["verification"] if verdict["result_ref"] == task["result_ref"]
-                              for check in verdict["checks"]
-                              if check["id"] == "query_evidence" and check["status"] == "passed"
-                              for ref in check["evidence_refs"]} if verified else None)
-            component = await _query_component(api, tool_results, query_columns, cited_queries)
+            try:
+                cited_queries = verified_query_refs(task) if verified else set()
+            except TableExportUnavailable as error:
+                component = {"error": str(error)}
+            else:
+                component = await _query_component(api, tool_results, query_columns, cited_queries)
         return {"receipt": receipt, "task": task, "routes": routes, "reply_status": reply["status"],
                 "verified": verified,
                 "model_calls": model.calls, "tool_results": tool_results, "answer": answer,
@@ -176,7 +182,7 @@ async def _project(runtime, model, prompt, files, binding, *, limits=LIMITS, que
                 **({"query_component": component} if query_columns else {})}
 
 
-async def _query_component(api, results, columns, cited_queries=None):
+async def _query_component(api, results, columns, cited_queries):
     for step in reversed(results):
         if step["tool"] != "data.query" or step["status"] != "succeeded":
             continue
@@ -184,7 +190,7 @@ async def _query_component(api, results, columns, cited_queries=None):
         if tuple(data.get("columns", [])) != columns or not data.get("query_ref"):
             continue
         ref = data["query_ref"]
-        if cited_queries is not None and ref not in cited_queries:
+        if ref not in cited_queries:
             continue
         response = await api.get(f"/artifacts/{ref}")
         if not response.is_success:
@@ -198,7 +204,7 @@ async def _query_component(api, results, columns, cited_queries=None):
                 tuple(rows[0]) != columns or any(len(row) != len(columns) for row in rows)):
             return {"query_ref": ref, "error": "CSV does not match the uncapped query receipt"}
         return {"query_ref": ref, "row_count": meta["row_count"], "csv": response.text,
-                "cited_in_verified_reply": cited_queries is not None}
+                "cited_in_verified_reply": True}
     return {"error": "no eligible query returned the required output columns"}
 
 
@@ -224,12 +230,17 @@ async def _execute(args, root, case, files):
     return result
 
 
-async def _score(dataset, root, case_id, answer, out):
+async def _score(dataset, root, case_id, answer, out, *, reviewed_only=True):
+    pins = ()
+    if dataset == "dsbench" and reviewed_only:
+        if case_id not in DS_REVIEWED_INPUTS:
+            raise ValueError("DSBench task has no approved input review")
+        pins = (DS_SOURCE_SHA,)
     candidate = out / "candidate.json"
     result = out / "score.json"
     write_json(candidate, {"id": case_id, "answer": answer})
     await _independent_judge(str(Path(__file__).with_name("native_data_grader.py")), dataset, str(root),
-                             str(candidate), str(result))
+                             str(candidate), str(result), *pins)
     return json.loads(result.read_bytes())
 
 
@@ -247,7 +258,15 @@ async def _run(args, *, grade_after=True):
         return summary
 
     root = _root(args.data, args.dataset)
+    expected = getattr(args, "reviewed_digest", None)
+    if args.dataset == "dsbench" and expected:
+        if expected != DS_REVIEWED_INPUTS.get(args.case_id):
+            raise ValueError("DSBench task has no matching input review")
+        if sha256_file(disk_path(root, "source.zip")) != DS_SOURCE_SHA:
+            raise ValueError("reviewed DSBench source archive changed")
     case = _select(root, args.dataset, args.case_id)
+    if expected and args.dataset == "dsbench" and case.details.get("attachment_archive") != DS_ARCHIVE:
+        raise ValueError("reviewed DSBench inputs require the original attachment archive")
     pending_review = (args.command in {"control", "solve"} and case.details.get("requires_input_review") and
                       not args.reviewed_inputs)
     if not case.ready or pending_review:
@@ -256,7 +275,6 @@ async def _run(args, *, grade_after=True):
         write_json(out / "summary.json", result)
         return result
     files, visible = _solve_inputs(root, case)
-    expected = getattr(args, "reviewed_digest", None)
     if expected and sha256(json.dumps(visible, sort_keys=True).encode()).hexdigest() != expected:
         raise ValueError("reviewed sample question or workbook changed")
     out.mkdir(parents=True, exist_ok=False)
@@ -270,7 +288,9 @@ async def _run(args, *, grade_after=True):
 
     result = await _execute(args, root, case, files)
     queried = any(call["tool"] == "data.query" and call["status"] == "succeeded" for call in result["tool_results"])
-    score = await _score(args.dataset, root, case.id, result["answer"], out) if grade_after and result["verified"] and queried else None
+    score = None
+    if grade_after and result["verified"] and queried:
+        score = await _score(args.dataset, root, case.id, result["answer"], out, reviewed_only=bool(expected))
     summary = {"dataset": args.dataset, "id": case.id, "status": "scored" if score and score["scored"] else
                "verified_unscored" if result["verified"] else "product_unverified",
                "path": "operator_sql_control" if args.command == "control" else model_path(args),

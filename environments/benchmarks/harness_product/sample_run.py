@@ -8,7 +8,8 @@ import time
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
-from harness.research_benchmarks import PERSONAL, SAMPLES
+from harness.research_benchmarks import PERSONAL, SAMPLES, selected_sample
+from harness.research_evaluation_formal import miulife_submission_matches
 from .product import FORMAL_MODEL, digest, formal_config, run_case, track_attempts, write_json
 from .trial import run_metadata
 
@@ -71,8 +72,8 @@ async def _miu(bank, out, spec):
         bank / "official/miulife/source.zip", out, int(spec.task), spec.calls,
         variant="same_model_low", user=RoleEndpoint(config.base_url.rstrip("/"), config.api_key()),
     )
-    verified = result["status"] == "submitted" and result["completed"] is True and bool(result.get("submission_sha256"))
-    return result["model_calls"], verified, "run.json"
+    calls = result["model_calls"]
+    return calls, miulife_submission_matches(result, spec.task, calls), "run.json"
 
 
 async def _text_only(suite, bank, out, spec):
@@ -87,7 +88,10 @@ async def _text_only(suite, bank, out, spec):
         candidates = [r for r in table.to_pylist() if str(r["Level"]) == "1" and not r["file_name"]]
         if not candidates:
             raise ValueError("no eligible text task")
-        row = min(candidates, key=lambda r: str(r["task_id"]))
+        if spec is SAMPLES[suite]:
+            row = min(candidates, key=lambda r: str(r["task_id"]))
+        else:
+            row, = (r for r in candidates if str(r["task_id"]) == spec.task)
         identity, question = row["task_id"], row["Question"]
     else:
         probe = _prepare(folder, suite, spec.task)
@@ -124,6 +128,9 @@ async def generate(suite, bank, out, spec):
     if suite in {"gaia", "datascibench"}:
         return await _text_only(suite, bank, out, spec)
     if suite in {"longmemeval", "memoryagentbench"}:
+        if spec is not SAMPLES[suite]:
+            from .batch_memory import generate_memory
+            return await generate_memory(suite, bank, out, spec)
         return await _memory(suite, bank, out, spec)
     if suite in {"agenticdatabench", "dacomp-da"}:
         return await _report(suite, bank, out, spec)
@@ -146,10 +153,13 @@ async def generate(suite, bank, out, spec):
         return result["model_calls"], result["product_verified"] and result["id"] == spec.task, "product-evidence.json"
     if suite in {"dsbench", "dataagentbench"}:
         from . import native_data
-        if suite == "dsbench" and spec.task == "00000034/question5":
-            # Reviewed one visible sales sheet, its exact file digest and the public question.
+        if suite == "dsbench":
+            from .native_data_inputs import DS_REVIEWED_INPUTS
+
+            if spec.task not in DS_REVIEWED_INPUTS:
+                raise ValueError("DSBench task has no approved input review")
             args.reviewed_inputs = True
-            args.reviewed_digest = "855a4c3948ba3aa3b97dcabd3c859db4493dc4425dc68fb407bad6cf76a432c6"
+            args.reviewed_digest = DS_REVIEWED_INPUTS[spec.task]
         result = await native_data._run(args, grade_after=False)
         ok = result.get("id") == spec.task and result.get("product_verified") and result.get("successful_data_query")
         return result.get("model_calls", 0), bool(ok), "product-evidence.json"
@@ -190,8 +200,8 @@ def _failure_code(out, calls, limit):
     return "model_budget_exhausted" if calls == limit else None
 
 
-async def run(suite, bank, target):
-    spec = SAMPLES[suite]
+async def run(suite, bank, target, *, case_id=None):
+    spec = selected_sample(suite, case_id)
     if not spec.calls or spec.blocked:
         raise ValueError("no executable sample")
     formal_config().api_key()
@@ -225,6 +235,8 @@ if __name__ == "__main__":
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("stage", choices=["solve"])
     parser.add_argument("--suite", choices=tuple(SAMPLES), required=True)
+    parser.add_argument("--case-id")
     parser.add_argument("--formal-gpt", action="store_true", required=True)
     arguments = parser.parse_args()
-    asyncio.run(run(arguments.suite, arguments.root.resolve(strict=True), arguments.output.resolve()))
+    asyncio.run(run(arguments.suite, arguments.root.resolve(strict=True), arguments.output.resolve(),
+                    case_id=arguments.case_id))

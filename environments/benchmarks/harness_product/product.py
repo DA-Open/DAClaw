@@ -211,6 +211,18 @@ def is_verified(task):
                for v in task["verification"])
 
 
+async def published_reply_text(api, messages_url, reply, result_ref, *, force_full=False):
+    if not force_full and not reply.get("preview_truncated"):
+        return reply.get("text")
+    path = f"{messages_url}/{reply['id']}/artifacts/{result_ref}/view"
+    if reply.get("full_text_url") != path:
+        raise RuntimeError("missing owner-authorized full reply")
+    response = (await api.get(path)).raise_for_status()
+    if response.headers.get("content-type", "").split(";", 1)[0] != "text/plain":
+        raise RuntimeError("expected a plain-text full reply")
+    return response.content.decode("utf-8")
+
+
 async def upload_sources(api, pid, files):
     for number, (name, body) in enumerate(files):
         await_request = await api.post(f"/foreground/projects/{pid}/uploads", params={"filename": name},
@@ -306,15 +318,8 @@ class ProductCase:
                      and is_verified(last) and (not self.case.transform or link["phase"] == "succeeded"))
         if not delivered:
             return receipt, None, None
-        text = reply.get("text")
-        if self.case.suite == "dacomp-da" or reply.get("preview_truncated"):
-            path = f"{endpoint}/messages/{reply['id']}/artifacts/{last['result_ref']}/view"
-            if reply.get("full_text_url") != path:
-                raise RuntimeError("missing owner-authorized full reply")
-            response = (await self.api.get(path)).raise_for_status()
-            if response.headers.get("content-type", "").split(";", 1)[0] != "text/plain":
-                raise RuntimeError("expected a plain-text full reply")
-            text = response.content.decode("utf-8")
+        text = await published_reply_text(self.api, endpoint + "/messages", reply, last["result_ref"],
+                                          force_full=self.case.suite == "dacomp-da")
         if not isinstance(text, str) or not text.strip():
             raise RuntimeError("missing published reply text")
         if self.case.suite in {"longmemeval", "trial-text"}:

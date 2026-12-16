@@ -29,6 +29,7 @@ DV_COLUMNS = ("Type", "Low (0-10)", "Medium (10-50)", "High (50-100)", "Very Hig
 CLAWSOURCES = ("assets/database/enterprise/company_profile.csv",
                "assets/database/enterprise/company_operation_status.csv",
                "assets/database/bilingual_translation_english_chinese.json")
+_BOUND_COMPONENTS = {"dataclawbench", "dv-world"}
 
 
 @dataclass
@@ -160,25 +161,31 @@ async def _ask(runtime, model, message, limits):
 async def _score(root, dataset, case_id, evidence, out):
     if dataset == "bird-interact":
         return None
-    candidate = out / "candidate.json"
+    if dataset in _BOUND_COMPONENTS and (evidence.get("dataset"), evidence.get("task_id")) != (dataset, case_id):
+        raise ValueError("component submission belongs to a different task")
+    target = out / "score.json"
     if dataset == "dv-world":
         component = evidence.get("query_component", {})
-        if "csv" not in component:
+        if not evidence["verified"] or component.get("cited_in_verified_reply") is not True or not component.get("csv"):
             return None
         (out / "candidate.csv").write_text(component["csv"], encoding="utf-8", newline="")
         await _independent_judge(str(Path(__file__).with_name("extended_data_grader.py")), "dv-table",
                                  str(root / "source.zip"), str(root / "hf/DV-Evol/gold" / case_id / "gold.csv"),
-                                 str(out / "candidate.csv"), str(out / "score.json"))
-        return json.loads((out / "score.json").read_bytes())
-    if dataset == "dataclawbench" and (not evidence["verified"] or not any(
-            step["tool"] == "data.query" and step["status"] == "succeeded" for step in evidence["tool_results"])):
-        return None
-    if not evidence["verified"] or not evidence["answer"]:
-        return None
-    write_json(candidate, {"id": case_id, "answer": evidence["answer"]})
-    await _independent_judge(str(Path(__file__).with_name("native_data_components.py")), dataset,
-                             str(root), str(candidate), str(out / "score.json"))
-    return json.loads((out / "score.json").read_bytes())
+                                 str(out / "candidate.csv"), str(target))
+    else:
+        if not evidence["verified"] or not evidence["answer"]:
+            return None
+        if dataset == "dataclawbench" and not any(
+                step["tool"] == "data.query" and step["status"] == "succeeded" for step in evidence["tool_results"]):
+            return None
+        candidate = out / "candidate.json"
+        write_json(candidate, {"id": case_id, "answer": evidence["answer"]})
+        await _independent_judge(str(Path(__file__).with_name("native_data_components.py")), dataset,
+                                 str(root), str(candidate), str(target))
+    score = json.loads(target.read_bytes())
+    if score.get("id", score.get("case")) != case_id:
+        raise ValueError("component score belongs to a different task")
+    return score
 
 
 def _outcome(dataset, evidence, score):
@@ -219,6 +226,11 @@ async def _run(args, *, grade_after=True):
         if json.loads((run / "visible-input.json").read_bytes()) != visible:
             raise ValueError("saved run inputs differ from this benchmark probe")
         evidence = json.loads((run / "product-evidence.json").read_bytes())
+        if dataset in _BOUND_COMPONENTS and "dataset" not in evidence and "task_id" not in evidence:
+            previous = json.loads((run / "summary.json").read_bytes())
+            if (previous.get("dataset"), previous.get("id")) != (dataset, args.case_id):
+                raise ValueError("saved run belongs to a different task")
+            evidence.update(dataset=dataset, task_id=args.case_id)
         score = await _score(root, dataset, args.case_id, evidence, out)
         summary.update(path="offline_rescore", source_run=str(run), new_model_calls=0, **_usage(evidence),
                        product_verified=evidence["verified"], score=score, status=_outcome(dataset, evidence, score))
@@ -231,6 +243,8 @@ async def _run(args, *, grade_after=True):
                 evidence = (await _project(runtime, model, probe.message, probe.files, [], limits=limits,
                                            query_columns=probe.columns) if probe.files
                             else await _ask(runtime, model, probe.message, limits))
+        if dataset in _BOUND_COMPONENTS:
+            evidence.update(dataset=dataset, task_id=args.case_id)
         write_json(out / "product-evidence.json", evidence)
         summary.update(path=model_path(args), model=args.model, **_usage(evidence), product_verified=evidence["verified"])
         try:

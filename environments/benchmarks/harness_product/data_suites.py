@@ -157,7 +157,7 @@ def compare(root, row, submission):
         python = Path(os.environ.get("DARA_METRIC_PYTHON", sys.executable))
         if not python.is_absolute() or not python.is_file():
             raise ValueError("expected an absolute metric interpreter")
-        child = subprocess.run([str(python), "-I", "-X", "utf8", "-c",
+        child = subprocess.run([str(python), "-I", "-B", "-X", "utf8", "-c",
                                 "import json,runpy,sys; f=runpy.run_path('metric.py')['compare_csv']; "
                                 "print(json.dumps(float(f('output.csv','gold.csv',**json.load(sys.stdin))['score'])))"],
                                cwd=work, env=env, timeout=180, capture_output=True, input=json.dumps(options).encode())

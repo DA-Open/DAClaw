@@ -58,9 +58,11 @@ Set-Content -LiteralPath (Join-Path $application 'benchmark-revision.txt') -Valu
 $scriptOutput = Join-Path $application 'scripts/harness'
 New-Item -ItemType Directory -Path $scriptOutput | Out-Null
 Get-ChildItem -LiteralPath (Join-Path $snapshot 'scripts/harness') -File | Where-Object {
-    $_.Name -match '^(desktop_.*|local_.*|personal_device_bridge|remote_folder_bridge)\.py$'
+    $_.Name -match '^(desktop_.*|local_.*|personal_device_bridge|remote_folder_bridge|evaluation_downloads)\.py$' -or
+        $_.Name -eq 'evaluation_downloads_sources.json'
 } | Copy-Item -Destination $scriptOutput
-foreach ($name in @('desktop_local_runtime.py', 'remote_folder_bridge.py')) {
+foreach ($name in @('desktop_local_runtime.py', 'remote_folder_bridge.py', 'desktop_evaluations.py',
+    'desktop_evaluation_data.py', 'evaluation_downloads.py', 'evaluation_downloads_sources.json')) {
     if (!(Test-Path -LiteralPath (Join-Path $scriptOutput $name))) { throw "Source revision lacks $name." }
 }
 
@@ -98,7 +100,8 @@ from io import BytesIO
 from pathlib import Path
 from zoneinfo import ZoneInfo, reset_tzpath
 
-import tkinter, asyncpg, duckdb, pyarrow, cryptography, pandas, tzdata
+import tkinter, asyncpg, duckdb, pyarrow, cryptography, pandas, tzdata, scipy
+from lxml import etree
 from openpyxl import Workbook
 
 assert not site.ENABLE_USER_SITE

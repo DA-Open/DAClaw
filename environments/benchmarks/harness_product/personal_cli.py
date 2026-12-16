@@ -34,7 +34,13 @@ def _score_saved(data, predictions, out):
     return json.loads(output.read_text(encoding="utf-8"))
 
 
-async def execute(dataset, action, data, out, *, limit, predictions=None, question_cap=None):
+async def execute(dataset, action, data, out, *, limit, predictions=None, question_cap=None,
+                  task=None, max_calls=None):
+    if task is not None and (_MODULES.get(dataset) != "personal_m1" or action not in {"formal", "smoke"}
+                             or limit != 1 or question_cap is not None or not isinstance(task, str) or not task):
+        raise ValueError("task selection is available for one M1 run")
+    if max_calls is not None and (task is None or type(max_calls) is not int or not 1 <= max_calls <= 20):
+        raise ValueError("invalid single-task call limit")
     if question_cap is not None and (dataset != "memoryagentbench" or action != "formal"
                                      or type(question_cap) is not int or question_cap < 1):
         raise ValueError("question cap requires a positive count for MemoryAgentBench formal generation")
@@ -65,6 +71,8 @@ async def execute(dataset, action, data, out, *, limit, predictions=None, questi
         result = _score_saved(data, predictions.resolve(strict=True), out)
     else:
         options = {"question_cap": question_cap} if question_cap is not None else {}
+        if task is not None:
+            options.update(task=task, max_calls=max_calls)
         result = await module.run(dataset, data, out, action=action, limit=limit or 1, **options)
     receipt = {"schema_version": 1, "dataset": dataset, "action": action, "limit": limit, "data_path": str(data),
                "formal_model": FORMAL_MODEL, "formal_reasoning_effort": "low", "result": result}
@@ -84,9 +92,11 @@ def main(argv=None):
     parser.add_argument("--limit", type=int, help="maximum selected cases for inspect, smoke or formal")
     parser.add_argument("--question-cap", type=int, help="MemoryAgentBench maximum total queries across selected cases")
     parser.add_argument("--predictions", type=Path, help="MemoryAgentBench saved upstream-format predictions")
+    parser.add_argument("--task", help="exact LongMemEval or MemoryAgentBench task ID")
     args = parser.parse_args(argv)
     receipt = asyncio.run(execute(args.dataset, args.action, args.data, args.out,
-                                  limit=args.limit, predictions=args.predictions, question_cap=args.question_cap))
+                                  limit=1 if args.task is not None and args.limit is None else args.limit,
+                                  predictions=args.predictions, question_cap=args.question_cap, task=args.task))
     print(json.dumps(receipt, ensure_ascii=False, allow_nan=False))
     return 2 if args.action == "formal" and receipt["result"].get("status") == "blocked" else 0
 

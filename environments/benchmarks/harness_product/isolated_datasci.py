@@ -9,6 +9,8 @@ from . import native_data_components as components
 
 
 _IMAGE = "sha256:24ef6039a85290aae6d144b453b4cd8a668499b353097d4cd3bfdec1eda03728"
+RUNTIME_ENV = "DARA_EVAL_DATASCI_RUNTIME"
+_RUNTIME = "wsl-ubuntu-docker"
 # Transfer only the reviewed grading module and the single test case via stdin.
 _EXECUTE = """import json,sys
 grader, metric, answer = json.load(sys.stdin)
@@ -30,8 +32,18 @@ def _verdict(report):
     return not any(counts) and all(row["passed"] for row in metrics)
 
 
+def wsl_launcher(environ):
+    """Check the launcher without starting WSL, Docker or the pinned image."""
+    if os.name != "nt" or environ.get(RUNTIME_ENV) != _RUNTIME:
+        return None
+    system = Path(environ.get("SYSTEMROOT", ""))
+    launcher = system / "System32/wsl.exe"
+    return launcher if system.is_absolute() and launcher.is_file() else None
+
+
 def score(folder, case, evidence):
-    if os.environ.get("DARA_EVAL_DATASCI_RUNTIME") != "wsl-ubuntu-docker" or os.name != "nt":
+    launcher = wsl_launcher(os.environ)
+    if launcher is None:
         return None
     if evidence.get("task_id") != case or evidence.get("verified") is not True:
         raise ValueError("unbound function")
@@ -39,7 +51,7 @@ def score(folder, case, evidence):
         return None
     metric = components._datasci_metric(folder, case)
     grader = Path(components.__file__).read_text(encoding="utf-8")
-    command = [str(Path(os.environ["SYSTEMROOT"]) / "System32/wsl.exe"), "-d", "Ubuntu-22.04", "--exec", "docker"]
+    command = [str(launcher), "-d", "Ubuntu-22.04", "--exec", "docker"]
     name = "dara-unit-" + uuid4().hex
     flags = ["run", "-i", "--rm", "--name", name, "--pull=never", "--network=none", "--read-only",
              "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=24", "--memory=384m",

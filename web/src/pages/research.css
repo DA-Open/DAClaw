@@ -1,5 +1,5 @@
 /* The formal workbench shares the chat palette, including the sidebar. */
-.dara-workspace[data-route="research"]:not(:has(.dara-formal-evaluation)) {
+.dara-workspace[data-route="research"]:not(:has(.dara-formal-evaluation, .dara-workbench)) {
   --dara-paper: #fff;
   --dara-side: #f5f5f5;
   --dara-card: #fff;
@@ -12,7 +12,7 @@
   --dara-on-accent: #fff;
   --dara-shadow: 0 14px 42px -24px #0005;
 }
-.dara-workspace[data-route="research"][data-theme="dark"]:not(:has(.dara-formal-evaluation)) {
+.dara-workspace[data-route="research"][data-theme="dark"]:not(:has(.dara-formal-evaluation, .dara-workbench)) {
   --dara-paper: #000;
   --dara-side: #101010;
   --dara-card: #151515;

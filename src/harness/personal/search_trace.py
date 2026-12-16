@@ -3,7 +3,7 @@ import json
 
 from ..contracts import ActionStatus, NotFound, TaskStatus
 from ..dialogue_presentation import redact_text
-from ..dialogue_web import PUBLIC_PAGE_TOOL, PUBLIC_WEB_TOOL, search_plan
+from ..dialogue_web import PUBLIC_PAGE_TOOL, PUBLIC_WEB_TOOL
 from ..results.checkers import successful_tool_results
 from .web_page import normalize_public_url
 
@@ -14,8 +14,16 @@ async def _steps(repos, task):
                    and a.status != ActionStatus.PLANNED), key=lambda a: (a.created_at, a.logical_key))
 
 
-async def search_revision(repos, task):
-    return [(a.id, a.status.value) for a in await _steps(repos, task)]
+def _requests(row):
+    view = row["projection"]
+    return json.loads(view).get("web_requests", {}) if view.startswith("{") else {}
+
+
+async def search_revision(repos, task, row):
+    actions = await _steps(repos, task)
+    sent = _requests(row)
+    return {"search": [(a.id, a.status.value) for a in actions],
+            "web_requests": {a.id: sent[a.id] for a in actions if a.id in sent and a.status == ActionStatus.RUNNING}}
 
 
 def _url(value):
@@ -25,7 +33,7 @@ def _url(value):
         return None
 
 
-async def search_trace(dialogue, actor, conversation, row, task):
+async def search_trace(dialogue, actor, row, task):
     """Never expose model drafts, arbitrary tool arguments, page bodies or internal references."""
     if task.actor_id != actor.actor_id or task.scope_id != actor.scope_id or task.id != row["task_id"]:
         return None
@@ -41,12 +49,10 @@ async def search_trace(dialogue, actor, conversation, row, task):
             results = await successful_tool_results([action], artifacts, actor, task.id, action.tool)
             data = (results[0][1].data or {}) if results else {}
             if action.tool == PUBLIC_WEB_TOOL:
-                terms = data.get("executed_queries", data.get("query_plan", []))
+                terms = data.get("executed_queries", ())
                 if running:
                     phase = "searching"
-                    if not queries:
-                        plan = await search_plan(dialogue, actor, conversation, row, task.created_at)
-                        terms = plan.queries if plan else []
+                    terms = _requests(row).get(action.id, ())
                 for term in terms:
                     if isinstance(term, str):
                         queries[redact_text(term)[:180]] = None

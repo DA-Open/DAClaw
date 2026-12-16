@@ -68,9 +68,20 @@ LongMemEval 选择 `--suite longmemeval`，省略 `--data-root`。模型调用�
 - 正式表格题与日常「项目数据 → 填充公式」共用 `tools/formula_workbook.py` 的单表投影、公式验证和副本生成。原题校验、尝试次数和评分保留在评测侧。模拟集合和项目表的排序预览共用 `collection_view.py` 的读取约束，前者查模拟应用，后者通过项目的审计查询按整表排名。日常站内定时任务的单独暂停与模拟跨应用冲突恢复共用 `cross_app.reconcile`，真实飞书和设备任务保持原有授权与执行流程。
 - 新功能需同时覆盖日常入口、独立评测输入、拒绝或缺证据的反例。用 `tests/environments/benchmarks/test_product_parity.py` 与 `tests/harness_runtime/scenarios/test_shared_product_operations.py` 验证，另跑相应功能的日常场景。仅接通适配器、仅完成环境探测、只用脚本模型通过，都不足以宣称正式得分或已接入真实外部服务。
 
-## 科研页统一执行与复核
+## Local workbench
 
-从「科研 → 评测执行」的离线区选择一至两张卡。离线区仅执行下表中的固定验证，API 与 Scheduler 需配置同一个专用目录并使用含本包的源码环境。PostgreSQL 按项目流程迁移到最新版本。接口、租约、取消与历史见 [Harness 接入说明](../../../src/harness/README.md)。生产包缺模块、样例或运行时会标明不可用。
+连接 Harness 后，打开「科研 → 评测」。浏览器仅显示本人可见的成绩，管理员可以[导入成绩摘要](../../../docker/harness/README.md#score-import)。下列操作在受管桌面应用里完成。
+
+1. 选择基准，再点「选择数据」。可以选题库根目录、`official` 或相应基准目录。带「获取数据」的条目支持核对下载来源和大小后选定保存位置。其他基准从来源主页申请或准备材料，应用不代为接受条款。
+2. 检查可选题量、起始位置和本次题数。部分基准只开放核验过的样题。按需更改结果目录，默认保存在桌面应用数据目录下的 `evaluations/<账号目录>/results`。启动前核对评分类型与请求上限。
+3. 使用账号中配置的官方 `gpt-6.2-sol` 模型，或启动前显式设置 `DARA_EVAL_LOCAL_ENABLED=1` 并指定 `DARA_EVAL_FORMAL_KEY_ENV` 为 `OPENAI_OFFICIAL_KEY` 或 `OPENAI_API_KEY`，并在该环境变量内提供相应凭据。选择目录和预检不会调用模型。确认运行后，执行器串行处理本批任务，支持停止。
+4. 查看通过数、已评分数、已提交数和错误数。缺少裁判或等待人工审核不计为答错。每批独立保存 `manifest.json`、逐题回执与过程文件。对外分享前只取 `score.json`，它保留统计和版本，不含原始输入和解答。
+
+SpreadsheetBench 的 Windows 判分仅覆盖受支持的工作簿，需配置 LibreOffice 和受信任裁判。Linux 的隔离 UNO 另有依赖。macOS 支持生成候选文件，表格与 DataSciBench 的本地评分为待评。通过环境变量提供可选评测运行时时，桌面进程同样需要 `DARA_EVAL_LOCAL_ENABLED=1`。清单预检不能证明外部模拟器和裁判能成功执行。
+
+## 内部离线回归
+
+下表为工程回归使用的固定验证。API 与 Scheduler 需配置同一个专用目录并使用含本包的源码环境。PostgreSQL 按项目流程迁移到最新版本。接口、租约、取消与历史见 [Harness 接入说明](../../../src/harness/README.md)。生产包缺模块、样例或运行时会标明不可用。
 
 | 卡 | 实际路径 | 不能由此得出的结论 |
 | --- | --- | --- |
@@ -178,13 +189,13 @@ BANK 指 Dara-Benchmarks 根目录。任何单题通过都不等于整个题库�
 
 ### 24 项固定样本入口
 
-[服务端启用与限额](../../../src/harness/README.md#formal-evaluation)要求 API 与调度器使用同一份配置。默认关闭。由获准的账号读取 `GET /research/evaluations/formal/catalog`。使用 `benchmarks` 的每项设置，兼容字段 `cards` 只列出上述两项。固定题见 [注册表](../../../src/harness/research_benchmarks.py)。`POST /research/evaluations/formal/runs` 使用 `Idempotency-Key` 请求头与仅含 `suite`、`confirm_paid=true` 的请求体。题库、指令、模型配置和凭据均由服务端管理。
+以下旧版单题接口面向内部客户端。[服务端启用与限额](../../../src/harness/README.md#formal-evaluation)要求 API 与调度器使用同一份配置。默认关闭。由获准的账号读取 `GET /research/evaluations/formal/catalog`。使用 `benchmarks` 的每项设置，兼容字段 `cards` 只列出上述两项。固定题见 [注册表](../../../src/harness/research_benchmarks.py)。`POST /research/evaluations/formal/runs` 使用 `Idempotency-Key` 请求头与仅含 `suite`、`confirm_paid=true` 的请求体。题库、指令、模型配置和凭据均由服务端管理。
 
 - 提交前看 `available`、`inputs`、`assessment_kind` 和该项的 `max_model_calls`。材料状态仅针对登记的样本和输入范围。可启动只表示初步依赖检查通过。
 - 回读时先检查任务状态，再查 `result.grading`、`result.assessment` 与提交摘要。`sample` 也可能有单题判分。局部核验、待评或没有提交的结果须单列。旧回执可能没有 `result.build` 或用量信息，不能推断版本或填零。
 - Spider 2.0 的固定样本需要 `official/spider2/replay` 的 SQLite 副本、固定评估器和参考结果才能比对实际查询结果。缺少这些材料时最多验证编译。DataSciBench 需 `DARA_EVAL_DATASCI_RUNTIME=wsl-ubuntu-docker` 和对应的隔离环境才能评测候选函数。
 
-桌面包内附适配代码和 Git 提交标记。容器如需运行付费研究，构建时从固定的干净检出传 --build-arg DARA_EVAL_REVISION=$(git rev-parse HEAD)。题库、模拟器、模型凭据和外部评分服务另行配置，均不打包。`DARA_EVAL_FORMAL_MAX_RUNS` 限制同一部署数据库累计受理的正式任务数，所有账号共享，默认 2，允许 1 到 20。取消和失败仍计入。模型请求上限按套件区分。Gaia2 需要 DARA_EVAL_GAIA2_PYTHON 与 DARA_EVAL_GAIA2_CLOCK，MiuLife 使用 DARA_EVAL_NODE，PARE、HALO、tau2 各需 DARA_EVAL_PARE_PYTHON、DARA_EVAL_HALO_PYTHON、DARA_EVAL_TAU2_PYTHON。产品 Worker 处理被测助手的决策，模拟环境和外部裁判独立运行。题目、输入版本、实际调用、答复、独立评分和缺失条件应分别记录。
+正式桌面包内附适配代码和 Git 提交标记。本地未提交预览使用快照摘要。容器如需运行付费研究，构建时从固定的干净检出传 --build-arg DARA_EVAL_REVISION=$(git rev-parse HEAD)。题库、模拟器、模型凭据和外部评分服务另行配置，均不打包。`DARA_EVAL_FORMAL_MAX_RUNS` 限制同一部署数据库累计受理的正式任务数，所有账号共享，默认 2，允许 1 到 20。取消和失败仍计入。模型请求上限按套件区分。Gaia2 需要 DARA_EVAL_GAIA2_PYTHON 与 DARA_EVAL_GAIA2_CLOCK，MiuLife 使用 DARA_EVAL_NODE，PARE、HALO、tau2 各需 DARA_EVAL_PARE_PYTHON、DARA_EVAL_HALO_PYTHON、DARA_EVAL_TAU2_PYTHON。产品 Worker 处理被测助手的决策，模拟环境和外部裁判独立运行。题目、输入版本、实际调用、答复、独立评分和缺失条件应分别记录。
 
 ### 0.2.14 复核
 

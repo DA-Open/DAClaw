@@ -2,6 +2,7 @@
 from asyncio import sleep
 from contextlib import asynccontextmanager
 from datetime import datetime
+import json
 
 from ..contracts import (
     Actor, IdempotencyConflict, InvalidRequest, InvalidTransition, NotFound, TaskStatus, VersionConflict, canonical_json,
@@ -423,6 +424,14 @@ class DialogueRepository:
             run = await tx.get("runs", task_id)
             return await tx.get("entries", run["entry_id"]) if run else None
 
+    async def owned_run(self, actor, task_id):
+        async with self.transaction() as tx:
+            entry, conversation = await tx.run_binding(task_id)
+            # Retry keeps the old run link but replaces the task on the turn.
+            if not entry or entry["task_id"] != task_id:
+                raise NotFound("dialogue result is unavailable")
+            return entry, tx.require_owner(conversation, actor)
+
     async def remember_context_refs(self, actor, task, refs, *, field="personal_refs"):
         if field not in {"personal_refs", "memory_evidence"}:
             raise ValueError("bad dialogue evidence field")
@@ -435,6 +444,22 @@ class DialogueRepository:
             body = entry["body"]
             await tx.update("entries", entry["id"], {"body": body | {
                 field: sorted(set(body.get(field, ())) | set(refs))}})
+
+    async def record_web_request(self, actor, task, entry_id, action_id, terms):
+        """Keep dispatch progress only in the running projection, never in the prompt or message body."""
+        async with self.transaction() as tx:
+            conv = await tx.owned("conversations", task.conversation_id, actor, lock=True)
+            entry = await tx.get("entries", entry_id)
+            if (not entry or entry["conversation_id"] != task.conversation_id or entry["task_id"] != task.id
+                    or entry["position"] <= conv["cleared"] or entry["projection"] == "unavailable"):
+                raise NotFound("dialogue result is unavailable")
+            previous = entry["projection"]
+            view = json.loads(previous) if previous.startswith("{") else {}
+            sent = view.setdefault("web_requests", {}).setdefault(action_id, [])
+            if terms not in sent and len(sent) < 8:
+                sent.append(terms)
+                await tx.update("entries", entry_id, {
+                    "revision": await self.advance(tx, conv), "projection": canonical_json(view)})
 
     async def react(self, actor, cid, snapshot, emoji):
         async with self.transaction() as tx:

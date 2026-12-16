@@ -42,20 +42,26 @@ def _dsbench_match(expected, answer, question):
     return None
 
 
-def _dsbench(root, case_id, answer):
+def _dsbench(root, case_id, answer, source_pin=None):
     challenge, question = case_id.split("/", 1)
     if not re.fullmatch(r"\d+/question\d+", case_id):
         raise ValueError("invalid DSBench analysis case ID")
-    with ZipFile(root / "source.zip") as source:
-        prefix = source.namelist()[0].split("/")[0] + "/"
-        rows = [json.loads(line) for line in source.read(prefix + "data_analysis/data.json").splitlines()
-                if line.strip()]
-        row, = [row for row in rows if row["id"] == challenge]
-        expected = row["answers"][row["questions"].index(question)]
-        release = root / "data_analysis/data.zip"
-        payload = release if release.is_file() else BytesIO(source.read(prefix + "data_analysis/data_old.zip"))
-        with ZipFile(payload) as data:
-            text = data.read(f"data/{challenge}/{question}.txt").decode("utf-8-sig")
+    release = root / "data_analysis/data.zip"
+    with (root / "source.zip").open("rb") as stream:
+        if source_pin is not None:
+            if release.is_file() or file_digest(stream, "sha256").hexdigest() != source_pin:
+                raise ValueError("reviewed DSBench grading requires the pinned original source")
+            stream.seek(0)
+        with ZipFile(stream) as source:
+            prefix = source.namelist()[0].split("/")[0] + "/"
+            rows = [json.loads(line) for line in source.read(prefix + "data_analysis/data.json").splitlines()
+                    if line.strip()]
+            row, = [row for row in rows if row["id"] == challenge]
+            expected = row["answers"][row["questions"].index(question)]
+            payload = release if source_pin is None and release.is_file() else BytesIO(
+                source.read(prefix + "data_analysis/data_old.zip"))
+    with ZipFile(payload) as data:
+        text = data.read(f"data/{challenge}/{question}.txt").decode("utf-8-sig")
     return _dsbench_match(expected, answer, text)
 
 
@@ -89,12 +95,12 @@ def _dataagentbench(root, case_id, answer):
 
 
 def main():
-    dataset, root, candidate, target = sys.argv[1:]
+    dataset, root, candidate, target, *pins = sys.argv[1:]
     record = json.loads(Path(candidate).read_bytes())
     if record.keys() != {"id", "answer"} or not isinstance(record["answer"], str):
         raise ValueError("expected one candidate ID and a text answer")
     scorer = {"dsbench": _dsbench, "dataagentbench": _dataagentbench}[dataset]
-    result = scorer(Path(root), record["id"], record["answer"])
+    result = scorer(Path(root), record["id"], record["answer"], *pins)
     with Path(target).open("x", encoding="utf-8") as output:
         json.dump({"id": record["id"], "scored": result is not None, "passed": result,
                    "upstream_validator": dataset == "dataagentbench", "benchmark_aggregate": False}, output)

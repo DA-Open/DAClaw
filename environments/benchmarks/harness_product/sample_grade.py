@@ -10,7 +10,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from harness.research_benchmarks import SAMPLES
+from harness.research_benchmarks import SAMPLES, selected_sample
 from harness.research_evaluation_formal import _sample_artifact, _trial_digest
 
 
@@ -96,8 +96,8 @@ def _persona(folder, case, evidence, dest):
     return [hits, n]
 
 
-async def assess(suite, bank, artifact, dest, metrics=None):
-    case = SAMPLES[suite].task
+async def assess(suite, bank, artifact, dest, metrics=None, *, case_id=None):
+    case = selected_sample(suite, case_id).task
     folder = bank / "official" / suite
     if suite == "agenticdatabench":
         from .data_suites import compare, questions
@@ -107,7 +107,15 @@ async def assess(suite, bank, artifact, dest, metrics=None):
         return value == 1
     evidence = json.loads(artifact)
     if suite == "personamem-v3":
-        targets = _persona(folder, case, evidence, dest)
+        if case_id is not None:
+            from .batch_memory_grade import persona_targets
+            targets = persona_targets(folder, case, evidence, dest)
+            if targets is None:
+                if metrics is not None:
+                    metrics["targets"] = None
+                return None
+        else:
+            targets = _persona(folder, case, evidence, dest)
         if metrics is not None:
             metrics["targets"] = targets
         return targets[0] == targets[1]
@@ -115,6 +123,11 @@ async def assess(suite, bank, artifact, dest, metrics=None):
         from .isolated_datasci import score
         return score(folder, case, evidence)
     if suite == "memoryagentbench":
+        if case_id is not None:
+            from .batch_memory_grade import memory_metric, memory_score
+            if metrics is not None:
+                metrics["metric"] = memory_metric(folder, case)
+            return memory_score(folder, case, evidence, dest)
         return _memory_score(folder, case, evidence, dest)
     if suite in ("gaia2-cli", "tau2", "pare"):
         return _native(suite, case, evidence)
@@ -122,6 +135,9 @@ async def assess(suite, bank, artifact, dest, metrics=None):
         _require(evidence["case"] == case and evidence.get("query_indexed") is False
                  and evidence["status"] == "delivered" and all(r["verified"] for r in evidence["runs"]))
         if suite == "longmemeval-v2":
+            if case_id is not None:
+                from .batch_memory_grade import longmem_v2_score
+                return longmem_v2_score(folder, case, evidence)
             from .extended_m1 import grade_lme
             row, = evidence["runs"]
             score = grade_lme(folder, [dict(question_id=case, response_raw=row["reply"]["text"], verified=True)])
@@ -153,14 +169,16 @@ async def assess(suite, bank, artifact, dest, metrics=None):
     return score.get("passed") if score.get("scored") is True else None
 
 
-async def main(root, output, suite):
+async def main(root, output, suite, *, case_id=None):
     if any(os.getenv(k) for k in ("OPENAI_API_KEY", "OPENAI_OFFICIAL_KEY")):
         raise RuntimeError("isolated grading required")
     binding = _trial_digest(output)
     info = _read(output / "sample.json")
-    _require(info["suite"] == suite and info["task"] == SAMPLES[suite].task
-             and info["verified"] is True and info["evidence"] == _sample_artifact(suite))
-    submission = (output / "sample" / _sample_artifact(suite)).read_bytes()
+    case = selected_sample(suite, case_id).task
+    name = _sample_artifact(suite, case)
+    _require(info["suite"] == suite and info["task"] == case
+             and info["verified"] is True and info["evidence"] == name)
+    submission = (output / "sample" / name).read_bytes()
     fingerprint = sha256(submission).hexdigest()
     _require(info["submission_sha256"] == fingerprint)
     metrics = {}
@@ -169,8 +187,8 @@ async def main(root, output, suite):
             from .tau2_trial_evidence import verify_trial_evidence
 
             verify_trial_evidence(output / "sample/native", json.loads(submission))
-        passed = await assess(suite, root, submission, Path(workspace), metrics)
-        if suite == "spider2" and passed is True:
+        passed = await assess(suite, root, submission, Path(workspace), metrics, case_id=case_id)
+        if suite == "spider2" and passed is True and case == SAMPLES[suite].task:
             from harness.research_benchmarks import spider_replay_available
             from .sql_benchmark_replay import evaluate_pinned_sample
             folder = root / "official" / suite
@@ -189,5 +207,6 @@ if __name__ == "__main__":
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("stage", choices=["grade"])
     parser.add_argument("--suite", required=True, choices=tuple(SAMPLES))
+    parser.add_argument("--case-id")
     args = parser.parse_args()
-    asyncio.run(main(args.root, args.output, args.suite))
+    asyncio.run(main(args.root, args.output, args.suite, case_id=args.case_id))

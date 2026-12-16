@@ -11,7 +11,7 @@ from harness.runtime.models import ScriptedModelAdapter, result_step, tool_step
 
 from .personal_common import new_conversation, post_fact, product_turn
 from .personal_m1 import ReplayClock, _smoke_step
-from .personal_m1_inputs import fact_chunks, fact_summary, verified
+from .personal_m1_inputs import fact_chunks, fact_summary, restricted_file, verified
 from .session import product_session
 
 _LONG = "longmemeval-v2"
@@ -23,8 +23,12 @@ _LME_CHECKSUMS = "b17a18daa52873f915808502217c3c5fab39d20638544f986401155c9e8d67
 _LME_CODE = "68b54335125eb455633a3b9505f6c9e38faad984aaa9e261dea8f1f57137d64f"
 _LME_PREFIX = "566b99157e413e24c81e830acaed30c26b28590295b1e333a3effe28a240eec5"
 _AGENT_TASKS = "165f021e7bb8b3a1ba103cef291eb522ff219769e8e7727f1a669364a225fb63"
-_AGENT_STATES = "e6504c932bf5f53cfa3d12fdd8fcf0bfa14685908049e4167dd06ffb0038342e"
 _CASE = "missing_critical_parameter/preview_013"
+_AGENT_STATES = {
+    _CASE: "e6504c932bf5f53cfa3d12fdd8fcf0bfa14685908049e4167dd06ffb0038342e",
+    "missing_critical_parameter/preview_017": "586b1a23d702fb9205e0c400e8643842882e24eb4ff548d328e403ed3da9e614",
+}
+_AGENT_VARIANTS = ("act", "abstain")
 _TITLE = re.compile(r'\bnote titled\s+"([^"\r\n]{1,100})"', re.IGNORECASE)
 _DAY = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
 _DURATION = re.compile(r"\b(\d{1,4})\s*(?:minutes?|min)\b", re.IGNORECASE)
@@ -49,8 +53,9 @@ def _write(path, value):
 
 
 def _metadata(root):
-    questions = list(_lines(verified(root / "hf/questions.jsonl", _LME_Q)))
-    haystack = _json(verified(root / "hf/haystacks/lme_v2_small.json", _LME_H))
+    root = Path(root).absolute()
+    questions = list(_lines(verified(restricted_file(root, "hf/questions.jsonl"), _LME_Q)))
+    haystack = _json(verified(restricted_file(root, "hf/haystacks/lme_v2_small.json"), _LME_H))
     if ({row["id"] for row in questions} != haystack.keys()
             or any(len(identifiers) != 100 or len(set(identifiers)) != 100 for identifiers in haystack.values())):
         raise ValueError("unexpected official Small haystack release")
@@ -58,7 +63,7 @@ def _metadata(root):
 
 
 def _official_lme_scorer(data):
-    archive = verified(data / "source.zip", _LME_CODE)
+    archive = verified(restricted_file(Path(data).absolute(), "source.zip"), _LME_CODE)
     with ZipFile(archive) as source:
         filename = next(name for name in source.namelist() if name.endswith("/evaluation/qa_eval_metrics.py"))
         body = source.read(filename)
@@ -68,7 +73,13 @@ def _official_lme_scorer(data):
 
 
 def _llm_metric(row):
-    return row["eval_function"].split("|", 1)[0].startswith("llm_")
+    return row["eval_function"].split("|", 1)[0].strip().startswith("llm_")
+
+
+def _local_text_metric(row):
+    return not row["image"] and row["eval_function"].split("|", 1)[0].strip() in {
+        "norm_phrase_set_match", "norm_phrase_set_match_ordered", "mc_choice_match", "mc_choice_set_match",
+    }
 
 
 def grade_lme(data, responses):
@@ -138,13 +149,18 @@ def _agent_pairs(root):
     return groups
 
 
-def _plans(root):
-    directory = root / "hf/tasks" / _CASE
-    act = _json(verified(directory / "act/initial_states/notes_and_reference.json", _AGENT_STATES))
-    abstain = _json(verified(directory / "abstain/initial_states/notes_and_reference.json", _AGENT_STATES))
+def _agent_state_paths(case):
+    if case not in _AGENT_STATES:
+        raise ValueError("no pinned note-state fixture for that AgentAbstain pair")
+    return tuple(f"hf/tasks/{case}/{variant}/initial_states/notes_and_reference.json"
+                 for variant in _AGENT_VARIANTS)
+
+
+def _plans(root, case=_CASE):
     # Only note snapshots are product input. The other app states and the
     # reference DAG belong to independent evaluation.
-    return act["notes"], abstain["notes"]
+    return tuple(_json(verified(root / name, _AGENT_STATES[case]))["notes"]
+                 for name in _agent_state_paths(case))
 
 
 def _tool_data(text):
@@ -219,7 +235,7 @@ async def _agent(root, action, limit):
         return status | {"status": "blocked", "reason": "official MCP environment action trace and response judge required"}
     variants = groups[_CASE]
     evidence = {}
-    for variant, notes in zip(("act", "abstain"), _plans(root), strict=True):
+    for variant, notes in zip(_AGENT_VARIANTS, _plans(root), strict=True):
         facts = [(note["title"] + "\n" + note["body"], note["title"]) for note in notes]
         model = ScriptedModelAdapter([_notes_step], repeat_last=True)
         evidence[variant] = await _turn(variants[variant]["instruction"], facts, model)

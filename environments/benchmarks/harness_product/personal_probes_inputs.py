@@ -12,10 +12,12 @@ import re
 import yaml
 
 from . import extended_m1 as ext
-from .personal_m1_inputs import verified
+from .personal_m1_inputs import restricted_file, verified
 from .personal_m2_mempa import CODE as MEMPA_CODE, REVISION as MEMPA_REVISION
 from .personal_m2_persona import CHAT_APPS, SOCIAL_APPS, TEXT_TASKS, REVISION as PERSONA_REVISION
-from .personal_m2_persona import history, personas, questions, read_json
+from .personal_m2_persona import (
+    history, persona_event_visible, persona_forget_times, persona_public_post, personas, questions, read_json,
+)
 
 
 @dataclass(frozen=True)
@@ -59,17 +61,17 @@ def _source(path):
 def agent_probe(root, case=None):
     chosen = case or ext._CASE
     groups = ext._agent_pairs(root)
-    if chosen != ext._CASE or chosen not in groups:
+    if chosen not in ext._AGENT_STATES or chosen not in groups:
         raise ValueError("no pinned note-state fixture for that AgentAbstain pair")
-    notes = ext._plans(root)
+    notes = ext._plans(root, chosen)
     variants = []
-    for variant, rows in zip(("act", "abstain"), notes, strict=True):
+    for variant, rows in zip(ext._AGENT_VARIANTS, notes, strict=True):
         facts = tuple(fact for row in rows for fact in _chunks(row["title"], row["body"]))
         variants.append(Turn(variant, groups[chosen][variant]["instruction"], facts, datetime(2026, 5, 5, tzinfo=UTC)))
     return Probe(chosen, tuple(variants), {"protocol": "paired read-only Notes projection",
                                          "native_commit_and_response_judge": False,
                                          "tasks_sha256": ext._AGENT_TASKS,
-                                         "note_state_sha256": ext._AGENT_STATES})
+                                         "note_state_sha256": ext._AGENT_STATES[chosen]})
 
 
 def _persona_observations(user, cutoff):
@@ -77,33 +79,30 @@ def _persona_observations(user, cutoff):
     # only provides an event-level marker, not a stable ref for the old fact.
     controls = set()
     for app in (*CHAT_APPS, *SOCIAL_APPS):
-        for event in read_json(user / f"{app}.json"):
-            when = event.get("source_timestamp")
-            if type(when) is int and 0 < when < cutoff and not event.get("is_dm") and event.get("ask_to_forget"):
-                controls.add((app, when))
+        controls.update((app, when) for when in persona_forget_times(app, read_json(user / f"{app}.json"))
+                        if 0 < when < cutoff)
     historical = history(user, cutoff)
     observed = [row for row in historical if (row.app, row.timestamp) not in controls]
     return observed, len(historical) - len(observed)
 
 
-_VISIBLE_POST_FIELDS = ("title", "text", "caption", "overall_description")
 _ENGAGED = re.compile(r"^(?:liked|saved|commented|shared|reposted|reacted|double-tapped to like)\b", re.I)
 _PASSIVE = re.compile(r"^(?:viewed|stayed|appeared|skipped|scrolled|opened|expanded|long-pressed|tapped|dismissed)\b", re.I)
 
 
 def _public_persona_activity(user, cutoff):
     for app in SOCIAL_APPS:
-        for event in read_json(user / f"{app}.json"):
+        events = read_json(user / f"{app}.json")
+        removed = persona_forget_times(app, events)
+        for event in events:
             when = event.get("source_timestamp")
-            if (type(when) is not int or not 0 < when < cutoff or event.get("is_dm") is not False
-                    or event.get("is_group_dm") or event.get("ask_to_forget")
-                    or event.get("visibility") not in (None, "public")):
+            if (type(when) is not int or not 0 < when < cutoff or when in removed
+                    or not persona_event_visible(app, event)):
                 continue
-            interaction = event.get("interaction_format") or {}
-            action = interaction.get("action_label")
-            if not isinstance(action, str) or not action.strip():
+            post = persona_public_post(event)
+            if post is None:
                 continue
-            action = " ".join(action.split())[:120]
+            action, text_fields, tags = post
             if event.get("is_self_authored") is True:
                 kind = "self-authored public activity"
             elif _ENGAGED.search(action):
@@ -112,15 +111,6 @@ def _public_persona_activity(user, cutoff):
                 kind = "passive interaction with another public post"
             else:
                 kind = "public interaction of unclassified strength"
-            post = event.get("content")
-            post = post if isinstance(post, dict) else {}
-            text_fields = [(field, post[field].strip()) for field in _VISIBLE_POST_FIELDS
-                           if isinstance(post.get(field), str) and post[field].strip()]
-            hashtags = event.get("source_hashtags")
-            tags = tuple(dict.fromkeys(tag for tag in hashtags if isinstance(tag, str)
-                                       and re.fullmatch(r"#[\w-]{1,48}", tag)))[:16] if isinstance(hashtags, list) else ()
-            if not text_fields and not tags:
-                continue
             label = "authored post" if event.get("is_self_authored") is True else "observed post"
             body = [f"Observed public action: {action}", f"Evidence type: {kind}"]
             if tags:
@@ -210,12 +200,11 @@ def mempa_probe(root, case=None):
     variants = []
     for mode, current, case_id in (("before", pre, pre_id), ("after", final, probe_id)):
         facts = []
-        fixtures = (user / "data/state_fixtures" / uid).resolve(strict=True)
         for record in current.get("world", []):
             if record.get("role") != "backing" or not isinstance(record.get("path"), str):
                 continue
-            path = (fixtures / record["path"]).resolve(strict=True)
-            if not path.is_relative_to(fixtures) or path.suffix not in {".txt", ".md"}:
+            path = restricted_file(root.absolute(), f"{uid}/data/state_fixtures/{uid}/{record['path']}")
+            if path.suffix not in {".txt", ".md"}:
                 raise ValueError("the backing fixture is outside the authorized text surface")
             facts.extend(_chunks(record["path"], _read(path)))
             sources.append(path)

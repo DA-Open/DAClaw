@@ -313,6 +313,7 @@ test('only a trusted app-window main frame can explicitly check after startup', 
       async prepareInstaller() { effects.push('prepared'); return { abort() {}, async arm() {} }; },
     },
     './contract.cjs': require('../contract.cjs'),
+    './evaluation-folder.cjs': require('../evaluation-folder.cjs'),
   };
   const source = await fs.readFile(path.join(__dirname, '..', 'main.cjs'), 'utf8');
   const run = vm.runInNewContext('(function(require, __dirname) {\n' + source + '\n})', { process, console });

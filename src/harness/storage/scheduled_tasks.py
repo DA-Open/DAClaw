@@ -10,7 +10,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validato
 
 from ..contracts import Actor, IdempotencyConflict, InvalidRequest, InvalidTransition, NotFound, canonical_json, new_id, utcnow
 from ..personal.public_search import query_terms
-from ..personal.recommendations import valid_city
+from ..personal.recommendations import advice_allowed, personal_scope, valid_city
 from ..personal.web_page import normalize_public_url
 from ..personal.web_search import web_query
 
@@ -25,6 +25,7 @@ TaskKind = Literal["web_change", "paper_search", "web_search", "local_workspace"
 _HM = r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"
 _RULE_PUBLIC = ("id", "status", "created_at", "next_run_at", "last_run_at", "last_status")
 _RUN_PUBLIC = ("id", "task_id", "status", "created_at", "scheduled_at", "summary", "sources")
+_LEGACY_BRIEFING_ADVICE = re.compile(r"^(\[1\] .+?)\n\n建议：[^\n]+\n依据：[^\n]+$", re.S)
 
 
 class _Input(BaseModel):
@@ -170,6 +171,15 @@ class TaskSpec(_Input):
         return (timedelta(0) <= now - scheduled < timedelta(minutes=minutes)
                 and scheduled.astimezone(zone).date() == now.astimezone(zone).date())
 
+    def permits_advice(self):
+        return advice_allowed(self.instruction) and advice_allowed(self.source.query or "")
+
+    def permits_personalization(self):
+        return self.use_preferences and personal_scope(self.instruction) and personal_scope(self.source.query or "")
+
+    def advice_revision(self, updated_at):
+        return sha256(canonical_json([self.record(), updated_at.isoformat()]).encode()).hexdigest()
+
     def record(self):
         data = self.model_dump(mode="json")
         if not self.source.briefing:
@@ -275,6 +285,21 @@ def _new_run_id(rule, ordinal):
     return "scheduledrun_" + uuid5(NAMESPACE_URL, f"daraos:scheduled:{rule['id']}:{ordinal}").hex
 
 
+def _legacy_briefing_facts(row):
+    # Ordinary searches use the ordinal ID. Weather uses a time slot too,
+    # but its native forecast format has no numbered-quotation body.
+    if (row.get("kind") == "web_search" and row.get("status") == "searched" and row.get("ordinal") is not None
+            and row["id"] != _new_run_id({"id": row["task_id"]}, row["ordinal"])
+            and (match := _LEGACY_BRIEFING_ADVICE.fullmatch(row["summary"]))):
+        return match[1]
+    return None
+
+
+def scheduled_advice(row):
+    sources = row.get("sources") or []
+    return sources[0].get("_advice") if sources else None
+
+
 def _source_merge(first, second):
     sources = {s.get("id") or s["url"]: s for s in first}
     for item in second:
@@ -329,7 +354,7 @@ class ScheduledTasks:
                 if not rule or rule["deleted_at"] or any(rule[k] != v for k, v in _owner(actor).items()):
                     return False
                 spec = TaskSpec.model_validate(rule["spec"])
-        if spec.kind != "paper_search" or not spec.use_preferences or self.paper_preferences is None:
+        if spec.kind != "paper_search" or not spec.permits_personalization() or self.paper_preferences is None:
             return False
         live = await self.paper_preferences(actor, spec)
         return live.digest == choice["digest"]
@@ -339,7 +364,7 @@ class ScheduledTasks:
         if choice is None:
             return True
         spec = TaskSpec.model_validate(rule["spec"])
-        if (spec.kind != "paper_search" or not spec.use_preferences
+        if (spec.kind != "paper_search" or not spec.permits_personalization()
                 or any(rule[key] != value for key, value in _owner(actor).items())):
             return False
         if profile is None:
@@ -716,6 +741,8 @@ class ScheduledTasks:
         result = {**{key: row[key] for key in _RUN_PUBLIC}, "message_id": notice["id"] if published else None,
                   "delivery": {"web": "recorded" if published else notice["web_status"],
                                "feishu": notice["feishu_status"]}}
+        if scheduled_advice(row) is None and (facts := _legacy_briefing_facts(row)):
+            result["summary"] = facts
         if (row["status"] == "recommended" and paper_choice(notice) and not published
                 and notice["feishu_status"] != "succeeded"):
             result.update(sources=[], summary="论文简讯尚未投递。")
@@ -771,29 +798,61 @@ class ScheduledTasks:
                 raise NotFound("该定时任务消息未发布或已撤回。")
         return (await self.visible_advice(actor, [row]))[0]
 
+    async def advice_memory_epoch(self, actor):
+        profile = await self.store.profile(actor)
+        return profile["memory_epoch"] if profile["use_memory"] else None
+
+    async def advice_preferences(self, actor, topic):
+        if topic is None:
+            return await self.weather_preferences(actor) if self.weather_preferences else []
+        return await self.context_preferences(actor, topic) if self.context_preferences else []
+
+    async def _advice_state(self, actor, task_ids, *, check_epoch):
+        permitted = {}
+        epoch = None
+        if not task_ids:
+            return permitted, epoch
+        async with self.store.transaction() as tx:
+            for task_id in sorted(task_ids):
+                rule = await tx.get("scheduled_rules", task_id)
+                if not rule or rule["deleted_at"] or any(rule[k] != v for k, v in _owner(actor).items()):
+                    continue
+                spec = TaskSpec.model_validate(rule["spec"])
+                weather = spec.source.weather and spec.source.weather.activities
+                if spec.permits_advice() and (spec.source.briefing or weather):
+                    topic = spec.source.query if spec.source.briefing else None
+                    permitted[task_id] = (topic, spec.permits_personalization(),
+                                          spec.advice_revision(rule["updated_at"]))
+            if check_epoch:
+                profile = await tx.profile(actor, {})
+                if profile["use_memory"]:
+                    epoch = profile["memory_epoch"]
+        return permitted, epoch
+
     async def visible_advice(self, actor, rows):
-        # Keep the factual record stable. Resolve optional advice outside the
-        # transaction so revocation also applies to historical notice readback.
+        # Preference lookup stays outside the transaction. Recheck authority
+        # after lookup before adding any private text to a receipt.
         from ..personal.recommendations import preference_digest
 
-        # Read each subscription's current consent once, including for old receipts.
-        ids = {row["task_id"] for row in rows if row.get("sources") and "_advice" in row["sources"][0]}
-        permitted = {}
-        if ids:
-            async with self.store.transaction() as tx:
-                for task_id in sorted(ids):
-                    rule = await tx.get("scheduled_rules", task_id)
-                    if not rule or rule["deleted_at"] or any(rule[k] != v for k, v in _owner(actor).items()):
-                        continue
-                    spec = TaskSpec.model_validate(rule["spec"])
-                    if spec.use_preferences:
-                        if spec.source.briefing:
-                            permitted[task_id] = spec.source.query
-                        elif spec.source.weather and spec.source.weather.activities:
-                            permitted[task_id] = None
+        entries = [(row, scheduled_advice(row)) for row in rows]
+        ids = {row["task_id"] for row, advice in entries if advice}
+        private = any(advice and advice.get("digest") for _, advice in entries)
+        permitted, epoch = await self._advice_state(actor, ids, check_epoch=private)
         digests = {}
+        for row, advice in entries:
+            if not advice or not advice.get("digest") or epoch is None or advice.get("memory_epoch") != epoch:
+                continue
+            scope = permitted.get(row["task_id"])
+            topic = advice.get("topic")
+            if scope and scope[1] and scope[0] == topic and scope[2] == advice.get("revision") and topic not in digests:
+                digests[topic] = preference_digest(await self.advice_preferences(actor, topic))
+        if digests:
+            permitted, current_epoch = await self._advice_state(actor, ids, check_epoch=True)
+            if current_epoch != epoch:
+                digests.clear()
+
         output = []
-        for row in rows:
+        for row, advice in entries:
             if paper_choice(row):
                 visible = "notice_id" not in row or row.get("web_status") == "recorded" or row.get("feishu_status") == "succeeded"
                 output.append({**row, "sources": _public_sources(row["sources"]) if visible else [],
@@ -801,24 +860,26 @@ class ScheduledTasks:
                         "notice_summary": row["notice_summary"] if visible else "论文简讯尚未投递。",
                         "summary": row["summary"] if visible else "论文简讯尚未投递。"} if "notice_id" in row else {})})
                 continue
-            sources = row.get("sources") or []
-            if not sources or "_advice" not in sources[0]:
-                output.append(row)
+            if advice is None:
+                # Earlier briefings put public advice into their factual body
+                # without the subscription revision needed for replay.
+                facts = _legacy_briefing_facts(row)
+                output.append(row if not facts else {**row, "summary": facts,
+                    **({"notice_summary": facts} if "notice_id" in row else {})})
                 continue
+            sources = row["sources"]
             source = dict(sources[0])
-            advice = source.pop("_advice")
+            source.pop("_advice")
             topic = advice.get("topic")
-            approved = row["task_id"] in permitted and permitted[row["task_id"]] == topic
-            if approved and topic not in digests:
-                if topic:
-                    values = await self.context_preferences(actor, topic) if self.context_preferences else []
-                else:
-                    values = await self.weather_preferences(actor) if self.weather_preferences else []
-                digests[topic] = preference_digest(values)
-            current = digests.get(topic) if approved else None
+            scope = permitted.get(row["task_id"])
+            version = advice.get("revision")
+            digest = advice.get("digest")
+            approved = scope and scope[0] == topic and version == scope[2]
             public = [source, *sources[1:]]
             summary = row["summary"]
-            if current and current == advice["digest"]:
+            if approved and (not digest or (
+                scope[1] and advice.get("memory_epoch") == epoch and digests.get(topic) == digest
+            )):
                 summary += advice["text"]
             output.append({**row, "sources": public, "summary": summary,
                            **({"notice_sources": public, "notice_summary": summary} if "notice_id" in row else {})})
@@ -915,10 +976,16 @@ class ScheduledTasks:
             await tx.update("scheduled_runs", row["id"], {"first_attempt_at": now, "attempts": row["attempts"] + 1})
             return True
 
-    async def delivery_active(self, claim, key, now, *, personal_feishu=False):
+    async def delivery_active(self, claim, key, now, *, personal_feishu=False, memory_epoch=None):
         async with self.store.transaction() as tx:
             row = await self._claimed_delivery(tx, claim, now, route_key=key, personal_feishu=personal_feishu)
-            return row is not None and row["route_key"] == key
+            if row is None or row["route_key"] != key:
+                return False
+            if memory_epoch is None:
+                return True
+            actor = Actor(scope_id=row["scope_id"], actor_id=row["actor_id"])
+            profile = await tx.profile(actor, {}, lock=True)
+            return profile["use_memory"] and profile["memory_epoch"] == memory_epoch
 
     async def finish_delivery(self, claim, now, status, receipt=None):
         async with self.store.transaction() as tx:

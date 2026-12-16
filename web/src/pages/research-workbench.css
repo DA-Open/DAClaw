@@ -1,0 +1,203 @@
+.dara-workbench {
+  container: research-workbench / inline-size;
+  max-width: 1020px;
+  margin-inline: auto;
+  padding: clamp(22px, 3.4vw, 43px) clamp(14px, 3.4vw, 36px) 36px;
+  color: var(--dara-ink);
+}
+.dara-workbench-heading, .dara-workbench-toolbar, .dara-workbench-current,
+.dara-workbench-setting, .dara-workbench-result-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+.dara-workbench-heading h1 {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0;
+  font-size: clamp(21px, 3.3vw, 30px);
+  line-height: 1.2;
+  font-weight: 680;
+}
+.dara-workbench-symbol {
+  display: grid;
+  place-items: center;
+  flex: 0 0 34px;
+  height: 34px;
+  color: var(--dara-accent);
+  background: var(--dara-tint);
+  border-radius: 9px;
+}
+.dara-workbench-toolbar { min-height: 42px; margin: 17px 0 8px; }
+.dara-workbench-toolbar > label { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.dara-workbench-toolbar > .dara-workbench-actions { margin-inline-start: auto; flex-wrap: nowrap; }
+.dara-workbench-toolbar > .dara-workbench-actions a { white-space: nowrap; }
+.dara-workbench-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
+.dara-workbench :is(.dara-primary, .dara-secondary), .dara-workbench-dialog :is(.dara-primary, .dara-secondary) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 7px 12px;
+  min-height: 36px;
+  border-radius: 8px;
+  text-align: center;
+}
+.dara-workbench .dara-primary:disabled, .dara-workbench-dialog .dara-primary:disabled {
+  opacity: 1;
+  border: 1px solid var(--dara-line);
+  background: var(--dara-hover);
+  color: var(--dara-muted);
+}
+.dara-workbench :is(select, button):focus-visible, .dara-workbench-dialog :is(select, button, input):focus-visible {
+  outline: 2px solid var(--dara-accent);
+  outline-offset: 2px;
+}
+.dara-workbench :is(a, label), .dara-workbench-dialog a { font-size: 13px; color: var(--dara-muted); }
+.dara-workbench :is(a:hover, a:focus-visible), .dara-workbench-dialog :is(a:hover, a:focus-visible) { color: var(--dara-accent); text-decoration: underline; }
+.dara-workbench :is(select, input:not([type="checkbox"])), .dara-workbench-dialog :is(select, input:not([type="checkbox"])) {
+  min-width: 0;
+  min-height: 38px;
+  padding: 6px 10px;
+  border: 1px solid var(--dara-line);
+  border-radius: 8px;
+  color: var(--dara-ink);
+  background: var(--dara-card);
+  font: inherit;
+}
+.dara-workbench-toolbar select { max-width: min(220px, 42vw); }
+.dara-workbench-current {
+  padding: 11px 12px;
+  margin: 0 0 13px;
+  border: 1px solid var(--dara-line);
+  border-inline-start: 3px solid var(--dara-accent);
+  border-radius: 8px;
+  background: var(--dara-card);
+  font-size: 14px;
+}
+.dara-workbench-current small, .dara-workbench-table small, .dara-workbench-setting small {
+  display: block;
+  margin-top: 3px;
+  color: var(--dara-muted);
+  font-size: 12px;
+  font-weight: 400;
+  overflow-wrap: anywhere;
+}
+.dara-workbench-table { width: 100%; border-collapse: collapse; text-align: start; font-size: 13px; color: var(--dara-ink); }
+.dara-workbench-scores { table-layout: fixed; }
+.dara-workbench-benchmark-col { width: 30%; }
+.dara-workbench-score-col { width: 22%; }
+.dara-workbench-cases-col { width: 15%; }
+.dara-workbench-time-col { width: 18%; }
+.dara-workbench-table :is(th, td) {
+  min-width: 0;
+  text-align: start;
+  padding: 10px;
+  border-block-end: 1px solid var(--dara-line);
+  overflow-wrap: anywhere;
+}
+.dara-workbench-table thead th { color: var(--dara-muted); font-size: 12px; font-weight: 580; background: var(--dara-side); }
+.dara-workbench-table thead small { margin: 1px 0 0; font-size: 11px; }
+.dara-workbench-legacy tbody th { width: 30%; }
+.dara-workbench-row-link {
+  width: 100%;
+  min-height: 38px;
+  padding: 3px 0;
+  border-radius: 5px;
+  text-align: start;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+.dara-workbench-row-link > span { min-width: 0; }
+.dara-workbench-row-meta { display: flex; align-items: baseline; flex-wrap: wrap; column-gap: 7px; }
+.dara-workbench-row-link small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dara-workbench-row-meta .dara-workbench-imported { overflow: visible; white-space: normal; font-weight: 550; }
+.dara-workbench-row-link > svg { flex: none; color: var(--dara-muted); }
+.dara-workbench-table tbody th button:is(:hover, :focus-visible) strong { color: var(--dara-accent); text-decoration: underline; }
+.dara-workbench-score { font-variant-numeric: tabular-nums; font-weight: 680; letter-spacing: -.025em; }
+.dara-workbench-score-value .dara-workbench-score { font-size: 19px; line-height: 1.1; white-space: nowrap; }
+.dara-workbench-score-value > small {
+  display: block;
+  margin-top: 2px;
+  color: var(--dara-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.dara-workbench-score-ratio { white-space: nowrap; }
+.dara-workbench-score-value > .dara-workbench-score-notes { display: flex; gap: 1px 7px; flex-wrap: wrap; }
+.dara-workbench-scores .dara-workbench-counts, .dara-workbench-scores time { font-variant-numeric: tabular-nums; }
+.dara-workbench-mobile-label { display: none; }
+.dara-workbench-kind { display: inline-block; padding: 3px 7px; border-radius: 6px; background: var(--dara-hover); color: var(--dara-muted); font-size: 12px; }
+.dara-workbench-kind[data-kind="task"] { background: var(--dara-tint); color: var(--dara-accent); }
+.dara-workbench-table small:is([data-status="failed"], [data-status="interrupted"]) { color: var(--dara-error); }
+.dara-workbench-empty { border-block-start: 1px solid var(--dara-line); padding: 28px 8px; text-align: center; }
+.dara-workbench-muted, .dara-workbench-empty { margin: 0; color: var(--dara-muted); font-size: 14px; }
+.dara-workbench-error { margin: 10px 0 0; font-size: 13px; color: var(--dara-error); }
+.dara-dialog.dara-workbench-dialog { max-width: calc(100vw - 24px); width: 550px; max-height: calc(100dvh - 24px); overflow: auto; }
+.dara-workbench-dialog > .dara-dialog-inner > header { border-block-end: 1px solid var(--dara-line); padding-block-end: 10px; }
+.dara-workbench-form, .dara-workbench-result { display: grid; gap: 13px; min-width: 0; font-size: 14px; }
+.dara-workbench-dialog form > footer {
+  position: sticky;
+  bottom: calc(-1 * var(--panel-pad, 16px));
+  padding: 8px 0;
+  border-block-start: 1px solid var(--dara-line);
+  background: var(--dara-card);
+}
+.dara-workbench-field { display: grid; gap: 5px; min-width: 0; font-size: 13px; font-weight: 550; }
+.dara-workbench-setting { padding-block: 10px; border-block-end: 1px solid var(--dara-line); }
+.dara-workbench-output { border-block-end: 0; padding-block-end: 0; }
+.dara-workbench-setting > div { min-width: 0; }
+.dara-workbench-range { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 8px; align-items: end; }
+.dara-workbench-data { display: grid; gap: 4px; margin: 0; }
+.dara-workbench-data > div { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 10px; padding: 6px 0; }
+.dara-workbench-data > .dara-workbench-metric { font-size: 13px; padding-block: 4px; }
+.dara-workbench-data dt { color: var(--dara-muted); }
+.dara-workbench-data dd { margin: 0; overflow-wrap: anywhere; }
+.dara-workbench-check { display: flex; align-items: start; gap: 8px; font-size: 13px; }
+.dara-workbench-check input { margin-top: 3px; width: auto; accent-color: var(--dara-accent); }
+.dara-workbench-result-title h3 { margin: 0 0 2px; overflow-wrap: anywhere; }
+.dara-workbench-result-title span { font-size: 13px; color: var(--dara-muted); }
+.dara-workbench-result-title .dara-workbench-score-value { text-align: end; }
+.dara-workbench-result-title .dara-workbench-score-notes { justify-content: flex-end; }
+.dara-workbench-result-title .dara-workbench-score { font-size: 26px; color: var(--dara-accent); }
+.dara-workbench-result footer:empty { display: none; }
+@container research-workbench (max-width: 620px) {
+  .dara-workbench-table, .dara-workbench-table tbody { display: block; }
+  .dara-workbench-table:not(.dara-workbench-scores) thead, .dara-workbench-scores thead th:nth-child(n+3) {
+    position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
+  }
+  .dara-workbench-scores thead { display: block; }
+  .dara-workbench-scores thead tr { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 43%); }
+  .dara-workbench-scores thead th { padding: 5px 0; background: none; }
+  .dara-workbench-scores thead th:nth-child(2) { text-align: end; }
+  .dara-workbench-table tbody tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    padding: 7px 0;
+    border-block-end: 1px solid var(--dara-line);
+    gap: 1px 8px;
+    align-items: start;
+  }
+  .dara-workbench-table colgroup { display: none; }
+  .dara-workbench-table tbody :is(th, td) { width: auto; border: 0; padding: 3px 0; }
+  .dara-workbench-scores tbody tr { grid-template-columns: minmax(0, 1fr) minmax(0, 43%); }
+  .dara-workbench-scores tbody :is(td:nth-child(2), td:nth-child(5)) { text-align: end; }
+  .dara-workbench-scores .dara-workbench-score-notes { justify-content: flex-end; }
+  .dara-workbench-mobile-label { display: inline; margin-inline-end: 5px; color: var(--dara-muted); font-size: 12px; }
+  .dara-workbench-table tbody tr > :nth-child(3) { grid-column: 1; }
+  .dara-workbench-table tbody tr > :nth-child(4) { grid-column: 1; color: var(--dara-muted); font-size: 12px; }
+  .dara-workbench-table tbody tr > :nth-child(5) { grid-column: 2; grid-row: 2 / span 2; }
+}
+@media (max-width: 430px) {
+  .dara-workbench-heading h1 { gap: 7px; }
+  .dara-workbench-symbol { flex-basis: 29px; height: 29px; }
+  .dara-workbench-setting { align-items: start; flex-direction: column; gap: 7px; }
+  .dara-workbench-setting .dara-workbench-actions { justify-content: flex-start; }
+  .dara-workbench-range { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .dara-workbench-range button { justify-self: start; }
+}

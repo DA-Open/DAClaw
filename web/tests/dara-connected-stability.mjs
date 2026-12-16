@@ -376,7 +376,8 @@ test("connected direct links resolve on navigation and browser reload replaces t
     ["/projects/project-1", () => page.getByRole("dialog", { name: /项目|验收项目/ })],
     ["/settings", () => page.getByRole("dialog", { name: /设置/ })],
     ["/skills", () => page.getByRole("dialog", { name: /技能/ })],
-    ["/research", () => page.locator(".dara-research-content"), "/research/leaderboard"],
+    ["/research", () => page.getByRole("heading", { name: "评测成绩" }), "/research/evaluations"],
+    ["/research/evaluations/formal", () => page.getByRole("heading", { name: "评测成绩" })],
     ["/research/leaderboard", () => page.locator(".dara-research-offline")],
     ["/research/synthesis", () => page.getByRole("button", { name: "开始合成" })],
   ];

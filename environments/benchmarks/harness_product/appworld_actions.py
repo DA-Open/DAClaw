@@ -76,7 +76,7 @@ def read_batch(catalog, arguments):
     return reads
 
 
-async def solve(root, out, split, task, budget, *, max_calls=None):
+async def solve(root, out, split, task, budget, *, max_calls=None, required_version=None):
     check(root, split, task)
     # A product turn may involve several model requests. Preserve the original
     # spend ceiling unless a separate request budget is explicitly supplied.
@@ -101,10 +101,17 @@ async def solve(root, out, split, task, budget, *, max_calls=None):
                    model=FORMAL_MODEL, effort=FORMAL_EFFORT, steps=trace, leaderboard=False,
                    profile=isolated_profile().model_dump(mode="json"))
     scenario = (split, task, str(budget))
+    options = {}
+    if required_version is not None:
+        scratch = out / "native-scratch"
+        scratch.mkdir()
+        options["scratch"] = scratch
     try:
-        async with bridge(root, "solve", experiment, scenario=scenario) as exchange:
+        async with bridge(root, "solve", experiment, scenario=scenario, **options) as exchange:
             intro = await exchange()
             summary["version"] = intro["version"]
+            if required_version is not None and intro["version"] != required_version:
+                raise ValueError("unexpected AppWorld runtime version")
             goal = (intro["goal"] + "\nAvailable apps: " + ", ".join(intro["apps"]) +
                     '. Choose describe with {"app":"..."} to list actions or {"app":"...","operation":"app.action"} for parameters. '
                     'Use the full app.action as name. The apps are simulations. Use only the operations needed '
@@ -235,6 +242,7 @@ async def solve(root, out, split, task, budget, *, max_calls=None):
                         if name == "finish":
                             if data != {"submitted": True, "task": task, "experiment": experiment}:
                                 raise RuntimeError("submission receipt mismatch")
+                            summary["submission"] = data | {"answer_sha256": digest(args["answer"].encode())}
                             result = Observation("submitted", terminal=True)
                         else:
                             page = Page(**data["page"]) if data.get("page") else None
@@ -253,7 +261,7 @@ async def solve(root, out, split, task, budget, *, max_calls=None):
 
                 await pursue(owner, experiment, actions, decide, dispatch, lambda actor, action: actor == owner,
                              max_steps=budget, timeout=1800)
-        if summary["status"] != "incomplete":
+        if "submission" in summary:
             summary["status"] = "submitted"
     except Exception as exc:
         summary["error"] = type(exc).__name__
@@ -265,6 +273,23 @@ async def solve(root, out, split, task, budget, *, max_calls=None):
         summary["completed_steps"] = sum("operation" in row for row in trace)
         summary["goals"] = ledger.snapshot(tuple(completed))
         write_json(out / "run.json", summary)
+    return summary
+
+
+async def judge_run(root, run, *, scratch=None):
+    split, task = run["split"], run["task"]
+    check(root, split, task)
+    if (run["status"] != "submitted" or not run["steps"] or run["steps"][-1].get("name") != "finish"
+            or not all(t["operation"] and (t["verified"] or (t.get("local") and t["name"] == "budget_close"))
+                       for t in run["steps"])):
+        raise ValueError("missing submission")
+    options = {"scratch": scratch} if scratch is not None else {}
+    async with bridge(root, "grade", run["experiment"], scenario=(split, task, str(run["budget"])),
+                      **options) as exchange:
+        grade = await exchange()
+    if grade["version"] != run["version"] or not grade["criteria"]:
+        raise ValueError("grader version or criteria unavailable")
+    return grade
 
 
 async def grade(root, out):
@@ -272,18 +297,10 @@ async def grade(root, out):
         raise ValueError("independent grader requires a clean environment")
     raw = (out / "run.json").read_bytes()
     run = json.loads(raw)
-    split, task = run["split"], run["task"]
-    check(root, split, task)
-    if (run["status"] != "submitted" or run["steps"][-1]["name"] != "finish"
-            or not all(t["operation"] and (t["verified"] or (t.get("local") and t["name"] == "budget_close"))
-                       for t in run["steps"])):
-        raise ValueError("missing submission")
-    async with bridge(root, "grade", run["experiment"], scenario=(split, task, str(run["budget"]))) as exchange:
-        grade = await exchange()
-    if grade["version"] != run["version"] or not grade["criteria"]:
-        raise ValueError("grader version or criteria unavailable")
+    grade = await judge_run(root, run)
     with (out / "grade.json").open("x", encoding="utf8") as fp:
-        json.dump(dict(grade, task=task, split=split, run_sha256=digest(raw), leaderboard=False), fp, indent=2)
+        json.dump(dict(grade, task=run["task"], split=run["split"], run_sha256=digest(raw), leaderboard=False),
+                  fp, indent=2)
 
 
 if __name__ == "__main__":

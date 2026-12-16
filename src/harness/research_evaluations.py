@@ -59,6 +59,26 @@ class ResearchEvaluations:
         self.store, self.clock = store, clock
         self.runner = EvaluationRunner()
         self.formal = FormalEvaluationRunner()
+        self.local = None
+
+    async def workbench(self, actor, *, desktop):
+        from .research_scores import legacy_score, published_scores
+
+        local = self.local
+        desktop = bool(desktop and local and local.owns(actor))
+        board = {"mode": "viewer", "results": []}
+        if local and local.owns(actor):
+            board = await local.board(desktop=desktop)
+        if local is None:
+            board["results"].extend(await asyncio.to_thread(published_scores, actor))
+        async with self.store.transaction() as tx:
+            for table in ((_FORMAL_TABLE, _TABLE) if desktop else (_FORMAL_TABLE,)):
+                records = await tx.rows(table, _owner(actor), order="created_at", descending=True, limit=100)
+                for record in records:
+                    if score := legacy_score(record, offline=table == _TABLE):
+                        board["results"].append(score)
+        board["results"].sort(key=lambda row: row["updated_at"], reverse=True)
+        return board
 
     def catalog(self):
         return self.runner.catalog()

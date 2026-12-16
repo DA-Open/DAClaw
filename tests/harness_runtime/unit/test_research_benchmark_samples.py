@@ -22,8 +22,17 @@ def test_disabled_catalog_preserves_legacy_and_cannot_expose_local_inputs():
 
 
 def test_declared_scoring_scope_does_not_disclose_disabled_runtime(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from environments.benchmarks.harness_product import isolated_datasci
+    from scripts.harness.desktop_evaluations import DesktopEvaluations
+
     actor = Actor(scope_id="test", actor_id="demo")
-    runner = formal.FormalEvaluationRunner(environ={})
+    system = tmp_path / "SystemRoot"
+    launcher = system / "System32" / "wsl.exe"
+    launcher.parent.mkdir(parents=True)
+    monkeypatch.setattr(isolated_datasci, "os", SimpleNamespace(name="nt"))
+    runner = formal.FormalEvaluationRunner(environ={"SYSTEMROOT": str(system)})
     before = runner.catalog(actor)
     assert all("assessment_kind" not in row for row in before["cards"])
     kinds = {row["id"]: row["assessment_kind"] for row in before["benchmarks"]}
@@ -34,11 +43,24 @@ def test_declared_scoring_scope_does_not_disclose_disabled_runtime(monkeypatch, 
     assert kinds["halo"] == "human"
     assert kinds["longmemeval-v2"] == "component"
     assert kinds["dacomp-da"] == kinds["datascibench"] == "pending"
-    runner.environ["DARA_EVAL_DATASCI_RUNTIME"] = "wsl-ubuntu-docker"
+    runner.environ[isolated_datasci.RUNTIME_ENV] = "wsl-ubuntu-docker"
+    launcher.touch()
     assert runner.catalog(actor) == before
     monkeypatch.setattr(runner, "_setup", lambda: (tmp_path, None))
-    data = next(row for row in runner.catalog(actor)["benchmarks"] if row["id"] == "datascibench")
-    assert data["assessment_kind"] == "component" and not data["available"]
+    desktop = DesktopEvaluations(actor, tmp_path / "desktop-state", models=None, features=None)
+    desktop.runner = runner
+
+    def check_catalogs(kind):
+        data = next(row for row in runner.catalog(actor)["benchmarks"] if row["id"] == "datascibench")
+        assert data["assessment_kind"] == kind
+        assert data["available"] is False and data["inputs"] == "missing"
+        card = next(row for row in desktop._catalog() if row["suite"] == "datascibench")
+        assert card["kind"] == kind
+
+    launcher.unlink()
+    check_catalogs("pending")
+    launcher.touch()
+    check_catalogs("component")
 
 
 def test_metadata_is_not_a_gaia_task(tmp_path):
@@ -146,3 +168,21 @@ def test_only_typed_build_fields_project_from_package():
     assert not result
     formal._project_build(meta, result)
     assert result == {"build": dict(version="1.2.3", revision="c" * 12, modified=False)}
+
+
+def test_local_source_preview_preserves_base_and_does_not_claim_release(tmp_path):
+    runner = formal.FormalEvaluationRunner(repo_root=tmp_path, environ={})
+    source = {"base_commit": "a" * 40, "snapshot_sha256": "e" * 64}
+    path = tmp_path / "benchmark-preview.json"
+    path.write_text(json.dumps(source))
+    assert runner._packaged() and not runner.configured()
+    meta = formal.packaged_origin(tmp_path)
+    assert meta == dict(**source, source="local_uncommitted_preview")
+    result = {}
+    formal._project_build(meta | {"candidate_version": "0.2.16"}, result)
+    assert result["build"] == dict(version="0.2.16", revision="e" * 12, modified=True)
+    path.write_text(json.dumps(source | {"snapshot_sha256": "e" * 12}))
+    assert not runner._packaged()
+    path.write_text(json.dumps(source))
+    (tmp_path / "benchmark-revision.txt").write_text("a" * 40)
+    assert not runner._packaged()

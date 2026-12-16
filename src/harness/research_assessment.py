@@ -70,6 +70,8 @@ def project(result, assessment):
     fields = {"suite", "task", "submission_sha256", "passed"}
     if suite == "personamem-v3":
         fields.add("targets")
+    if suite == "memoryagentbench" and isinstance(assessment, dict) and "metric" in assessment:
+        fields.add("metric")
     if suite == "spider2" and isinstance(assessment, dict) and "execution_match" in assessment:
         fields.add("execution_match")
     if (not isinstance(assessment, dict) or set(assessment) != fields
@@ -82,6 +84,11 @@ def project(result, assessment):
     if type(passed) is not bool or suite not in GRADERS:
         raise ValueError("invalid assessment")
     kind, label, detail = GRADERS[suite]
+    if suite == "memoryagentbench" and "metric" in assessment:
+        if assessment["metric"] not in ("exact_match", "substring_exact_match"):
+            raise ValueError("unsupported memory metric")
+        label = "MemoryAgentBench · " + assessment["metric"]
+        detail = "按该题原始指标核对单次回答。"
     if suite == "spider2" and "execution_match" in assessment:
         if not passed or type(assessment["execution_match"]) is not bool:
             raise ValueError("invalid SQLite execution result")
@@ -97,5 +104,7 @@ def project(result, assessment):
         detail = f"命中 {targets[0]}/{targets[1]} 个推荐目标。仅全命中算组件通过，未运行外部语义裁判。"
     outcome = "passed" if passed else "failed"
     result["assessment"] = dict(kind=kind, outcome=outcome, label=label, detail=detail)
+    if suite == "memoryagentbench" and "metric" in assessment:
+        result["assessment"]["metric"] = assessment["metric"]
     if kind == "task":
         result.update(grading=outcome, judge=label, official_environment=False)

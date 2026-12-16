@@ -143,7 +143,7 @@ def native_call(source, operation, payload, *, timeout=30, python=None):
         env.update(HOME=str(work), USERPROFILE=str(work), TMPDIR=str(work))
         try:
             executable = str(Path(python).resolve(strict=True)) if python else sys.executable
-            completed = subprocess.run([executable, "-I", str(_NATIVE), operation, str(work)], input=encoded,
+            completed = subprocess.run([executable, "-I", "-B", str(_NATIVE), operation, str(work)], input=encoded,
                                        capture_output=True, timeout=timeout, env=env, cwd=work, check=False)
         except (OSError, subprocess.TimeoutExpired):
             return {"status": "blocked", "reason": "native_role_unavailable"}

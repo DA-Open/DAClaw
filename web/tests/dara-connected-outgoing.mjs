@@ -287,9 +287,16 @@ test("从历史回复时保留锚点和回复目标，受理后回到最新消�
 test("文本引用必须先确认，确认后才显示待发状态并提交原引用", async t => {
   const f = await fixture(t);
   const post = f.holdPost();
-  await f.page.getByLabel("选择引用文本文件").setInputFiles({
+  await f.page.getByRole("button", { name: "添加附件", exact: true }).click();
+  const attachmentMenu = f.page.getByRole("dialog", { name: "添加附件" });
+  const [chooser] = await Promise.all([
+    f.page.waitForEvent("filechooser"),
+    attachmentMenu.getByRole("button", { name: "引用文本文件", exact: true }).click(),
+  ]);
+  await chooser.setFiles({
     name: "引用.md", mimeType: "text/markdown", buffer: Buffer.from("合成的外部内容"),
   });
+  await f.page.getByRole("button", { name: "移除文本引用" }).waitFor();
   await f.editor.fill("这是我的引用问题");
   await f.send.click();
   const confirm = f.page.getByRole("dialog", { name: "确认发送文本引用" });

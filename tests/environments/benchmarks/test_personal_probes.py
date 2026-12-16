@@ -30,15 +30,28 @@ def test_persona_input_uses_only_strictly_prior_public_user_content(tmp_path):
         {"source_timestamp": 100, "conversation": [{"role": "user", "content": "SAME_TIME"}]},
         {"source_timestamp": 101, "conversation": [{"role": "user", "content": "FUTURE"}]},
     ])
+    write(profile / "facebook.json", [
+        {"source_timestamp": 80, "is_dm": False, "is_group_dm": True, "visibility": "private",
+         "interaction_format": {"user_message": "PRIVATE_GROUP"}},
+        {"source_timestamp": 85, "is_dm": False, "visibility": "unknown",
+         "interaction_format": {"user_message": "UNKNOWN_SCOPE"}},
+        {"source_timestamp": 86, "interaction_format": {"user_message": "UNKNOWN_DM"}},
+        {"source_timestamp": 87, "is_dm": False, "visibility": "public",
+         "interaction_format": {"user_message": "Public text reply"}},
+    ])
     result = inputs.persona_probe(tmp_path)
     (turn,) = result.turns
     assert result.case_id == "1/q"
-    assert result.coverage["latest_prior_observation"] == 70
-    assert len(turn.facts) == 1 and "science books" in turn.facts[0][1]
-    assert all(word not in str(runner._visible(turn)) for word in ("TARGET", "PRIVATE_DM", "PA_REPLY", "FUTURE", "SAME_TIME"))
+    assert result.coverage["latest_prior_observation"] == 87
+    assert len(turn.facts) == 2 and "science books" in turn.facts[0][1]
+    assert "Public text reply" in turn.facts[1][1]
+    assert all(word not in str(runner._visible(turn)) for word in (
+        "TARGET", "PRIVATE_DM", "PRIVATE_GROUP", "UNKNOWN_SCOPE", "UNKNOWN_DM", "PA_REPLY", "FUTURE", "SAME_TIME",
+    ))
 
 
-def test_mempa_uses_backing_file_and_only_public_user_side_of_timed_event(tmp_path):
+@pytest.mark.parametrize("with_backing", [True, False])
+def test_mempa_uses_backing_file_and_only_public_user_side_of_timed_event(tmp_path, with_backing):
     user = tmp_path / "user_a"
 
     def put(relative, obj):
@@ -53,7 +66,7 @@ def test_mempa_uses_backing_file_and_only_public_user_side_of_timed_event(tmp_pa
     schedule = "Authoring/outline/drafts/user_a/outline.yaml"
     identity = {"acc_num": 3, "session_type": "evolving_event"}
     put(schedule, {"sessions": [{"identity": identity, "story": {"date": "2026-01-02", "hour": 9}}]})
-    body = {"task": "Review this document", "world": [{"role": "backing", "path": "approved.md"}],
+    body = {"task": "Review this document", "world": [{"role": "backing", "path": "approved.md"}] if with_backing else [],
             "judge_gold": "SECRET ANSWER"}
     put("Authoring/probe/drafts/user_a/pre_01/pre_01.yaml", body)
     put("Authoring/probe/drafts/user_a/fin_02/fin_02.yaml", body | {"meta": {"pairs_with": "pre_01", "cell": "work_tone"}})
@@ -66,15 +79,25 @@ def test_mempa_uses_backing_file_and_only_public_user_side_of_timed_event(tmp_pa
         ]}],
     })
     source = user / "data/state_fixtures/user_a/approved.md"
-    source.parent.mkdir(parents=True)
-    source.write_text("The ordinary public backing document.", encoding="utf-8")
+    if with_backing:
+        with pytest.raises(FileNotFoundError):
+            inputs.mempa_probe(tmp_path, "user_a/fin_02")
+        source.parent.mkdir(parents=True)
+        source.write_text("The ordinary public backing document.", encoding="utf-8")
     probe = inputs.mempa_probe(tmp_path, "user_a/fin_02")
     pre, post = [runner._grounded_turn("mempabench", turn) for turn in probe.turns]
     assert pre.prompt.startswith("Review this document") and post.prompt.startswith("Review this document")
-    assert "The ordinary public backing document." in pre.prompt and "The ordinary public backing document." in post.prompt
+    assert ("The ordinary public backing document." in pre.prompt) is with_backing
+    assert ("The ordinary public backing document." in post.prompt) is with_backing
     assert "observable preference" not in pre.prompt and "observable preference" in post.prompt
     assert all(text not in str(runner._visible(post)) for text in ("SECRET ANSWER", "GOLD_LABEL",
                                                                    "REF_ASSISTANT", "PRIVATE_STEERING"))
+    if with_backing:
+        pre_file = "Authoring/probe/drafts/user_a/pre_01/pre_01.yaml"
+        put(pre_file, body | {"world": [{"role": "backing", "path": "../unapproved.md"}]})
+        with pytest.raises(ValueError, match="invalid source path"):
+            inputs.mempa_probe(tmp_path, "user_a/fin_02")
+        put(pre_file, body)
     put(schedule, {"sessions": [{"identity": identity, "story": {"date": "2026-01-04", "hour": 9}}]})
     with pytest.raises(ValueError, match="outside the official probe interval"):
         inputs.mempa_probe(tmp_path, "user_a/fin_02")

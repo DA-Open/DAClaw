@@ -956,8 +956,23 @@ To receive private messages in **Your Dara**, verify the personal Open ID for th
 
 ## Research evaluation API
 
-The connected Web workspace opens the offline evaluation workbench at
-`/research/evaluations`. Its authenticated Harness API uses the same prefix.
+The connected workspace opens **科研 → 评测** at `/research/evaluations`.
+Both desktop and browser read `GET /research/evaluations/workbench`.
+Only the managed desktop window can use `POST /research/evaluations/workbench`.
+The native directory picker issues short-lived references. The client chooses
+a registered suite, a range and an optional output location, then confirms
+the model call limit before starting. An interrupted batch keeps its local
+receipts and does not automatically resubmit tasks. For setup, see the
+[desktop workflow](../../environments/benchmarks/harness_product/README.md#local-workbench).
+
+A browser only displays scores available to its authenticated account.
+Hosted API instances can read [operator-imported results](../../docker/harness/README.md#score-import).
+They do not receive a desktop's result folders or run tasks on page load.
+
+### Internal regression API
+
+The following fixed-case routes are for internal clients. The public gateway
+and browser session adapters reject evaluation writes.
 
 | Method and path | Purpose |
 | --- | --- |
@@ -985,8 +1000,8 @@ Completed offline history contains scripted validation receipts.
 
 ### Formal evaluation
 
-The separate formal tab uses `/research/evaluations/formal` with the same
-catalog, history, detail and cancel route shapes. Its POST `/runs` accepts
+The internal single-sample API under `/research/evaluations/formal` supports
+catalog, history, detail and cancellation. Its POST `/runs` accepts
 one registered `suite`, `confirm_paid: true` and the `Idempotency-Key` header.
 Read `GET /research/evaluations/formal/catalog` as the signed-in user. Select
 from `benchmarks` and use that entry's `available`, `inputs`, `assessment_kind`

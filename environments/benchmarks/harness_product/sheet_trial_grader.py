@@ -53,12 +53,20 @@ def _run_grader(root, mode, submission=None):
     env.update(DARA_EVAL_SOFFICE=str(office), PYTHONNOUSERSITE="1", PYTHONUTF8="1",
                PYTHONPATH=os.pathsep.join(map(str, (repo / "src", repo))),
                PATH=os.pathsep.join((str(office.parent), os_path)))
+    if mode == "verified-host":
+        lxml = importlib.util.find_spec("lxml")
+        if not lxml or not lxml.origin:
+            return _failure("lxml is required in the local grader Python environment")
+        env["PYTHONPATH"] += os.pathsep + str(Path(lxml.origin).resolve().parents[1])
+        env.update(PYTHONDONTWRITEBYTECODE="1", PYTHON_DOTENV_DISABLED="1")
     argv = [sys.executable, "-m", __name__, mode, str(root.resolve(strict=True))]
     if submission is not None:
         argv.append(str(submission))
     # environments imports shared tools before this module can initialize.
     with TemporaryDirectory(prefix="dara-sheet-home-", ignore_cleanup_errors=True) as home:
         env.update(HOME=home, USERPROFILE=home, TEMP=home, TMP=home, TMPDIR=home)
+        if mode == "verified-host":
+            env["DACLAW_HOME"] = str(Path(home) / ".daclaw")
         return _invoke(argv, repo, env, system)
 
 
@@ -171,11 +179,21 @@ def _validate_submission(submission, original):
                 _formula(sheet, cell.value)
 
 
-def _recalculate(recalc, office, files):
+def _recalculate(recalc, office, files, *, hardened_host=False):
     if os.name == "nt":
         # The Windows UNO bridge reproduces a save failure even on a fabricated
         # workbook. Apply the upstream host conversion to all comparison files.
-        profile = Path(recalc._recalc_profile()).as_uri().removeprefix("file://")
+        profile_dir = Path(recalc._recalc_profile())
+        if hardened_host:
+            settings = profile_dir / "user/registrymodifications.xcu"
+            tree = ElementTree.parse(settings)
+            ns = "{http://openoffice.org/2001/registry}"
+            item = ElementTree.SubElement(tree.getroot(), "item", {ns + "path": "/org.openoffice.Office.Common/Security/Scripting"})
+            for key in ("DisableMacrosExecution", "DisableActiveContent", "BlockUntrustedRefererLinks"):
+                prop = ElementTree.SubElement(item, "prop", {ns + "name": key, ns + "op": "fuse"})
+                ElementTree.SubElement(prop, "value").text = "true"
+            tree.write(settings, encoding="UTF-8", xml_declaration=True)
+        profile = profile_dir.as_uri().removeprefix("file://")
         recalc._recalc_profile = lambda: profile
         recalc.find_soffice = lambda: str(office)
         recalc._HOST_TIMEOUT = 25
@@ -297,7 +315,14 @@ def _main():
         ) as sink, redirect_stdout(sink), redirect_stderr(sink):
             os.environ.update(HOME=directory, USERPROFILE=directory, TEMP=directory, TMP=directory, TMPDIR=directory)
             submission = Path(paths[0]) if paths else None
-            result = _grade_local(Path(root), mode, submission, Path(directory))
+            if mode == "verified-host":
+                if os.name != "nt":
+                    raise ValueError("the Verified host runner is Windows-only")
+                from .sheet_batch_grader import _grade_local as grade_verified
+
+                result = grade_verified(Path(root), Path(directory), "grade", [str(submission)], host=True)
+            else:
+                result = _grade_local(Path(root), mode, submission, Path(directory))
     except (Exception, SystemExit) as exc:
         result = _failure(f"grading stopped ({type(exc).__name__})")
     print(json.dumps(result))

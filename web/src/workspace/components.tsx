@@ -92,7 +92,9 @@ export function DaraProfile({ name, compact, rename, disabled = false }: {
   </section>;
 }
 
-export function Dialog({ title, children, close, className = "" }: { title: string; children: ReactNode; close: () => void; className?: string }) {
+export function Dialog({ title, children, close, className = "", closeLabel = "关闭弹窗" }: {
+  title: string; children: ReactNode; close: () => void; className?: string; closeLabel?: string;
+}) {
   const node = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const dialog = node.current;
@@ -103,7 +105,7 @@ export function Dialog({ title, children, close, className = "" }: { title: stri
     onCancel={event => { event.preventDefault(); close(); }}
     onClick={event => { if (event.target === event.currentTarget) close(); }}>
     <div className="dara-dialog-inner">
-      <header><h2>{title}</h2><button type="button" className="dara-icon" aria-label="关闭弹窗" onClick={close}><X /></button></header>
+      <header><h2>{title}</h2><button type="button" className="dara-icon" aria-label={closeLabel} onClick={close}><X /></button></header>
       {children}
     </div>
   </dialog>;

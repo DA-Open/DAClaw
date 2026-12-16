@@ -1,11 +1,12 @@
 'use strict';
 
 const path = require('node:path');
-const { app, BrowserWindow, ipcMain, Menu, Notification, safeStorage, session, shell } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, Menu, Notification, safeStorage, session, shell } = require('electron');
 const { startBridge } = require('./bridge.cjs');
 const { credentialStore, rememberBinding } = require('./credentials.cjs');
 const { externalPage, chatRoute, localOriginFor, parseChatRoute, trustedAppPage } = require('./contract.cjs');
 const { desktopLaunch, localRequestHeaders } = require('./local-runtime.cjs');
+const { evaluationFolderTitle, registerEvaluationFolder } = require('./evaluation-folder.cjs');
 const { createUpdater, loadUpdateSettings, releasePin, UpdateError } = require('./updates.cjs');
 const { createUpdateUi } = require('./update-ui.cjs');
 const { makeUpdateStage, prepareInstaller } = require('./update-windows.cjs');
@@ -64,6 +65,8 @@ let firstFramePainted = false;
 let bridgePageLoaded = false;
 let queuedRoute = invocation.route;
 let pageGeneration = 0;
+let evaluationPageGeneration = 0;
+let evaluationPickerOpen = false;
 const notices = new Map();
 const remembered = new Set();
 const credentials = credentialStore(config, safeStorage);
@@ -253,6 +256,45 @@ for (const method of ['status', 'check', 'install', 'dismiss']) {
   });
 }
 
+ipcMain.handle('dara:pick-evaluation-folder', async (event, purpose, ...extra) => {
+  let ownsPicker = false;
+  try {
+    const title = evaluationFolderTitle(purpose);
+    const parent = window;
+    const frame = event.senderFrame;
+    const ownBridge = bridge;
+    const ownOrigin = origin;
+    const token = localSession;
+    const generation = evaluationPageGeneration;
+    const frameUrl = frame?.url;
+    const current = () => (
+      app.isPackaged && invocation.file === null && config.managedLocal === true && !config.hidden
+      && !quitting && firstFramePainted && bridgePageLoaded && ownBridge && bridge === ownBridge
+      && ownOrigin && origin === ownOrigin && token && localSession === token
+      && window === parent && parent && !parent.isDestroyed() && event.sender === parent.webContents
+      && frame && frame === parent.webContents.mainFrame && frame.url === frameUrl
+      && trustedAppPage(frameUrl, ownOrigin) && generation === evaluationPageGeneration
+      && !parent.webContents.isLoadingMainFrame()
+    );
+    if (extra.length || !title || evaluationPickerOpen || !current()
+        || !parent.isVisible() || parent.isMinimized() || !parent.isFocused()) throw new Error();
+
+    evaluationPickerOpen = true;
+    ownsPicker = true;
+    const choice = await dialog.showOpenDialog(parent, { title, properties: ['openDirectory'] });
+    if (!current()) throw new Error();
+    if (choice.canceled === true) return null;
+    if (choice.canceled !== false || choice.filePaths?.length !== 1) throw new Error();
+    const result = await registerEvaluationFolder(ownOrigin, token, purpose, choice.filePaths[0]);
+    if (!current()) throw new Error();
+    return result;
+  } catch {
+    throw new Error('无法选择评测目录。');
+  } finally {
+    if (ownsPicker) evaluationPickerOpen = false;
+  }
+});
+
 ipcMain.handle('dara:desktop-capabilities', async (event) => ({
   remember: Boolean(isLocalTopFrame(event) && await credentials.supported()),
   notifications: Boolean(isLocalTopFrame(event) && !config.hidden && config.notifications),
@@ -357,7 +399,16 @@ app.whenReady().then(() => {
     }
     focusWindow();
   });
-  window.webContents.on('render-process-gone', offline);
+  window.webContents.on('did-start-navigation', (event, _url, _inPlace, mainFrame) => {
+    if (mainFrame ?? event.isMainFrame) evaluationPageGeneration++;
+  });
+  window.webContents.on('did-navigate-in-page', (event, _url, mainFrame) => {
+    if (mainFrame ?? event.isMainFrame) evaluationPageGeneration++;
+  });
+  window.webContents.on('render-process-gone', () => {
+    evaluationPageGeneration++;
+    offline();
+  });
   // A finite readiness deadline leads to the same reconnectable offline page.
   connect();
 }).catch(() => {

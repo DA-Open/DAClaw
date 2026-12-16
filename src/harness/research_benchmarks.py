@@ -1,6 +1,7 @@
 """Public sample registry. Server-side identities only, no model or client-supplied commands."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
+import re
 
 
 @dataclass(frozen=True)
@@ -15,6 +16,8 @@ class Sample:
     runtime: str = ""
 
 
+SELECTED_APPWORLD_CALLS = 24
+
 SAMPLES = {
     "agenticdatabench": Sample("AgenticDataBench", "data", "agriculture_06", "生成可核对的 CSV，单独比较表格。",
                                ("source.zip",), 12),
@@ -23,7 +26,7 @@ SAMPLES = {
     "dabstep": Sample("DABstep", "data", "5", "公开开发题。核验查询与答案，不提交留出集。",
                       ("hf/data/tasks/dev.jsonl",), 10),
     "dsbench": Sample("DSBench", "data", "00000034/question5", "执行单题查询并检查数据依据。", ("source.zip",), 24),
-    "dataagentbench": Sample("DAB / DataAgentBench", "data", "query_music_brainz_20k/query3",
+    "dataagentbench": Sample("DataAgentBench (DAB)", "data", "query_music_brainz_20k/query3",
                              "在项目内查询公开音乐库。", ("source.zip", "lfs/query_music_brainz_20k"), 24),
     "dataclawbench": Sample("DataClawBench", "data", "task_079_enterprise_industry_analysis_easy_easy009",
                             "企业数据子任务，核对查询依据。", ("source.zip", "lfs"), 10),
@@ -62,6 +65,22 @@ SAMPLES = {
 
 
 PERSONAL = frozenset(("longmemeval-v2", "mempabench", "personamem-v3", "agentabstain"))
+
+
+def checked_case_id(suite: str, task: str) -> str:
+    """Only accept opaque registry IDs. An ID is never a filesystem location."""
+    if (not isinstance(task, str) or not 0 < len(task) <= 384 or not task.isprintable()
+            or "\\" in task or re.match(r"[a-zA-Z]:", task) or any(
+                part.rstrip(" .") == "" for part in task.split("/"))
+            or (suite in {"dabstep", "miulife", "tau2"} and not re.fullmatch(r"[0-9]{1,16}", task))
+            or (suite == "pare" and not re.fullmatch(r"[\w-]+", task))):
+        raise ValueError("invalid selected task")
+    return task
+
+
+def selected_sample(suite, task=None):
+    spec = SAMPLES[suite]
+    return spec if task is None else replace(spec, task=checked_case_id(suite, task))
 
 
 def spider_replay_available(folder: Path) -> bool:

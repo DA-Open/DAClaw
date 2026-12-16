@@ -107,8 +107,7 @@ def turn_topics(text):
     return [name for name, matcher in _TOPICS if matcher.search(text)][:2]
 
 
-def plain_history_row(row):
-    """Exclude source-bearing history. A plain explicit reply is checked against its parent chain."""
+def _source_free_text(row):
     body = row["body"]
     return (
         row["kind"] == "turn" and body["mode"] == "text"
@@ -116,9 +115,16 @@ def plain_history_row(row):
             "sources", "notices", "attachments", "images", "memory_evidence", "workspace_evidence_id", "workspace_wait",
             "workspace_snapshot_id",
         ))
-        and not public_requested(body["text"], body.get("skills", ()))
-        and not short_followup(body["text"])
     )
+
+
+def _plain_history_text(body):
+    return not public_requested(body["text"], body.get("skills", ())) and not short_followup(body["text"])
+
+
+def plain_history_row(row):
+    """Exclude source-bearing history. A plain explicit reply is checked against its parent chain."""
+    return _source_free_text(row) and _plain_history_text(row["body"])
 
 
 async def history_turn(dialogue, actor, conversation, before, row):
@@ -182,34 +188,48 @@ def rank_history(query, rows, *, question=None):
     terms = _terms(query)
     if not terms:
         return []
-    rows = tuple(rows)
-    matches = [(row, terms & _terms(row["body"]["text"])) for row in rows if plain_history_row(row)]
     # A single shared Han bigram is usually accidental when asking a longer question.
     minimum = 2 if len(terms) > 3 and any("\u3400" <= term[0] <= "\u9fff" for term in terms) else 1
-    matches = [(row, terms_found) for row, terms_found in matches if len(terms_found) >= minimum]
+    rows = [row for row in rows if _source_free_text(row)]
+    parents = {ref.partition(":")[0] for row in rows if (ref := row["body"].get("reply_to"))}
+    eligible, matches = {}, []
+    for row in rows:
+        body = row["body"]
+        shared = terms & _terms(body["text"])
+        # A nonmatching turn may still connect a correction to the original wording.
+        if len(shared) < minimum and not body.get("reply_to") and row["id"] not in parents:
+            continue
+        if not _plain_history_text(body):
+            continue
+        eligible[row["id"]] = row
+        if len(shared) >= minimum:
+            matches.append((row, shared))
+    if not matches:
+        return []
     frequency = Counter(term for _, terms_found in matches for term in terms_found)
     ranked = [row for row, _ in sorted(
         matches,
         key=lambda item: (sum(1 / frequency[term] for term in sorted(item[1])), len(item[1]), item[0]["position"]),
         reverse=True,
     )]
-    return _rank_revisions(ranked, rows, original=bool(_ORIGINAL_VERSION.search(question or query)))
+    if not parents:
+        return ranked
+    return _rank_revisions(ranked, eligible, original=bool(_ORIGINAL_VERSION.search(question or query)))
 
 
-def _rank_revisions(ranked, rows, *, original):
+def _rank_revisions(ranked, by_entry, *, original):
     """A qualifying correction inherits the relevance of its earlier wording."""
-    by_entry = {row["id"]: row for row in rows}
     positions = {row["id"]: i for i, row in enumerate(ranked)}
     groups = {}
-    for row in rows:
-        if not plain_history_row(row) or turn_intent(row["body"]["text"]) != "revision_request":
+    for row in by_entry.values():
+        if not row["body"].get("reply_to") or turn_intent(row["body"]["text"]) != "revision_request":
             continue
         parent = row
         ancestors = []
         for _ in range(_MAX_REPLY_CHAIN - 1):
             ref = parent["body"].get("reply_to")
             predecessor = by_entry.get(ref.partition(":")[0]) if ref else None
-            if not predecessor or not plain_history_row(predecessor) or predecessor["position"] >= parent["position"]:
+            if not predecessor or predecessor["position"] >= parent["position"]:
                 break
             ancestors.append(predecessor)
             parent = predecessor

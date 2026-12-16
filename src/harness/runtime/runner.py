@@ -90,11 +90,11 @@ from ..dialogue_local_evidence import (
     LOCAL_CLARIFY_KIND, LOCAL_HOURS_FACET, LOCAL_TARGET_KIND, library_conclusion, weather_conclusion,
 )
 from ..interfaces import ArtifactStore, ToolGateway, Verifier
-from ..personal.recommendations import activity_choices
+from ..personal.recommendations import activity_choices, no_memory
 from ..results.checkers import successful_tool_results
 from ..storage.repositories import Repositories
 from . import context_sizes
-from ..personal.dialogue_memory import DIALOGUE_CAPABILITIES, eligible_turn, submission_for_preference
+from ..personal.dialogue_memory import DIALOGUE_CAPABILITIES, MEMORY_REFUSAL, eligible_turn, submission_for_preference
 from ..personal.memory_lookup import ANALYSIS_V5, VERSIONED_ANALYSIS, analysis_pack
 from . import messages as msg
 from ..personal.transform_types import TRANSFORM_CAPABILITY, TRANSFORM_TOOL
@@ -766,6 +766,9 @@ class AgentRunner:
                 problem = f"call {msg.SUBMIT_RESULT} alone, after the other tools have finished"
             elif call.native_call_id in invalid:
                 problem = invalid[call.native_call_id]
+            elif (call.tool.startswith("dialogue.") and task.request_key.startswith("dialogue:")
+                  and no_memory(task.goal)):
+                problem = MEMORY_REFUSAL
             elif call.tool not in offered:
                 problem = (
                     "tools are not available in this turn; return the result with submit_result"

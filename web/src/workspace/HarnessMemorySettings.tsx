@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { Dialog } from "./components";
 import { WeatherCitySettings } from "./HarnessPersonalAdvice";
 import { SettingsGroup, SettingsRow } from "./HarnessSettingsLayout";
@@ -59,11 +59,12 @@ export function HarnessMemorySettings({ client, enabled, busy, onToggle, persona
 
   return <>
     <SettingsGroup title="记忆偏好">
-      <SettingsRow title="启用记忆" description="让普通聊天和 Dara 使用已确认的个人记忆，并让数据专家按已确认的展示偏好撰写报告。" controls={
+      <SettingsRow title="启用记忆"
+        description="普通聊天和 Dara 会按话题参考相关的已确认记忆，数据报告采用已确认的展示偏好。定时简报需在对应任务里单独允许使用偏好。关闭后暂停使用，已保存的记忆仍保留。" controls={
         <button type="button" className="dara-settings-switch" role="switch" aria-checked={enabled}
           aria-label="启用记忆" disabled={busy} onClick={onToggle}><span /></button>
       } />
-      <SettingsRow title="记忆摘要" description="管理本人事实、个人与报告展示偏好，审核 Dara 提议的候选。"
+      <SettingsRow title="记忆摘要" description="可编辑或忘记单条记忆，也可以审核 Dara 提议的候选。"
         controls={<button type="button" className="dara-secondary" onClick={() => setOpen(true)}>打开记忆摘要</button>} />
     </SettingsGroup>
     {personalAdvice && <SettingsGroup title="天气">
@@ -76,6 +77,7 @@ export function HarnessMemorySettings({ client, enabled, busy, onToggle, persona
 }
 
 function MemorySummary({ client, close }: { client: HarnessClient; close: () => void }) {
+  const preferenceHelpId = useId();
   const [memories, setMemories] = useState<MemoryGroups>();
   const [editor, setEditor] = useState<Editor>();
   const [busy, setBusy] = useState(false);
@@ -160,6 +162,7 @@ function MemorySummary({ client, close }: { client: HarnessClient; close: () => 
     if (!editor) return null;
     const fields = editor;
     const display = fields.slot ? displaySlots[fields.slot] : undefined;
+    const preferenceHelp = fields.kind === "preference" && !display ? preferenceHelpId : undefined;
     const content = display ? fields.displayValue : fields.text.trim();
     return <form className="dara-dialog-form dara-settings-inline-editor" onSubmit={event => {
       event.preventDefault();
@@ -198,14 +201,17 @@ function MemorySummary({ client, close }: { client: HarnessClient; close: () => 
         <option value="">个人偏好</option>
         {Object.entries(displaySlots).map(([slot, item]) => <option key={slot} value={slot}>{item.label}</option>)}
       </select></label>}
-      <label>记忆标题<input value={fields.title} required maxLength={300} disabled={busy}
+      {preferenceHelp && <p className="dara-settings-description" id={preferenceHelp}>
+        标题写清在什么情况下适用，正文写具体偏好、限制或取舍。有适用条件或例外，也请写进正文。
+      </p>}
+      <label>记忆标题<input value={fields.title} required maxLength={300} disabled={busy} aria-describedby={preferenceHelp}
         onChange={event => setEditor({ ...fields, title: event.target.value })} /></label>
       {display ? <label>{display.label}<select aria-label={display.label} value={fields.displayValue} required disabled={busy}
         onChange={event => setEditor({ ...fields, displayValue: event.target.value })}>
         <option value="">请选择</option>
         {Object.entries(display.values).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
       </select></label> : <label>{fields.id ? "记忆正文" : fields.kind === "fact" ? "事实正文" : "偏好内容"}
-        <textarea value={fields.text} required maxLength={4000} disabled={busy}
+        <textarea value={fields.text} required maxLength={4000} disabled={busy} aria-describedby={preferenceHelp}
           onChange={event => setEditor({ ...fields, text: event.target.value })} />
       </label>}
       <label>到期时间（可选，按本地时区）<input type="datetime-local" value={fields.expires} disabled={busy}
@@ -248,6 +254,7 @@ function MemorySummary({ client, close }: { client: HarnessClient; close: () => 
           {editor && !editor.id && <div className="dara-memory-add">{form()}</div>}
         </SettingsGroup>
         <SettingsGroup title="待确认的记忆">
+          {memories.candidates.length > 0 && <p>候选在确认前不会用于个性化，可以先编辑，再决定是否保留。</p>}
           {memories.candidates.map(memory => <SettingsRow key={memory.id} title={memory.summary}
             description={updatedTime(memory.updated_at)} controls={editor?.id !== memory.id && <>
               {secondary("编辑候选", () => edit(memory))}

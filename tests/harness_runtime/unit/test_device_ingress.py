@@ -114,8 +114,11 @@ async def test_only_configured_ingress_can_forward_device_tls(peer, scheme, forw
 @pytest.mark.parametrize("base", ["/research/evaluations", "/research/evaluations/formal"])
 def test_research_evaluation_methods_are_allowlisted(base):
     path = base + "/runs/eval_" + "a" * 64
-    allowed = {("GET", base + "/catalog"), ("GET", base + "/runs"), ("POST", base + "/runs"),
-               ("GET", path), ("POST", path + "/cancel")}
+    allowed = {("GET", base + "/catalog"), ("GET", base + "/runs"), ("GET", path),
+               ("GET", "/research/evaluations/workbench")}
+    assert _deny("POST", "/research/evaluations/workbench")
+    assert _deny("POST", base + "/runs")
+    assert _deny("POST", path + "/cancel")
     for method, route in allowed:
         assert not _deny(method, route)
         assert _deny("PATCH", route)

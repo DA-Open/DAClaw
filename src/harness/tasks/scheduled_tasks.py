@@ -11,6 +11,8 @@ from uuid import NAMESPACE_URL, uuid5
 from pydantic import ValidationError
 
 from ..contracts import Acceptance, Actor, ContextBundle, HarnessError, InvalidTransition, RemainingBudget, canonical_json
+from ..dialogue_presentation import redact_text
+from ..personal.recommendations import ADVICE_POLICY, preference_digest
 from ..personal.scheduled_preferences import paper_matches, paper_preferences, personal_paper_task
 from ..personal.selection_constraints import permits_candidate
 from ..personal.web_page import evidence_excerpt, normalize_public_url
@@ -21,7 +23,9 @@ from ..runtime.models.base import ModelError, estimate_tokens
 from ..runtime.models.personal import PersonalModel
 from ..tools.connectors.feishu import RECONCILE_WINDOW
 from ..storage.runtime_controls import pause_keys
-from ..storage.scheduled_tasks import SEEN_LIMIT, TaskSpec, first_due, paper_choice, paper_route_envelope, personal_paper_choice
+from ..storage.scheduled_tasks import (
+    SEEN_LIMIT, TaskSpec, first_due, paper_choice, paper_route_envelope, personal_paper_choice, scheduled_advice,
+)
 from ..storage.web_watches import SAMPLE_LIMIT, _summary
 
 
@@ -29,7 +33,7 @@ _COMPILE_PROMPT = """将本人定时任务说明转换成 JSON，且只返回一
 支持 web_change（给定公开 HTTPS 页面正文变化）、paper_search（明确要求论文）和 web_search（任意公开主题，未给网址或指定引擎也可）。
 普通主题检索选 web_search；只在明确找论文时选 paper_search。返回 name、kind、source。
 变化监控只填 url；普通搜索只填 query；论文搜索填 query、lookback_days 1–90。
-query 用用户说明中原样出现的主题词，去掉时间和订阅指令，不翻译也不扩展。
+query 只使用用户说明中原样出现的公开主题词，去掉时间、订阅指令、私人信息和只适用于报告的约束，不翻译也不扩展。
 只有输入 controls.schedule 为 null 时，才额外返回 schedule；
 schedule 字段为 kind (once/interval/daily/weekly), timezone (IANA)，
 once 用含时区的 at，interval 用 interval_minutes (15–10080)，
@@ -335,7 +339,7 @@ class ScheduledTaskRunner:
 
     async def _paper_preferences(self, actor, spec):
         values = []
-        if spec.use_preferences and self.preferences and personal_paper_task(spec.instruction):
+        if spec.permits_personalization() and self.preferences and personal_paper_task(spec.instruction):
             values = await self.preferences(actor)
         return paper_preferences(values, instruction=spec.instruction, once=spec.schedule.kind == "once")
 
@@ -472,8 +476,6 @@ class ScheduledTaskRunner:
     async def _weather(self, actor, spec, claim):
         # Every local occurrence has a new forecast, even at a stable URL.
         weather = spec.source.weather
-        from ..personal.recommendations import preference_digest
-
         for attempt in range(2):
             if attempt:
                 await asyncio.sleep(0.5)
@@ -487,15 +489,21 @@ class ScheduledTaskRunner:
                 break
         if not report:
             return {"status": "no_results", "summary": "本次未能核实当地今天的逐小时预报，已跳过过期或不完整的数据。"}
-        preferences = []
-        if spec.use_preferences and self.store.weather_preferences:
-            preferences = await self.store.weather_preferences(actor)
+        preferences, epoch = [], None
+        if weather.activities and spec.permits_personalization() and self.store.weather_preferences:
+            epoch = await self.store.advice_memory_epoch(actor)
+            if epoch is not None:
+                preferences = await self.store.advice_preferences(actor, None)
+            if preferences and await self.store.advice_memory_epoch(actor) != epoch:
+                preferences = []
         now = self.clock()
         source = {"title": "Open-Meteo · 当地逐小时预报", "url": report.url}
-        summary = report.summary(now, activities=weather.activities, preferences=preferences)
-        if preferences and "\n活动建议\n" in summary:
+        summary = report.summary(now, activities=weather.activities and spec.permits_advice(), preferences=preferences)
+        if "\n活动建议\n" in summary:
             facts = report.summary(now)
-            source["_advice"] = {"digest": preference_digest(preferences), "text": summary[len(facts):]}
+            source["_advice"] = {"digest": preference_digest(preferences), "text": summary[len(facts):],
+                                 "revision": spec.advice_revision(claim["updated_at"]),
+                                 "memory_epoch": epoch if preferences else None}
             summary = facts
         return {"status": "searched", "summary": summary, "sources": [source]}
 
@@ -530,13 +538,14 @@ class ScheduledTaskRunner:
         if briefing:
             return await self._briefing(actor, spec, materials, claim)
         summary = ""
-        try:
-            model = await self.require_model(actor, spec.model_profile_id)
-            answer = _read_object(await model.complete_text(_WEB_SUMMARY_PROMPT,
-                canonical_json({"topic": spec.source.query, "sources": materials}), max_output_tokens=640))
-            summary = _web_summary_text(answer.get("summary"))
-        except (ModelError, HarnessError, TypeError, ValueError):
-            pass
+        if spec.permits_advice():
+            try:
+                model = await self.require_model(actor, spec.model_profile_id)
+                answer = _read_object(await model.complete_text(_WEB_SUMMARY_PROMPT,
+                    canonical_json({"topic": spec.source.query, "sources": materials}), max_output_tokens=640))
+                summary = _web_summary_text(answer.get("summary"))
+            except (ModelError, HarnessError, TypeError, ValueError):
+                pass
         if not summary:
             summary = "\n\n".join(f"{hit['title']}\n{hit['snippet']}" for hit in hits)
         headline = f"{result['provider']} 返回了 {len(hits)} 个公开来源。"
@@ -547,26 +556,39 @@ class ScheduledTaskRunner:
                 "observed": {"seen": used}}
 
     async def _briefing(self, actor, spec, materials, claim):
-        from ..personal.recommendations import ADVICE_POLICY, preference_digest
-
         missing = {"status": "no_results", "summary": "未能在本期原文中核实相关事实，已跳过建议。"}
         pages = [{"title": hit["title"], "text": hit["page_excerpt"], "url": hit["url"]}
                  for hit in materials if hit.get("page_excerpt")]
         if not pages:
             return missing
         topic = spec.source.query
-        preferences = []
-        if spec.use_preferences and self.store.context_preferences:
-            preferences = await self.store.context_preferences(actor, topic)
+        preferences, epoch = [], None
+        may_advise = spec.permits_advice()
+        if spec.permits_personalization() and self.store.context_preferences:
+            epoch = await self.store.advice_memory_epoch(actor)
+            if epoch is not None:
+                preferences = await self.store.advice_preferences(actor, topic)
         prompt = ADVICE_POLICY + """
 只输出 JSON 对象 {"findings":[{"source":1,"quote":"原文连续短句"}],"suggestion":"...","reason":"..."}。
 每条引用对应本期 pages 的序号（从1开始），必须逐字来自 text，保留日期、对象和限制，每条 8–180 字。
 筛选当前主题直接相关的事实，过期、互相冲突或无从确认的内容不要采用。没有可靠事实时返回空数组。
-建议和理由各一句中文，不添加链接、个人信息或引文没有的数据。没有合适建议时两项留空。"""
-        data = canonical_json({"topic": topic, "scheduled_at": claim["next_run_at"].isoformat(),
-                               "timezone": spec.schedule.timezone, "pages": pages, "preferences": preferences})
+instruction 是已确认的任务说明，topic 是本期实际公开查询。遵守说明中的受益人、排除和临时条件。
+临时限制仅作用于指定期次或一次性任务；循环任务中未指定期次的临时条件不可当成长期规则。
+替他人查询时只给适用于对方的公开建议。allow_advice 为 false 时两项留空。
+建议和理由各一句中文，只依据本期已核实的引文，不添加链接、个人信息或引文没有的数据。没有合适建议时两项留空。"""
         try:
             model = await self.require_model(actor, spec.model_profile_id)
+            if await self.unavailable_reason(actor):
+                await self.store.defer(claim, self.clock())
+                return None
+            if not await self.store.check_active(claim, self.clock()):
+                return None
+            if preferences and await self.store.advice_memory_epoch(actor) != epoch:
+                preferences = []
+            data = canonical_json({"topic": topic, "instruction": redact_text(spec.instruction),
+                                   "allow_advice": may_advise, "schedule_kind": spec.schedule.kind,
+                                   "scheduled_at": claim["next_run_at"].isoformat(),
+                                   "timezone": spec.schedule.timezone, "pages": pages, "preferences": preferences})
             answer = _read_object(await model.complete_text(prompt, data, max_output_tokens=640))
         except (ModelError, HarnessError, TypeError, ValueError):
             return missing
@@ -592,12 +614,12 @@ class ScheduledTaskRunner:
         summary = "\n".join(facts)
         suggestion, reason = (_reason_text(answer.get(key)) for key in ("suggestion", "reason"))
         numbers = set(re.findall(r"\d+(?:\.\d+)?", suggestion + " " + reason))
-        if suggestion and reason and numbers.issubset(re.findall(r"\d+(?:\.\d+)?", summary)):
-            text = f"\n\n建议：{suggestion}\n依据：{reason}"
-            if preferences:
-                sources[0]["_advice"] = {"topic": topic, "digest": preference_digest(preferences), "text": text}
-            else:
-                summary += text
+        if may_advise and suggestion and reason and numbers.issubset(re.findall(r"\d+(?:\.\d+)?", summary)):
+            if not preferences or await self.store.advice_memory_epoch(actor) == epoch:
+                text = f"\n\n建议：{suggestion}\n依据：{reason}"
+                sources[0]["_advice"] = {"topic": topic, "digest": preference_digest(preferences), "text": text,
+                                         "revision": spec.advice_revision(claim["updated_at"]),
+                                         "memory_epoch": epoch if preferences else None}
         return {"status": "searched", "summary": summary, "sources": sources}
 
     async def _dispatch(self, delivery):
@@ -628,6 +650,10 @@ class ScheduledTaskRunner:
 
         visible = (await self.store.visible_advice(actor, [row]))[0] if dynamic else row
         notice = notice_projection(visible)
+        advice = scheduled_advice(row)
+        # A facts-only body is independent of the account's memory grant.
+        memory_epoch = (advice.get("memory_epoch")
+                        if advice and advice.get("digest") and notice["summary"] != row["summary"] else None)
         if dynamic and reconciling and row["notice_summary"] != notice["summary"]:
             # Never retry an uncertain send with a changed body under its old UUID.
             return refused, None
@@ -650,7 +676,8 @@ class ScheduledTaskRunner:
             if protected:
                 return await self.store.start_paper_delivery(row, actor, route_key, self.clock(),
                     personal_feishu=personal, envelope=profile.get("feishu_envelope"))
-            return await self.store.delivery_active(row, route_key, self.clock(), personal_feishu=personal)
+            return await self.store.delivery_active(row, route_key, self.clock(),
+                                                    personal_feishu=personal, memory_epoch=memory_epoch)
 
         links = [source["url"] for source in notice["sources"]][:5]
         if self.web_origin and row["web_notice"]:

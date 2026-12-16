@@ -289,13 +289,16 @@ async def solve(root, out, partition, scenario, clock, assets, native_python, ma
                 with limits.permit(model, closing):
                     turn = await product_turn(system, api, conversation, prompt, f"gaia-{index}")
                 reply = turn["reply"]
+                task = turn["task"]
                 record = {"worker_task_id": turn["receipt"]["task_id"], "verified": turn["verified"],
-                          "models": turn["task"]["model_measurements"], "calls": len(model.calls) - before,
+                          "requested_capability": task.get("requested_capability"),
+                          "effective_capability": task.get("effective_capability"),
+                          "models": task["model_measurements"], "calls": len(model.calls) - before,
                           "prompt_sha256": digest(prompt.encode())}
                 trace.append(record)
                 if not turn["verified"] or reply["status"] != "succeeded" or reply.get("preview_truncated"):
                     record["action"] = "unverified_decision"
-                    record["task_error"] = turn["task"].get("error")
+                    record["task_error"] = task.get("error")
                     write_json(out / "progress.json", trace)
                     if (not closing and len(model.calls) >= limits.work_calls
                             and (record["task_error"] or {}).get("code") == "model_error"):

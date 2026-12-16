@@ -1,189 +1,253 @@
 import assert from "node:assert/strict";
-import { mkdir } from "node:fs/promises";
-import { createRequire } from "node:module";
-import { join } from "node:path";
-import { after, before, test } from "node:test";
+import { test } from "node:test";
+import { base, board, origin, preview, resource, row, screenshot } from "./researchWorkbenchFixture.mjs";
 
-const { chromium } = createRequire(process.env.DARA_PLAYWRIGHT_RESOLVE_FROM ?? import.meta.url)("playwright-core");
-const origin = process.env.DARA_WEB_ORIGIN ?? "http://127.0.0.1:5187";
-const evidence = process.env.DARA_FORMAL_ASSESSMENT_EVIDENCE;
-const formal = "/research/evaluations/formal";
-const runsPath = formal + "/runs";
-const time = "2026-12-15T06:00:00Z";
-const basic = {
-  model: "fixture-only", mode: "sample", denominator: 1, model_calls: 3, elapsed_seconds: 1.2,
-  task: "fixture-task", grading: "ungraded", judge: null, official_environment: null, recalc_method: null,
-  submission_sha256: null,
-};
-function run(suite, status, result, problem = null) {
-  return { id: suite + "-receipt", suite, status, created_at: time, updated_at: time, cancel_requested: false,
-    result: { ...basic, suite, ...result }, problem };
-}
 const records = [
-  run("component", "completed", {
-    assessment: { kind: "component", outcome: "passed", label: "查询依据核验", detail: "数据查询和行数一致。<strong>仅供核对</strong>" },
-    product_worker: true, grading: "passed", judge: "诊断核验器", official_environment: true, submission_sha256: "a".repeat(64),
-  }),
-  run("component-failed", "completed", {
-    assessment: { kind: "component", outcome: "failed", label: "查询依据有缺失", detail: "缺少对应列的核对记录。" },
-    product_worker: true, grading: "failed",
-  }),
-  run("task", "completed", {
-    assessment: { kind: "task", outcome: "passed", label: "单题裁判通过", detail: "目标及交付证据均已核对。" },
-    product_worker: true, grading: "passed", judge: "fixture task judge",
-    build: { version: "0.2.16", revision: "353693ea3512", modified: true },
-  }),
-  run("human", "completed", {
-    assessment: { kind: "human", outcome: "pending", label: "主动提醒待人工评审", detail: "等待评价提醒的时机和帮助性。" },
-    product_worker: false,
-  }),
-  run("failed", "failed", {
-    assessment: { kind: "pending", outcome: "pending", label: "尚未进入评分", detail: "执行未交付可评分的结果。" },
-    product_worker: false,
-  }, "数据源请求超时。\n证据读取阶段未完成。"),
-  run("legacy", "completed", { grading: "passed", judge: "Legacy judge" }),
-  run("interrupted", "timed_out", {
-    model_calls: null, build: { version: "0.2.15", revision: "a".repeat(40), modified: false },
-  }, "工作进程在写入完整回执前退出。"),
-  run("inconsistent-score", "completed", {
-    assessment: { kind: "task", outcome: "passed", label: "暂存评分通过", detail: "尚未记入最终回执。" },
-  }),
+  row({ id: "component", kind: "component", label: "组件检查回执", passed: 2,
+    reason: "<strong>raw output</strong>", revision: "353693ea3512" }),
+  row({ id: "invalid", label: "损坏分母", passed: 3, graded: 2 }),
+  row({ id: "human", kind: "human", label: "人工复审", passed: 1, graded: 1 }),
+  row({ id: "failure", status: "interrupted", kind: "pending", label: "执行中断", graded: 0, calls: null,
+    revision: "cd891337dd37", reason: "C:\\private\\failed.log" }),
+  row({ id: "legacy", label: "旧整题回执", passed: 1, graded: 2 }),
+  row({ id: "offline", source: "offline", kind: "offline", label: "旧离线验证", graded: 0, calls: 0 }),
 ];
-let browser;
 
-before(async () => {
-  browser = await chromium.launch({ executablePath: process.env.DARA_CHROMIUM });
-  if (evidence) await mkdir(evidence, { recursive: true });
+test("task scores, components, invalid denominators and old offline rows keep their distinct scopes", async t => {
+  const { page } = await preview(t, { desktop: true, handle: ({ path }) => path === resource
+    ? { json: board({ results: records }) } : undefined });
+  await page.goto(origin + base + "/formal");
+  const table = page.getByRole("table", { name: "评测成绩" });
+  const component = table.getByRole("row").filter({ hasText: "组件检查回执" });
+  await component.getByText("100%", { exact: true }).waitFor();
+  await component.getByText("组件检查", { exact: true }).waitFor();
+  const legacy = table.getByRole("row").filter({ hasText: "旧整题回执" });
+  await legacy.getByText("50%", { exact: true }).waitFor();
+  await legacy.getByText("任务评分", { exact: true }).waitFor();
+  await table.getByRole("row").filter({ hasText: "损坏分母" }).getByText("未评分", { exact: true }).waitFor();
+  await table.getByRole("row").filter({ hasText: "人工复审" }).getByText("人评", { exact: true }).waitFor();
+  await table.getByRole("row").filter({ hasText: "旧离线验证" }).getByText("离线验证", { exact: true }).waitFor();
+  await component.getByRole("button").click();
+  const detail = page.getByRole("dialog", { name: "评测结果" });
+  await detail.getByText("353693ea3512", { exact: true }).waitFor();
+  await detail.getByText("2 / 2", { exact: true }).first().waitFor();
+  assert.equal(await detail.getByText(/raw output/).count(), 0);
+  await detail.getByRole("button", { name: "关闭弹窗" }).click();
+  await legacy.getByRole("button").click();
+  await detail.getByText("50%", { exact: true }).waitFor();
+  assert.equal(await detail.getByText("353693ea3512", { exact: true }).count(), 0);
 });
-after(() => browser?.close());
 
-async function preview(t, narrow = false) {
-  const context = await browser.newContext({ viewport: narrow ? { width: 390, height: 844 } : { width: 1160, height: 880 },
-    serviceWorkers: "block" });
-  t.after(() => context.close());
-  await context.addInitScript(dark => {
-    localStorage.setItem("daclaw-locale", dark ? "en" : "zh");
-    localStorage.setItem("daraos-harness-theme:assessment-fixture", dark ? "dark" : "light");
-    sessionStorage.setItem("daraos-harness-session", "assessment-fixture-only");
-  }, narrow);
-  await context.route("**/*", async route => {
-    const request = route.request();
-    const url = new URL(request.url());
-    if (url.origin !== origin) return route.abort("blockedbyclient");
-    if (!url.pathname.startsWith("/api/harness/")) return route.continue();
-    assert.equal(request.method(), "GET");
-    const path = url.pathname.replace("/api/harness", "");
-    const data = {
-      "/auth/feishu/session": { enabled: false },
-      "/me/session": { account_id: "assessment-fixture", login_method: "bearer" },
-      "/me": { nickname: "科研测试", use_memory: true },
-      "/projects": { items: [] },
-      "/conversations": { items: [] },
-      "/conversations/dara": { id: "assessment-dara", kind: "dara", title: "Dara", pinned: false },
-      "/dialogue/skills": { items: [] },
-      "/research/runs": { items: [] },
-      [formal + "/catalog"]: { enabled: false, reason: null, mode: "formal", cards: [], benchmarks: [] },
-      [runsPath]: { items: records.map(record => ({ ...record, result: null })) },
-    };
-    const detail = records.find(record => path === runsPath + "/" + record.id);
-    const json = detail ?? data[path];
-    return route.fulfill(json ? { json } : { status: 404, json: {} });
-  });
-  const page = await context.newPage();
-  page.setDefaultTimeout(8000);
-  await page.goto(origin + formal);
-  return page;
-}
+test("English narrow details keep unknown calls and an interruption separate from human review", async t => {
+  const { page } = await preview(t, { desktop: true, english: true, dark: true, width: 390, height: 510,
+    handle: ({ path }) => path === resource ? { json: board({ results: records }) } : undefined });
+  await page.goto(origin + base);
+  const detail = page.getByRole("dialog", { name: "Result details" });
+  await page.getByRole("button", { name: /执行中断/ }).press("Enter");
+  await detail.getByText("Interrupted", { exact: true }).waitFor();
+  await detail.getByText("Unavailable", { exact: true }).waitFor();
+  await detail.getByText("cd891337dd37", { exact: true }).waitFor();
+  assert.equal(await detail.getByText(/private/).count(), 0);
+  assert.equal(await detail.getByText("0%", { exact: true }).count(), 0);
+  await screenshot(page, "detail-english-dark-narrow");
+  await detail.getByRole("button", { name: "Close dialog" }).press("Enter");
+  await page.getByRole("button", { name: /人工复审/ }).press("Enter");
+  await detail.getByText(/Human review/).waitFor();
+  assert.equal(await detail.getByText("100%", { exact: true }).count(), 0);
+  assert.equal(await detail.getByText("cd891337dd37", { exact: true }).count(), 0);
+});
 
-test("a completed run distinguishes component checks from task scores and renders server notes as plain text", async t => {
-  const page = await preview(t);
-  const receipt = page.getByRole("region", { name: "正式评测回执" });
-  const assessment = receipt.getByRole("region", { name: "评估结果" });
-  await receipt.getByText("已完成", { exact: true }).waitFor();
-  await assessment.getByRole("heading", { name: "组件检查", exact: true }).waitFor();
-  await assessment.getByText("通过", { exact: true }).waitFor();
-  await receipt.getByText("单题尚未评分。", { exact: true }).waitFor();
-  await receipt.getByText("产品 Worker", { exact: true }).waitFor();
-  await assessment.getByText(/<strong>仅供核对<\/strong>/).waitFor();
-  assert.equal(await assessment.locator("p strong").count(), 0);
-  assert.equal(await receipt.getByText("评分通过", { exact: true }).count(), 0);
-  assert.equal(await receipt.getByText("诊断核验器", { exact: true }).count(), 0);
-  if (evidence) {
-    await receipt.scrollIntoViewIfNeeded();
-    await page.screenshot({ path: join(evidence, "组件通过-宽屏.png") });
+test("one scored case uses counts in the results table and retains the percentage in details", async t => {
+  const oneCase = { planned: 1, finished: 1, submitted: 1, graded: 1 };
+  const results = [
+    row({ ...oneCase, id: "one-pass", label: "单题通过", passed: 1, total: 135, source: "imported" }),
+    row({ ...oneCase, id: "one-fail", label: "单题未通过", passed: 0, kind: "component" }),
+    row({ id: "two-graded", label: "多题对照", passed: 1 }),
+    row({ ...oneCase, id: "bad-single", label: "分母无效", passed: 2 }),
+  ];
+  const { page } = await preview(t, { dark: true, width: 320, height: 860,
+    handle: ({ path }) => path === resource ? { json: { mode: "viewer", results } } : undefined });
+  await page.goto(origin + base);
+  const table = page.getByRole("table", { name: "评测成绩" });
+  const listRow = name => table.getByRole("row").filter({ has: page.getByText(name, { exact: true }) });
+  const pass = listRow("单题通过");
+  const fail = listRow("单题未通过");
+  await pass.waitFor();
+  await screenshot(page, "one-scored-case-zh-dark-320");
+
+  for (const width of [320, 1280]) {
+    await page.setViewportSize({ width, height: 860 });
+    for (const [item, count] of [[pass, "1 / 1"], [fail, "0 / 1"]]) {
+      assert.equal(await item.getByText(/[%％]/).count(), 0);
+      await item.getByRole("cell", { name: "通过数 / 已评分数 " + count, exact: true })
+        .locator("strong").getByText(count, { exact: true }).waitFor();
+    }
+    await pass.getByText(/1 \/ 135$/).waitFor();
+    await pass.getByText("任务评分", { exact: true }).waitFor();
+    await pass.getByText("导入 · 未签名", { exact: true }).waitFor();
+    await fail.getByText("组件检查", { exact: true }).waitFor();
+    const multiple = listRow("多题对照");
+    await multiple.getByText("50%", { exact: true }).waitFor();
+    await multiple.getByText("1 / 2", { exact: true }).waitFor();
+    await listRow("分母无效").getByText("未评分", { exact: true }).waitFor();
+    assert.equal(await listRow("分母无效").getByText("2 / 1", { exact: true }).count(), 0);
+    assert.ok(await table.evaluate(el => el.scrollWidth <= el.clientWidth));
   }
-
-  const history = page.getByRole("region", { name: "正式评测历史" });
-  await history.getByRole("button", { name: /^component-failed/ }).click();
-  await assessment.getByText("查询依据有缺失", { exact: true }).waitFor();
-  await assessment.getByText("未通过", { exact: true }).waitFor();
-  assert.equal(await receipt.getByText("评分未通过", { exact: true }).count(), 0);
-
-  await history.getByRole("button", { name: /^task/ }).click();
-  await assessment.getByRole("heading", { name: "单题评分", exact: true }).waitFor();
-  await assessment.getByText("通过", { exact: true }).waitFor();
-  await receipt.getByText("fixture task judge", { exact: true }).waitFor();
-  assert.equal(await assessment.getByText("单题尚未评分。", { exact: true }).count(), 0);
-
-  await history.getByRole("button", { name: /^legacy/ }).click();
-  await receipt.getByText("评分通过", { exact: true }).waitFor();
-  await receipt.getByText("Legacy judge", { exact: true }).waitFor();
-  assert.equal(await assessment.count(), 0);
-  assert.equal(await receipt.getByText("执行路径", { exact: true }).count(), 0);
+  await screenshot(page, "one-scored-case-zh-dark-wide");
+  await pass.getByRole("button").press("Enter");
+  const detail = page.getByRole("dialog", { name: "评测结果" });
+  await detail.getByText("100%", { exact: true }).waitFor();
+  await detail.locator(".dara-workbench-score-value").getByText("1 / 1", { exact: true }).waitFor();
+  await page.keyboard.press("Escape");
+  await detail.waitFor({ state: "hidden" });
+  assert.ok(await pass.getByRole("button").evaluate(button => button === document.activeElement));
 });
 
-test("receipt version follows the selected run, with unknown request counts and unscored outcomes preserved", async t => {
-  const page = await preview(t, true);
-  const history = page.getByRole("region", { name: "Formal evaluation history" });
-  const receipt = page.getByRole("region", { name: "Formal evaluation receipt" });
-  const build = receipt.locator("dl > div").filter({ has: page.getByText("Run version", { exact: true }) });
-  const requests = receipt.locator("dl > div").filter({ has: page.getByText("Model requests", { exact: true }) });
-
-  await history.getByRole("button", { name: /^task/ }).click();
-  await build.getByText("0.2.16 · 353693ea3512", { exact: true }).waitFor();
-  await build.getByText("Includes local changes", { exact: true }).waitFor();
-  await history.getByRole("button", { name: /^interrupted/ }).click();
-  await build.getByText("0.2.15 · " + "a".repeat(40), { exact: true }).waitFor();
-  assert.equal(await build.getByText("Includes local changes", { exact: true }).count(), 0);
-  await requests.getByText(/^Count not recorded/).waitFor();
-  await receipt.getByText("Timed out", { exact: true }).waitFor();
-  await receipt.getByText("Not scored", { exact: true }).waitFor();
-  assert.equal(await receipt.getByText("Passed", { exact: true }).count(), 0);
-  assert.ok(await page.locator(".dara-research-content").evaluate(el => el.scrollWidth <= el.clientWidth));
-  if (evidence) await receipt.screenshot({ path: join(evidence, "运行中断-长版本号.png") });
-
-  await history.getByRole("button", { name: /^inconsistent-score/ }).click();
-  await receipt.getByText("The task has no score yet.", { exact: true }).waitFor();
-  assert.equal(await receipt.getByText("Passed", { exact: true }).count(), 0);
-  assert.equal(await receipt.getByText("暂存评分通过", { exact: true }).count(), 0);
-  assert.equal(await build.count(), 0);
-
-  await history.getByRole("button", { name: /^legacy/ }).click();
-  await receipt.getByText("Legacy judge", { exact: true }).waitFor();
-  assert.equal(await build.count(), 0);
+test("submission, scoring and execution are distinct in incomplete and imported rows", async t => {
+  const results = [
+    row({ id: "sheet-draft", suite: "sheet", label: "SpreadsheetBench", kind: "task", graded: 0, submitted: 2 }),
+    row({ id: "no-submission", label: "未产生交付的批次", kind: "task", submitted: 0, graded: 0 }),
+    row({ id: "mixed", label: "部分已评分", planned: 5, finished: 4, submitted: 3, graded: 1,
+      passed: 0, status: "interrupted", total: 3671, source: "imported", calls: null }),
+    row({ id: "human-mixed", label: "部分送交人工", kind: "human", planned: 4, finished: 4, submitted: 2, graded: 0 }),
+    row({ id: "draft-mixed", label: "部分交付待评", kind: "task", planned: 4, finished: 4, submitted: 1, graded: 0 }),
+  ];
+  const { page } = await preview(t, { desktop: true, dark: true, width: 390, height: 880,
+    handle: ({ path }) => path === resource ? { json: board({ results }) } : undefined });
+  await page.goto(origin + base);
+  const scores = page.getByRole("table", { name: "评测成绩" });
+  await scores.getByRole("columnheader", { name: /得分.*通过数.*已评分数/ }).waitFor();
+  const listRow = (name) => scores.getByRole("row").filter({ hasText: name });
+  await listRow("SpreadsheetBench").getByText("待评", { exact: true }).waitFor();
+  await listRow("未产生交付的批次").getByText("未提交", { exact: true }).waitFor();
+  assert.equal(await listRow("未产生交付的批次").getByText("待评", { exact: true }).count(), 0);
+  const mixed = listRow("部分已评分");
+  await mixed.getByText("0 / 1", { exact: true }).waitFor();
+  assert.equal(await mixed.getByText("0%", { exact: true }).count(), 0);
+  await mixed.getByText("待评 2", { exact: true }).waitFor();
+  await mixed.getByText("未提交 2", { exact: true }).waitFor();
+  await mixed.getByText(/5 \/ 3,671$/).waitFor();
+  await mixed.getByText("已中断", { exact: true }).waitFor();
+  assert.equal(await mixed.getByText(/已完成/).count(), 0);
+  await listRow("部分送交人工").getByText("待人评 2", { exact: true }).waitFor();
+  await listRow("部分送交人工").getByText("未提交 2", { exact: true }).waitFor();
+  await listRow("部分交付待评").getByText("待评 1", { exact: true }).waitFor();
+  await listRow("部分交付待评").getByText("未提交 3", { exact: true }).waitFor();
+  await screenshot(page, "mixed-submission-dark-390");
+  await mixed.getByRole("button").press("Enter");
+  const details = page.getByRole("dialog", { name: "评测结果" });
+  await details.getByText("0%", { exact: true }).waitFor();
+  await details.getByText("导入 · 未签名", { exact: true }).waitFor();
+  await details.getByText("已处理", { exact: true }).waitFor();
+  await details.getByText("4 / 5", { exact: true }).waitFor();
+  await details.getByText("未记录", { exact: true }).waitFor();
+  assert.equal(await details.getByText("已完成", { exact: true }).count(), 0);
+  await screenshot(page, "imported-interrupted-dark-390");
 });
 
-test("English narrow history shows pending human review separately from delivery failure", async t => {
-  const page = await preview(t, true);
-  const history = page.getByRole("region", { name: "Formal evaluation history" });
-  const receipt = page.getByRole("region", { name: "Formal evaluation receipt" });
-  const assessment = receipt.getByRole("region", { name: "Assessment result" });
-  await history.getByRole("button", { name: /^human/ }).click();
-  await receipt.getByText("Completed", { exact: true }).waitFor();
-  await assessment.getByRole("heading", { name: "Human review", exact: true }).waitFor();
-  await assessment.getByText("Pending", { exact: true }).waitFor();
-  await assessment.getByText("主动提醒待人工评审", { exact: true }).waitFor();
-  await receipt.getByText("Product Worker not used", { exact: true }).waitFor();
+test("MemoryAgentBench metrics reconcile to the total and appear only in the localized detail", async t => {
+  const memory = row({ suite: "memoryagentbench", planned: 6, finished: 6, submitted: 5, graded: 5, passed: 3 });
+  const metrics = { exact_match: { passed: 0, graded: 1 }, substring_exact_match: { passed: 3, graded: 4 } };
+  const results = [
+    { ...memory, id: "both", label: "MemoryAgentBench", metrics },
+    { ...memory, id: "single", label: "MemoryAgentBench single", graded: 4, metrics: { substring_exact_match: metrics.substring_exact_match } },
+    { ...memory, id: "old", label: "Old receipt" },
+    { ...memory, id: "total", label: "Invalid graded total", metrics: { ...metrics, exact_match: { passed: 0, graded: 2 } } },
+    { ...memory, id: "passed", label: "Invalid passed total", metrics: { ...metrics, exact_match: { passed: 1, graded: 1 } } },
+    { ...memory, id: "negative", label: "Invalid negative count",
+      metrics: { exact_match: { passed: -1, graded: 1 }, substring_exact_match: { passed: 4, graded: 4 } } },
+    { ...memory, id: "empty", label: "Empty group",
+      metrics: { exact_match: { passed: 0, graded: 0 }, substring_exact_match: { passed: 3, graded: 5 } } },
+    { ...memory, id: "unknown", label: "Unknown metric", metrics: { ...metrics, unsupported: { passed: 1, graded: 1 } } },
+    { ...memory, id: "wrong-suite", suite: "sheet", label: "Other benchmark", metrics },
+  ];
 
-  await history.getByRole("button", { name: /^failed/ }).click();
-  await receipt.getByText("Execution failed", { exact: true }).waitFor();
-  await assessment.getByRole("heading", { name: "Assessment pending", exact: true }).waitFor();
-  await receipt.getByText(/数据源请求超时.*证据读取阶段未完成/s).waitFor();
-  assert.equal(await receipt.getByText("Completed", { exact: true }).count(), 0);
-  assert.equal(await assessment.getByText("Passed", { exact: true }).count(), 0);
-  assert.ok(await page.locator(".dara-research-content").evaluate(el => el.scrollWidth <= el.clientWidth));
-  if (evidence) {
-    await receipt.scrollIntoViewIfNeeded();
-    await page.screenshot({ path: join(evidence, "执行失败-英文窄屏.png") });
+  for (const english of [false, true]) {
+    const label = english ? { detail: "Result details", title: "Evaluation results", exact: "Exact match",
+      contains: "Substring match", overall: "Per-question pass rate" }
+      : { detail: "评测结果", title: "评测成绩", exact: "完全匹配", contains: "包含匹配", overall: "按题通过率" };
+    const { page, calls } = await preview(t, { desktop: english, english, dark: english, width: english ? 320 : 390, height: 820,
+      handle: ({ path }) => path !== resource ? undefined
+        : { json: english ? board({ results }) : { mode: "viewer", results } } });
+    await page.goto(origin + base);
+    const table = page.getByRole("table", { name: label.title });
+    const first = table.getByRole("button", { name: "MemoryAgentBench test", exact: true });
+    await first.waitFor();
+    await table.getByRole("row").filter({ has: page.getByRole("button", { name: "MemoryAgentBench test", exact: true }) })
+      .getByText("60%", { exact: true }).waitFor();
+    assert.equal(await table.getByText(label.exact, { exact: true }).count(), 0);
+    assert.equal(await table.getByText(label.contains, { exact: true }).count(), 0);
+    assert.equal(await table.getByText(label.overall, { exact: true }).count(), 0);
+
+    await first.press("Enter");
+    const dialog = page.getByRole("dialog", { name: label.detail });
+    const metricValue = (name) => dialog.locator("dl > div").filter({ has: page.getByText(name, { exact: true }) }).locator("dd");
+    await metricValue(label.exact).getByText("0 / 1", { exact: true }).waitFor();
+    await metricValue(label.contains).getByText("3 / 4", { exact: true }).waitFor();
+    await dialog.getByText(label.overall, { exact: true }).waitFor();
+    await dialog.getByText("60%", { exact: true }).waitFor();
+    assert.ok(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth));
+    const metricLines = await dialog.locator(".dara-workbench-metric dt").evaluateAll(terms => terms.map(term => {
+      const range = document.createRange();
+      range.selectNodeContents(term);
+      return range.getClientRects().length;
+    }));
+    assert.deepEqual(metricLines, [1, 1]);
+    await screenshot(page, english ? "memoryagentbench-detail-en-dark-320" : "memoryagentbench-detail-zh-light-390");
+    await page.keyboard.press("Escape");
+    await dialog.waitFor({ state: "hidden" });
+
+    await table.getByRole("button", { name: "MemoryAgentBench single test", exact: true }).press("Enter");
+    await metricValue(label.contains).getByText("3 / 4", { exact: true }).waitFor();
+    assert.equal(await metricValue(label.exact).count(), 0);
+    assert.equal(await dialog.getByText(label.overall, { exact: true }).count(), 0);
+    await page.keyboard.press("Escape");
+    await dialog.waitFor({ state: "hidden" });
+
+    for (const { label: receipt } of results.slice(2)) {
+      await table.getByRole("button", { name: receipt + " test", exact: true }).press("Enter");
+      await dialog.waitFor();
+      assert.equal(await metricValue(label.contains).count(), 0, receipt);
+      assert.equal(await metricValue(label.exact).count(), 0, receipt);
+      assert.equal(await dialog.getByText(label.overall, { exact: true }).count(), 0, receipt);
+      await page.keyboard.press("Escape");
+      await dialog.waitFor({ state: "hidden" });
+    }
+    assert.equal(calls.filter(item => item.method === "POST").length, 0);
+  }
+});
+
+test("unsigned imports are identified in viewer and desktop score lists without relabeling other results", async t => {
+  const results = [
+    row({ id: "imported", label: "AppWorld", source: "imported", total: null }),
+    row({ id: "imported-pending", label: "PARE", source: "imported", kind: "pending", graded: 0, passed: 0 }),
+    row({ id: "component", label: "HALO", source: "local", kind: "component", passed: 1 }),
+    row({ id: "formal", label: "SpreadsheetBench", source: "formal", graded: 0, submitted: 0 }),
+  ];
+  for (const english of [false, true]) {
+    const { page } = await preview(t, {
+      desktop: english, english, dark: english, width: english ? 320 : 390, height: 870,
+      handle: ({ path }) => path === resource ? { json: english ? board({ results }) : { mode: "viewer", results } } : undefined,
+    });
+    await page.goto(origin + base);
+    const table = page.getByRole("table", { name: english ? "Evaluation results" : "评测成绩" });
+    await table.getByText("AppWorld", { exact: true }).waitFor();
+    await screenshot(page, english ? "score-sources-en-dark-320" : "score-sources-zh-light-390");
+    const scoreRow = (label) => table.getByRole("row").filter({ hasText: label });
+    const source = english ? "Imported · Unsigned" : "导入 · 未签名";
+    await scoreRow("AppWorld").getByText(source, { exact: true }).waitFor();
+    await scoreRow("PARE").getByText(source, { exact: true }).waitFor();
+    assert.equal(await table.getByText(source, { exact: true }).count(), 2);
+    await scoreRow("AppWorld").getByText("0%", { exact: true }).waitFor();
+    await scoreRow("AppWorld").getByText(/2 \/ —$/).waitFor();
+    await scoreRow("PARE").getByText(english ? "Pending score" : "待评", { exact: true }).waitFor();
+    await scoreRow("HALO").getByText(english ? "Component check" : "组件检查", { exact: true }).waitFor();
+    await scoreRow("SpreadsheetBench").getByText(english ? "Not submitted" : "未提交", { exact: true }).waitFor();
+    assert.ok(await table.evaluate(el => el.scrollWidth <= el.clientWidth));
+    if (english) {
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await scoreRow("AppWorld").getByText(source, { exact: true }).waitFor();
+      await screenshot(page, "score-sources-desktop-en-dark");
+    }
   }
 });

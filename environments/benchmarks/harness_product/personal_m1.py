@@ -15,7 +15,7 @@ from httpx import HTTPError
 from harness.runtime.models import ScriptedModelAdapter, result_step, tool_step
 
 from .personal_common import formal_model, new_conversation, post_fact, product_turn
-from .personal_m1_inputs import _metric, fact_summary, long_cases, mab_cases
+from .personal_m1_inputs import _metric, fact_summary, long_cases, mab_cases, selected_memory_case
 from .session import product_session
 
 _LONG = {"longmemeval", "longmemeval_s", "longmemeval-s"}
@@ -150,7 +150,7 @@ def _materialize_cases(data, loader, limit):
     return selected, counts, questions
 
 
-async def replay(dataset, cases, out, action):
+async def replay(dataset, cases, out, action, *, max_calls=None, export_answers=True):
     max_questions = sum(1 if action == "smoke" else len(case.questions) for case in cases)
     if not max_questions:
         raise ValueError("no selected questions")
@@ -158,7 +158,8 @@ async def replay(dataset, cases, out, action):
     groups = {}
     current = Counter()
     probe_name = "offline-probes.jsonl" if action == "smoke" else "hypotheses.jsonl"
-    async with _model(action, max_questions * _MAX_MODEL_CALLS_PER_QUESTION) as model:
+    cap = max_questions * _MAX_MODEL_CALLS_PER_QUESTION if max_calls is None else max_calls
+    async with _model(action, cap) as model:
         with (out / probe_name).open("x", encoding="utf-8", newline="\n") as predictions:
             for case in cases:
                 def on_answer(question, result, ingestion):
@@ -169,15 +170,16 @@ async def replay(dataset, cases, out, action):
                     elif dataset != _MAB:
                         _line(predictions, {"question_id": question.id, "hypothesis": prediction})
                     else:
-                        task = result.get("task", {})
-                        used = task.get("usage", {})
-                        raw = {"qa_pair_id": question.id, "query_id": current[case.kind], "query": question.prompt,
-                               "answer": question.gold, "output": prediction, "input_len": used.get("input_tokens", 0),
-                               "output_len": used.get("output_tokens", 0), "memory_construction_time": ingestion,
-                               "query_time_len": result["seconds"], "dara_verified": result["verified"]}
-                        if question.upstream_id:
-                            raw["question_id"] = question.upstream_id
-                        groups.setdefault(case.kind, []).append(raw)
+                        if export_answers:
+                            used = result.get("task", {}).get("usage", {})
+                            raw = {"qa_pair_id": question.id, "query_id": current[case.kind], "query": question.prompt,
+                                   "answer": question.gold, "output": prediction,
+                                   "input_len": used.get("input_tokens", 0), "output_len": used.get("output_tokens", 0),
+                                   "memory_construction_time": ingestion, "query_time_len": result["seconds"],
+                                   "dara_verified": result["verified"]}
+                            if question.upstream_id:
+                                raw["question_id"] = question.upstream_id
+                            groups.setdefault(case.kind, []).append(raw)
                         _line(predictions, {"qa_pair_id": question.id, "source": case.kind, "output": prediction,
                                             "verified": result["verified"]})
                         current[case.kind] += 1
@@ -196,7 +198,8 @@ async def replay(dataset, cases, out, action):
             "ingestion_lane": "explicit_confirmed_fact_import_then_independent_normal_product_chat"}
 
 
-async def run(dataset: str, data: Path, out: Path, *, action: str, limit: int, question_cap=None) -> dict:
+async def run(dataset: str, data: Path, out: Path, *, action: str, limit: int, question_cap=None,
+              task=None, max_calls=None) -> dict:
     """Inspect pinned inputs or run a bounded public product replay."""
     if type(limit) is not int or limit <= 0 or action not in {"inspect", "smoke", "formal"}:
         raise ValueError("expected a positive limit and a known M1 action")
@@ -207,7 +210,17 @@ async def run(dataset: str, data: Path, out: Path, *, action: str, limit: int, q
     else:
         raise ValueError(f"unknown M1 dataset {dataset}")
     cases = []
-    if action == "inspect":
+    if task is not None:
+        if question_cap is not None or limit != 1 or action == "inspect":
+            raise ValueError("select one task without the prefix options")
+        canonical = "longmemeval" if dataset in _LONG else _MAB
+        case = selected_memory_case(canonical, data, task)
+        question, = case.questions
+        case = replace(case, questions=(replace(question, gold=None),))
+        result = await replay(dataset, [case], out, action, max_calls=max_calls, export_answers=False)
+        if dataset == _MAB:
+            result.update(question_cap=1, partial=True)
+    elif action == "inspect":
         cases, counts, questions = _materialize_cases(data, loader, limit)
         result = {"mode": "inspect", "cases_available": sum(counts.values()), "questions_available": sum(questions.values()),
                   "group_cases": dict(counts), "group_questions": dict(questions), "scored": False,

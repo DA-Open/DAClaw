@@ -44,14 +44,14 @@ async def test_actual_report_uses_only_owner_display_versions_and_expiry(repos, 
         await preference("detail", "brief", pinned=True)
         await preference("presentation", "chart_and_table")
 
-        async def analysis(client, label, language=None):
+        async def analysis(client, label, language=None, *, goal="分析数量"):
             cid = (await response_json(client.post("/conversations", json={"title": label})))["id"]
             attachment = await response_json(client.post(f"/conversations/{cid}/attachments",
                 headers={"Idempotency-Key": label + "-source", "Content-Type": "application/octet-stream"},
                 params={"filename": "capacity.csv"}, content=b"region,quantity\nEast,2\nWest,7\nEast,11\n"))
             await response_json(client.post(f"/conversations/{cid}/data-workflows",
                 headers={"Idempotency-Key": label}, json={
-                    "transform": "整理这张表", "analysis": "分析数量", "attachment_ids": [attachment["id"]],
+                    "transform": "整理这张表", "analysis": goal, "attachment_ids": [attachment["id"]],
                 }))
             transformed = await system.worker().run_once()
             assert transformed.status == TaskStatus.SUCCEEDED, transformed.error
@@ -75,6 +75,7 @@ async def test_actual_report_uses_only_owner_display_versions_and_expiry(repos, 
 
         await analysis(api, "active-pref", "en")
         await analysis(peer, "no-other-pref")
+        await analysis(api, "no-memory", goal="本次不要使用个人偏好，分析数量。")
         clock.advance(31)
         await analysis(api, "expired-fallback", "zh")
         await response_json(api.patch("/me", json={"use_memory": False}))

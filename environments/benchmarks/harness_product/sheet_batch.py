@@ -3,12 +3,12 @@
 import argparse
 from contextlib import contextmanager
 from hashlib import file_digest, sha256
+from io import BytesIO
 import json
 from pathlib import Path, PurePosixPath
 import re
 from zipfile import ZipFile
 
-from .sheet_batch_workbook import WorkbookView
 from .workbook import ARCHIVE
 
 PARTITIONS = ("Debugging", "Financial_Model", "Template")
@@ -45,16 +45,20 @@ def _verified_zip(root):
             yield archive
 
 
-def _member(archive, partition, relative, *, limit=28_000_000):
+def _member_info(archive, partition, relative, *, limit=28_000_000):
     if partition not in PARTITIONS or not isinstance(relative, str):
         raise ValueError("unknown Verified partition or archive member")
     path = PurePosixPath(relative)
     if path.is_absolute() or ".." in path.parts or any(ch in relative for ch in "\\:\x00"):
         raise ValueError("invalid archive member")
     info = archive.getinfo(f"{_BASE}/{partition}/{path}")
-    if info.file_size > limit:
-        raise ValueError("Verified archive member exceeds its size limit")
-    return archive.read(info)
+    if info.is_dir() or not 0 < info.file_size <= limit:
+        raise ValueError("Verified archive member is empty or exceeds its size limit")
+    return info
+
+
+def _member(archive, partition, relative, *, limit=28_000_000):
+    return archive.read(_member_info(archive, partition, relative, limit=limit))
 
 
 def _rows(archive, partition):
@@ -84,6 +88,18 @@ def _load_input(root, partition, task_id):
     with _verified_zip(root) as archive:
         row = _row(archive, partition, task_id)
         return row["instruction"], _member(archive, partition, row["spreadsheet_path"])
+
+
+def check_task_packages(archive, partition, row, *, max_input):
+    """Check the public workbook and judge reference before offering a local task."""
+    from .sheet_batch_workbook import check_package
+
+    for key, limit in (("spreadsheet_path", max_input), ("golden_response_path", 44_000_000)):
+        relative = row[key]
+        if PurePosixPath(relative).suffix.lower() != ".xlsx":
+            raise ValueError("unsupported Verified workbook type")
+        with ZipFile(BytesIO(_member(archive, partition, relative, limit=limit))) as workbook:
+            check_package(workbook)
 
 
 def _command(response):
@@ -139,6 +155,8 @@ def _save_submission(out, candidate, manifest):
 
 async def solve(root, out, ask, *, partition, task_id, max_calls=12):
     """Run bounded read/search/edit turns using the caller's async ask function."""
+    from .sheet_batch_workbook import WorkbookView
+
     if type(max_calls) is not int or not 1 <= max_calls <= 24:
         raise ValueError("max_calls must be between 1 and 24")
     out = Path(out).resolve()

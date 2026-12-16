@@ -1533,7 +1533,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
             onClick={event => { event.preventDefault(); go("/scheduled"); }}><CalendarCheck size={16} />定时任务</Link>
           <Link to="/research" className="dara-project-row dara-research-link" aria-current={research ? "page" : undefined}
             onClick={event => { event.preventDefault(); go("/research"); }}><FlaskConical size={16} />科研</Link>
-          {research && <ResearchNav onNavigate={() => setDrawer(false)} />}
+          {research && <ResearchNav workbench onNavigate={() => setDrawer(false)} />}
           {skillEntry}
           <section className="dara-project-section" aria-labelledby="dara-project-heading">
             <div className="dara-project-header"><h2 id="dara-project-heading">项目</h2>

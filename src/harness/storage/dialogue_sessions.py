@@ -109,6 +109,10 @@ def memory_check_baseline_live(store, sub):
 class _Owned:
     async def owned(self, table, key, actor, *, lock=False, include_deleted=False):
         row = await self.get(table, key, lock=lock)
+        return self.require_owner(row, actor, include_deleted=include_deleted)
+
+    @staticmethod
+    def require_owner(row, actor, *, include_deleted=False):
         if (not row or (row["scope_id"], row["actor_id"]) != (actor.scope_id, actor.actor_id)
                 or (row.get("deleted_at") and not include_deleted)):
             raise NotFound("conversation or project not found")
@@ -157,6 +161,17 @@ class _Pg(_Owned):
             query = query.with_for_update()
         row = (await self.conn.execute(query)).mappings().first()
         return dict(row) if row else None
+
+    async def run_binding(self, task_id):
+        runs, entries, conv = (_TABLES[name] for name in ("runs", "entries", "conversations"))
+        query = sa.select(entries, conv).select_from(
+            runs.join(entries, runs.c.entry_id == entries.c.id).join(conv, entries.c.conversation_id == conv.c.id)
+        ).where(runs.c.task_id == task_id)
+        row = (await self.conn.execute(query)).mappings().first()
+        if row is None:
+            return None, None
+        return ({column.key: row[column] for column in entries.c},
+                {column.key: row[column] for column in conv.c})
 
     async def message_by_key(self, cid, key, *, preferred="turn"):
         table = _TABLES["entries"]
@@ -519,6 +534,12 @@ class _Memory(_Owned):
 
     async def get(self, name, key, *, lock=False):
         return deepcopy(self.engine.rows[name].get(key))
+
+    async def run_binding(self, task_id):
+        run = await self.get("runs", task_id)
+        entry = await self.get("entries", run["entry_id"]) if run else None
+        conversation = await self.get("conversations", entry["conversation_id"]) if entry else None
+        return entry, conversation
 
     async def message_by_key(self, cid, key, *, preferred="turn"):
         rows = await self.rows("entries", {"conversation_id": cid, "key": key})

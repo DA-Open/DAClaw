@@ -6,15 +6,10 @@ import re
 
 from ..contracts import MemoryKind, MemoryStatus, NotFound, canonical_json
 from .dialogue_profile import personal_preference
+from .recommendations import enduring_preference, personal_scope
 from .selection_constraints import matching_terms
 
 
-_THIRD_PARTY = re.compile(
-    r"(?:帮|替|给|为)(?:我的|我家|我(?=同事|朋友|家人|伴侣|孩子)|同事|朋友|家人|他人|别人|对方|第[三3]方|"
-    r"[他她][们]?(?=[做选查搜找推荐挑筛]))|(?:给|替|帮|为)(?!我|自己|本人|本账号)[^。；\n]{1,16}(?:选|查|搜|找|推荐|挑|筛)|"
-    r"我(?:的)?(?:同事|朋友|家人|伴侣|孩子)|\b(?i:on behalf of|(?:for (?:my |our |the )?|my |our )"
-    r"(?:colleague|friend|partner|client|student|manager|other person))\b|\bfor [A-Z][a-z]+\b"
-)
 _PAPER = re.compile(r"论文|文献|研究文章|\b(?:papers?|articles?|preprints?)\b", re.I)
 _RESEARCH = re.compile(r"研究方向|研究主题|研究领域|重点方向|学术|科研|评估方法|\b(?:research|arxiv|doi)\b", re.I)
 _TEMPORARY = re.compile(r"本次|仅这次|这一次|临时|\b(?:this time|one[- ]time|for this run)\b", re.I)
@@ -64,7 +59,7 @@ def _matches(pattern, clause):
 
 
 def personal_paper_task(instruction):
-    return _THIRD_PARTY.search(instruction) is None
+    return personal_scope(instruction)
 
 
 def paper_preferences(values, *, instruction, once):
@@ -75,8 +70,8 @@ def paper_preferences(values, *, instruction, once):
     texts = [(instruction, "", True)] if local else []
     for value in values if personal_paper_task(instruction) else ():
         text = value.text if isinstance(value, ManualPaperPreference) else value
-        if (isinstance(text, str) and not _TEMPORARY.search(text) and not _CONDITIONAL.search(text)
-                and not _THIRD_PARTY.search(text) and (_PAPER.search(text) or _RESEARCH.search(text))):
+        if (isinstance(text, str) and enduring_preference(text) and not _CONDITIONAL.search(text)
+                and (_PAPER.search(text) or _RESEARCH.search(text))):
             texts.append((text, value.revision if isinstance(value, ManualPaperPreference) else "", False))
     terms, exclusive, revisions = {}, (), []
     explicit_only = set()
@@ -132,7 +127,7 @@ async def scheduled_preferences(dialogue, actor):
         except NotFound:
             continue
         # Incomplete negation or scope clauses must not become unconditional preferences.
-        if len(content) > 300:
+        if len(content) > 300 or not enduring_preference(content):
             continue
         approved.append(ManualPaperPreference(content, f"{current.id}@{current.version}"))
         if len(approved) == 4:

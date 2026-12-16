@@ -1,4 +1,4 @@
-"""Two fixed public smoke tasks, opt-in paid generation and separate upstream judges."""
+"""Product-bound workbook and AppWorld tasks, with independent upstream judges."""
 import argparse
 import asyncio
 import json
@@ -7,6 +7,7 @@ from pathlib import Path
 import time
 
 from harness.evaluation_profile import isolated_profile
+from harness.research_benchmarks import SELECTED_APPWORLD_CALLS, checked_case_id
 
 from . import appworld_trial, workbook
 from .__main__ import revision
@@ -66,28 +67,50 @@ def run_metadata(suite, task, limit):
                 max_calls=limit, max_output_tokens=config.max_output_tokens, sdk_retries=config.max_retries)
 
 
-async def solve(suite, root, out):
-    formal_config().api_key()
+def _backend(suite, case_id):
+    if case_id is not None:
+        task = checked_case_id(suite, case_id)
+        if suite == "sheet":
+            from . import local_sheet as backend
+        else:
+            from . import local_appworld as backend
+        return backend, task, (task,)
     if suite == "sheet":
         from . import sheet_trial as backend
-        workbook.original(root)
     else:
         backend = appworld_trial
+    return backend, TASKS[suite], ()
+
+
+async def solve(suite, root, out, *, case_id=None):
+    backend, task, extra = _backend(suite, case_id)
+    formal_config().api_key()
+    if suite == "sheet" and case_id is None:
+        workbook.original(root)
     out.mkdir(mode=0o700, parents=True, exist_ok=False)
-    meta = run_metadata(suite, TASKS[suite], MAX_CALLS)
+    actions = suite == "appworld" and case_id is not None
+    limit = SELECTED_APPWORLD_CALLS if actions else MAX_CALLS
+    meta = run_metadata(suite, task, limit)
+    bridge = "appworld_actions.py" if actions else "appworld_trial.py"
     meta.update(execution="isolated Harness API + Worker, bounded external tools",
-                bridge_sha256=digest(Path(appworld_trial.__file__).with_name("probes")
-                                     .joinpath("appworld_trial.py").read_bytes()))
+                bridge_sha256=digest(Path(appworld_trial.__file__).with_name("probes").joinpath(bridge).read_bytes()))
     write_json(out / "run.json", meta)
     turns = ProductTurns(out)
     start = time.monotonic()
-    result = {"denominator": 1, "suite": suite, "task": TASKS[suite], "model": FORMAL_MODEL,
+    result = {"denominator": 1, "suite": suite, "task": task, "model": FORMAL_MODEL,
               "run_sha256": digest((out / "run.json").read_bytes()),
               "reasoning_effort": meta["reasoning_effort"], "status": "failed", "steps": turns.trace, "score": None}
     try:
         with track_attempts(out):
-            path = await backend.solve(root, out, turns.ask)
-        if path != out / FILES[suite] or not turns.trace:
+            if actions:
+                detail = await backend.solve_actions(root, out, task, limit)
+                if detail.get("task") != task or detail.get("status") != "submitted":
+                    raise RuntimeError("unbound action receipt")
+                result.update(detail)
+                path = out / FILES[suite]
+            else:
+                path = await backend.solve(root, out, turns.ask, *extra)
+        if path != out / FILES[suite] or not result["steps"]:
             raise RuntimeError("missing model submission")
         result.update(status="submitted", submission_sha256=ensure_artifact(out, suite))
     except Exception as exc:
@@ -97,32 +120,67 @@ async def solve(suite, root, out):
         raise
     finally:
         result["elapsed_sec"] = round(time.monotonic() - start, 3)
-        result["model_calls"] = MAX_CALLS - turns.remaining
+        if not actions:
+            result["model_calls"] = MAX_CALLS - turns.remaining
         write_json(out / "summary.json", result)
     return result
 
 
-async def grade(root, out):
+def _sheet_receipt(score, task, submission_sha256):
+    from harness.research_evaluation_formal import _sheet_grade_state
+
+    score = dict(score)
+    if score.get("graded") is False and score.get("passed") is False:
+        del score["passed"]
+    graded = _sheet_grade_state(score, allow_pending=True)
+    denominator = int(graded)
+    if (type(score.get("denominator")) is not int or score["denominator"] != denominator
+            or score.get("suite") != "sheet" or score.get("task") != task
+            or f"{score.get('partition')}/{score.get('task_id')}" != task
+            or score.get("submission_sha256") != submission_sha256
+            or score.get("leaderboard") is not False or (graded and score.get("recalc_failed") is True)):
+        raise ValueError("unbound spreadsheet grader result")
+    return score, denominator
+
+
+async def grade(root, out, *, case_id=None, expected_suite=None):
     if os.environ.get("OPENAI_API_KEY") or os.environ.get("OPENAI_OFFICIAL_KEY"):
         raise ValueError("run scoring in a separate process without model keys")
     result = json.loads((out / "summary.json").read_bytes())
     suite = result["suite"]
-    if (result["status"] != "submitted" or result["task"] != TASKS[suite]
+    if suite not in TASKS or (expected_suite is not None and suite != expected_suite):
+        raise ValueError("wrong formal suite")
+    backend, task, extra = _backend(suite, case_id)
+    if (result["status"] != "submitted" or result["task"] != task
             or result.get("submission_sha256") != ensure_artifact(out, suite)):
         raise ValueError("unsubmitted or changed artifact")
+    selected = case_id is not None
+    if selected:
+        from harness.research_evaluation_formal import _document, _submission
+
+        summary, _ = _submission(out, suite, case_id)
+        if _document(summary) != result:
+            raise ValueError("submission changed before grading")
     if (out / "grade.json").exists():
         raise FileExistsError("result already graded")
-    if suite == "sheet":
-        from . import sheet_trial
-        score = sheet_trial.grade(root, out)
+    if suite == "sheet" and case_id is None:
+        score = backend.grade(root, out)
+    elif suite == "appworld":
+        score = await backend.grade_actions(root, out, task) if case_id is not None else await backend.grade(root, out)
     else:
-        score = await appworld_trial.grade(root, out)
-    if (score.get("graded", True) is not True or type(score.get("passed")) is not bool
-            or not score.get("judge")):
+        score = await backend.grade(root, out, *extra)
+    denominator = 1
+    if selected and suite == "sheet":
+        score, denominator = _sheet_receipt(score, task, result["submission_sha256"])
+    elif (score.get("graded", True) is not True or type(score.get("passed")) is not bool or not score.get("judge")):
         raise ValueError("no definitive judge result")
     if ensure_artifact(out, suite) != result["submission_sha256"]:
         raise ValueError("judge changed submission")
-    score.update(task=TASKS[suite], suite=suite, denominator=1, leaderboard=False,
+    if selected:
+        if _submission(out, suite, case_id)[0] != summary:
+            raise ValueError("judge changed the run binding")
+        score["run_sha256"] = result["run_sha256"]
+    score.update(task=task, suite=suite, denominator=denominator, leaderboard=False,
                  submission_sha256=result["submission_sha256"])
     with (out / "grade.json").open("x", encoding="utf8") as stream:
         json.dump(score, stream, ensure_ascii=False, indent=2, allow_nan=False)
@@ -137,17 +195,23 @@ def main():
     run = commands.add_parser("solve")
     run.add_argument("--suite", choices=tuple(TASKS), required=True)
     run.add_argument("--formal-gpt", action="store_true", required=True, help="billable model requests")
-    commands.add_parser("grade")
+    run.add_argument("--case-id")
+    judge = commands.add_parser("grade")
+    judge.add_argument("--suite", choices=tuple(TASKS))
+    judge.add_argument("--case-id")
     args = parser.parse_args()
     root, out = args.root.resolve(strict=True), args.output.resolve()
     try:
         if args.command == "solve":
-            data = asyncio.run(solve(args.suite, root, out))
+            data = asyncio.run(solve(args.suite, root, out, case_id=args.case_id))
         else:
-            data = asyncio.run(grade(root, out))
+            data = asyncio.run(grade(root, out, case_id=args.case_id, expected_suite=args.suite))
     except Exception as exc:
         parser.exit(1, f"{args.command} failed ({type(exc).__name__}). Check environment and local run records.\n")
-    print(json.dumps({k: data[k] for k in ("task", "status", "model_calls", "passed") if k in data}))
+    fields = ("task", "status", "model_calls", "passed")
+    if args.case_id is not None and args.command == "grade":
+        fields += ("graded", "denominator")
+    print(json.dumps({k: data[k] for k in fields if k in data}))
 
 
 if __name__ == "__main__":

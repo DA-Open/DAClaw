@@ -109,6 +109,9 @@ async def test_pinned_cli_user_worker_state_and_independent_grade(tmp_path, arch
     assert result["status"] == "submitted" and result["completed"] is True
     assert result["actions"] == ["say", "say", "phone.get_location", "done"] and len(result["receipts"]) == 4
     assert len(user_requests) == 6 and result["model_calls_by_role"] == {"agent": 4, "user": 6, "judge": 0}
+    assert result["worker_turns"] == json.loads((out / "progress.json").read_bytes())["worker_turns"]
+    assert [row["task_id"] for row in result["worker_turns"]] == result["receipts"]
+    assert sum(row["calls"] for row in result["worker_turns"]) == result["model_calls_by_role"]["agent"]
     assert len(result["model_measurements"]) == 4
     assert len(result["native_measurements"]) == 6
     assert all(m["native_usage"]["status"] == "unknown" for m in result["native_measurements"])

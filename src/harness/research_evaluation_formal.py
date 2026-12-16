@@ -16,7 +16,8 @@ from uuid import uuid4
 
 from .evaluation_profile import FORMAL_EFFORT, FORMAL_MODEL as _MODEL
 from .research_evaluation_runner import _office, _root, _stop
-from .research_benchmarks import PERSONAL, SAMPLES, check_files, input_scope, spider_replay_available
+from .research_benchmarks import (PERSONAL, SAMPLES, SELECTED_APPWORLD_CALLS, check_files, checked_case_id, input_scope,
+                                  selected_sample, spider_replay_available)
 from .research_assessment import FAILURES, GRADERS, assessment_kind, pending, project
 
 
@@ -86,9 +87,10 @@ def _document(payload: bytes) -> dict:
     return data
 
 
-def _same_task(document: dict, suite: str) -> bool:
-    return (document.get("suite") == suite and document.get("task") == _SPECS[suite][0]
-            and type(document.get("denominator")) is int and document["denominator"] == 1)
+def _same_task(document: dict, suite: str, case_id=None, *, denominator=1) -> bool:
+    expected = _SPECS[suite][0] if case_id is None else case_id
+    return (document.get("suite") == suite and document.get("task") == expected
+            and type(document.get("denominator")) is int and document["denominator"] == denominator)
 
 
 def _receipt(suite: str) -> dict:
@@ -98,83 +100,148 @@ def _receipt(suite: str) -> dict:
                 official_environment=None, recalc_method=None)
 
 
+def packaged_origin(root: Path) -> dict | None:
+    if (root / ".git").exists():
+        return None
+    release, preview = root / "benchmark-revision.txt", root / "benchmark-preview.json"
+    if preview.exists():
+        info = _document(_read(preview, 1024))
+        if (release.exists() or set(info) != {"base_commit", "snapshot_sha256"}
+                or not re.fullmatch("[0-9a-f]{40}", str(info["base_commit"]))
+                or not re.fullmatch("[0-9a-f]{64}", str(info["snapshot_sha256"]))
+                or not all(isinstance(v, str) for v in info.values())):
+            raise ValueError("invalid preview identity")
+        return dict(source="local_uncommitted_preview", **info)
+    if release.exists():
+        commit = _read(release, 128).decode("ascii").strip()
+        if not re.fullmatch("[0-9a-f]{40}", commit):
+            raise ValueError("invalid packaged revision")
+        return dict(source="packaged_snapshot", commit=commit)
+    return None
+
+
 def _project_build(meta: dict, result: dict) -> None:
-    # Only project a version and short commit, never Git paths or operator details.
-    version, sha = meta.get("candidate_version"), meta.get("commit")
-    if (isinstance(version, str) and re.fullmatch(r"[0-9]{1,9}(?:\.[0-9]{1,9}){2}", version)
-            and isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha)
+    version = meta.get("candidate_version")
+    if not isinstance(version, str) or not re.fullmatch(r"[0-9]{1,9}(?:\.[0-9]{1,9}){2}", version):
+        return
+    if meta.get("source") == "local_uncommitted_preview":
+        digest = meta.get("snapshot_sha256")
+        if isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest):
+            result["build"] = dict(version=version, revision=digest[:12], modified=True)
+        return
+    sha = meta.get("commit")
+    if (isinstance(sha, str) and re.fullmatch("[0-9a-f]{40}", sha)
             and (meta.get("source") == "packaged_snapshot" or type(meta.get("tracked_harness_dirty")) is bool)):
         result["build"] = dict(version=version, revision=sha[:12],
                                modified=bool(meta.get("tracked_harness_dirty") or meta.get("untracked_harness_sha256")))
 
 
-def _bind_run(output, info, result, limit):
+def _bind_run(output, info, result, limit, *, required=False):
     if "run_sha256" not in info:
-        return  # Legacy receipts have no provable build.
+        if required:
+            raise ValueError("selected task has no run binding")
+        return None
     payload = _read(output / "run.json", _JSON_LIMIT)
     meta = _document(payload)
-    if (sha256(payload).hexdigest() != info["run_sha256"] or meta.get("max_calls") != limit
+    fingerprint = sha256(payload).hexdigest()
+    if (fingerprint != info["run_sha256"] or meta.get("max_calls") != limit
+            or (required and type(meta.get("max_calls")) is not int)
             or any(meta.get(k) != info.get(k) for k in ("suite", "task", "model", "reasoning_effort"))):
         raise ValueError("submission belongs to a different run configuration")
     _project_build(meta, result)
+    return fingerprint
 
 
-def _submission(output: Path, suite: str) -> tuple[bytes, dict]:
+def _submission(output: Path, suite: str, case_id=None) -> tuple[bytes, dict]:
     payload = _read(output / "summary.json", _JSON_LIMIT)
     summary = _document(payload)
     calls, elapsed, steps = summary.get("model_calls"), summary.get("elapsed_sec"), summary.get("steps")
     submission_hash = sha256(_read(output / _SPECS[suite][3], _ARTIFACT_LIMIT)).hexdigest()
-    if (not _same_task(summary, suite) or summary.get("model") != _MODEL
+    actions = suite == "appworld" and case_id is not None
+    limit = SELECTED_APPWORLD_CALLS if actions else _MAX_MODEL_CALLS
+    if (not _same_task(summary, suite, case_id) or summary.get("model") != _MODEL
             or summary.get("reasoning_effort") != FORMAL_EFFORT or summary.get("status") != "submitted"
-            or type(calls) is not int or not 1 <= calls <= _MAX_MODEL_CALLS
+            or type(calls) is not int or not 1 <= calls <= limit
             or type(elapsed) not in (float, int) or not 0 <= elapsed <= _TIMEOUT
-            or not isinstance(steps, list) or len(steps) != calls
-            or any(not isinstance(step, dict) or step.get("status") != "delivered"
-                   or type(step.get("adapter_calls")) is not int or step["adapter_calls"] != 1 for step in steps)
+            or not isinstance(steps, list) or not 1 <= len(steps) <= limit
+            or any(not isinstance(step, dict) or type(step.get("adapter_calls")) is not int
+                   or step["adapter_calls"] < 0 for step in steps)
+            or sum(step["adapter_calls"] for step in steps) != calls
+            or (actions and steps[-1].get("name") != "finish")
+            or (not actions and any(step.get("status") != "delivered" or step["adapter_calls"] != 1
+                                    for step in steps))
             or "score" not in summary or summary["score"] is not None
             or summary.get("submission_sha256") != submission_hash):
         raise ValueError("invalid formal evaluation submission receipt")
     result = dict(model_calls=calls, elapsed_seconds=elapsed, submission_sha256=submission_hash)
-    _bind_run(output, summary, result, _MAX_MODEL_CALLS)
+    _bind_run(output, summary, result, limit, required=case_id is not None)
     return payload, result
 
 
-def _grade(output: Path, suite: str, result: dict) -> dict:
+def _sheet_grade_state(grade: dict, *, allow_pending: bool) -> bool:
+    method, graded = grade.get("recalc_method"), grade.get("graded")
+    methods = ("upstream host --convert-to", "upstream LibreOffice UNO")
+    if (grade.get("judge") != _SHEET_JUDGE or grade.get("grader_commit") != _SHEET_GRADER
+            or grade.get("official_environment") is not False or type(graded) is not bool):
+        raise ValueError("invalid spreadsheet grade")
+    if graded and type(grade.get("passed")) is bool and method in methods:
+        return True
+    if (allow_pending and not graded and "passed" not in grade
+            and (method is None or method in methods)):
+        return False
+    raise ValueError("invalid spreadsheet grade")
+
+
+def _grade(output: Path, suite: str, result: dict, *, case_id=None, run_sha256=None) -> dict:
     grade = _document(_read(output / "grade.json", _JSON_LIMIT))
-    passed = grade.get("passed")
-    if (not _same_task(grade, suite) or type(passed) is not bool or grade.get("leaderboard") is not False
-            or grade.get("graded", True) is not True or grade.get("submission_sha256") != result["submission_sha256"]):
+    selected = case_id is not None
+    if selected and (grade.get("run_sha256") != run_sha256
+                     or sha256(_read(output / "run.json", _JSON_LIMIT)).hexdigest() != run_sha256):
+        raise ValueError("grade does not match this run")
+    if grade.get("leaderboard") is not False or grade.get("submission_sha256") != result["submission_sha256"]:
         raise ValueError("invalid formal evaluation grade")
-    projection = {"grading": "passed" if passed else "failed"}
     if suite == "appworld":
+        passed = grade.get("passed")
         criteria, count = grade.get("criteria"), grade.get("passed_criteria")
-        if (grade.get("judge") != _APPWORLD_JUDGE or type(criteria) is not int or type(count) is not int
+        if (not _same_task(grade, suite, case_id) or grade.get("graded", True) is not True
+                or type(passed) is not bool or grade.get("judge") != _APPWORLD_JUDGE
+                or type(criteria) is not int or type(count) is not int
                 or not 1 <= criteria <= 1_000 or not 0 <= count <= criteria or passed and count != criteria):
             raise ValueError("invalid AppWorld grade")
-        return projection | {"judge": _APPWORLD_JUDGE}
+        return {"grading": "passed" if passed else "failed", "judge": _APPWORLD_JUDGE}
 
-    method = grade.get("recalc_method")
-    if (grade.get("judge") != _SHEET_JUDGE or grade.get("graded") is not True
-            or grade.get("grader_commit") != _SHEET_GRADER or grade.get("official_environment") is not False
-            or method not in ("upstream host --convert-to", "upstream LibreOffice UNO")):
+    graded = _sheet_grade_state(grade, allow_pending=selected)
+    if (not _same_task(grade, suite, case_id, denominator=int(graded))
+            or (selected and (f"{grade.get('partition')}/{grade.get('task_id')}" != case_id
+                              or graded and grade.get("recalc_failed") is True))):
         raise ValueError("invalid spreadsheet grade")
-    return projection | {"judge": _SHEET_JUDGE, "official_environment": False, "recalc_method": method}
+    if not graded:
+        assessment = pending(suite)
+        assessment["detail"] = "工作簿已提交，当前评分环境无法完成核验。"
+        return {"denominator": 0, "grading": "ungraded", "assessment": assessment}
+    projection = {"grading": "passed" if grade["passed"] else "failed", "judge": _SHEET_JUDGE,
+                  "official_environment": False, "recalc_method": grade["recalc_method"]}
+    if selected:
+        projection["denominator"] = 1
+    return projection
 
 
-def _sample_artifact(suite):
+def _sample_artifact(suite, case_id=None):
     return {
         "longmemeval": "hypotheses.jsonl", "memoryagentbench": "hypotheses.jsonl",
         "agenticdatabench": "product/output.csv", "dacomp-da": "product/report.md",
         "miulife": "run.json", "gaia2-cli": "run.json", "tau2": "native/tau2-text.json",
-        "halo": "native/run.json", "pare": "native/run.json", "dabstep": f"case-{SAMPLES['dabstep'].task}.json",
+        "halo": "native/run.json", "pare": "native/run.json", "dabstep": f"case-{case_id or SAMPLES['dabstep'].task}.json",
     }.get(suite, "result.json" if suite in PERSONAL else "product-evidence.json")
 
 
-def _recover_attempts(output, suite, result):
+def _recover_attempts(output, suite, result, case_id=None):
     """Recover bounded usage only. An interrupted solver cannot attest a submission."""
     if result["model_calls"] is not None:
         return
     limit = SAMPLES[suite].calls if suite in SAMPLES else _MAX_MODEL_CALLS
+    if suite == "appworld" and case_id:
+        limit = SELECTED_APPWORLD_CALLS
     if os.path.lexists(output / "attempts.txt"):
         try:
             meta = _document(_read(output / "run.json", _JSON_LIMIT))
@@ -201,7 +268,7 @@ def _recover_attempts(output, suite, result):
         record = _document(_read(path, _ARTIFACT_LIMIT))
     except (ValueError, OSError, RecursionError):
         return
-    if str(record.get("case")) != SAMPLES[suite].task or (not miu and record.get("suite") != suite):
+    if str(record.get("case")) != result["task"] or (not miu and record.get("suite") != suite):
         return
     calls = record.get("model_calls" if miu else "adapter_calls")
     if type(calls) is int and 1 <= calls <= SAMPLES[suite].calls:
@@ -213,9 +280,10 @@ def _trial_digest(output):
     return sha256(output.name.encode() + b"\0" + _read(output / "sample.json", _JSON_LIMIT)).hexdigest()
 
 
-def _check_proactive_evidence(output, suite, receipt):
+def _check_proactive_evidence(output, suite, receipt, case_id=None):
+    task = case_id or SAMPLES[suite].task
     rows = receipt.get("trials")
-    if (receipt.get("dataset") != suite or receipt.get("case") != SAMPLES[suite].task
+    if (receipt.get("dataset") != suite or receipt.get("case") != task
             or not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict)
             or rows[0].get("path") != "trial-000" or receipt.get("trials_failed") != 0):
         raise ValueError("unbound proactive run")
@@ -230,7 +298,7 @@ def _check_proactive_evidence(output, suite, receipt):
 
     if suite == "pare":
         # Both the oracle trace and actual end state must still be present.
-        path = Path("environment") / f"{SAMPLES[suite].task}_run_1.json"
+        path = Path("environment") / f"{task}_run_1.json"
         if (Path(str(row.get("trace"))) != path or row.get("terminal_state") != "terminal-state.json"
                 or row.get("status") != "native_evaluated" or type(row.get("native_task_success")) is not bool):
             raise ValueError("unverified terminal state")
@@ -250,8 +318,17 @@ def _check_proactive_evidence(output, suite, receipt):
         raise ValueError("incomplete human review evidence")
 
 
-def _sample_receipt(output, suite, result):
-    spec = SAMPLES[suite]
+def miulife_submission_matches(report: dict, task: str, calls: int) -> bool:
+    case = report.get("case")
+    count = report.get("model_calls")
+    return (report.get("suite") == "miulife" and report.get("task") == task
+            and type(case) is int and str(case) == task
+            and report.get("status") == "submitted" and report.get("completed") is True
+            and bool(report.get("submission_sha256")) and type(count) is int and count == calls)
+
+
+def _sample_receipt(output, suite, result, case_id=None):
+    spec = selected_sample(suite, case_id)
     info = _document(_read(output / "sample.json", _JSON_LIMIT))
     calls, elapsed = info.get("model_calls"), info.get("elapsed_seconds")
     if (any(info.get(k) != result[k] for k in ("suite", "task", "model", "reasoning_effort"))
@@ -260,22 +337,24 @@ def _sample_receipt(output, suite, result):
             or type(elapsed) not in (float, int) or not 0 <= elapsed <= _TIMEOUT
             or type(info.get("verified")) is not bool):
         raise ValueError("invalid sample receipt")
+    _bind_run(output, info, result, spec.calls, required=case_id is not None)
     result.update(model_calls=calls, elapsed_seconds=elapsed)
-    _bind_run(output, info, result, spec.calls)
     if type(info.get("product_worker")) is bool:
         result["product_worker"] = info["product_worker"]
     if not info["verified"]:
         reason = info.get("failure_code")
         return "failed", FAILURES.get(reason if isinstance(reason, str) else "", "此题未通过执行核验，未计分。"), result
     name = info.get("evidence")
-    if name != _sample_artifact(suite):
+    if name != _sample_artifact(suite, spec.task) or result["task"] != spec.task:
         raise ValueError("invalid sample evidence")
     evidence = _read(output / "sample" / name, _ARTIFACT_LIMIT)
     fingerprint = sha256(evidence).hexdigest()
     if info.get("submission_sha256") != fingerprint:
         raise ValueError("sample digest mismatch")
+    if suite == "miulife" and not miulife_submission_matches(_document(evidence), spec.task, calls):
+        raise ValueError("unbound MiuLife sample submission")
     if suite in ("pare", "halo"):
-        _check_proactive_evidence(output, suite, _document(evidence))
+        _check_proactive_evidence(output, suite, _document(evidence), spec.task)
     result.update(submission_sha256=fingerprint)
     if suite == "dabstep":
         case = _document(evidence)
@@ -332,12 +411,9 @@ class FormalEvaluationRunner:
         return name if name in _CREDENTIAL_NAMES else None
 
     def _packaged(self):
-        if (self.repo_root / ".git").exists():
-            return False
         try:
-            marker = self.repo_root / "benchmark-revision.txt"
-            return _check_path(marker) and bool(re.fullmatch(r"[a-f0-9]{40}", marker.read_text("ascii").strip()))
-        except (OSError, UnicodeError):
+            return packaged_origin(self.repo_root) is not None
+        except (OSError, ValueError, RuntimeError):
             return False
 
     def _setup(self) -> tuple[Path | None, str | None]:
@@ -365,7 +441,11 @@ class FormalEvaluationRunner:
         system = Path(value) if value else Path()
         return system / "System32" if system.is_absolute() else None
 
-    def _dependency(self, root: Path, suite: str, *, inputs=None) -> tuple[dict[str, str], str | None]:
+    def selected_dependencies(self, root, suite):
+        """A desktop selection has its own registered inventory and per-run consent."""
+        return self._dependency(root, suite, inputs="present", selected=True)
+
+    def _dependency(self, root: Path, suite: str, *, inputs=None, selected=False) -> tuple[dict[str, str], str | None]:
         if suite in SAMPLES:
             spec = SAMPLES[suite]
             if spec.blocked or not spec.calls:
@@ -374,8 +454,10 @@ class FormalEvaluationRunner:
                 return {}, "当前安装包缺少评测入口。"
             if (inputs or check_files(root / "official" / suite, spec)) != "present":
                 return {}, "需授权的 GAIA 验证集题目。" if suite == "gaia" else "服务端缺少该任务的输入材料。"
-            if suite in PERSONAL and self._key_name() != "OPENAI_OFFICIAL_KEY":
+            if not selected and suite in PERSONAL and self._key_name() != "OPENAI_OFFICIAL_KEY":
                 return {}, "此样本需要在服务端明确配置指定模型的评测凭据。"
+            if selected and suite == "datascibench":
+                return self._datasci_grader(), None
             if suite == "gaia2-cli":
                 native = self.environ.get("DARA_EVAL_GAIA2_PYTHON", "")
                 clock = Path(self.environ.get("DARA_EVAL_GAIA2_CLOCK", ""))
@@ -404,11 +486,23 @@ class FormalEvaluationRunner:
                     return {}, "当前节点缺少 AppWorld 所需的 WSL 或本地驱动器。"
             elif not Path(value).is_file() or not os.access(value, os.X_OK):
                 return {}, "AppWorld Python 环境不可用。"
+            if selected:
+                inputs = {name: self.environ.get(name, "") for name in
+                          ("DARA_EVAL_APPWORLD_GRADER", "DARA_EVAL_APPWORLD_GRADER_SHA256")}
+                manifest = Path(inputs["DARA_EVAL_APPWORLD_GRADER"])
+                if (not manifest.is_absolute() or not _check_path(manifest)
+                        or not re.fullmatch("[a-f0-9]{64}", inputs["DARA_EVAL_APPWORLD_GRADER_SHA256"])):
+                    return {}, "需配置 AppWorld 评分清单。"
+                return {"DARA_APPWORLD_PYTHON": value, **inputs}, None
             paths = ("appworld/data/datasets/train.txt", "appworld/data/tasks/82e2fac_1/specs.json")
             if not all(_check_path(root / relative) for relative in paths):
                 return {}, "服务端缺少固定 AppWorld 评测数据。"
             return {"DARA_APPWORLD_PYTHON": value}, None
 
+        if selected:
+            from environments.benchmarks.harness_product.local_sheet import grading_options
+
+            return grading_options(self.environ), None
         value = self.environ.get("DARA_EVAL_SOFFICE", "")
         office = _office(value) if Path(value).is_absolute() else None
         if office is None:
@@ -441,6 +535,13 @@ class FormalEvaluationRunner:
             return None
         return {} if all(find_spec(name) for name in ("numpy", "pandas", "scipy")) else None
 
+    def _datasci_grader(self) -> dict[str, str]:
+        if not self.environ.get("DARA_EVAL_DATASCI_RUNTIME"):
+            return {}
+        from environments.benchmarks.harness_product.isolated_datasci import RUNTIME_ENV, wsl_launcher
+
+        return {RUNTIME_ENV: self.environ[RUNTIME_ENV]} if wsl_launcher(self.environ) else {}
+
     def configured(self) -> bool:
         root, problem = self._setup()
         return problem is None and any(self._dependency(root, suite)[1] is None for suite in (*FORMAL_SUITES, *SAMPLES))
@@ -458,7 +559,7 @@ class FormalEvaluationRunner:
         benchmarks = [dict(card, group="data" if card["id"] == "sheet" else "action",
                            mode="graded", assessment_kind="task", inputs="present" if card["available"] else "unknown",
                            max_model_calls=_MAX_MODEL_CALLS) for card in cards]
-        isolated = not reason and self.environ.get("DARA_EVAL_DATASCI_RUNTIME") == "wsl-ubuntu-docker"
+        isolated = not reason and bool(self._datasci_grader())
         for suite, spec in SAMPLES.items():
             inputs = "unknown" if reason else check_files(root / "official" / suite, spec)
             problem = reason or self._dependency(root, suite, inputs=inputs)[1]
@@ -483,7 +584,7 @@ class FormalEvaluationRunner:
         env.update(dependencies, PATH=str(system) if os.name == "nt" and system else os.defpath,
                    HOME=home, USERPROFILE=home, TEMP=home, TMP=home, TMPDIR=home,
                    PYTHONPATH=os.pathsep.join(map(str, (self.repo_root / "src", self.repo_root))),
-                   PYTHONNOUSERSITE="1", PYTHONUTF8="1")
+                   PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1")
         return env
 
     async def _invoke(self, root, output, stage, args, env, solve_key=None):
@@ -521,7 +622,7 @@ class FormalEvaluationRunner:
                 await _stop(child, env)
             raise
 
-    async def _assess(self, root, output, suite, result):
+    async def _assess(self, root, output, suite, result, case_id=None, *, selected_dependencies=None):
         result["assessment"] = pending(suite)
         if suite not in GRADERS:
             return
@@ -529,9 +630,19 @@ class FormalEvaluationRunner:
         if os.path.lexists(assessment):
             raise ValueError("assessment predates grade")
         binding = _trial_digest(output)
+        run_sha = None
+        if case_id is not None:
+            info = _document(_read(output / "sample.json", _JSON_LIMIT))
+            run_sha = _bind_run(output, info, {}, SAMPLES[suite].calls, required=True)
         dependencies = {}
-        if suite == "datascibench" and self.environ.get("DARA_EVAL_DATASCI_RUNTIME") == "wsl-ubuntu-docker":
-            dependencies["DARA_EVAL_DATASCI_RUNTIME"] = "wsl-ubuntu-docker"
+        if suite == "datascibench":
+            available = self._datasci_grader()
+            if selected_dependencies is not None:
+                available = {name: value for name, value in available.items()
+                             if selected_dependencies.get(name) == value}
+            if not available:
+                return
+            dependencies.update(available)
         if suite == "agenticdatabench":
             grader = self._csv_grader()
             if grader is None:
@@ -544,8 +655,9 @@ class FormalEvaluationRunner:
                 dependencies["DARA_EVAL_MAB_PYTHON"] = python
         with TemporaryDirectory(prefix=".formal-grade-", dir=output.parent, ignore_cleanup_errors=True) as home:
             env = self._child_environment(home, dependencies)
-            code = await self._invoke(root, output, "grade", ("--suite", suite), env)
-        artifact = output / "sample" / _sample_artifact(suite)
+            args = ("--suite", suite) + ((f"--case-id={case_id}",) if case_id else ())
+            code = await self._invoke(root, output, "grade", args, env)
+        artifact = output / "sample" / _sample_artifact(suite, result["task"])
         if sha256(_read(artifact, _ARTIFACT_LIMIT)).hexdigest() != result["submission_sha256"]:
             raise ValueError("sample changed during grade")
         if code:
@@ -554,11 +666,11 @@ class FormalEvaluationRunner:
         report = _document(_read(assessment, _JSON_LIMIT))
         if binding != _trial_digest(output) or report.pop("trial_sha256", None) != binding:
             raise ValueError("assessment does not match this run")
+        if run_sha is not None and sha256(_read(output / "run.json", _JSON_LIMIT)).hexdigest() != run_sha:
+            raise ValueError("sample run changed during grade")
         project(result, report)
 
     async def run(self, suite: str, actor, *, features=None) -> tuple[str, str | None, dict]:
-        from .evaluation_profile import product_environment
-
         if suite not in _SPECS and suite not in SAMPLES:
             raise ValueError("未登记的正式评测项目。")
         result = _receipt(suite)
@@ -573,61 +685,85 @@ class FormalEvaluationRunner:
         if reason:
             return "failed", reason, result
 
-        phase = "求解"
-        output = None
+        async def key_at_dispatch():
+            if not self.authorized(actor):
+                raise PermissionError
+            name = self._key_name()
+            return self.environ.get(name, "").strip() if name else ""
+
+        return await self._execute(result, root, None, dependencies, key_at_dispatch, features)
+
+    async def run_selected(self, suite, case_id, root, output, dependencies, key_at_dispatch, *, features):
+        """Internal desktop call on an approved private snapshot, never an HTTP-selected ID."""
+        result = _receipt(suite)
+        result.update(task=checked_case_id(suite, case_id),
+                      mode="sample" if suite in SAMPLES and suite != "dabstep" else "graded")
+        if suite == "sheet":
+            result["denominator"] = 0
+        return await self._execute(result, root, output, dependencies, key_at_dispatch, features, case_id)
+
+    async def _execute(self, result, root, output, dependencies, key_at_dispatch, features, case_id=None):
+        from .evaluation_profile import product_environment
+
+        suite, phase = result["suite"], "求解"
+        extra = (f"--case-id={case_id}",) if case_id else ()
         try:
-            runs = root / "runs"
+            runs = output.parent if output is not None else root / "runs"
             runs.mkdir(mode=0o700, exist_ok=True)
             if not _check_path(runs, directory=True):
                 raise ValueError("invalid formal evaluation runs directory")
-            output = runs / f"formal-{uuid4().hex}"
+            output = output or runs / f"formal-{uuid4().hex}"
             if os.path.lexists(output):
                 raise ValueError("formal evaluation output already exists")
             with TemporaryDirectory(prefix=".formal-solve-", dir=runs, ignore_cleanup_errors=True) as home:
                 git = _git()
                 if git is None and not self._packaged():
                     return "failed", "服务端缺少记录正式评测版本所需的 Git。", result
-                env = self._child_environment(home, dependencies | ({"DARA_EVAL_GIT": str(git)} if git else {}))
+                solve_dependencies = {} if case_id is not None and suite in {"sheet", "datascibench"} else dependencies
+                env = self._child_environment(home, solve_dependencies | ({"DARA_EVAL_GIT": str(git)} if git else {}))
                 await asyncio.sleep(0)
-                # Consult policy again at the last point before loading and using the credential.
-                name = self._key_name()
-                if not self.authorized(actor):
-                    return "failed", "此账号的正式评测授权已撤销。", result
                 env.update(product_environment(features))
-                key = self.environ.get(name, "").strip() if name else ""
+                try:
+                    key = await key_at_dispatch()
+                except PermissionError:
+                    return "failed", "此账号的正式评测授权已撤销。", result
                 if not key:
                     return "failed", "服务端未配置正式评测模型。", result
-                success = await self._invoke(root, output, "solve", ("--suite", suite, "--formal-gpt"), env, key)
+                args = ("--suite", suite, "--formal-gpt", *extra)
+                success = await self._invoke(root, output, "solve", args, env, key)
                 del key
             if success:
-                _recover_attempts(output, suite, result)
+                _recover_attempts(output, suite, result, case_id)
                 return "failed", "正式评测求解失败，未评分。", result
             if suite in SAMPLES:
-                status, problem, result = _sample_receipt(output, suite, result)
+                status, problem, result = _sample_receipt(output, suite, result, case_id)
                 if status == "completed" and suite != "dabstep":
                     phase = "评分"
-                    await self._assess(root, output, suite, result)
+                    await self._assess(root, output, suite, result, case_id,
+                                       selected_dependencies=dependencies if case_id is not None else None)
                 return status, problem, result
-            summary, proof = _submission(output, suite)
+            summary, proof = _submission(output, suite, case_id)
             result.update(proof)
             phase = "评分"
             if os.path.lexists(output / "grade.json"):
                 raise ValueError("grade file predates the grading process")
             with TemporaryDirectory(prefix=".formal-grade-", dir=runs, ignore_cleanup_errors=True) as home:
                 env = self._child_environment(home, dependencies)
-                if await self._invoke(root, output, "grade", (), env):
+                args = ("--suite", suite, *extra) if case_id else ()
+                if await self._invoke(root, output, "grade", args, env):
                     return "failed", "正式评测评分失败，未取得有效评分。", result
             if (_read(output / "summary.json", _JSON_LIMIT) != summary
                     or sha256(_read(output / _SPECS[suite][3], _ARTIFACT_LIMIT)).hexdigest()
                     != result["submission_sha256"]):
                 raise ValueError("formal evaluation submission changed during grading")
-            result.update(_grade(output, suite, result))
+            run_sha = _document(summary).get("run_sha256") if case_id is not None else None
+            result.update(_grade(output, suite, result, case_id=case_id, run_sha256=run_sha))
             return "completed", None, result
         except TimeoutError:
             if output is not None:
-                _recover_attempts(output, suite, result)
+                _recover_attempts(output, suite, result, case_id)
             return "timed_out", f"正式评测{phase}超时，未取得有效评分。", result
         except (OSError, ValueError, RuntimeError):
             if output is not None:
-                _recover_attempts(output, suite, result)
+                _recover_attempts(output, suite, result, case_id)
             return "failed", f"正式评测{phase}回执不可用，未取得有效评分。", result

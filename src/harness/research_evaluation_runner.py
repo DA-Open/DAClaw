@@ -231,7 +231,7 @@ class EvaluationRunner:
 
     async def _execute(self, output, cases, env):
         start = asyncio.create_task(asyncio.create_subprocess_exec(
-            sys.executable, "-m", _MODULE, "run", "--root", str(self.root), "--output", str(output), "--cases", *cases,
+            sys.executable, "-B", "-m", _MODULE, "run", "--root", str(self.root), "--output", str(output), "--cases", *cases,
             cwd=self.repo_root, env=env, stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
             start_new_session=os.name != "nt",

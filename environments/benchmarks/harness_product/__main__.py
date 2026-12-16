@@ -6,11 +6,11 @@ import json
 import os
 from pathlib import Path
 import platform
-import re
 import subprocess
 from tempfile import TemporaryDirectory
 
 from harness.evaluation_profile import isolated_profile
+from harness.research_evaluation_formal import packaged_origin
 
 from . import demo
 from .inputs import TRACKS, Unsupported, identifier, normalize
@@ -19,12 +19,9 @@ from .product import FORMAL_MODEL, digest, formal_config, loopback_url, run_case
 
 def revision():
     root = Path(__file__).resolve().parents[3]
-    installed = root / "benchmark-revision.txt"
-    if not (root / ".git").exists() and installed.is_file():
-        sha = installed.read_text(encoding="ascii").strip()
-        if not re.fullmatch(r"[a-f0-9]{40}", sha):
-            raise ValueError("invalid packaged revision")
-        return {"commit": sha, "source": "packaged_snapshot",
+    origin = packaged_origin(root)
+    if origin:
+        return {**origin,
                 "candidate_version": (root / "packaging/release/candidate-version.txt").read_text().strip(),
                 "adapter_sha256": {p.name: digest(p.read_bytes()) for p in sorted(Path(__file__).parent.glob("*.py"))},
                 "python": platform.python_version(), "platform": platform.platform()}

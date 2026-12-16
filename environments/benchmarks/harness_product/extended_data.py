@@ -16,7 +16,7 @@ from harness.runtime.models import ScriptedModelAdapter, result_step, tool_step
 
 from .demo import tool_text
 from .personal_common import new_conversation, product_turn
-from .product import is_verified, record_task, upload_sources
+from .product import is_verified, published_reply_text, record_task, upload_sources
 from .session import product_session
 
 REVISIONS = {
@@ -189,9 +189,10 @@ async def _project(root, prompt, name, content, branch):
         task = await record_task(api, system, report)
         items = (await api.get(endpoint, params={"around": receipt["reply_id"]})).raise_for_status().json()["items"]
         reply, = (item for item in items if item["id"] == receipt["reply_id"])
-        if reply["status"] != "succeeded" or not is_verified(task):
+        if reply["status"] != "succeeded" or task["status"] != "succeeded" or not is_verified(task):
             return {"id": prompt.id, "verified": False, "receipt": receipt, "routes": routes, "task": task}, None
-        answer = (reply.get("text") or "").strip()
+        text = await published_reply_text(api, endpoint, reply, task["result_ref"])
+        answer = (text or "").strip()
         if not answer:
             raise RuntimeError("the successful user reply has no visible answer text")
         chart = _CHART_REF.findall(tool_text(model.calls[-1]))[-1] if branch == "visual" else None

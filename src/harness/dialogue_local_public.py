@@ -5,9 +5,10 @@ import re
 from zoneinfo import ZoneInfo
 
 from .contracts import NotFound, TaskStatus
+from .personal.recommendations import MEMORY_OPT_OUT, no_memory
 
 _CITY_ZONES = {
-    **dict.fromkeys("北京 上海 广州 深圳 杭州 南京 成都 重庆 武汉 西安 苏州 天津 长沙 郑州 济南 青岛 合肥 宁波 福州 厦门 沈阳 大连 昆明 南宁 哈尔滨 长春 南昌 石家庄 太原 兰州 乌鲁木齐 拉萨 贵阳 海口 三亚 珠海 佛山 无锡 香港 澳门".split(),
+    **dict.fromkeys("北京 上海 广州 深圳 杭州 南京 成都 重庆 武汉 西安 苏州 天津 长沙 郑州 济南 青岛 合肥 宁波 福州 厦门 沈阳 大连 昆明 南宁 哈尔滨 长春 南昌 石家庄 太原 兰州 乌鲁木齐 拉萨 贵阳 海口 三亚 珠海 佛山 无锡 常州 嘉兴 南通 香港 澳门".split(),
                     "Asia/Shanghai"),
     "东京": "Asia/Tokyo", "首尔": "Asia/Seoul", "新加坡": "Asia/Singapore", "台北": "Asia/Taipei",
     "伦敦": "Europe/London", "巴黎": "Europe/Paris", "柏林": "Europe/Berlin",
@@ -34,19 +35,24 @@ _TIME = re.compile(r"今天|今日|明天|明日|后天|昨天|今早|今晚|上
 _FOLLOW = re.compile(r"^(?:(?:那|那么|今天|明天|后天|现在|请问|再)[，,\s]*)?(?:明天呢|后天呢|今晚呢|下午呢|能去吗|能去么|能开吗|开吗|几点(?:开|关|开放|闭馆|到几点)?|"
                      r"什么时候|适合(?:做什么|出门吗|打球吗)|出行呢|书呢|可借吗|只(?:要|告诉我)几点(?:到几点)?|"
                      r"再?(?:查|看)一下|(?:what about |and )?(?:tomorrow|today|the afternoon|the opening hours))$", re.I)
-_CITY_ONLY = re.compile(r"^(?:我(?:现在)?在|换成|按|查|是|用)?\s*(?P<city>[\u4e00-\u9fff]{2,5}|[a-z ]{3,20})(?:市)?\s*(?:呢|吧)?$", re.I)
+_CITY_ONLY = re.compile(
+    r"^(?:那(?:么)?(?=.+呢$)|把城市(?=换成|改查))?(?P<lead>我(?:现在)?在|换成|改查|按|查|是|用)?\s*(?P<city>[\u4e00-\u9fff]{2,8}?|[a-z ]{3,20}?)\s*(?:呢|吧)?$",
+    re.I,
+)
+_PLACE_SUFFIX = re.compile(r"[\u4e00-\u9fff]{2,7}(?:市|区|县|旗)")
+_LOCATION_CHANGE = {"换成", "改查", "我在", "我现在在"}
+_ACKNOWLEDGMENT = re.compile(r"谢谢(?:你)?|多谢(?:啦)?|感谢(?:你)?|好的|明白了?|收到|thanks|thank you|got it|okay", re.I)
 _BRANCH = re.compile(r"[东西南北中]馆|总馆|主馆|本馆|[一二三四]分馆|[\u4e00-\u9fff]{2,7}(?:校区|分馆)|\b(?:east|west|north|south|main) branch\b", re.I)
-_EXPLICIT_DATE = re.compile(r"(?<!\d)(?:(20\d{2})[-./年])?(\d{1,2})[-./月](\d{1,2})(?:日|号)?(?!\d)")
+_EXPLICIT_DATE = re.compile(r"(?<!\d)(?:(20\d{2})\s*[-./年]\s*)?(\d{1,2})\s*[-./月]\s*(\d{1,2})(?:\s*[日号])?(?!\d)")
+_DATE_SUFFIX = re.compile(r"[，,]\s*(?:日期)?(?:还是|仍是)?\s*" + _EXPLICIT_DATE.pattern + "$")
 _FACTS_ONLY = re.compile(r"(?:只(?:要|告诉我|回答|报|说|查|关心|给)|仅(?:需|要|报|回答)|不用推荐|不(?:要|用)建议|别(?:给)?推荐|"
                          r"\b(?:just tell me|facts only|no recommendations?)\b)", re.I)
-_NO_MEMORY = re.compile(r"(?:不(?:要|用|使用|必|调用|读取|参考)|别(?:用|读|参考)?|禁止(?:使用)?)\s*(?:我的|个人|历史|长期)?(?:记忆|偏好)|"
-                        r"\b(?:no memory|without (?:using )?memory|(?:do not|don't) (?:use|read) memory)\b", re.I)
 _GENERIC = {"图书馆", "学校图书馆", "本馆", "学校", "校图书馆", "附近图书馆", "library", "the library"}
 _PUBLIC_SHORT = 160
 _MISSING_VENUE = "你想查哪家图书馆？请告诉我馆名或分馆。"
 _MISSING_CITY = "你想查哪个城市或区的天气？"
-_CITY_SLOT = re.compile(r"(?:我(?:现在)?在|按|换成|改查|到)\s*([\u4e00-\u9fff]{2,8}?)(?:市)?(?=\s*[，。,.！？?]|今天|明天|天气|$)")
-_CITY_WEATHER = re.compile(r"^(?:查一下|看一下|请问|给我|我想看|问下)?\s*([\u4e00-\u9fff]{2,8}?)(?:市)?(?:的)?(?:天气|气温|下雨)")
+_CITY_SLOT = re.compile(r"(?:我(?:现在)?在|按|换成|改查|到)\s*([\u4e00-\u9fff]{2,8}?)(?=\s*[，。,.！？?]|今天|明天|天气|$)")
+_CITY_WEATHER = re.compile(r"^(?:查一下|看一下|请问|给我|我想看|问下)?\s*([\u4e00-\u9fff]{2,8}?)(?:的)?(?:天气|气温|下雨)")
 _NON_CITY = re.compile(r"天气|气象|当地|本地|现在|现在的|这里|那里|所在|坐标|地址|住址|小区|路口|街道|未来|预报|活动|今日|今天|明天|下午|上午|晚上|我|图书馆|学校")
 _FOREIGN = re.compile(r"英国|美国|加拿大|澳洲|澳大利亚|日本|韩国|纽约州|加州|安大略|\bOntario\b", re.I)
 
@@ -71,10 +77,6 @@ class LocalPublicTarget:
         return {key: value for key, value in asdict(self).items() if value is not None}
 
 
-def no_memory(text):
-    return bool(_NO_MEMORY.search(text))
-
-
 def _city_name(value, *, mainland=False):
     normalized = value.strip().casefold().removesuffix("市")
     if normalized in _EN_CITY or normalized in _CITY_ZONES:
@@ -88,7 +90,21 @@ def _cities(text):
     return list(dict.fromkeys(_city_name(match[0]) for match in _CITY.finditer(text)))
 
 
+def _city_reply(text):
+    match = _CITY_ONLY.fullmatch(_DATE_SUFFIX.sub("", _local_focus(text)))
+    if match:
+        name = match["city"]
+        return _city_name(name, mainland=bool(_PLACE_SUFFIX.fullmatch(name)))
+    return None
+
+
 def _where(text, *, weather=False):
+    memory_refused = no_memory(text)
+    if weather:
+        text = _local_focus(text)
+    elif _CITY_ONLY.fullmatch(_DATE_SUFFIX.sub("", _clean(text))) and not _venue(text):
+        city = _city_reply(text)
+        return [city] if city else []
     # An explicit destination in the request overrides an origin mentioned before it.
     destinations = re.split(r"(?:[，,；;]|\b(?:but|instead)\b)", text, flags=re.I)
     if len(destinations) > 1 and re.search(r"(?:天气|下雨|适合|图书馆|\bweather\b)", destinations[-1], re.I):
@@ -100,8 +116,11 @@ def _where(text, *, weather=False):
         return known
     weather_phrase = re.sub(r"今天|今日|明天|明日|后天|昨天|今早|今晚|上午|下午|傍晚", "", _clean(text))
     slot = _CITY_SLOT.search(text) or _CITY_WEATHER.search(weather_phrase)
-    if slot and (city := _city_name(slot[1], mainland=True)):
-        return [city]
+    # An unlisted place in an opt-out request needs a geographic suffix.
+    # Free text next to “天气” can be ordinary request wording.
+    if slot and (not memory_refused or _PLACE_SUFFIX.fullmatch(slot[1])):
+        if city := _city_name(slot[1], mainland=True):
+            return [city]
     return []
 
 
@@ -188,6 +207,21 @@ def _clean(text):
     return text.strip(" ，,。？！?!：:")
 
 
+def _local_focus(text):
+    return _clean(MEMORY_OPT_OUT.sub("", text))
+
+
+def local_privacy_text(text):
+    # A memory opt-out is not a private source. Only bypass its pronouns for
+    # weather turns that go through bounded place resolution.
+    remainder = MEMORY_OPT_OUT.sub("", text)
+    if _kind(remainder) == "weather" and len(remainder) <= _PUBLIC_SHORT:
+        return re.sub(r"我的(?=(?:常用|默认)城市)", "", remainder)
+    if _FOLLOW.fullmatch(_clean(remainder)):
+        return remainder
+    return text
+
+
 async def _prior_turns(dialogue, actor, conversation, entry, now, rows):
     if dialogue is None:
         return []
@@ -222,25 +256,25 @@ async def _prior_turns(dialogue, actor, conversation, entry, now, rows):
 
 async def resolve_local_public(dialogue, actor, conversation, entry, now, rows=None, *, allow_default=True):
     text = entry["body"]["text"]
+    memory_refused = no_memory(text)
+    focus = _local_focus(text)
+    kind = _kind(focus)
     if len(text) > _PUBLIC_SHORT or "\n" in text:
+        if kind == "weather" and memory_refused:
+            return LocalPublicTarget(kind, question=_MISSING_CITY)
         return None
-    kind = _kind(text)
-    focus = _clean(text)
     picked_venue, picked_branch = _venue(focus), _branch(focus)
-    cities = _where(focus, weather=kind == "weather")
-    city_reply = _CITY_ONLY.fullmatch(focus)
-    if not cities and city_reply and not _FOLLOW.fullmatch(focus):
-        name = city_reply["city"]
-        if len(name) <= 4 and not re.search(r"再|去|看|做|找|只|什么|推荐|哪里|好吗|怎么样", name):
-            candidate = _city_name(name, mainland=True)
-            if candidate:
-                cities = [candidate]
+    cities = _where(text, weather=True) if kind == "weather" else _where(focus)
+    city_reply = _CITY_ONLY.fullmatch(_DATE_SUFFIX.sub("", focus))
+    changing_city = bool(city_reply and city_reply["lead"] in _LOCATION_CHANGE)
     follow = bool(_FOLLOW.fullmatch(focus) or (_FACTS_ONLY.search(focus) and _HOURS.search(focus)) or picked_branch
-                  or picked_venue or (cities and _CITY_ONLY.fullmatch(focus)))
+                  or picked_venue or (city_reply and (cities or changing_city)))
     previous = []
     exceptions = []
     if follow or kind:
         for prior, created in await _prior_turns(dialogue, actor, conversation, entry, now, rows):
+            if _ACKNOWLEDGMENT.fullmatch(_clean(prior)):
+                continue
             if re.fullmatch(r"(?:今天|今日)(?:不想|不|别推荐|不要推荐)(?:打球|跑步|散步|骑行|洗车|爬山|徒步)[。！!]?", prior):
                 exceptions.append((created, _activity(prior)))
             else:
@@ -253,8 +287,8 @@ async def resolve_local_public(dialogue, actor, conversation, entry, now, rows=N
         if older_kind and (kind is None or older_kind == kind):
             base, anchor = older, older_kind
             break
-        if len(older) > 100 or not (_FOLLOW.fullmatch(_clean(older)) or _branch(older) or _venue(older)
-                                   or (_cities(older) and _CITY_ONLY.fullmatch(_clean(older)))):
+        if len(older) > 100 or not (_FOLLOW.fullmatch(_local_focus(older)) or _branch(older) or _venue(older)
+                                   or _city_reply(older)):
             break
     if not kind and follow:
         kind = anchor
@@ -268,23 +302,25 @@ async def resolve_local_public(dialogue, actor, conversation, entry, now, rows=N
     if base:
         related = previous[:previous.index(base) + 1]
         for older in previous[len(related):]:
-            if _kind(older) != kind and not (_CITY_ONLY.fullmatch(_clean(older)) or _FOLLOW.fullmatch(_clean(older))):
+            if _kind(older) != kind and not (_city_reply(older) or _FOLLOW.fullmatch(_local_focus(older))):
                 break
             related.append(older)
     else:
-        related = [older for older in previous[:1] if _CITY_ONLY.fullmatch(_clean(older))]
+        related = [older for older in previous[:1] if _city_reply(older)]
     target = LocalPublicTarget(kind, facts_only=bool(_FACTS_ONLY.search(text)))
     city = cities[0] if len(cities) == 1 else None
     signed_source = "explicit" if city else None
     if len(cities) > 1 or re.search(r"加拿大.{0,6}伦敦|London.{0,12}Ontario", text, re.I):
         return replace(target, question="这次要查哪个城市？请指定国家或地区和城市。")
+    if kind == "weather" and changing_city and city is None:
+        return replace(target, question=_MISSING_CITY)
     if city is None:
         for older in related:
-            prior_cities = _where(older, weather=kind == "weather")
+            prior_cities = _where(older, weather=kind == "weather" and _kind(older) == "weather")
             if len(prior_cities) == 1:
                 city, signed_source = prior_cities[0], "conversation"
                 break
-    if kind == "weather" and city is None and allow_default and not no_memory(text) and dialogue is not None:
+    if kind == "weather" and city is None and allow_default and not memory_refused and dialogue is not None:
         # This accessor only returns a user-confirmed, publicly usable city.
         from .personal.recommendations import default_city
         city = _city_name(await default_city(dialogue, actor) or "", mainland=True)
@@ -315,6 +351,11 @@ async def resolve_local_public(dialogue, actor, conversation, entry, now, rows=N
     activity = _activity(text)
     excluded = set()
     if kind == "weather":
+        if re.search(r"预警|警报|\b(?:warnings?|alerts?)\b", text, re.I):
+            requested = re.split(r"不用|不必|不要|无需", text, maxsplit=1)[0]
+            both = re.search(r"天气|预报|温度|气温|[高低]温|\b(?:weather|forecast|temperature)\b", requested, re.I)
+            only = re.search(r"(?:只|仅)(?:要|告诉我|看|查)(?:气象)?预警", text)
+            service = "weather_alerts" if both and not only else "alerts"
         # Only carry an explicit exception across turns on the same local day.
         # Its text and the user's preferences never enter the search query.
         excluded = {name for created, name in exceptions if created.astimezone(ZoneInfo(timezone)).date().isoformat() == day}

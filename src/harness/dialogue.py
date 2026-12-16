@@ -17,7 +17,9 @@ from .personal.search_trace import search_revision, search_trace
 from .personal.transform_types import FIXED_JOB_CAPABILITY, FOREGROUND_TRANSFORMS
 from .order_refunds_recipe import ANALYSIS_CAPABILITY as ORDER_REFUND_ANALYSIS
 from .personal.dialogue_memory import observations_available
-from .personal.recommendations import ADVICE_POLICY, advice_allowed, choice_guidance, decision_request
+from .personal.recommendations import (
+    ADVICE_POLICY, STATUS_CHECK, advice_allowed, choice_guidance, decision_request, no_memory, review_status,
+)
 from .personal.dialogue_profile import PreferenceCompactor, authorized_preference, current_fact, current_preference, prompt_preferences
 from .results.checkers.analysis_artifacts import GRAIN_OUTPUT_CHECK, GRAIN_REVIEW_CHECK, GRAIN_REVIEW_TEXT
 from .results.checkers.analysis_time import allowed_time_intents
@@ -30,7 +32,7 @@ from . import dialogue_context as continuity
 from .dialogue_presentation import HIDDEN, analysis_text, projected_sql, redact_text, safe_generated_html, secret_field
 from .dialogue_skills import MODE_SKILLS, catalog, skill_selection, turn_allows_tool
 from .dialogue_web import PUBLIC_WEB_CHECK_KIND, PUBLIC_WEB_TOOL, permits_public_body, search_plan
-from .dialogue_local_public import no_memory, resolve_local_public
+from .dialogue_local_public import resolve_local_public
 from .dialogue_local_evidence import LOCAL_CLARIFY_KIND, LOCAL_TARGET_KIND
 
 LEGACY_CHAT = "dialogue_text@1"
@@ -574,10 +576,7 @@ class Dialogue:
                 sub = await self.repos.subscriptions.get(actor.scope_id, task.subscription_id)
                 await self.check_legacy_subscription_owner(actor, sub)
             return
-        row = await self.store.run_entry(task.id)
-        if not row or row["task_id"] != task.id:
-            raise NotFound("dialogue result is unavailable")
-        conversation = await self.store.get("conversations", row["conversation_id"], actor)
+        row, conversation = await self.store.owned_run(actor, task.id)
         inbound_id = row["body"].get("feishu_inbound_id")
         if current and inbound_id and (self.feishu_inbound is None or not await self.feishu_inbound.permitted(actor, inbound_id)):
             raise NotFound("Feishu private chat authorization changed")
@@ -804,7 +803,7 @@ class Dialogue:
                         and not task.status.terminal and task.status != TaskStatus.QUEUED):
                     # Keep running chat rows eligible for polling as actions change within one status.
                     projection = canonical_json({"status": task.status.value,
-                                                 "search": await search_revision(self.repos, task)})
+                                                 **await search_revision(self.repos, task, row)})
             changed.append((row, projection))
         await self.store.refresh(actor, conversation["id"], changed, notices, self.clock())
 
@@ -1045,7 +1044,7 @@ class Dialogue:
         else:
             assistant["result_ref"] = task.result_ref
             if task.capability_ref in CHAT_CAPABILITIES and (not task.status.terminal or task.usage.tool_calls):
-                trace = await search_trace(self, actor, conversation, row, task)
+                trace = await search_trace(self, actor, row, task)
                 if trace:
                     assistant["search_trace"] = trace
         if task.status is TaskStatus.SUCCEEDED:
@@ -1164,8 +1163,7 @@ class Dialogue:
         tools = [tool for tool in tools if (tool.name == PAGE_TOOL) == bool(snapshot_id)]
         allow_memory = not no_memory(entry["body"]["text"])
         if not allow_memory:
-            tools = [tool for tool in tools if tool.name not in
-                     {"dialogue.search_facts", "dialogue.read_fact", "dialogue.read_preference", "memory.read"}]
+            tools = [tool for tool in tools if tool.name != "memory.read" and not tool.name.startswith("dialogue.")]
         if base.checkpoint is not None:
             saved_local = next((message for message in base.messages if message.get("kind") == LOCAL_TARGET_KIND), None)
             if saved_local and json.loads(saved_local["content"]).get("place_source") == "default":
@@ -1254,11 +1252,18 @@ class Dialogue:
                          "requested_session": plan.session, "intent": plan.intent})
         if task.capability_ref == CHAT and is_chat and not local:
             goal = entry["body"]["text"]
-            if plan or decision_request(goal):
-                # Attach guidance only to this turn, leaving cached history untouched.
-                if advice_allowed(goal):
+            relevant = [p["ref"] for p in preferences.values() if p.get("contextual_advice")]
+            if plan or relevant or decision_request(goal):
+                # Link this turn to authorized versions without copying anyone's text into the brief.
+                if not allow_memory:
+                    brief["content"] += "\n\nUse only the current request and verified sources. Omit unsolicited advice."
+                elif advice_allowed(goal):
                     brief["content"] += "\n\n" + ADVICE_POLICY
-                    if allow_memory and (guidance := choice_guidance(goal)):
+                    if relevant:
+                        brief["content"] += (
+                            "\nCheck whether these constraints change an available option or the next step. "
+                            "Use only relevant, compatible ones and keep their references private: " + canonical_json(relevant))
+                    if guidance := choice_guidance(goal):
                         brief["content"] += " " + guidance
                 else:
                     brief["content"] += "\n\nReturn only the requested facts. Do not add recommendations."
@@ -1267,6 +1272,8 @@ class Dialogue:
                         " Verify each important detail against a dated source or a page actually read. "
                         "Use an available follow-up facet for missing decisive evidence. Cite nearby HTTPS "
                         "links from the receipt. A link alone is not an answer.")
+            elif not entry["body"].get("skills") and continuity.plain_history_row(entry) and review_status(goal):
+                brief["content"] += "\n\n" + STATUS_CHECK
         messages = [system, brief]
         if local:
             facts = local.payload()

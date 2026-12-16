@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 import json
 from pathlib import Path
+import re
 from tempfile import TemporaryDirectory
 
 from harness.runtime.models import ScriptedModelAdapter, result_step, tool_step
@@ -20,6 +21,7 @@ CODE = "ad80a3b1b322129fb0585ead33b129a87bb4e387"
 TEXT_TASKS = ("chatbot_personalized_response", "new_suggestions_chatbot", "personal_qa_hallucination")
 CHAT_APPS = ("chatbot", "ai_studio")
 SOCIAL_APPS = ("facebook", "instagram", "threads")
+_VISIBLE_POST_FIELDS = ("title", "text", "caption", "overall_description")
 MAX_FILE_BYTES = 16 * 1024 * 1024
 _OFFLINE_RESPONSE = (
     "This is an offline trial of the ordinary projectless conversation and factual memory retrieval. "
@@ -66,23 +68,63 @@ def questions(persona):
             yield Query(persona.name, row["query_id"], row["task_type"], when, text)
 
 
+def persona_event_visible(app, event):
+    if event.get("is_group_dm", False) is not False or event.get("visibility", "public") != "public":
+        return False
+    if app in CHAT_APPS:
+        return event.get("is_dm", False) is False
+    return app in SOCIAL_APPS and event.get("is_dm") is False
+
+
+def persona_forget_times(app, events):
+    return {event["source_timestamp"] for event in events
+            if type(event.get("source_timestamp")) is int and event.get("ask_to_forget")
+            and persona_event_visible(app, event)}
+
+
+def persona_user_text(app, event):
+    if app in CHAT_APPS:
+        messages = event.get("conversation")
+        if not isinstance(messages, list):
+            return
+        for message in messages:
+            if isinstance(message, dict) and message.get("role") == "user":
+                text = message.get("content")
+                if isinstance(text, str) and text.strip():
+                    yield text.strip()
+    else:
+        interaction = event.get("interaction_format")
+        text = interaction.get("user_message") if isinstance(interaction, dict) else None
+        if isinstance(text, str) and text.strip():
+            yield text.strip()
+
+
+def persona_public_post(event):
+    interaction = event.get("interaction_format")
+    action = interaction.get("action_label") if isinstance(interaction, dict) else None
+    if not isinstance(action, str) or not action.strip():
+        return None
+    post = event.get("content")
+    post = post if isinstance(post, dict) else {}
+    fields = [(field, post[field].strip()) for field in _VISIBLE_POST_FIELDS
+              if isinstance(post.get(field), str) and post[field].strip()]
+    hashtags = event.get("source_hashtags")
+    tags = tuple(dict.fromkeys(tag for tag in hashtags if isinstance(tag, str)
+                               and re.fullmatch(r"#[\w-]{1,48}", tag)))[:16] if isinstance(hashtags, list) else ()
+    if fields or tags:
+        return " ".join(action.split())[:120], fields, tags
+    return None
+
+
 def history(persona: Path, before: int):
     """Use observed interactions, never persona profiles or inferred target preferences."""
     facts = []
     for app in CHAT_APPS + SOCIAL_APPS:
         for event in read_json(persona / (app + ".json")):
             when = event.get("source_timestamp")
-            if type(when) is not int or not 0 < when < before or event.get("is_dm"):
+            if type(when) is not int or not 0 < when < before or not persona_event_visible(app, event):
                 continue
-            if app in CHAT_APPS:
-                data = [item["content"] for item in event.get("conversation", [])
-                        if item.get("role") == "user" and isinstance(item.get("content"), str)]
-            else:
-                fmt = event.get("interaction_format") or {}
-                data = [fmt["user_message"]] if isinstance(fmt.get("user_message"), str) else []
-            for text in data:
-                if text.strip():
-                    facts.append(Fact(app, when, text.strip()))
+            facts.extend(Fact(app, when, text) for text in persona_user_text(app, event))
     return sorted(facts, key=lambda fact: fact.timestamp)
 
 

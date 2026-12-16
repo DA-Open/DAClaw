@@ -46,7 +46,7 @@ const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json')
 if (releaseVersion !== undefined) manifest.version = releaseVersion;
 fs.writeFileSync(path.join(application, 'package.json'), JSON.stringify(manifest, null, 2) + '\n');
 for (const file of ['main.cjs', 'contract.cjs', 'bridge.cjs', 'credentials.cjs', 'preload.cjs', 'local-runtime.cjs',
-  'updates.cjs', 'update-ui.cjs', 'update-windows.cjs', 'update-handoff.ps1']) {
+  'evaluation-folder.cjs', 'updates.cjs', 'update-ui.cjs', 'update-windows.cjs', 'update-handoff.ps1']) {
   fs.copyFileSync(path.join(__dirname, file), path.join(application, file));
 }
 if (trust) fs.writeFileSync(path.join(application, 'update-config.json'), JSON.stringify(trust, null, 2) + '\n');

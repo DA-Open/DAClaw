@@ -44,6 +44,7 @@
   border-radius: 13px;
   padding: 6px;
 }
+.dara-action-menu:popover-open:not([data-positioned]) { visibility: hidden; }
 .dara-action-menu .dara-recent-menu-item { min-height: 36px; gap: 10px; padding-inline: 10px; }
 .dara-action-menu .dara-recent-menu-item svg { flex: none; }
 .dara-conversation-unread {

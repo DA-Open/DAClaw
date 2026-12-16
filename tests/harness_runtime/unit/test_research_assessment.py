@@ -67,6 +67,38 @@ async def test_fresh_grading_process(tmp_path, failure):
         assert result["grading"] == ("failed" if failure == "ok" else "ungraded")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("launcher", "planned", "expected"), [
+    (False, True, "pending"), (True, False, "pending"), (True, True, "passed"),
+])
+async def test_datascibench_only_dispatches_a_supported_planned_grader(tmp_path, monkeypatch,
+                                                              launcher, planned, expected):
+    from environments.benchmarks.harness_product import isolated_datasci
+
+    suite = "datascibench"
+    config = {isolated_datasci.RUNTIME_ENV: "wsl-ubuntu-docker"}
+    runner = formal.FormalEvaluationRunner(environ=config)
+    monkeypatch.setattr(isolated_datasci, "wsl_launcher", lambda _: (tmp_path / "wsl.exe") if launcher else None)
+    artifact = tmp_path / "sample" / formal._sample_artifact(suite)
+    artifact.parent.mkdir()
+    artifact.write_bytes(b"public solution fixture")
+    (tmp_path / "sample.json").write_bytes(b"{}")
+    result = formal._receipt(suite) | {"submission_sha256": sha256(artifact.read_bytes()).hexdigest()}
+    invocations = []
+
+    async def grade(root, output, stage, args, env):
+        invocations.append(stage)
+        assert env[isolated_datasci.RUNTIME_ENV] == config[isolated_datasci.RUNTIME_ENV]
+        report = verdict(result, True) | {"trial_sha256": formal._trial_digest(output)}
+        (output / "assessment.json").write_text(json.dumps(report), encoding="utf-8")
+        return 0
+
+    monkeypatch.setattr(runner, "_invoke", grade)
+    await runner._assess(tmp_path, tmp_path, suite, result, selected_dependencies=config if planned else {})
+    assert invocations == (["grade"] if expected == "passed" else [])
+    assert result["assessment"]["outcome"] == expected and result["grading"] == "ungraded"
+
+
 @pytest.mark.parametrize("case,calls,expected", [(1, 8, 8), (1, True, None), (1, 11, None), (2, 3, None)])
 def test_incomplete_solver_only_recovers_usage(tmp_path, case, calls, expected):
     folder = tmp_path / "sample"

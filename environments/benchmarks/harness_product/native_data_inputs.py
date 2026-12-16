@@ -14,6 +14,25 @@ from harness.dialogue_attachments import TABLE_LIMIT
 
 DATASETS = ("dsbench", "dataclawbench", "dataagentbench", "spider2", "datascibench", "gaia")
 DS_ARCHIVE = "data_analysis/data_old.zip"
+DS_SOURCE_SHA = "06a5f91fd69bb570c0881ac5bac25c00757d4aea35227ecc136a4c78760fd174"
+DS_REVIEWED_INPUTS = {
+    "00000034/question5": "855a4c3948ba3aa3b97dcabd3c859db4493dc4425dc68fb407bad6cf76a432c6",
+    "00000034/question1": "fe0fada986dabc74d05177f53c987e279ec268d0a4dc8d982a3113b44b9e1592",
+    "00000034/question2": "b50ce1ddb1255a30cf0cd7981d0a01e8680a757d811554bc534d672ed1efb3d7",
+    "00000034/question3": "b3708c7248fddef5af8843831e3b1ca84543fa5adfd9f821856ca1449312c235",
+    "00000034/question4": "9034c90cc9fb0e08de47e2c42c1c80343c1fb81b7b99a27c2dc4ecc505f04721",
+    "00000034/question6": "6a93752bd6436cb724c844cd7ed4277a45c632f50ccb53c60e7efd4d6a287419",
+    "00000034/question7": "3eb9ded82d683e167383d46df05081f8b779c79469937795d22608ea0eee6088",
+    "00000034/question8": "56cab198d6cdc9e15cb1f3c5225f6cd9d659b65127fcdfa4ea05b65700af8361",
+    "00000034/question9": "5736e9d2b5bb2faf5e65ca8402829f9f1f3455872c8f1f932aa1f53d806289a2",
+    "00000034/question10": "4ff4e75a01d3724f2cf1feb81dc16193aef70ba80a284498f2c0b1546ebb732f",
+    "00000034/question11": "22ab41da1d8e91af7e65176f8659a3c8cf35a4e0cf0893d83829b40fed9f7628",
+    "00000034/question12": "e3ee788cdf52cea449b45aea9c166b0dff8c39109e37dd82d36f5a7a8cb4f69f",
+    "00000034/question13": "eaac69de7c5c4af4416ad20159439948a3390475abcb94e6b44c11594ed7ee94",
+    "00000034/question14": "ca8981a49f8991b286788097dc9e53706c93c260102308538f94292ca39db5cd",
+    "00000034/question15": "5adccfd063c7f2a73d5f09e2584d36f3ba9e547d65d4b448fecae7ffc0f46c15",
+    "00000034/question16": "acb81991310a65fccacc4493e30ef95c507b0b3b5c4b0c781e51e41ed12cde16",
+}
 LFS = b"version https://git-lfs.github.com/spec/v1"
 DS_GRADE = "dsbench_choice_or_exact_number"
 DAB_GRADE = "dataagentbench_upstream_validate"

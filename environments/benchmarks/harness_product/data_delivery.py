@@ -1,4 +1,4 @@
-"""Materialize the exact CSV selected by a verified single-query submission."""
+"""Identify verified current queries and export a single selected CSV."""
 import csv
 import io
 import json
@@ -16,7 +16,7 @@ class TableExportUnavailable(ValueError):
     """The analysis was published but its table cannot be exported."""
 
 
-def verified_query_ref(task):
+def verified_query_refs(task):
     result_ref = task.get("result_ref")
     verdicts = [v for v in task["verification"] if v["status"] == "passed" and v["result_ref"] == result_ref]
     if task["status"] != "succeeded" or not result_ref or len(verdicts) != 1:
@@ -26,12 +26,18 @@ def verified_query_ref(task):
     if query is None or "evidence_refs" not in checks or "report_numbers" not in checks:
         raise TableExportUnavailable("missing passed query, citation, or report checks")
     refs = set(query["evidence_refs"])
-    if len(refs) != 1 or refs != set(checks["evidence_refs"]["evidence_refs"]):
-        raise TableExportUnavailable("the verified submission must select exactly one current query in evidence")
-    ref = refs.pop()
-    if not isinstance(ref, str) or not _ARTIFACT_ID.fullmatch(ref):
+    if refs != set(checks["evidence_refs"]["evidence_refs"]):
+        raise TableExportUnavailable("current queries differ from the verified evidence")
+    if any(not isinstance(ref, str) or not _ARTIFACT_ID.fullmatch(ref) for ref in refs):
         raise TableExportUnavailable("invalid verified query artifact ID")
-    return ref
+    return refs
+
+
+def verified_query_ref(task):
+    refs = verified_query_refs(task)
+    if len(refs) != 1:
+        raise TableExportUnavailable("the verified submission must select exactly one current query in evidence")
+    return refs.pop()
 
 
 async def _artifact_bytes(api, ref, media_type):

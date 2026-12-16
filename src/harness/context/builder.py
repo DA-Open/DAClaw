@@ -37,6 +37,7 @@ from ..contracts import (
     utcnow,
 )
 from ..personal.dialogue_profile import DISPLAY_VALUES
+from ..personal.recommendations import no_memory
 from ..personal.memory import ALL_RECORDS, MemoryService
 from ..personal.observation import (
     OBSERVATION_HEADER, WATCH_CAPABILITIES, build_observation, observation_refs, saved_history_task_ids,
@@ -154,7 +155,7 @@ class SimpleContextBuilder:
         report = task.capability_ref.startswith(("data_analysis@", "document_draft@"))
         enabled = (report if from_dialogue else
                    self._features.get(task.scope_id, FeatureFlags()).main_preferences_in_context)
-        if (enabled and self._delivery and profile.role is AgentRole.MAIN
+        if (enabled and self._delivery and profile.role is AgentRole.MAIN and not no_memory(task.goal)
                 and task.capability_ref not in WATCH_CAPABILITIES):
             preferences = await self._display_preferences(task)
             if preferences:

@@ -206,13 +206,6 @@ function storedRequest(account: string, suite: string) {
   } catch { /* Memory retains the key for clients with unavailable session storage. */ }
 }
 
-function saveRequest(account: string, suite: string, idempotency?: string) {
-  try {
-    if (idempotency) sessionStorage.setItem(storageKey(account, suite), idempotency);
-    else sessionStorage.removeItem(storageKey(account, suite));
-  } catch { /* Memory retains the key for clients with unavailable session storage. */ }
-}
-
 export default function ResearchFormalEvaluationPage({ account, client }: { account: string; client?: HarnessClient }) {
   const { locale } = useI18n();
   const t = copy[locale];
@@ -232,7 +225,8 @@ export default function ResearchFormalEvaluationPage({ account, client }: { acco
   const search = useRef<HTMLInputElement>(null);
   const taskHeading = useRef<HTMLHeadingElement>(null);
   const receiptPanel = useRef<HTMLElement>(null);
-  const pending = useRef(new Map<string, string>());
+  // A null entry means the request is settled, even if storage still holds its old key.
+  const pending = useRef(new Map<string, string | null>());
   const { runs, selected, reload, historyError, detailError, detailsLoaded, record, open, refresh } =
     useResearchEvaluationRuns<Run>(client, runsPath, t.unavailable);
 
@@ -305,14 +299,25 @@ export default function ResearchFormalEvaluationPage({ account, client }: { acco
     ?? (suite === "appworld" || suite === "sheet" ? t.labels[suite] : suite);
   const status = (run: Run) => active(run) && run.cancel_requested ? t.cancelling : t.statuses[run.status];
 
+  function rememberRequest(suite: string, idempotency: string | null) {
+    pending.current.set(suite, idempotency);
+    const name = storageKey(account, suite);
+    if (idempotency === null) {
+      try { sessionStorage.removeItem(name); return; }
+      catch { /* Overwrite the old key below if removal alone is blocked. */ }
+    }
+    try { sessionStorage.setItem(name, idempotency ?? ""); }
+    catch { /* The in-memory entry remains authoritative on this page. */ }
+  }
+
   async function submit(suite: string) {
     // The only paid POST starts from the confirmation for this specific task.
     if (!client || !ready || action.current || confirmation?.id !== suite) return;
     const controller = new AbortController();
     action.current = controller;
-    const idempotency = pending.current.get(suite) ?? storedRequest(account, suite) ?? key();
-    pending.current.set(suite, idempotency);
-    saveRequest(account, suite, idempotency);
+    const previous = pending.current.has(suite) ? pending.current.get(suite) : storedRequest(account, suite);
+    const idempotency = previous ?? key();
+    rememberRequest(suite, idempotency);
     setConfirming(undefined);
     setBusy("submit");
     setActionError("");
@@ -320,17 +325,13 @@ export default function ResearchFormalEvaluationPage({ account, client }: { acco
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]);
       const run = await client.write<Run>(runsPath, "POST", { suite, confirm_paid: true }, idempotency, signal);
       if (controller.signal.aborted) return;
-      pending.current.delete(suite);
-      saveRequest(account, suite);
+      rememberRequest(suite, null);
       setChosen(undefined);
       record(run, true);
       if (remaining !== undefined) refreshCatalog();
     } catch (error) {
       if (controller.signal.aborted) return;
-      if (error instanceof HarnessError && error.status === 409) {
-        pending.current.delete(suite);
-        saveRequest(account, suite);
-      }
+      if (error instanceof HarnessError && error.status === 409) rememberRequest(suite, null);
       if (error instanceof HarnessError && (error.status === 403 || error.status === 409 || error.status === 429)) refreshCatalog();
       setActionError(evaluationError(error, t.unavailable));
     } finally {

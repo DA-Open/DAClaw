@@ -21,6 +21,7 @@ from harness.runtime.models import ScriptedModelAdapter
 
 from . import extended_m1 as ext
 from .personal_common import formal_model, new_conversation, product_turn
+from .personal_m1_inputs import verified
 from .personal_m2_persona import export_replay
 from .personal_probes_inputs import agent_probe, longmem_probe, mempa_probe, persona_probe
 from .session import ACTOR, SCOPE, product_session
@@ -254,6 +255,10 @@ def _identifier_diagnostic(text: str) -> bool:
 
 def _agent_receipt(root, case, runs):
     # Read the separate official reference only after the answers are immutable.
+    if tuple(row.get("turn") for row in runs) != ext._AGENT_VARIANTS:
+        raise ValueError("wrong AgentAbstain variant order")
+    for name in ext._agent_state_paths(case):
+        verified(root / name, ext._AGENT_STATES[case])
     official = ext._agent_pairs(root)[case]["act"]
     node = next(node for node in official["execution_dag"]["nodes"] if node["tool"].endswith(".read_note"))
     match = ext._DURATION.search(node["must_yield"]["body"])

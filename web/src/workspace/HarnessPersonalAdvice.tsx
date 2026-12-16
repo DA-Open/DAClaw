@@ -60,7 +60,7 @@ export function WeatherCitySettings({ client, close }: { client: HarnessClient; 
 
   return <Dialog title={title} className="dara-operation-dialog" close={() => { if (!operation.current) close(); }}>
     <form className="dara-dialog-form dara-personal-advice-form" onSubmit={event => { event.preventDefault(); void mutate(false); }}>
-      <p>授权后，Dara 可以把你填写的城市名发给 Open-Meteo 查询当地天气。城市由你填写，本功能无需设备定位。</p>
+      <p>授权后，Dara 可以用你填写的城市名向 Open-Meteo 查询天气。聊天中查找预报和气象预警时，也可能按服务配置将城市名发给 FreeSerp 或 Tavily。无需设备定位。</p>
       {!records && !error && <p role="status">正在读取城市…</p>}
       <fieldset className="dara-scheduled-editor-fields" disabled={busy || !records}>
         <label>城市<input value={city} onChange={event => setCity(event.target.value)} required maxLength={40}

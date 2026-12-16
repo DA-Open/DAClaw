@@ -236,7 +236,7 @@ async def _solve_model(formal, budget, fixture_agent):
             yield model
 
 
-async def solve(sim, work, case, budget, *, agent_only=False, role_budget=None, fixture_agent=None):
+async def solve(sim, work, case, budget, *, agent_only=False, role_budget=None, fixture_agent=None, worker_turns=None):
     if agent_only and sim.formal:
         raise ValueError("agent-only probes must have no upstream model service")
     sim.call("init", str(case))
@@ -259,6 +259,7 @@ async def solve(sim, work, case, budget, *, agent_only=False, role_budget=None, 
     runtime = work / "runtime"
     runtime.mkdir()
     receipts = []
+    worker_turns = [] if worker_turns is None else worker_turns
     ledger = GoalLedger()
     latest_history = ()
     writes = {}
@@ -297,18 +298,19 @@ async def solve(sim, work, case, budget, *, agent_only=False, role_budget=None, 
             if agent_only:
                 write_json(sim.out / "progress.json", dict(case=case, status=status, action=action,
                            stop_reason=stop_reason, completed=status == "agent_finished",
-                           receipts=receipts, official_score=None, diagnostic=last_diagnostic,
+                           receipts=receipts, worker_turns=worker_turns, official_score=None, diagnostic=last_diagnostic,
                            model_measurements=measurements, **usage(model)))
 
         async def decide(history):
             nonlocal latest_history
             latest_history = history
+            before = len(model.calls)
             available = role_budget.solve_limit - role_budget.user if role_budget is not None else budget
-            if managed and len(model.calls) >= available:
+            if managed and before >= available:
                 return Action("stop", {"reason": "shared_model_budget_exhausted"} if role_budget else {})
             turn_limits = ClosingBudget(available, budget, reserved=limits.reserved)
-            closing = managed and turn_limits.closing(len(model.calls), len(history))
-            left = available - len(model.calls)
+            closing = managed and turn_limits.closing(before, len(history))
+            left = available - before
             closing_actions = 'done {"summary":"..."}, say {"text":"..."}, or stop'
             if role_budget is not None and left <= NATIVE_USER_VOTES:
                 closing_actions = 'done {"summary":"..."} or stop'
@@ -317,18 +319,23 @@ async def solve(sim, work, case, budget, *, agent_only=False, role_budget=None, 
                                       worker_summary=managed, inline_evidence=managed)
             with turn_limits.permit(model, closing):
                 turn = await product_turn(system, api, cid, message, f"decision-{len(history)}")
-            receipts.append(turn["receipt"]["task_id"])
+            task_id = turn["receipt"]["task_id"]
+            task = turn["task"]
+            receipts.append(task_id)
+            worker_turns.append({"task_id": task_id, "requested_capability": task.get("requested_capability"),
+                                 "effective_capability": task.get("effective_capability"),
+                                 "verified": turn["verified"], "calls": len(model.calls) - before})
             reply = turn["reply"]
             if agent_only:
-                measurements.extend(turn["task"].get("model_measurements", ()))
+                measurements.extend(task.get("model_measurements", ()))
                 record("decision_received", diagnostic={
                     "prompt_chars": len(message), "verified": turn["verified"], "reply_status": reply["status"],
-                    "preview_truncated": bool(reply.get("preview_truncated")), "task_error": turn["task"]["error"],
+                    "preview_truncated": bool(reply.get("preview_truncated")), "task_error": task["error"],
                 })
             if not turn["verified"] or reply["status"] != "succeeded" or reply.get("preview_truncated"):
                 if (managed and not closing and turn_limits.work_calls < available
                         and len(model.calls) >= turn_limits.work_calls
-                        and (turn["task"]["error"] or {}).get("code") == "model_error"):
+                        and (task["error"] or {}).get("code") == "model_error"):
                     return Action("budget_close", {})
                 if managed:
                     return Action("stop", {"reason": "unverified_worker_decision"})
@@ -496,7 +503,8 @@ async def solve(sim, work, case, budget, *, agent_only=False, role_budget=None, 
             if not reason:
                 status = "agent_finished"
             record(status, action, reason)
-        return {"actions": attempted, "receipts": receipts, "route_count": len(routes), "status": status,
+        return {"actions": attempted, "receipts": receipts, "worker_turns": worker_turns,
+                "route_count": len(routes), "status": status,
                 "stop_reason": reason, "completed": not reason, "goals": ledger.snapshot(latest_history),
                 **({**usage(model), "official_score": None, "diagnostic": last_diagnostic,
                     "model_measurements": measurements}
@@ -536,13 +544,13 @@ async def run_variant(archive, out, case, max_calls, *, variant, user, judge_res
               "model": "scripted" if fixture_agent is not None else FORMAL_MODEL,
               "reasoning_effort": None if fixture_agent is not None else FORMAL_EFFORT,
               "variant": variant, "simulation_model": ROLE_MODELS.get(variant, UPSTREAM_ROLE_MODEL),
-              "status": "failed", "completed": False, "leaderboard": False}
+              "status": "failed", "completed": False, "leaderboard": False, "worker_turns": []}
     try:
         with TemporaryDirectory() as directory, native_role(user, variant, "user", budget) as user_role:
             work = Path(directory).resolve()
             sim = Simulator(archive, work, out, False, user_role=user_role)
             report.update(await solve(sim, work, case, max_calls, agent_only=True,
-                                      role_budget=budget, fixture_agent=fixture_agent))
+                                      role_budget=budget, fixture_agent=fixture_agent, worker_turns=report["worker_turns"]))
             if report["status"] == "agent_finished":
                 try:
                     _, report["submission_sha256"] = _closed_state(out, case)
@@ -661,11 +669,12 @@ def main():
             result = dict(case=args.case, formal=formal, agent_only=agent_only,
                           model=FORMAL_MODEL if args.formal_gpt else "scripted",
                           effort=FORMAL_EFFORT if args.formal_gpt else None, denominator=1, status="failed",
-                          max_steps=args.max_steps, archive_sha256=ARCHIVE)
+                          max_steps=args.max_steps, archive_sha256=ARCHIVE, worker_turns=[])
             if user_role:
                 result["simulation_model"] = user_role.model
             try:
-                result.update(asyncio.run(solve(sim, work, args.case, args.max_steps, agent_only=agent_only)))
+                result.update(asyncio.run(solve(sim, work, args.case, args.max_steps, agent_only=agent_only,
+                                                worker_turns=result["worker_turns"])))
                 if result["status"] == "submitted":
                     result["submission_sha256"] = digest(meta.read_bytes())
             finally:

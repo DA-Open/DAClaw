@@ -138,6 +138,7 @@ async def test_real_subprocess_isolates_environment_and_projects_receipt(install
     assert "extra" not in result and all("extra" not in case for case in result["cases"])
     stored = list((root / "runs").glob("eval-*/summary.json"))
     assert len(stored) == 1 and json.loads(stored[0].read_text(encoding="utf-8"))["extra"]
+    assert not list(repo.rglob("*.pyc"))
 
 
 @pytest.mark.asyncio

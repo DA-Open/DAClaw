@@ -1,6 +1,7 @@
 """Offline score components kept outside the model and Worker processes."""
 import ast
 from collections import Counter
+from contextlib import contextmanager
 import csv
 from hashlib import file_digest, sha256
 from io import StringIO
@@ -85,7 +86,7 @@ def prepare(dataset, root, case_id):
     if dataset == "datascibench":
         if case_id != DATA_SCI_CASE:
             return "isolated_function", "", {}, ["No isolated runner has been reviewed for this task."]
-        with ZipFile(root / "source.zip") as archive:
+        with _checked_archive(root, dataset) as archive:
             data = json.loads(_archive_member(archive, f"data/{case_id}/prompt.json"))
         return "isolated_function", data["prompt"] + "\nReturn only a Python code block.", {}, []
 
@@ -102,18 +103,20 @@ def prepare(dataset, root, case_id):
                                                     "ddl_tables": len(rows), "has_database_rows": False}, []
 
 
-def _check_sha(path, dataset):
-    with path.open("rb") as handle:
+@contextmanager
+def _checked_archive(root, dataset):
+    with (root / "source.zip").open("rb") as handle:
         if file_digest(handle, "sha256").hexdigest() != PINS[dataset]:
             raise ValueError(f"unexpected {dataset} source archive bytes")
+        handle.seek(0)
+        with ZipFile(handle) as archive:
+            yield archive
 
 
 def _grade_dataclaw(root, case_id, answer):
     if not re.fullmatch(r"task_[0-9]+_[a-z0-9_]+", case_id):
         raise ValueError("invalid DataClaw task ID")
-    path = root / "source.zip"
-    _check_sha(path, "dataclawbench")
-    with ZipFile(path) as archive:
+    with _checked_archive(root, "dataclawbench") as archive:
         task = _archive_member(archive, f"tasks/{case_id}.md").decode("utf-8-sig")
         reference, = re.findall(r"^gold_file:\s*(qa_gold/[a-z0-9_/]+\.json)\s*$", task, re.MULTILINE)
         expected = json.loads(_archive_member(archive, "assets/" + reference))["answer"]
@@ -216,9 +219,7 @@ def _datasci_metric(root, case_id):
         raise ValueError("no approved code-task evaluator")
     import yaml
 
-    source = root / "source.zip"
-    _check_sha(source, "datascibench")
-    with ZipFile(source) as archive:
+    with _checked_archive(root, "datascibench") as archive:
         return yaml.safe_load(_archive_member(archive, f"metric/{case_id}/metric.yaml"))
 
 
