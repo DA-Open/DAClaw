@@ -72,7 +72,23 @@ name="DaraOS-$version-macOS-$arch"
 mkdir "$work/image"
 mv "$bundle" "$work/image/"
 ln -s /Applications "$work/image/Applications"
-hdiutil create -quiet -volname DaraOS -srcfolder "$work/image" -format UDZO "$out/$name.dmg"
+# A failed diskimages-helper can leave its target behind on hosted runners.
+# Retry only creation. Never reuse a partial image or skip verification.
+du -sh "$work/image"
+df -h "$out"
+for attempt in 1 2 3; do
+  image="$work/image-$attempt.dmg"
+  echo "Creating $name.dmg (attempt $attempt)"
+  if hdiutil create -volname DaraOS -srcfolder "$work/image" -format UDZO "$image"; then
+    mv "$image" "$out/$name.dmg"
+    break
+  fi
+  if [[ "$attempt" == 3 ]]; then
+    echo "DMG creation failed after $attempt attempts" >&2
+    exit 1
+  fi
+  sleep "$((attempt * 5))"
+done
 hdiutil verify "$out/$name.dmg"
 mkdir "$work/installed 跨平台"
 mkdir "$work/mount"

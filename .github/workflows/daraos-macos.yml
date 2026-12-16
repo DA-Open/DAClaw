@@ -1,8 +1,10 @@
 name: DaraOS macOS
 "on":
+  push:
+    branches: [DaraOS]
   pull_request:
     branches: [DaraOS, feat/dara-local-folder-projects]
-    paths: ['desktop/**', 'packaging/macos/**', 'packaging/release/**', 'web/**', 'src/harness/**', 'scripts/harness/**', 'pyproject.toml', 'uv.lock', '.github/workflows/daraos-macos.yml']
+    paths: ['desktop/**', 'packaging/macos/**', 'packaging/release/**', 'web/**', 'src/harness/**', 'environments/benchmarks/harness_product/**', 'scripts/harness/**', 'pyproject.toml', 'uv.lock', '.github/workflows/daraos-macos.yml']
   workflow_dispatch:
     inputs:
       recipient:
@@ -50,15 +52,19 @@ jobs:
           uv export --frozen --extra harness --extra harness-macos --extra feishu --no-dev --no-emit-project --format requirements-txt --no-hashes > "$RUNNER_TEMP/test-requirements.txt"
           uv pip install --only-binary :all: -r "$RUNNER_TEMP/test-requirements.txt" 'pytest>=9,<10' 'pytest-asyncio>=1.3,<2'
           .venv/bin/python -m pytest -q -o addopts="" -m "not integration" tests/harness_runtime/unit/test_desktop_mac_folders.py tests/harness_runtime/scenarios/test_remote_local_folder_bridge.py::test_managed_desktop_keeps_the_authenticated_native_folder_bridge
-      - name: Encrypt explicitly requested build for local collection
+      - name: Encrypt the verified disk image for private collection
         id: transfer
         env:
-          RECIPIENT: ${{ inputs.recipient }}
+          RECIPIENT: ${{ inputs.recipient || vars.DARA_MAC_RECIPIENT }}
         run: |
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+          set -euo pipefail
+          if [[ -z "$RECIPIENT" && "$GITHUB_EVENT_NAME" == pull_request ]]; then
             RECIPIENT=$(git log -1 --format='%(trailers:key=Dara-Mac-Recipient,valueonly)')
           fi
-          [[ -n "$RECIPIENT" ]] || exit 0
+          if [[ -z "$RECIPIENT" ]]; then
+            echo "Build validated. No public age recipient configured, no upload." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           [[ "$RECIPIENT" =~ ^age1[a-z0-9]{58}$ ]] || exit 1
           cd "$RUNNER_TEMP"
           if [[ $(uname -m) == arm64 ]]; then
@@ -71,13 +77,32 @@ jobs:
           curl -fsSL --retry 3 "https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-darwin-$cpu.tar.gz" -o age.tar.gz
           echo "$checksum  age.tar.gz" | shasum -a 256 -c -
           tar -xzf age.tar.gz
-          age/age -r "$RECIPIENT" -o DaraOS.dmg.age output/*.dmg
+          cd output
+          images=(DaraOS-*-macOS-${{ matrix.arch }}.dmg)
+          [[ ${#images[@]} == 1 && -f "${images[0]}" ]]
+          image=${images[0]}
+          shasum -a 256 -c "${image%.dmg}.sha256"
+          mkdir ../transfer
+          ../age/age -r "$RECIPIENT" -o "../transfer/$image.age" "$image"
+          cp "${image%.dmg}.sha256" ../transfer/
           echo "encrypted=true" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - id: upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: steps.transfer.outputs.encrypted == 'true'
         with:
           name: dara-mac-${{ matrix.arch }}
-          path: ${{ runner.temp }}/DaraOS.dmg.age
-          retention-days: 1
+          path: |
+            ${{ runner.temp }}/transfer/*.dmg.age
+            ${{ runner.temp }}/transfer/*.sha256
+          retention-days: 7
+          overwrite: true
           compression-level: 0
           if-no-files-found: error
+      - name: Link to the encrypted build
+        if: steps.transfer.outputs.encrypted == 'true'
+        env:
+          ARCHIVE: ${{ steps.upload.outputs.artifact-url }}
+        run: |
+          echo "### DaraOS for macOS · ${{ matrix.arch }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "[Download encrypted DMG + checksum]($ARCHIVE) · expires in 7 days" >> "$GITHUB_STEP_SUMMARY"
+          echo "Build commit: $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"

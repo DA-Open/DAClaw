@@ -18,4 +18,16 @@ The build produces a DMG for Apple Silicon (arm64) or Intel (x86_64). It include
 
 The macOS jobs verify the app signature and boot a relocated copy with a disposable profile twice. They check the managed account response, PostgreSQL shutdown and identity persistence. Native picker prompts, Finder and privacy approvals still require an interactive Mac.
 
-No public release is created. By default CI discards the installer. For private collection use an age X25519 public recipient in the manual workflow input or the optional `Dara-Mac-Recipient` commit trailer. Only the encrypted DMG is uploaded for one day. Keep the identity file outside the checkout and decrypt locally with `age -d -i <identity-file> -o DaraOS.dmg DaraOS.dmg.age`.
+The DaraOS macOS workflow runs for relevant pull requests and pushes to `DaraOS`. It creates no public release. Set the repository variable `DARA_MAC_RECIPIENT` to an age X25519 **public** recipient for automatic collection. A manual recipient takes precedence. A PR's `Dara-Mac-Recipient` commit trailer is a fallback when the variable is unset. With no recipient the workflow validates and discards the image.
+
+After a successful build the maintainer can download the encrypted image and checksum for seven days. Keep the private identity outside the checkout and CI. In an empty directory, use `arm64` for Apple Silicon or `x86_64` for Intel.
+
+```sh
+gh run download RUN_ID --repo DA-Open/DAClaw --name dara-mac-arm64
+for file in *.dmg.age; do
+  age -d -i /path/to/identity -o "${file%.age}" "$file"
+done
+shasum -a 256 -c *.sha256
+```
+
+Compare the digest with the corresponding build log before sharing the verified DMG privately. Testers only need the matching DMG.
