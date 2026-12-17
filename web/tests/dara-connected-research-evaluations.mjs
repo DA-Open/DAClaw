@@ -240,11 +240,16 @@ test("editing the range while a plan is preparing prevents a late plan from bein
 test("a lost start receipt can reopen after reload with the same plan, fresh consent and no saved directory ticket", async t => {
   let attempts = 0;
   let active;
+  const models = ["a", "b"].map(id => ({ id, source: "account", model: "same-model", name: "服务 " + id }));
   const { page, calls } = await preview(t, { desktop: true, handle: ({ path, body }, route) => {
     if (path !== resource) return;
-    if (!body) return { json: board({ active }) };
+    if (!body) return { json: board({ active, models, default_profile: "a" }) };
     if (body.action === "inspect") return { json: inspect(body.suite, body.dataset_ref) };
-    if (body.action === "prepare") return { json: plan(body) };
+    if (body.action === "prepare") {
+      assert.equal(body.profile_id, "b");
+      assert.equal(body.offset, 1);
+      return { json: { ...plan(body), model: "same-model", profile_id: "b", recipient: "b.example" } };
+    }
     if (body.action === "start") {
       if (++attempts === 1) return route.abort("failed").then(() => false);
       active = row({ status: "running", source: "local" });
@@ -253,9 +258,18 @@ test("a lost start receipt can reopen after reload with the same plan, fresh con
   } });
   await page.goto(origin + base);
   const setup = await openSetup(page);
-  await setup.getByRole("combobox").selectOption("tables");
+  await setup.getByRole("combobox", { name: "基准" }).selectOption("tables");
+  await setup.getByRole("combobox", { name: "评测模型" }).selectOption("b");
   await pickData(page, setup, "only-in-page-memory");
+  await setup.getByLabel("从第几题开始").fill("2");
   await setup.getByRole("button", { name: "查看运行确认" }).click();
+  async function checkRecipient() {
+    await setup.getByRole("checkbox", { name: /b\.example/ }).waitFor();
+    await setup.getByText("same-model low · 服务 b").waitFor();
+    assert.equal(await setup.getByText("从第几题开始").locator("..").locator("dd").innerText(), "2");
+    assert.doesNotMatch(await setup.innerText(), /OpenAI|api\.openai\.com|服务 a/i);
+  }
+  await checkRecipient();
   await setup.getByRole("checkbox").check();
   await setup.getByRole("button", { name: "开始评测" }).click();
   await setup.getByText("未收到启动回执，可重试原计划。").waitFor();
@@ -266,6 +280,7 @@ test("a lost start receipt can reopen after reload with the same plan, fresh con
   await page.goto(origin + base);
   await openSetup(page);
   await setup.getByText("未收到启动回执，可重试原计划。").waitFor();
+  await checkRecipient();
   await setup.getByText("任务评分", { exact: true }).waitFor();
   assert.equal(await setup.getByText(/已知.*题待评/).count(), 0);
   assert.equal(await setup.getByRole("button", { name: "重试启动" }).isDisabled(), true);
@@ -275,6 +290,16 @@ test("a lost start receipt can reopen after reload with the same plan, fresh con
   await page.getByRole("dialog", { name: "评测运行" }).waitFor();
   assert.deepEqual(calls.filter(item => item.body?.action === "start").map(item => item.key), ["plan-1", "plan-1"]);
   assert.equal(calls.filter(item => item.body?.action === "prepare").length, 1);
+});
+
+test("SQL compilation failures stay separate from task scores and pending submissions", async t => {
+  const { page } = await preview(t, { handle: ({ path }) => path === resource ? { json: {
+    mode: "viewer", results: [row({ suite: "spider2", label: "Spider 2.0", sql_compile_failed: 1,
+      submitted: 1, graded: 0, planned: 1, finished: 1 })],
+  } } : undefined });
+  await page.goto(origin + base);
+  await page.getByText("1 题 SQL 编译未通过，未执行整题评分").waitFor();
+  assert.equal(await page.getByText("待评", { exact: true }).count(), 0);
 });
 
 test("mixed batches show the known pending count before payment and after restoring a lost start", async t => {
@@ -305,7 +330,7 @@ test("mixed batches show the known pending count before payment and after restor
   await setup.getByRole("button", { name: "全部可用" }).click();
   const review = setup.getByRole("button", { name: "查看运行确认" });
   const start = setup.getByRole("button", { name: "开始评测", exact: true });
-  const consent = setup.getByRole("checkbox", { name: "允许将所选评测材料发送给 OpenAI 模型 API，调用可能计费。" });
+  const consent = setup.getByRole("checkbox", { name: "允许将所选评测材料发送给 api.openai.com，调用可能计费。" });
   const mixed = setup.getByText("任务评分 · 已知 173 题待评", { exact: true });
   await review.click();
   await consent.waitFor();
@@ -336,7 +361,7 @@ test("mixed batches show the known pending count before payment and after restor
   const stored = await page.evaluate(() => JSON.parse(sessionStorage.getItem("dara-workbench-pending:eval-owner")));
   assert.equal(stored.known_pending, 173);
   assert.deepEqual(Object.keys(stored).sort(), ["plan_id", "suite", "split", "kind", "planned", "total",
-    "max_calls", "model", "effort", "output_label", "model_source", "known_pending"].sort());
+    "max_calls", "model", "effort", "output_label", "model_source", "known_pending", "offset", "recipient"].sort());
   assert.ok(!JSON.stringify(stored).includes("m19-dataset-ticket"));
 
   await page.reload();

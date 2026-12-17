@@ -389,7 +389,7 @@ class DesktopEvaluations:
                 sheet_grader = Path(self.runner.environ.get("DARA_EVAL_SHEET_GRADER", ""))
                 if not sheet_grader.is_absolute():
                     raise ValueError("the confirmed sheet grader source is unavailable")
-        public = dict(suite=suite, split=index.split, kind=kind, planned=count, total=index.total,
+        public = dict(suite=suite, split=index.split, kind=kind, offset=offset, planned=count, total=index.total,
                       max_calls=count * describe(suite)[2], model=FORMAL_MODEL, effort=FORMAL_EFFORT,
                       model_source=source, output_label=output.path.name if output_ref else "默认目录")
         return Prepared(public, selection, output, deps, binding, sheet_grader=sheet_grader,
@@ -447,7 +447,9 @@ class DesktopEvaluations:
                         binding = sha256(key.encode()).hexdigest() if key else ""
                     plan = await asyncio.to_thread(self._prepare, suite, args["dataset_ref"], args.get("output_ref"),
                                                    args["offset"], args["count"], source, binding)
-                    plan.public.update(model=selected["model"], effort=effort)
+                    # The pinned profile is authoritative. Both direct routes use the fixed OpenAI endpoint.
+                    plan.public.update(model=selected["model"], effort=effort,
+                                       recipient=pinned["recipient"] if account else "api.openai.com")
                     if account:
                         plan.public["profile_id"] = selected["id"]
                     response = dict(plan.public, plan_id=self._issue("plan", plan, seconds=300))
@@ -589,6 +591,9 @@ def _accumulate(row, status, result) -> None:
     if result.get("submission_sha256"):
         row["submitted"] += 1
         kind, passed = verdict(row["suite"], result)
+        if (row["suite"] == "spider2" and row["kind"] == "task" and status == "completed"
+                and kind == "component" and passed is False):
+            row["sql_compile_failed"] = row.get("sql_compile_failed", 0) + 1
         if passed is not None and status == "completed" and kind == row["kind"]:
             row["graded"] += 1
             row["passed"] += int(passed)

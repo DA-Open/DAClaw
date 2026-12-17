@@ -89,7 +89,7 @@ export const inspect = (suite, ref) => ({
 });
 export const plan = (body, id = "plan-1") => ({
   plan_id: id, suite: body.suite, split: "test", kind: body.suite === "memory" ? "component" : "task",
-  planned: body.count, total: 11, max_calls: body.count * 3,
+  planned: body.count, offset: body.offset, recipient: "api.openai.com", total: 11, max_calls: body.count * 3,
   model: "gpt-6.2-sol", effort: "low", output_label: "默认结果目录", model_source: "account",
 });
 export const queuePick = (page, kind, value) => page.evaluate(({ kind, value }) => window.picks.push({ kind, value }), { kind, value });

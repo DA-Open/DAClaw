@@ -326,7 +326,8 @@ class PersonalModels:
         if revision is not None and revision != current:
             raise InvalidTransition("评测配置已变更，请重新确认。")
         if payload is None:
-            return {"model": data["model"], "revision": current}
+            base = model_base(data["base_url"], self.test_endpoint)
+            return {"model": data["model"], "revision": current, "recipient": base.raw_host.decode("ascii")}
         if (not revision or payload.get("model") != data["model"]
                 or effort not in ("low", "medium", "high") or payload.get("reasoning_effort") != effort
                 or not isinstance(payload.get("messages"), list)):

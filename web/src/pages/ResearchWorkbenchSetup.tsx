@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { FolderOpen } from "lucide-react";
 import { Dialog } from "../workspace/components";
 import { HarnessError, type HarnessClient } from "../workspace/harnessClient";
-import { displayName, knownPendingCount, pair, workbenchPath, type Board, type Inspection, type Plan, type Row, type Suite, type WorkbenchCopy } from "./researchWorkbench";
+import { displayName, hasDestination, knownPendingCount, pair, workbenchPath, type Board, type Inspection, type Plan, type Row, type Suite, type WorkbenchCopy } from "./researchWorkbench";
 
 type Folder = { ref: string; label: string };
 type Pick = (kind: "dataset" | "output" | "download") => Promise<Folder | null>;
@@ -170,6 +170,11 @@ export default function ResearchWorkbenchSetup({ board, client, pick, copy: t, c
       }, undefined, signal);
       if (signal.aborted) return;
       setConfirmed(false);
+      if (!hasDestination(next) || next.offset !== offset || next.planned !== count
+          || (selected?.source === "account" && next.profile_id !== selected.id)) {
+        setError(t.invalid);
+        return;
+      }
       setPlan(next);
     });
   }
@@ -235,6 +240,7 @@ export default function ResearchWorkbenchSetup({ board, client, pick, copy: t, c
       <dl className="dara-workbench-data">
         <div><dt>{t.benchmark}</dt><dd>{displayName(suite?.label ?? plan.suite)} · {displayName(plan.split)}</dd></div>
         <div><dt>{t.coverage}</dt><dd>{pair(plan.planned, plan.total)}</dd></div>
+        <div><dt>{t.startAt}</dt><dd>{plan.offset + 1}</dd></div>
         <div><dt>{t.type}</dt><dd>{t.kind[plan.kind]}{knownPending !== undefined && ` · ${t.knownPending(knownPending)}`}</dd></div>
         <div><dt>{t.model}</dt><dd>{displayName(plan.model)} {displayName(plan.effort, "")} · {plan.model_source === "account"
           ? board.models?.find(item => item.id === plan.profile_id)?.name || t.accountModel : t.configuredModel}</dd></div>
@@ -242,7 +248,7 @@ export default function ResearchWorkbenchSetup({ board, client, pick, copy: t, c
         <div><dt>{t.output}</dt><dd>{displayName(plan.output_label, t.defaultOutput)}</dd></div>
       </dl>
       <label className="dara-workbench-check"><input ref={confirmControl} type="checkbox" checked={confirmed}
-        disabled={locked} onChange={event => setConfirmed(event.target.checked)} />{t.paid}</label>
+        disabled={locked} onChange={event => setConfirmed(event.target.checked)} />{t.paid(plan.recipient)}</label>
       <footer className="dara-workbench-actions">
         <button type="button" className="dara-secondary" disabled={locked || uncertain} onClick={back}>{t.back}</button>
         <button type="button" className="dara-primary" disabled={!confirmed || Boolean(busy)} onClick={start}>

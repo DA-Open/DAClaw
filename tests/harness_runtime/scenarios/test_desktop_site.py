@@ -129,6 +129,8 @@ async def test_shared_login_preserves_identity_and_isolates_authority(repos, tmp
                         assert board["default_profile"] == profile_id and board["model"] == "demo-model"
                         assert config["api_key"] not in str(board)
                         pin = await site.evaluation(ACTOR, profile_id)
+                        assert pin["recipient"] == "127.0.0.1"
+                        assert set(pin) == {"model", "revision", "recipient"}
                         plan = SimpleNamespace(public=dict(suite="gaia2-cli", profile_id=profile_id,
                                                            model="demo-model", effort="medium"),
                                                account_binding=pin["revision"], dependencies={})

@@ -409,6 +409,28 @@ async def test_scored_workbook_uses_the_confirmed_grader_directory(workbook_batc
 
 
 @pytest.mark.asyncio
+async def test_plan_pins_recipient_and_range_for_identically_named_models(tmp_path, materials):
+    class Accounts:
+        async def profiles(self, actor):
+            return dict(active_id="a", items=[
+                dict(id=name, name=name, model=FORMAL_MODEL, base_url=f"https://{name}.example/v1/private")
+                for name in ("a", "b")])
+
+        async def evaluation(self, actor, profile_id):
+            assert profile_id == "b"
+            return dict(model=FORMAL_MODEL, recipient="b.example", revision="private-binding")
+
+    lab = new(tmp_path, models=Accounts())
+    grant = lab.grant("dataset", str(tmp_path / "题库"))
+    for offset in (0, 1):
+        dto = await lab.command("prepare", suite=SUITE, dataset_ref=grant["ref"], profile_id="b",
+                                offset=offset, count=1)
+        assert (dto["profile_id"], dto["recipient"], dto["offset"]) == ("b", "b.example", offset)
+        assert lab._get("plan", dto["plan_id"]).inputs.ids == (("a", "b")[offset],)
+        assert all(value not in json.dumps(dto) for value in ("private", grant["ref"], "a.example"))
+
+
+@pytest.mark.asyncio
 async def test_two_distinct_cases_replay_recovery_and_summary_only(tmp_path, materials, monkeypatch):
     lab = new(tmp_path)
     visited = []
@@ -427,6 +449,7 @@ async def test_two_distinct_cases_replay_recovery_and_summary_only(tmp_path, mat
     monkeypatch.setattr(lab.runner, "run_selected", selected)
     prepared = await plan(lab, tmp_path, custom=True)
     assert prepared["planned"] == 2 and prepared["max_calls"] == 24 and prepared["model_source"] == "account"
+    assert prepared["recipient"] == "api.openai.com" and prepared["offset"] == 1
     start = dict(action="start", plan_id=prepared["plan_id"], confirm_paid=True)
     a, b = await asyncio.gather(lab.command(**start), lab.command(**start))
     assert a["id"] == b["id"]
@@ -656,6 +679,27 @@ def test_admin_import_merges_summaries_only_per_account(tmp_path, monkeypatch):
         with pytest.raises((ValueError, KeyError)):
             install(OWNER, tmp_path, [reports])
         assert archive.read_bytes() == original
+
+
+def test_sql_component_failure_does_not_count_as_execution_score():
+    from harness.research_assessment import project
+    from harness.research_scores import score_fields
+
+    now = "2026-12-16T00:00:00+08:00"
+    row = dict(id="a" * 32, suite="spider2", model=FORMAL_MODEL, kind="task",
+               status="completed", created_at=now, updated_at=now, split="Lite",
+               total=2, planned=2, finished=0, submitted=0, graded=0, passed=0,
+               errors=0, calls=0, max_calls=2 * local.describe("spider2")[2])
+    for i, outcome in enumerate([dict(passed=False), dict(passed=True, execution_match=True)]):
+        base = dict(task=str(i), suite="spider2", submission_sha256=PIN)
+        result = dict(**base, model_calls=1)
+        project(result, dict(**base, **outcome))
+        local._accumulate(row, "completed", result)
+    assert row["submitted"] == 2 and row["graded"] == row["passed"] == 1 and row["errors"] == 0
+    assert score_fields(row)["sql_compile_failed"] == 1
+    for invalid in (True, -1, 2):
+        with pytest.raises(ValueError):
+            score_fields(dict(row, sql_compile_failed=invalid))
 
 
 def test_graded_memory_cases_retain_per_metric_denominators():

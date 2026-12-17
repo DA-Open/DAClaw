@@ -50,6 +50,10 @@ def session(tmp_path, repos, model=None):
 @pytest.mark.parametrize("message", [
     "不要使用记忆，今天天气如何？",
     "不要读取记忆，今天天气如何？",
+    "不要从记忆中读取我的默认城市，今天天气如何？",
+    "不要用之前的记忆，今天天气如何？",
+    "这次不允许使用记忆，今天天气如何？",
+    "不要根据记忆回答，今天天气如何？",
     "不用记忆，今天天气如何？",
     "今天天气如何？别读取或使用我的长期记忆。",
     "不要翻以前记下的默认地点，今天的天气呢？",
@@ -82,8 +86,17 @@ async def test_memory_refusal_never_reads_or_sends_default_city(repos, tmp_path,
         assert not model.calls
 
 
+async def test_normal_weather_request_can_use_consented_default(repos, tmp_path, outbound):
+    system = session(tmp_path, repos)
+    async with system.lifespan(), clients(system) as (api, _, __):
+        await _preference(api, "常用天气城市", "上海", tags=["weather.city"])
+        await _answer(system, api, await new(api), "今天天气如何？", "ordinary", skills=["web_search"])
+        assert outbound and all("上海" in value for _, value in outbound)
+
+
 @pytest.mark.parametrize("message,city", [
     ("不要使用我的记忆，今天常州天气如何？", "常州"),
+    ("不要根据记忆回答，今天北京天气如何？", "北京"),
     ("不参考个人偏好，今天都匀市天气如何？", "都匀"),
     ("Without my memory, how is the weather in London today?", "伦敦"),
 ])

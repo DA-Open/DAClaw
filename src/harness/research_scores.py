@@ -111,6 +111,12 @@ def score_fields(item):
     extras = {}
     if "effort" in item:
         extras["effort"] = item["effort"]
+    if "sql_compile_failed" in item:
+        failures = item["sql_compile_failed"]
+        if (suite != "spider2" or kind != "task" or type(failures) is not int
+                or not 0 < failures <= counts["submitted"] - counts["graded"]):
+            raise ValueError("invalid SQL component count")
+        extras["sql_compile_failed"] = failures
     if "metrics" in item:
         metrics = item["metrics"]
         if (suite != "memoryagentbench" or not isinstance(metrics, dict) or not metrics

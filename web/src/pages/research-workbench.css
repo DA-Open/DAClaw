@@ -35,7 +35,7 @@
 }
 .dara-workbench-toolbar { min-height: 42px; margin: 17px 0 8px; }
 .dara-workbench-toolbar > label { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
-.dara-workbench-toolbar > .dara-workbench-actions { margin-inline-start: auto; flex-wrap: nowrap; }
+.dara-workbench-toolbar > .dara-workbench-actions { margin-inline-start: auto; max-width: 100%; }
 .dara-workbench-toolbar > .dara-workbench-actions a { white-space: nowrap; }
 .dara-workbench-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
 .dara-workbench :is(.dara-primary, .dara-secondary), .dara-workbench-dialog :is(.dara-primary, .dara-secondary) {
@@ -198,6 +198,7 @@
   .dara-workbench-table tbody tr > :nth-child(5) { grid-column: 2; grid-row: 2 / span 2; }
 }
 @media (max-width: 430px) {
+  .dara-workbench-check { overflow-wrap: anywhere; }
   .dara-workbench-heading h1 { gap: 7px; }
   .dara-workbench-symbol { flex-basis: 29px; height: 29px; }
   .dara-workbench-setting { align-items: start; flex-direction: column; gap: 7px; }

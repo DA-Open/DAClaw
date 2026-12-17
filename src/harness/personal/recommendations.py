@@ -11,11 +11,11 @@ _SETTING_CN = r"(?:习惯|设定|设置)"
 _SETTING_EN = r"(?:habits?|defaults?|settings?|setup)"
 # Skip the more expensive refusal grammar without retaining private inputs in a cache.
 _MEMORY_MENTION = re.compile(rf"{_PERSONAL_CN}|{_SETTING_CN}|{_PERSONAL_EN}|{_SETTING_EN}", re.I)
-_USE_MEMORY = r"(?:使用|读取|用|读|参考|调用|沿用|翻)"
+_USE_MEMORY = r"(?:使用|读取|用|读|参考|调用|沿用|翻|根据|依据|依赖|从)"
 MEMORY_OPT_OUT = re.compile(
-    r"(?:不(?:要|用|许|必|需要)?|勿|别|禁止|无需)\s*(?:再\s*)?"
+    r"(?:不(?:要|用|许|允许|必|需要|同意)?|勿|别|禁止|无需)\s*(?:再\s*)?"
     rf"(?:{_USE_MEMORY}\s*(?:(?:或|和|并)\s*{_USE_MEMORY}\s*)?)?"
-    r"(?:(?:我的|任何|个人|历史|长期|已保存的|我记过的|以前记下的|发送)\s*)*"
+    r"(?:(?:我的|任何|个人|历史|长期|已保存的|我记过的|以前记下的|(?:之前|先前|以前|此前)的|发送)\s*)*"
     rf"{_PERSONAL_CN}|"
     r"\b(?:no\s+|without\s+(?:(?:using|reading)\s+)?|(?:do\s+not|don['’]t|never)\s+(?:use|read|consult|refer\s+to)\s+)"
     rf"(?:(?:my|any|personal|saved)\s+)*{_PERSONAL_EN}\b", re.I,
