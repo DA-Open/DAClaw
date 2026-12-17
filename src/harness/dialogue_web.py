@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 
 from .contracts import NotFound, TaskStatus
 from .dialogue_presentation import redact_text
-from .dialogue_local_public import LocalPublicTarget, local_queries, resolve_local_public
+from .dialogue_local_public import LocalPublicTarget, local_privacy_text, local_queries, resolve_local_public
 
 _FRESH = re.compile(r"今[日天早晚]|明[日天]|昨天|这周|本周|周末|本月|今年|最新|最近|近期|当前|现在|刚刚|盘[前中后]|早报|晚报|"
                     r"\b(?:today|tomorrow|yesterday|this week|this month|this weekend|latest|current(?:ly)?|recent|as of)\b", re.I)
@@ -16,7 +16,7 @@ _FACT = re.compile(r"股市|[AHＡＨ]股|港股|美股|大盘|开盘|收盘|指
                     r"schedule|timetable|service status|service alerts?|traffic|exhibitions?|score|results?)\b", re.I)
 _DENY = re.compile(r"(?:不(?:要|必|用|许|能|再)?|勿|禁止|避免|别|无需|仅离线)(?:再|去|使用|用|尝试)?\s*"
                    r"(?:联网|上网|查网|上?网(?:络|上|页)?(?:搜索|查找|检索)?|在线查询|搜索|检索)|"
-                   r"请离线|仅离线|离线(?:回答|查询|给|分析|模式)|只(?:用|看)(?:本地|现有|给定)|"
+                   r"(?:不用|别|不要|无需|不必)(?:再|继续)(?:查|搜)|请离线|仅离线|离线(?:回答|查询|给|分析|模式)|只(?:用|看)(?:本地|现有|给定)|"
                    r"\b(?:do not|don't|without|no|never)\s+(?:(?:use|access|search|browse)\s+(?:the\s+)?)?"
                    r"(?:web|internet|online|browsing|search)\b|\b(?:stay offline|offline only|no external sources)\b", re.I)
 _PRIVATE = re.compile(r"我的|我(?:们|这边|附件|手头|公司|以前|刚才)|本地|附件|已上传|聊天记录|历史对话|上轮|上次对话|"
@@ -153,7 +153,7 @@ def _research_intent(topic):
 def permits_public_body(body):
     text = body["text"]
     return (body["mode"] == "text" and not any(body.get(key) for key in _ATTACHMENT_KEYS)
-            and not no_web(text) and not private_web(text))
+            and not no_web(text) and not private_web(local_privacy_text(text)))
 
 
 def _topic(text):

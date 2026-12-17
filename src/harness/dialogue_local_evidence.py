@@ -2,10 +2,11 @@
 from datetime import date, datetime, timedelta
 import re
 import unicodedata
+from itertools import pairwise
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
-from .dialogue_local_public import _branch, _service
+from .dialogue_local_public import _CITY, _branch, _cities, _city_name, _service
 from .dialogue_presentation import redact_text
 
 LOCAL_TARGET_KIND = "dialogue_local_public_target"
@@ -34,6 +35,27 @@ _OTHER_AREAS = (
 _FULL_PLACE = re.compile(r"全馆|整馆|馆区开[放馆]|开馆须知|日常开放时间|入馆时间|馆舍开放|馆区开放|开放大厅")
 _SERVICE_HEADING = re.compile(r"须知|需知|服务项目|服务时间|开放时间|开放安排|开馆|入馆|闭馆|借阅区|阅览区|文印|自习室|借阅室|[（(][^）)]{1,18}[）)]")
 _WEATHER_HOUR = re.compile(r"(?<!\d)([01]?\d|2[0-3])(?::00|时)\s+(-?\d+(?:\.\d+)?)°C/(\d{1,3})%/(\d+(?:\.\d+)?)")
+_WEATHER_WARNING = re.compile(r"(?:气象|暴雨|暴雪|雷电|大风|高温|寒潮|台风)(?:蓝色|黄色|橙色|红色)?(?:预警|警报)")
+_WEATHER_READING = re.compile(
+    r"晴|多云|阴(?:天|转|[，。\s]|$)|(?:转|[小中大暴阵]|有|降|下)[雨雪]|"
+    r"\d\s*(?:℃|°\s*[CF]|度|%|级)|(?:气温|降水|降雨|风速)[^，。]{0,12}\d|"
+    r"\b(?:sunny|cloudy|showers|overcast)\b", re.I,
+)
+_WEATHER_HEADING = re.compile(
+    r"(?:市\s*)?(?:的\s*)?(?:天气(?:预报)?|气象(?:预警|台(?:天气预报|气象预警)?)?|预报|预警|"
+    r"(?:适用|有效|预报|预警)?日期|"
+    r"weather(?: forecast)?|forecast|alerts?)?\s*[:：]?", re.I,
+)
+_LOCATION_LABEL = re.compile(r"^(?:适用|有效|预报|预警)?(?:城市|地区|地点)\s*[:：]\s*")
+_WEATHER_SCOPE_LABEL = re.compile(r"^(?:适用|有效|预报|预警)(?P<field>日期|城市|地区|地点)\s*[:：]")
+_WEATHER_PLACE = re.compile(
+    r"^(?P<place>[\u4e00-\u9fff]{2,8}?)(?:[市县区](?=\s|[:：]|$|天气|气象)|"
+    r"(?=\s*(?:天气|气象)|\s+\d{1,4}[-./年月]))",
+)
+_WEATHER_LEAD = re.compile(r"^(?:(?:据|当地)?预报(?:显示|称)?|预计|展望)\s*[：:]?\s*")
+_LOCATION_MENTION = re.compile(rf"(?:{_CITY.pattern})时间", re.I)
+_RELATIVE_WEATHER_DAY = re.compile(r"今天|今日|明天|明日|后天|昨天|昨日|\b(?:today|tomorrow|yesterday)\b", re.I)
+_WEATHER_PAGE_LIMIT = 100000
 _GENERIC_SITE = re.compile(r"博彩|彩票|论坛|aggregator|directory|tripadvisor|baike", re.I)
 
 
@@ -225,27 +247,120 @@ def _library_page(target, url, title, text):
     return records
 
 
+def _weather_places(line):
+    places = set()
+    remainder = []
+    clauses = re.split(r"[，,。；;、|]", line)
+    for clause, following in pairwise([*clauses, ""]):
+        clause = _WEATHER_LEAD.sub("", clause.strip())
+        if stamp := _DATES.match(clause) or _CN_DAY.match(clause):
+            clause = clause[stamp.end():].lstrip(" ：:")
+        labelled = _LOCATION_LABEL.match(clause) or (
+            "|" in line and (_DATES.match(following.strip()) or _CN_DAY.match(following.strip()))
+        )
+        clause = _LOCATION_LABEL.sub("", clause)
+        clause = _LOCATION_MENTION.sub(" ", clause).strip()
+        match = _WEATHER_PLACE.match(clause)
+        candidate = match["place"] if match else clause if labelled else ""
+        places.update(_cities(clause))
+        if place := _city_name(candidate, mainland=True):
+            places.add(place)
+            clause = clause[match.end():] if match else ""
+        remainder.append(_CITY.sub("", clause))
+    return places, " ".join(remainder)
+
+
+def _weather_row(line, year):
+    cities, remainder = _weather_places(line)
+    # Capture month/day even when an ISO or other full date is on the same row.
+    without_full_date = _DATES.sub(" ", line)
+    days = set()
+    for parts in [*_DATES.findall(line), *((year, *parts) for parts in _CN_DAY.findall(without_full_date))]:
+        try:
+            days.add(date(*map(int, parts)))
+        except ValueError:
+            days.add(None)
+    if any(_RELATIVE_WEATHER_DAY.search(clause) and not (_DATES.search(clause) or _CN_DAY.search(clause))
+           for clause in re.split(r"[，,。；;|]", line)):
+        days.add(None)
+    heading = _CN_DAY.sub(" ", _DATES.sub(" ", remainder)).strip()
+    warning = _WEATHER_WARNING.search(line) and not _WEATHER_HEADING.fullmatch(heading)
+    field = "warning" if warning else "daily" if _WEATHER_READING.search(heading) else None
+    return cities, days, field, bool((cities or days) and _WEATHER_HEADING.fullmatch(heading))
+
+
 def _weather_page(target, url, title, text):
     if not _authority(url, title, "weather"):
         return []
-    day = date.fromisoformat(target["day"])
-    title_and_text = title + "\n" + text[:100000]
-    if _fold(target["city"]) not in _fold(title_and_text) or day not in _dates(title_and_text, day.year):
-        return []
-    warning = re.search(r".{0,40}(?:气象|暴雨|雷电|大风|高温|寒潮|台风)(?:蓝色|黄色|橙色|红色)?预警.{0,80}", title_and_text)
-    records = []
-    for line in text[:100000].splitlines():
-        # A date on a related-news link cannot make an undated forecast current.
-        if day not in _dates(line, day.year) or not re.search(r"天气|预报|气温|降雨", line):
+    day, city = date.fromisoformat(target["day"]), target["city"]
+    lines = [line.strip() for line in text[:_WEATHER_PAGE_LIMIT].splitlines()]
+    rows = [(line, *_weather_row(line, day.year)) for line in lines]
+    # The page reader can split table cells onto separate lines. In that
+    # shape a bare label immediately before a date is also a location.
+    for index, (row, following) in enumerate(pairwise(rows)):
+        line, cities, days, field, _ = row
+        if following[2] and not (cities or days or field) and (place := _city_name(line, mainland=True)):
+            rows[index] = line, {place}, days, None, True
+    title_cities, title_days, title_field, _ = _weather_row(title, day.year)
+    title_applies = (len(text) <= _WEATHER_PAGE_LIMIT and title_cities == {city}
+                     and all(cities <= {city} for _, cities, *_ in rows))
+    identity = {"url": url, "title": title, "day": target["day"], "city": city}
+    section_city = section_day = None
+    scope_labels = {}
+    daily, warnings = [], []
+    for line, cities, days, field, heading in rows:
+        if len(line) > 550 or _PUBLISHED.search(line) or len(cities) > 1 or len(days) > 1 or None in days:
+            section_city = section_day = None
+            scope_labels.clear()
             continue
-        if _PUBLISHED.search(line) or len(line) > 550:
+        if label := _WEATHER_SCOPE_LABEL.match(line):
+            section_city = section_day = None
+            scope_key = "day" if label["field"] == "日期" else "city"
+            if scope_key in scope_labels:
+                scope_labels.clear()
+            matches = (days == {day} and not cities if scope_key == "day"
+                       else cities == {city} and not days)
+            scope_labels[scope_key] = line if heading and matches else None
             continue
-        records.append({"url": url, "title": title, "day": target["day"], "daily": redact_text(line[:360])})
-        if len(records) >= 2:
-            break
-    if warning and day in _dates(warning[0], day.year):
-        records.append({"url": url, "title": title, "day": target["day"], "warning": redact_text(warning[0][:150])})
-    return records
+        explicit_scope, scope_labels = scope_labels, {}
+        if heading:
+            if cities:
+                section_city, section_day = (next(iter(cities)), line), None
+            if days:
+                section_day = next(iter(days)), line
+            continue
+        if not field:
+            section_city = section_day = None
+            continue
+        if explicit_scope:
+            # Labelled records require both adjacent fields and cannot borrow
+            # missing scope from a heading, page title or another record.
+            labels = list(explicit_scope.values())
+            if len(labels) != 2 or not all(labels) or cities - {city} or days - {day}:
+                continue
+        else:
+            if cities and section_city and cities != {section_city[0]}:
+                section_city = section_day = None
+            source_city = section_city[0] if section_city else city if title_applies else None
+            source_day, section_day = section_day, None
+            # An adjacent date heading can qualify its own record. A dated row
+            # or unrelated text cannot lend a date to the next forecast or alert.
+            actual_city = next(iter(cities), source_city)
+            actual_day = next(iter(days), source_day[0] if source_day else None)
+            if (actual_city, actual_day) != (city, day) or (not days and cities and not source_city):
+                continue
+            labels = [section_city[1]] if not cities and section_city else []
+            if not days and source_day:
+                labels.append(source_day[1])
+        excerpt = " ".join(dict.fromkeys([*labels, line]))
+        records, limit, length = (warnings, 1, 250) if field == "warning" else (daily, 2, 550)
+        if len(records) < limit and len(excerpt) <= length:
+            records.append({**identity, field: redact_text(excerpt)})
+    if (not warnings and not any(_WEATHER_SCOPE_LABEL.match(line) for line in lines)
+            and title_cities == {city} and title_days == {day}
+            and title_field == "warning" and not _PUBLISHED.search(title)):
+        warnings.append({**identity, "warning": redact_text(title[:150])})
+    return daily + warnings
 
 
 def page_facts(target, url, title, text):
@@ -307,6 +422,16 @@ def weather_conclusion(target, search_hits, page_evidence, now, *, preference_ac
     city = target["city"]
     label = f"按你设置的{city}" if target["place_source"] == "default" else city
     key = f"{label} · {day} 当地（{target['timezone']}）"
+    rows = [row for row in page_evidence if row.get("city") == city and row.get("day") == target["day"]]
+    warning = next((row for row in rows if row.get("warning")), None)
+    service = target.get("service")
+    missing_alert = "未核实到当日有效的本地气象预警。"
+    alert = f"预警：{warning['warning']} {_mark('气象预警', warning['url'])}" if warning else ""
+    if service == "alerts":
+        return ("confirmed" if warning else "missing", f"{key}。{alert or missing_alert}")
+    if not warning and service == "weather_alerts":
+        alert = missing_alert
+    alerts = f"\n{alert}" if alert else ""
     dated = [hit for hit in search_hits if hit.get("date_kind") == "forecast_day" and hit.get("date") == day.isoformat()]
     current = now.astimezone(ZoneInfo(target["timezone"]))
     for hit in dated:
@@ -322,26 +447,22 @@ def weather_conclusion(target, search_hits, page_evidence, now, *, preference_ac
         daily = next((line for line in snippet.splitlines() if re.search(r"°C|℃", line) and "当地小时" not in line), "")
         if not daily:
             continue
-        main = f"{key}：{daily} {_mark('Open-Meteo 逐小时预报', hit['url'])}"
+        main = f"{key}：{daily} {_mark('Open-Meteo 逐小时预报', hit['url'])}{alerts}"
         hours = [(int(hour), float(temp), int(rain), float(wind)) for hour, temp, rain, wind in _WEATHER_HOUR.findall(snippet)
                  if 0 <= int(rain) <= 100 and -100 <= float(temp) <= 70 and 0 <= float(wind) <= 500]
-        warnings = [row for row in page_evidence if row.get("warning")]
-        if warnings:
-            warning = warnings[0]
-            main += f"\n预警：{warning['warning']} {_mark('气象预警', warning['url'])}"
         if not target["facts_only"]:
-            advice = _weather_advice(target, hours, snippet, bool(warnings), current, day, preference_activities)
+            advice = _weather_advice(target, hours, snippet, bool(warning), current, day, preference_activities)
             if advice:
                 main += "\n" + advice
-        return "confirmed", main
-    daily = [row for row in page_evidence if row.get("daily")]
-    if daily:
-        one = daily[0]
+        return ("partial" if service == "weather_alerts" and not warning else "confirmed"), main
+    one = next((row for row in rows if row.get("daily")), None)
+    if one:
         suggestion = ""
-        if not target["facts_only"] and re.search(r"雨|降水", one["daily"]):
+        if not warning and not target["facts_only"] and re.search(r"雨|降水", one["daily"]):
             suggestion = "若要出门，可备雨具，具体活动时段以当地更新为准。"
-        return "partial", f"{key}：{one['daily']} {_mark('当地预报', one['url'])}。没有核实到逐小时条件。{suggestion}"
-    return "missing", f"{key}：未核实到当日有效的本地预报，暂时无法确认降雨、气温或合适的活动时段。"
+        return "partial", f"{key}：{one['daily']} {_mark('当地预报', one['url'])}。没有核实到逐小时条件。{suggestion}{alerts}"
+    return ("partial" if warning else "missing",
+            f"{key}：未核实到当日有效的本地预报，暂时无法确认降雨、气温或合适的活动时段。{alerts}")
 
 
 def _weather_advice(target, hours, snippet, warned, now, day, preferences):

@@ -4,7 +4,15 @@ from hashlib import sha256
 
 from ..contracts import MemoryKind, MemoryStatus, NotFound
 
-_NO_MEMORY = re.compile(r"(?:别|不(?:要|用|许|必)?|禁止)(?:再)?(?:使用|读取|用|参考|调用)?(?:我的|个人|长期)?(?:记忆|偏好)|without (?:my )?memory", re.I)
+_USE_MEMORY = r"(?:使用|读取|用|读|参考|调用|沿用|翻|根据|依据|依赖|从)"
+MEMORY_OPT_OUT = re.compile(
+    r"(?:不(?:要|用|许|允许|必|需要|同意)?|勿|别|禁止|无需)\s*(?:再\s*)?"
+    rf"(?:{_USE_MEMORY}\s*(?:(?:或|和|并)\s*{_USE_MEMORY}\s*)?)?"
+    r"(?:(?:我的|任何|个人|历史|长期|已保存的|我记过的|以前记下的|(?:之前|先前|以前|此前)的|发送)\s*)*"
+    r"(?:记忆|偏好|(?:常用|默认)(?:城市|地点|位置))|"
+    r"\b(?:no\s+|without\s+(?:(?:using|reading)\s+)?|(?:do\s+not|don['’]t|never)\s+(?:use|read|consult|refer\s+to)\s+)"
+    r"(?:(?:my|any|personal|saved)\s+)*(?:memor(?:y|ies)|preferences?)\b", re.I,
+)
 _WEATHER = re.compile(r"天气|气温|降雨|下雨|打球|洗车|气象|weather|forecast", re.I)
 _BOOKS = re.compile(r"图书馆|借阅|书单|读物|选书|推荐.{0,5}书|library|books?", re.I)
 _ACTIVITY = re.compile(r"洗车|没车|没有车|看书|阅读|打球|篮球|羽毛球|网球|运动|徒步|骑行|跑步|散步|户外|室内阅读|天气|basketball|cycling", re.I)
@@ -48,8 +56,12 @@ _DECISION = re.compile(r"如何|怎么|能否|选哪|值不值|是否|需要|适
                        r"\b(?:should|recommend|which|plan|compare|advice|how to|decide)\b", re.I)
 
 
+def no_memory(text):
+    return bool(MEMORY_OPT_OUT.search(text))
+
+
 def advice_allowed(goal):
-    return not (_FACTS_ONLY.search(goal) or _NO_MEMORY.search(goal))
+    return not (_FACTS_ONLY.search(goal) or no_memory(goal))
 
 
 def decision_request(goal):

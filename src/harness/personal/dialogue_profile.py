@@ -9,7 +9,7 @@ from ..storage.memory_store import is_current
 from ..storage.runtime_controls import pause_keys
 from .dialogue_memory import observations_available, plain_personal_turn
 from .memory_lookup import memory_coordinates
-from .recommendations import _NO_MEMORY, advice_allowed, advice_rank, advice_topic, context_overlap
+from .recommendations import advice_allowed, advice_rank, advice_topic, context_overlap, no_memory
 
 DISPLAY_VALUES = {
     "display.language": {"zh", "en"},
@@ -241,7 +241,7 @@ def _preference_rank(record, query, now):
 
 async def prompt_preferences(dialogue, actor, goal, *, project=False):
     profile = await dialogue.store.profile(actor)
-    if not profile["use_memory"] or _NO_MEMORY.search(goal):
+    if not profile["use_memory"] or no_memory(goal):
         dialogue.preference_compactor.prune(actor)
         return {}
     service = dialogue.delivery.memory

@@ -5,6 +5,7 @@ import pytest
 
 from harness.contracts import TaskStatus
 from harness.personal.web_page import PageSnapshot
+from harness.personal.web_search import report_web_request
 from harness.runtime.models import ScriptedModelAdapter, result_step
 from harness.tools.connectors import dialogue_evidence
 
@@ -27,6 +28,7 @@ async def test_trace_updates_until_answer_without_leaking_page_body(repos, tmp_p
         await asyncio.wait_for(resume.wait(), 15)
 
     async def search(query):
+        await report_web_request(query)
         await pause(0)
         return {"provider": "fixture", "results": [
             {"url": "https://weather.example.org/now", "title": "天气预报", "snippet": "fixture"},
@@ -80,6 +82,61 @@ async def test_trace_updates_until_answer_without_leaking_page_body(repos, tmp_p
             for _, resume in gates:
                 resume.set()
             await worker
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("tavily", "fail_first"), [(False, False), (True, False), (False, True)])
+async def test_running_keywords_follow_each_provider_request(repos, tmp_path, monkeypatch, tavily, fail_first):
+    from harness.personal import web_search
+
+    if tavily:
+        monkeypatch.setenv("TAVILY_API_KEY", "test-fixture")
+    else:
+        monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+    seen = []
+    gates = [(asyncio.Event(), asyncio.Event()) for _ in range(2)]
+
+    async def request(target, *, query, **_):
+        started, resume = gates[len(seen)]
+        seen.append(query if tavily else target.params["q"])
+        started.set()
+        await asyncio.wait_for(resume.wait(), 10)
+        if fail_first and len(seen) == 1:
+            raise ConnectionError("first lookup unavailable")
+        return []
+
+    monkeypatch.setattr(web_search, "_request", request)
+    monkeypatch.setattr(web_search, "_next_request", 0)
+    system = setup(tmp_path, repos, ScriptedModelAdapter([result_step("暂无核实到的来源。")]))
+    async with system.lifespan(), clients(system) as (api, other, _):
+        cid = (await response_json(api.post("/conversations", json={})))["id"]
+        await response_json(send(api, cid, "北京故宫开放时间和门票预约有什么建议？", "hours"))
+        cursor = (await page(api, cid))["after"]
+        worker = asyncio.create_task(system.worker().run_once())
+        try:
+            for started, resume in gates:
+                await asyncio.wait_for(started.wait(), 10)
+                current = await page(api, cid, after=cursor)
+                trace = current["items"][-1]["search_trace"]
+                assert trace["phase"] == "searching"
+                assert trace["queries"] == seen
+                cursor = current["after"]
+                assert not (await page(api, cid, after=cursor))["items"]
+                assert (await other.get(f"/conversations/{cid}/messages")).status_code == 404
+                resume.set()
+        finally:
+            for _, resume in gates:
+                resume.set()
+            await worker
+        if not tavily:
+            assert seen[0] == "故宫开放时间"
+        assert len(seen) == 2
+        final = (await page(api, cid, after=cursor))["items"][-1]["search_trace"]
+        confirmed = seen[1:] if fail_first else seen
+        assert final["queries"] == confirmed and final["phase"] == "complete"
+        reloaded = await page(api, cid)
+        assert reloaded["items"][-1]["search_trace"] == final
+        assert not (await page(api, cid, after=reloaded["after"]))["items"]
 
 
 @pytest.mark.asyncio

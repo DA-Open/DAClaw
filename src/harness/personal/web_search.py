@@ -3,6 +3,8 @@ import asyncio
 import json
 import os
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from urllib.parse import quote
 
 import httpx
@@ -14,9 +16,24 @@ _PUBLIC_INDEX = httpx.URL("https://freeserp.ai/api.php")
 _TAVILY_SEARCH = httpx.URL("https://api.tavily.com/search")
 _LOCK = asyncio.Lock()
 _next_request = 0.0
+_REQUEST_OBSERVER = ContextVar("public_search_request", default=None)
 _TERMS = re.compile(r"[\u3400-\u9fff]+|[a-z0-9][a-z0-9-]*")
 _COMMON = {"how", "what", "where", "when", "which", "the", "and", "for", "latest", "please",
            "资料", "搜索", "一下", "信息", "什么", "如何", "查看", "最新", "官方"}
+
+
+@contextmanager
+def observe_web_requests(observer):
+    token = _REQUEST_OBSERVER.set(observer)
+    try:
+        yield
+    finally:
+        _REQUEST_OBSERVER.reset(token)
+
+
+async def report_web_request(terms):
+    if observer := _REQUEST_OBSERVER.get():
+        await observer(terms)
 
 
 def web_query(value):
@@ -221,6 +238,7 @@ async def search_web(topic, *, limit=5):
             async with _LOCK:
                 loop = asyncio.get_running_loop()
                 await asyncio.sleep(max(0, _next_request - loop.time()))
+                await report_web_request(request_terms)
                 try:
                     raw = await _request(target, tavily_key=tavily_key, query=query, limit=limit)
                 finally:

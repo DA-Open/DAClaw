@@ -15,8 +15,9 @@ from ...dialogue_local_evidence import is_local_authority, page_facts
 from ...dialogue_local_public import resolve_local_public
 from ...personal.dialogue_profile import current_fact, current_preference
 from ...personal.memory_lookup import MEMORY_REF_PATTERN
+from ...personal.recommendations import no_memory
 from ...personal.web_page import normalize_public_url, read_public_page
-from ...personal.web_search import search_web
+from ...personal.web_search import observe_web_requests, search_web
 from ...results.checkers import successful_tool_results
 from .files import _Base, _failed
 
@@ -250,7 +251,7 @@ async def _search_plan(dialogue, task, actor, plan, facet=None):
     first = list(distinct.values())
     results = (first + [hit for hit in values if hit not in first])[:6]
     domains = list(dict.fromkeys(hit["source_domain"] for hit in results))
-    read_order = values if plan.intent == "library" else first
+    read_order = values if plan.local_target else first
     candidates = ([{"url": hit["url"], "source_domain": hit["source_domain"]} for hit in read_order
                    if hit.get("date_kind") not in {"trading_day", "forecast_day"}][:3]
                   if plan.intent != "market" and (not refining or plan.local_target) else [])
@@ -292,6 +293,8 @@ class DialogueEvidenceConnector(_Base):
             args = self._schema.model_validate(call.args)
             name = self.spec.name
             current = entry["body"]["text"]
+            if name in {"dialogue.search_facts", "dialogue.read_fact", "dialogue.read_preference"} and no_memory(current):
+                return _failed(ErrorCode.FORBIDDEN, "本轮未允许使用个人记忆。")
             if name == "dialogue.search_history":
                 result = await _search_history(dialogue, actor, conversation, entry, args)
             elif name == "dialogue.read_history":
@@ -309,16 +312,21 @@ class DialogueEvidenceConnector(_Base):
                     return _failed(ErrorCode.FORBIDDEN, "本轮的内容或授权不允许发送公开搜索词。")
                 local = await resolve_local_public(dialogue, actor, conversation, entry, task.created_at)
                 plan = await search_plan(dialogue, actor, conversation, entry, task.created_at, resolved=local)
-                if plan:
-                    result = await _search_plan(dialogue, task, actor, plan, facet=args.query)
-                elif local is not None or args.query == PUBLIC_WEB_PLAN_QUERY or not public_requested(
-                        current, entry["body"].get("skills")):
-                    return _failed(ErrorCode.FORBIDDEN, "请先在当前消息中提出搜索或读取公开网页。")
-                else:
-                    if not _public_query(args.query, current):
-                        return _failed(ErrorCode.FORBIDDEN, "请仅使用当前消息给出的非敏感搜索词。")
-                    result = await search_web(args.query)
-                    result["executed_queries"] = [result.get("executed_query", args.query)]
+
+                async def dispatched(terms):
+                    await dialogue.store.record_web_request(actor, task, entry["id"], call.action_id, redact_text(terms)[:180])
+
+                with observe_web_requests(dispatched):
+                    if plan:
+                        result = await _search_plan(dialogue, task, actor, plan, facet=args.query)
+                    elif local is not None or args.query == PUBLIC_WEB_PLAN_QUERY or not public_requested(
+                            current, entry["body"].get("skills")):
+                        return _failed(ErrorCode.FORBIDDEN, "请先在当前消息中提出搜索或读取公开网页。")
+                    else:
+                        if not _public_query(args.query, current):
+                            return _failed(ErrorCode.FORBIDDEN, "请仅使用当前消息给出的非敏感搜索词。")
+                        result = await search_web(args.query)
+                        result["executed_queries"] = [result.get("executed_query", args.query)]
                 await dialogue.task_guard(task)
                 return ToolResult(status=ToolStatus.SUCCEEDED, summary=canonical_json(result), data=result)
             elif name == "public.search_papers":

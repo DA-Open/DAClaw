@@ -17,7 +17,7 @@ from .personal.search_trace import search_revision, search_trace
 from .personal.transform_types import FIXED_JOB_CAPABILITY, FOREGROUND_TRANSFORMS
 from .order_refunds_recipe import ANALYSIS_CAPABILITY as ORDER_REFUND_ANALYSIS
 from .personal.dialogue_memory import observations_available
-from .personal.recommendations import ADVICE_POLICY, advice_allowed, decision_request
+from .personal.recommendations import ADVICE_POLICY, advice_allowed, decision_request, no_memory
 from .personal.dialogue_profile import PreferenceCompactor, authorized_preference, current_fact, current_preference, prompt_preferences
 from .results.checkers.analysis_artifacts import GRAIN_OUTPUT_CHECK, GRAIN_REVIEW_CHECK, GRAIN_REVIEW_TEXT
 from .results.checkers.analysis_time import allowed_time_intents
@@ -30,7 +30,7 @@ from . import dialogue_context as continuity
 from .dialogue_presentation import HIDDEN, analysis_text, projected_sql, redact_text, safe_generated_html, secret_field
 from .dialogue_skills import MODE_SKILLS, catalog, skill_selection, turn_allows_tool
 from .dialogue_web import PUBLIC_WEB_CHECK_KIND, PUBLIC_WEB_TOOL, permits_public_body, search_plan
-from .dialogue_local_public import no_memory, resolve_local_public
+from .dialogue_local_public import resolve_local_public
 from .dialogue_local_evidence import LOCAL_CLARIFY_KIND, LOCAL_TARGET_KIND
 
 LEGACY_CHAT = "dialogue_text@1"
@@ -804,7 +804,7 @@ class Dialogue:
                         and not task.status.terminal and task.status != TaskStatus.QUEUED):
                     # Keep running chat rows eligible for polling as actions change within one status.
                     projection = canonical_json({"status": task.status.value,
-                                                 "search": await search_revision(self.repos, task)})
+                                                 **await search_revision(self.repos, task, row)})
             changed.append((row, projection))
         await self.store.refresh(actor, conversation["id"], changed, notices, self.clock())
 
@@ -1039,7 +1039,7 @@ class Dialogue:
         else:
             assistant["result_ref"] = task.result_ref
             if task.capability_ref in CHAT_CAPABILITIES and (not task.status.terminal or task.usage.tool_calls):
-                trace = await search_trace(self, actor, conversation, row, task)
+                trace = await search_trace(self, actor, row, task)
                 if trace:
                     assistant["search_trace"] = trace
         if task.status is TaskStatus.SUCCEEDED:
