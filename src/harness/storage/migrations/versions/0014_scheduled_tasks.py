@@ -10,7 +10,7 @@ branch_labels = depends_on = None
 
 
 def upgrade():
-    rules, runs = scheduled_task_tables(sa.MetaData())
+    rules, runs = scheduled_task_tables(sa.MetaData(), with_feishu_authorization=False)
     rules.create(op.get_bind())
     runs.create(op.get_bind())
 

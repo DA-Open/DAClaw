@@ -1,0 +1,15 @@
+{
+  "name": "daraos-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Windows desktop shell for the existing DaraOS loopback app",
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test test/*.test.cjs",
+    "pack:win": "node pack-windows.cjs"
+  },
+  "devDependencies": {
+    "electron": "45.7.0"
+  }
+}

@@ -95,7 +95,7 @@ export function HarnessReminder({ client, conversation, message, close, reply }:
   const scheduled = detail?.kind === "scheduled_task" || message.notice?.kind === "scheduled_task";
   const withInboxFeedback = !scheduled && detail?.kind !== "web_change";
 
-  return <Dialog title="提醒详情" close={close} className="dara-harness-settings">
+  return <Dialog title="提醒详情" close={close} className="dara-harness-settings dara-reminder-dialog">
     <div className="dara-harness-settings-body">
       {detail ? <>
         {title && <h3>{title}</h3>}
@@ -112,11 +112,11 @@ export function HarnessReminder({ client, conversation, message, close, reply }:
           </li>)}</ul>
           <Link to={"/projects/" + pathId(detail.overview.project_id)} onClick={close}>查看项目数据</Link>
         </section>}
-        {detail.card && <pre>{JSON.stringify(detail.card, null, 2)}</pre>}
+        {detail.card && <details><summary>查看提醒数据</summary><pre>{JSON.stringify(detail.card, null, 2)}</pre></details>}
         {detail.feedback?.backfill_label && <p>已反馈：{detail.feedback.backfill_label === "useful" ? "有用" : "没有帮助"}
           {detail.feedback.feedback_reason ? ` · ${reasons[detail.feedback.feedback_reason as keyof typeof reasons] ?? detail.feedback.feedback_reason}` : ""}</p>}
         <div className="dara-harness-row">
-          <button type="button" className="dara-secondary" onClick={reply}>在 Dara 中追问</button>
+          <button type="button" className="dara-primary" onClick={reply}>在 Dara 中追问</button>
           {scheduled && detail.task_id && <Link to={"/scheduled?task=" + pathId(detail.task_id)} onClick={close}>管理定时任务</Link>}
           {withInboxFeedback && ["pending", "read"].includes(detail.status ?? "") && <>
             <button type="button" className="dara-secondary" disabled={busy} onClick={() => void feedback({ status: "handled" })}>标为已处理</button>
@@ -126,11 +126,11 @@ export function HarnessReminder({ client, conversation, message, close, reply }:
           {detail.feedback?.backfill_label && <button type="button" className="dara-secondary" disabled={busy}
             onClick={() => { void feedback({ clear_feedback: true }); }}>清除反馈</button>}
         </div>
-        {withInboxFeedback && <><label>没有帮助的原因<select value={reason} onChange={event => setReason(event.target.value)}>
+        {withInboxFeedback && <div className="dara-reminder-feedback"><label>没有帮助的原因<select value={reason} onChange={event => setReason(event.target.value)}>
           <option value="">选择原因</option>{Object.entries(reasons).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
         </select></label>
         <button type="button" className="dara-secondary" disabled={!reason || busy}
-          onClick={() => { void feedback({ label: "not_useful", feedback_reason: reason }); }}>提交负反馈</button></>}
+          onClick={() => { void feedback({ label: "not_useful", feedback_reason: reason }); }}>提交负反馈</button></div>}
       </> : !error && <p>正在读取提醒…</p>}
       {error && <p role="alert">{error}</p>}
     </div>

@@ -4,8 +4,8 @@ import re
 from pathlib import Path
 
 from . import dialogue_attachments as uploads
-from .contracts import Actor, IdempotencyConflict, InvalidRequest, InvalidTransition, NotFound, TaskStatus, new_id
-from .dialogue import digest, message_ids
+from .contracts import Actor, IdempotencyConflict, InvalidRequest, InvalidTransition, NotFound, TaskStatus, VersionConflict, new_id
+from .dialogue import check_expected_revisions, digest, message_ids
 from .dialogue_presentation import redact_text
 
 
@@ -42,7 +42,8 @@ class DataWorkflows:
         self.dialogue, self.store = dialogue, dialogue.store
         self._after = None
 
-    async def start(self, actor, cid, key, source_ids, transform, analysis, transform_skills, analysis_skills, attachment_ids):
+    async def start(self, actor, cid, key, source_ids, transform, analysis, transform_skills, analysis_skills,
+                    attachment_ids, *, expected_revisions=None):
         from .dialogue_skills import skill_selection
 
         conversation = await self.store.get("conversations", cid, actor)
@@ -52,7 +53,8 @@ class DataWorkflows:
                 raise InvalidRequest("a data workflow requires a tabular attachment")
         continuation = {"goal": analysis, "skills": skill_selection(analysis_skills, "analysis")}
         row = await self.dialogue.submit(actor, cid, key, transform, "transform", source_ids, None,
-                                         skills=transform_skills, workflow=continuation, attachment_ids=attachment_ids)
+                                         skills=transform_skills, workflow=continuation, attachment_ids=attachment_ids,
+                                         expected_revisions=expected_revisions)
         return await self.status(actor, cid, row["task_id"])
 
     async def status(self, actor, cid, flow_id):
@@ -100,6 +102,8 @@ class DataWorkflows:
             raise NotFound("original workflow input not found")
         original = await self.dialogue.parent(actor, conversation, message_ids(entry)[0])
         body = original["body"]
+        if body.get("order_refunds"):
+            raise InvalidTransition("此核算需重新确认两个月份、四张表和口径。")
         if not await self.dialogue.permitted(actor, conversation, body, current=True):
             raise InvalidTransition("原输入已变化或不可用，请在对话中选择当前可读的表格。")
         source_ids = [pin["id"] for pin in body["selected"] if not pin["id"].startswith("att_")]
@@ -148,12 +152,14 @@ class DataWorkflows:
             rows = await tx.analysis_inputs(latest, 1)
         return rows[0] if rows else None
 
-    async def reuse_candidates(self, actor, cid):
+    async def reuse_candidates(self, actor, cid, *, include_revisions=False):
         async with self.store.transaction() as tx:
             conversation = await tx.owned("conversations", cid, actor)
             rows = await tx.analysis_inputs(conversation, 6)
         results = []
         for row in rows:
+            if row["body"].get("order_refunds"):
+                continue
             if not await self.dialogue.permitted(actor, conversation, row["body"], current=True):
                 continue
             names = []
@@ -163,12 +169,18 @@ class DataWorkflows:
                     file = await self.store.lookup("attachments", pin["id"])
                     name = file["name"] if file else None
                 names.append({"name": name or Path(pin["logical"]).name, "revision": pin["revision"]})
-            results.append({"message_id": message_ids(row)[0], "inputs": names})
+            candidate = {"message_id": message_ids(row)[0], "inputs": names}
+            if include_revisions:
+                candidate["expected_revisions"] = {pin["id"]: pin["revision"] for pin in row["body"]["selected"]}
+            results.append(candidate)
         return results
 
-    async def reuse(self, actor, cid, key, text, reply_to, *, explicit=False):
+    async def reuse(self, actor, cid, key, text, reply_to, *, explicit=False, expected_revisions=None):
         conversation = await self.store.get("conversations", cid, actor)
-        identity = digest(["reuse-analysis", text, reply_to])
+        request = ["reuse-analysis", text, reply_to]
+        if expected_revisions is not None:
+            request.append({"expected_revisions": expected_revisions})
+        identity = digest(request)
         async with self.store.transaction() as tx:
             recorded = await tx.rows("entries", {"conversation_id": cid, "kind": "turn", "key": key}, limit=1)
         if recorded:
@@ -189,7 +201,13 @@ class DataWorkflows:
                 raise InvalidTransition("没有找到可复用的分析，请添加数据表或引用一条分析消息。")
             return None
         original = origin["body"]
+        if original.get("order_refunds"):
+            raise InvalidTransition("请从核算入口重新确认月份、表和口径。")
+        pins = original["selected"]
+        check_expected_revisions(pins, expected_revisions)
         if not await self.dialogue.permitted(actor, conversation, original, current=True):
+            if expected_revisions is not None and await self.dialogue.permitted(actor, conversation, original):
+                raise VersionConflict("原分析输入的版本已变化，请重新选择当前可读的表格。")
             raise InvalidTransition("原分析输入的版本已变化或已撤权，请重新选择当前可读的表格。")
         if original.get("workflow"):
             flow = await self.store.get("workflows", origin["task_id"], actor)
@@ -206,17 +224,17 @@ class DataWorkflows:
             skills = None
         if not finished:
             raise InvalidTransition("上一次分析仍在运行，请等待该轮完成后再重新分析。")
-        pins = original["selected"]
         attachments = [pin["id"] for pin in pins if pin["id"].startswith("att_")]
         body = {"text": transform, "mode": "transform", "reply_to": None, "sources": pins, "selected": pins,
                 "notices": [], "attachments": attachments, "workflow": continuation, "skills": skills,
                 "request_hash": identity, "reuse_request": identity, "reuse_origin": origin["id"], "reuse_text": text,
                 "reused_from_message_id": message_ids(origin)[0]}
         task = await self.dialogue.prepare(actor, conversation, "dialogue:" + digest([cid, key]), body)
-        frozen = {ref.removeprefix("dataset-version:") for ref in task.input_refs if ref.startswith("dataset-version:")}
-        if frozen != {pin["event"] for pin in pins}:
-            raise InvalidTransition("原分析数据的版本在提交时变化，请重新选择当前可读的表格。")
-        return await self.store.accept(actor, cid, key, body, task, workspace_waits=self.dialogue.workspace_waits)
+        accepted = await self.store.accept(actor, cid, key, body, task, workspace_waits=self.dialogue.workspace_waits,
+                                           check_versions=True)
+        if accepted["task_id"] != task.id:
+            await self.dialogue.parent(actor, conversation, message_ids(accepted)[0])
+        return accepted
 
     async def report_reference(self, actor, cid, key):
         async with self.store.transaction() as tx:
@@ -301,6 +319,8 @@ class DataWorkflows:
                     "selected": [pin], "sources": [*parent["body"]["sources"], pin],
                     "notices": parent["body"]["notices"], "workflow_parent": task.id,
                     "request_hash": digest(["analysis of published version", task.id, event.id])}
+            if job := parent["body"].get("order_refunds"):
+                body["order_refund_origin"] = {"task_id": task.id, "snapshot_id": job["policy_snapshot_id"]}
             selection = parent["body"]["workflow"]["skills"]
             if selection is not None:
                 body["skills"] = selection

@@ -1,0 +1,83 @@
+name: DaraOS macOS
+"on":
+  pull_request:
+    branches: [DaraOS]
+    paths: ['desktop/**', 'packaging/macos/**', 'packaging/release/**', 'web/**', 'src/harness/**', 'scripts/harness/**', 'pyproject.toml', 'uv.lock', '.github/workflows/daraos-macos.yml']
+  workflow_dispatch:
+    inputs:
+      recipient:
+        description: Optional age X25519 public recipient for private transfer
+        type: string
+        required: false
+
+permissions:
+  contents: read
+concurrency:
+  group: dara-mac-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.15.0'
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86
+        with:
+          enable-cache: false
+      - name: Build and exercise native bundle
+        run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          node --test desktop/test/local-runtime.test.cjs
+          bash packaging/macos/build.sh "$RUNNER_TEMP/output"
+      - name: Exercise read-only folder projects on the native filesystem
+        run: |
+          uv venv --python 3.13.13
+          uv export --frozen --extra harness --extra harness-macos --extra feishu --no-dev --no-emit-project --format requirements-txt --no-hashes > "$RUNNER_TEMP/test-requirements.txt"
+          uv pip install --only-binary :all: -r "$RUNNER_TEMP/test-requirements.txt" 'pytest>=9,<10' 'pytest-asyncio>=1.3,<2'
+          .venv/bin/python -m pytest -q -o addopts="" -m "not integration" tests/harness_runtime/unit/test_desktop_mac_folders.py tests/harness_runtime/scenarios/test_remote_local_folder_bridge.py::test_managed_desktop_keeps_the_authenticated_native_folder_bridge
+      - name: Encrypt explicitly requested build for local collection
+        id: transfer
+        env:
+          RECIPIENT: ${{ inputs.recipient }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            RECIPIENT=$(git log -1 --format='%(trailers:key=Dara-Mac-Recipient,valueonly)')
+          fi
+          [[ -n "$RECIPIENT" ]] || exit 0
+          [[ "$RECIPIENT" =~ ^age1[a-z0-9]{58}$ ]] || exit 1
+          cd "$RUNNER_TEMP"
+          if [[ $(uname -m) == arm64 ]]; then
+            cpu=arm64
+            checksum=4df1e454ac5385da12332df159e74c1c834cd59aac80dc084d0dcac3a9ce4876
+          else
+            cpu=amd64
+            checksum=1e85787809b37cd1917f67029f47f47ee9c9940545beb1f60e08ee5feac3fade
+          fi
+          curl -fsSL --retry 3 "https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-darwin-$cpu.tar.gz" -o age.tar.gz
+          echo "$checksum  age.tar.gz" | shasum -a 256 -c -
+          tar -xzf age.tar.gz
+          age/age -r "$RECIPIENT" -o DaraOS.dmg.age output/*.dmg
+          echo "encrypted=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: steps.transfer.outputs.encrypted == 'true'
+        with:
+          name: dara-mac-${{ matrix.arch }}
+          path: ${{ runner.temp }}/DaraOS.dmg.age
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error

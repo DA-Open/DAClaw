@@ -13,7 +13,7 @@ from typing import Literal
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
 
-from pydantic import AliasChoices, Field, SecretStr
+from pydantic import AliasChoices, Field, SecretStr, StrictBool
 
 from ..contracts import Actor, ErrorCode, InvalidRequest, InvalidTransition, NotFound, utcnow
 from ..runtime.models.base import ModelError
@@ -81,11 +81,17 @@ class BotIn(_Input):
     name: str = Field(default="", max_length=80)
     app_id: str = Field(min_length=1, max_length=100)
     app_secret: SecretStr = Field(min_length=8, max_length=256)
-    recipient: str = Field(min_length=1, max_length=256, validation_alias=AliasChoices("recipient", "open_id"))
+    recipient: str | None = Field(default=None, min_length=1, max_length=256,
+                                  validation_alias=AliasChoices("recipient", "open_id"))
+    upgrade_deployment: StrictBool = False
 
 
 class BotCode(_Input):
     code: str = Field(pattern=r"^[0-9]{6}$")
+
+
+class BotInbound(_Input):
+    enabled: StrictBool
 
 
 def _scheduler_feishu(root):
@@ -268,7 +274,25 @@ def routes(system):
             reason = "此账号尚未开通机器人管理。可将个人信息中的账号标识发给管理员申请开通。"
         elif not result["enabled"]:
             reason = "服务尚未配置机器人的凭据存储，请联系管理员。"
+        runner = getattr(getattr(system, "scheduler", None), "scheduled_tasks", None)
+        scheduled = "not_enabled"
+        scheduled_reason = None
+        if runner is not None and result["enabled"] and runner.personal_feishu_enabled(actor):
+            if not await runner.personal_feishu_key(actor):
+                scheduled = "needs_verified_bot"
+                if result["selected_id"]:
+                    scheduled_reason = "当前账号或所选机器人受投递策略限制，请核对账号授权后再试。"
+            elif await runner.unavailable_reason(actor):
+                scheduled = "paused"
+            elif healthy and heartbeat.get("personal_schedules") is True:
+                scheduled = "ready"
+            else:
+                scheduled = "waiting_scheduler"
+        inbound = getattr(getattr(system, "dialogue", None), "feishu_inbound", None)
         return result | {"delivery_available": delivery, "unavailable_reason": reason,
+                         "scheduled_delivery_status": scheduled, "scheduled_delivery_unavailable_reason": scheduled_reason,
+                         "private_chat_available": inbound is not None,
+                         "private_chat_status": await inbound.status(actor) if inbound is not None else "not_enabled",
                          "local_personal_entry": not registry.manages(actor) and
                          os.getenv("DARAOS_ENABLE_MANAGED_PERSONAL") == "1"}
 
@@ -280,13 +304,21 @@ def routes(system):
     async def add_bot(payload: BotIn, request: Request):
         actor = request.state.actor
         await bot_manager().add(actor, payload.name, payload.app_id, payload.app_secret.get_secret_value(),
-                                payload.recipient)
+                                payload.recipient, upgrade_deployment=payload.upgrade_deployment)
         return await bot_view(actor)
 
     @router.post("/me/feishu/bots/{bot_id}/verify")
     async def verify_bot(bot_id: str, payload: BotCode, request: Request):
         actor = request.state.actor
         await bot_manager().verify(actor, bot_id, payload.code)
+        return await bot_view(actor)
+
+    @router.post("/me/feishu/bots/{bot_id}/inbound")
+    async def update_bot_inbound(bot_id: str, payload: BotInbound, request: Request):
+        if getattr(getattr(system, "dialogue", None), "feishu_inbound", None) is None:
+            raise InvalidTransition("此运行实例尚未启用飞书私聊问答。")
+        actor = request.state.actor
+        await bot_manager().set_inbound(actor, bot_id, payload.enabled)
         return await bot_view(actor)
 
     @router.post("/me/feishu/bots/{bot_id}/{action}")

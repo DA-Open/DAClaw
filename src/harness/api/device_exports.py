@@ -10,17 +10,21 @@ from .local_devices import _evidence_body, _evidence_key
 
 PREFIX = "/device/v1/exports"
 EXPORT_CALLS = frozenset(("POST", PREFIX + "/" + name) for name in (
-    "prepare", "prepare-revision", "decision", "content", "begin-write", "receipt", "status",
+    "prepare", "prepare-revision", "revision-preview", "decision", "content", "begin-write", "receipt", "status",
+    "report-copy",
 ))
 _DIGEST = r"^[a-f0-9]{64}$"
 
 
-class Target(BaseModel):
+class RevisionSource(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     conversation_id: str = Field(pattern=r"^conv_[a-f0-9]{32}$")
     message_id: str = Field(pattern=r"^msg_[a-f0-9]{32}:assistant$")
     binding_id: str = Field(pattern=r"^workspace_[a-f0-9]{32}$")
+
+
+class Target(RevisionSource):
     destination_digest: str = Field(pattern=_DIGEST)
 
 
@@ -30,6 +34,14 @@ class Prepare(Target):
 
 class PrepareRevision(Target):
     base_sha256: str = Field(pattern=_DIGEST)
+
+
+class RevisionPreview(RevisionSource):
+    base_sha256: str = Field(pattern=_DIGEST)
+
+
+class ReportCopy(RevisionSource):
+    artifact_id: str = Field(pattern=r"^art_[a-f0-9]{32}$")
 
 
 class Intent(BaseModel):
@@ -77,6 +89,18 @@ def routes(exports):
         return await exports.prepare_revision(
             request.state.actor, request.state.local_device, _evidence_key(key), **body.model_dump(),
         )
+
+    @router.post(PREFIX + "/revision-preview")
+    async def revision_preview(request: Request, response: Response):
+        body = await _evidence_body(request, RevisionPreview, 4096)
+        response.headers["Cache-Control"] = "no-store"
+        return await exports.revision_preview(request.state.actor, request.state.local_device, **body.model_dump())
+
+    @router.post(PREFIX + "/report-copy")
+    async def report_copy(request: Request, response: Response):
+        body = await _evidence_body(request, ReportCopy, 4096)
+        response.headers["Cache-Control"] = "no-store"
+        return await exports.report_copy(request.state.actor, request.state.local_device, **body.model_dump())
 
     @router.post(PREFIX + "/decision")
     async def decision(request: Request, response: Response):

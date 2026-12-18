@@ -1,42 +1,51 @@
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { BookOpen, CalendarCheck, ChevronLeft, Clock3, ExternalLink, Globe, Plus } from "lucide-react";
+import { BookOpen, CalendarCheck, ChevronLeft, Clock3, CloudSun, ExternalLink, Globe, Plus } from "lucide-react";
+import { WeatherEditor } from "./HarnessWeatherEditor";
+import { weatherScope, type WeatherSource } from "./harnessWeather";
 import { Dialog } from "./components";
 import { WebWatches } from "./HarnessAttentionPage";
 import { HarnessScheduledSuggestions } from "./HarnessScheduledSuggestions";
-import { pathId } from "./harnessClient";
+import { key, pathId } from "./harnessClient";
 import type { HarnessClient } from "./harnessClient";
 import { daraMessagePath } from "./historyAnchor";
 import "./harness-scheduled-tasks.css";
 
 const base = "/me/scheduled-tasks";
 const taskPath = (id: string) => base + "/" + pathId(id);
-type Kind = "web_change" | "paper_search" | "web_search";
+type PublicKind = "web_change" | "paper_search" | "web_search";
+type Kind = PublicKind | "local_workspace";
 type Repeat = "once" | "interval" | "daily" | "weekly";
 type Schedule = { kind: Repeat; timezone: string; at?: string; interval_minutes?: number; local_time?: string; weekday?: number };
 type Delivery = { web: boolean; feishu: boolean; send_local_time?: string | null };
-type Spec = { name: string; instruction: string; kind: Kind; source: { url?: string; query?: string; lookback_days?: number };
+export type ScheduleSpec = { name: string; instruction: string; kind: Kind;
+  source: { url?: string; query?: string; lookback_days?: number; weather?: WeatherSource; briefing?: boolean };
   schedule: Schedule; delivery: Delivery; model_profile_id: string | null; use_preferences?: boolean };
 type Group = "enabled" | "paused" | "completed";
-type Task = Spec & { id: string; status: Group; next_run_at: string | null; last_run_at?: string | null; last_status?: string };
-type Listing = { items: Task[]; can_schedule: boolean; unavailable_reason?: string | null };
+type Spec = ScheduleSpec;
+export type ScheduledTask = Spec & { id: string; status: Group; next_run_at: string | null; last_run_at?: string | null; last_status?: string };
+type Task = ScheduledTask;
+type Listing = { items: Task[]; can_schedule: boolean; unavailable_reason?: string | null;
+  daily_weather?: 1; can_schedule_weather?: boolean; contextual_briefing?: 1 };
 type Preview = { spec: Spec | null; needs_clarification: string | null };
 type Source = { id?: string; title: string; url: string; published?: string };
 type Run = { id: string; scheduled_at: string; created_at: string; status: string; summary: string;
-  sources: Source[]; message_id?: string | null; delivery: { web: string; feishu: string } };
+  sources: Source[]; message_id?: string | null; delivery: { web: string; feishu: string };
+  workspace_wait?: { conversation_id: string; wait_id: string } };
 type Runs = { items: Run[]; next_before?: string | null };
 type Profile = { id: string; name: string };
 type Draft = { instruction: string; repeat: Repeat | "auto"; timezone: string; localDateTime: string; clock: string;
   interval: number; weekday: number; delivery: Delivery; modelId: string; usePreferences: boolean };
-type Editor = { task?: Task; template?: Kind };
-const kinds = { web_search: "网页搜索", web_change: "网页变化", paper_search: "论文推荐" } as const;
+type Editor = { task?: Task; template?: PublicKind | "daily_weather" };
+const kinds = { web_search: "网页搜索", web_change: "网页变化", paper_search: "论文推荐", local_workspace: "等待本机" } as const;
 const repeats = { once: "仅一次", interval: "按间隔", daily: "每天", weekly: "每周" } as const;
 const groups = { enabled: "已开启", paused: "已暂停", completed: "已完成" } as const;
 const weekdays = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"];
 const outcomes: Record<string, string> = {
   baseline: "已建立对照", unchanged: "没有新内容", changed: "发现变化", recommended: "找到新论文",
   searched: "找到网页来源", no_results: "没有匹配结果", error: "运行失败", skipped: "已跳过", paused: "已暂停",
+  waiting_local: "等待原设备", submitted: "已交给原会话", revoked: "原授权已失效", expired: "本次已过期", cancelled: "已取消",
 };
 const channel: Record<string, string> = {
   sent: "平台已受理", succeeded: "平台已受理", failed: "投递失败", pending: "等待投递",
@@ -93,7 +102,7 @@ function summary(schedule: Schedule) {
   return "每天 " + schedule.local_time;
 }
 
-function initialDraft(task?: Spec, template?: Kind): Draft {
+function initialDraft(task?: Spec, template?: Editor["template"]): Draft {
   const timezone = task?.schedule.timezone ?? defaultZone;
   return {
     instruction: task?.instruction ?? (template === "web_change" ? "关注这个公开网页，正文有变化时提醒我：" :
@@ -103,7 +112,7 @@ function initialDraft(task?: Spec, template?: Kind): Draft {
     localDateTime: localValue(task?.schedule.at ? new Date(task.schedule.at) : new Date(Date.now() + 3600000), timezone),
     clock: task?.schedule.local_time ?? "09:00", interval: task?.schedule.interval_minutes ?? 240,
     weekday: task?.schedule.weekday ?? 1, delivery: task?.delivery ?? { web: true, feishu: false },
-    modelId: task?.model_profile_id ?? "", usePreferences: !!task?.use_preferences,
+    modelId: task?.model_profile_id ?? "", usePreferences: task?.kind === "paper_search" && !!task.use_preferences,
   };
 }
 
@@ -122,17 +131,19 @@ function settings(draft: Draft) {
   return { instruction: draft.instruction.trim(), schedule, delivery, model_profile_id: draft.modelId || null };
 }
 
-function EditorForm({ client, editor, close, onSaved }: {
-  client: HarnessClient; editor: Editor; close: () => void; onSaved: (task: Task) => void;
+function EditorForm({ client, editor, close, onSaved, contextualBriefing }: {
+  client: HarnessClient; editor: Editor; close: () => void; onSaved: (task: Task) => void; contextualBriefing: boolean;
 }) {
   const [draft, setDraft] = useState(() => initialDraft(editor.task, editor.template));
   const [spec, setSpec] = useState<Spec | undefined>(editor.task);
+  const [briefingPreferences, setBriefingPreferences] = useState(!!editor.task?.source.briefing && !!editor.task.use_preferences);
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [profilesIssue, setProfilesIssue] = useState("");
   const [busy, setBusy] = useState<"preview" | "save">();
   const [error, setError] = useState("");
   const operation = useRef(false);
   const trigger = useRef<HTMLHeadingElement>(null);
+  const submission = useRef<{ body: string; id: string } | null>(null);
   useEffect(() => {
     const abort = new AbortController();
     void client.get<{ items: Profile[] }>("/me/model/profiles", abort.signal).then(value => {
@@ -143,7 +154,10 @@ function EditorForm({ client, editor, close, onSaved }: {
 
   function patch(next: Partial<Draft>, needsReview = false) {
     setDraft(value => ({ ...value, ...next }));
-    if (needsReview) setSpec(undefined);
+    if (needsReview) {
+      setSpec(undefined);
+      setBriefingPreferences(false);
+    }
     setError("");
   }
   async function submit(event: FormEvent<HTMLFormElement>, intent: "preview" | "save") {
@@ -159,14 +173,24 @@ function EditorForm({ client, editor, close, onSaved }: {
           setError(result.needs_clarification || "请补充任务主题或公开网页地址。");
           return;
         }
-        setSpec(result.spec);
+        const source = { ...result.spec.source };
+        delete source.briefing;
+        setSpec({ ...result.spec, source });
+        setBriefingPreferences(false);
         if (draft.repeat === "auto") setDraft(initialDraft(result.spec));
         window.requestAnimationFrame(() => trigger.current?.focus());
       } else if (spec) {
         const { kind, name, source } = spec;
+        const usePreferences = kind === "paper_search" ? draft.usePreferences
+          : kind === "web_search" && source.briefing === true && briefingPreferences;
+        const plan = { ...input, schedule: input.schedule ?? spec.schedule, kind, name, source,
+          use_preferences: usePreferences };
+        const body = JSON.stringify(plan);
+        if (source.briefing && !editor.task && submission.current?.body !== body) {
+          submission.current = { body, id: key() };
+        }
         const result = await client.write<Task>(editor.task ? taskPath(editor.task.id) : base,
-          editor.task ? "PATCH" : "POST", { ...input, schedule: input.schedule ?? spec.schedule, kind, name, source,
-            use_preferences: kind === "paper_search" && draft.usePreferences });
+          editor.task ? "PATCH" : "POST", plan, source.briefing && !editor.task ? submission.current?.id : undefined);
         onSaved(result);
       }
     } catch (problem) { setError(errorText(problem)); }
@@ -235,11 +259,14 @@ function EditorForm({ client, editor, close, onSaved }: {
           <label className="dara-scheduled-control">名称<input required maxLength={120} value={spec.name}
             onChange={event => setSpec({ ...spec, name: event.target.value })} /></label>
           <label className="dara-scheduled-control">任务类型<select aria-label="任务类型" value={spec.kind} onChange={event => {
-            const kind = event.target.value as Kind;
+            const kind = event.target.value as PublicKind;
+            setBriefingPreferences(false);
+            patch({ usePreferences: false });
             setSpec({ ...spec, kind, source: kind === "web_change" ? { url: "" } : {
               query: "", ...(kind === "paper_search" && { lookback_days: 7 }),
             } });
-          }}>{Object.entries(kinds).map(([value, text]) => <option key={value} value={value}>{text}</option>)}</select></label>
+          }}>{Object.entries(kinds).filter(([value]) => value !== "local_workspace")
+            .map(([value, text]) => <option key={value} value={value}>{text}</option>)}</select></label>
           {spec.kind === "web_change" ? <label className="dara-scheduled-control">公开网页地址<input type="url" required
             value={spec.source.url ?? ""} maxLength={2048} placeholder="https://…" onChange={event => setSpec({ ...spec, source: { url: event.target.value } })} /></label> :
             <><label className="dara-scheduled-control">{spec.kind === "paper_search" ? "arXiv 搜索主题" : "公开搜索主题"}<input required value={spec.source.query ?? ""} maxLength={180}
@@ -248,6 +275,27 @@ function EditorForm({ client, editor, close, onSaved }: {
               value={spec.source.lookback_days ?? 7} onChange={event => setSpec({ ...spec,
                 source: { ...spec.source, lookback_days: Number(event.target.value) },
               })} /></label>}</>}
+          {contextualBriefing && spec.kind === "web_search" && !spec.delivery.send_local_time && !spec.source.weather && <div className="dara-scheduled-briefing">
+            <label>
+              <input type="checkbox" checked={spec.source.briefing === true} onChange={event => {
+                const source = { ...spec.source };
+                if (event.target.checked) source.briefing = true;
+                else {
+                  delete source.briefing;
+                  setBriefingPreferences(false);
+                }
+                setSpec({ ...spec, source });
+              }} />每期重新核实并给建议
+            </label>
+            {spec.source.briefing === true && <>
+              <label>
+                <input type="checkbox" checked={briefingPreferences}
+                  onChange={event => setBriefingPreferences(event.target.checked)}
+                  aria-describedby="dara-briefing-privacy" />允许用已确认的个人偏好筛选建议
+              </label>
+              <p id="dara-briefing-privacy" className="dara-scheduled-muted">个人偏好仅用于筛选建议，不会发送给搜索引擎。</p>
+            </>}
+          </div>}
         </section>}
       </fieldset>
       {error && <p role="alert" className="dara-danger-text">{error}</p>}
@@ -309,18 +357,23 @@ function TaskDetails({ task, client, revision, edit, pause, remove, back, disabl
   return <section className="dara-scheduled-detail" aria-label={task.name}>
     <header className="dara-scheduled-detail-head">
       <button type="button" className="dara-secondary dara-scheduled-back" onClick={back}><ChevronLeft size={15} />任务列表</button>
-      <div><p className="dara-scheduled-muted">{kinds[task.kind]} · {groups[task.status]}</p><h2>{task.name}</h2></div>
+      <div><p className="dara-scheduled-muted">{task.source.weather ? "每日天气" : kinds[task.kind]} · {task.kind === "local_workspace" && task.status === "completed"
+        ? "已到计划时间" : groups[task.status]}</p><h2>{task.name}</h2></div>
       <div className="dara-scheduled-actions">
         {task.status !== "completed" && <button type="button" disabled={disabled} className="dara-secondary" onClick={pause}>
           {task.status === "paused" ? "恢复" : "暂停"}</button>}
-        <button type="button" disabled={disabled} className="dara-secondary" onClick={edit}>编辑</button>
+        {task.kind !== "local_workspace" && <button type="button" disabled={disabled} className="dara-secondary" onClick={edit}>编辑</button>}
         <button type="button" disabled={disabled} className="dara-secondary" onClick={remove}>删除</button>
       </div>
     </header>
     <div className="dara-scheduled-plan-info"><p>{task.instruction}</p>
       {address && <a href={address} target="_blank" rel="noreferrer">{address} <ExternalLink size={13} /></a>}
       {task.kind === "paper_search" && task.source.query && <p className="dara-scheduled-muted">arXiv · {task.source.query} · 最近 {task.source.lookback_days} 天</p>}
-      {task.kind === "web_search" && task.source.query && <p className="dara-scheduled-muted">{task.source.query}</p>}
+      {task.source.weather ? <p className="dara-scheduled-muted">{weatherScope(task.source.weather, !!task.use_preferences)}</p>
+        : task.kind === "web_search" && task.source.query && <p className="dara-scheduled-muted">{task.source.query}</p>}
+      {task.kind === "web_search" && !task.source.weather && task.source.briefing && <p className="dara-scheduled-muted">
+        每期重新核实并给建议{task.use_preferences && " · 使用已确认的个人偏好"}
+      </p>}
       <p className="dara-scheduled-muted"><Clock3 size={14} /> {summary(task.schedule)} · {task.schedule.timezone}
         {task.delivery.send_local_time && " · " + task.delivery.send_local_time + " 汇总通知"}</p>
       {task.next_run_at && task.status === "enabled" &&
@@ -335,6 +388,8 @@ function TaskDetails({ task, client, revision, edit, pause, remove, back, disabl
         <div className="dara-scheduled-run-top"><strong>{outcomes[run.status] ?? run.status}</strong>
           <time dateTime={run.created_at}>{dateValue(run.created_at, task.schedule.timezone)}</time></div>
         <p>{run.summary}</p>
+        {run.workspace_wait && <Link to={"/chat/" + pathId(run.workspace_wait.conversation_id) +
+          "?message=" + pathId(run.workspace_wait.wait_id + ":assistant")}>打开原会话</Link>}
         {run.sources.length > 0 && <ul>{run.sources.map(source => {
           const url = safeLink(source.url);
           return <li key={source.id || source.url}>{url ? <a href={url} target="_blank" rel="noreferrer">
@@ -355,11 +410,14 @@ function TaskDetails({ task, client, revision, edit, pause, remove, back, disabl
 }
 
 export function HarnessScheduledTasks({ client, openMessage }: { client: HarnessClient; openMessage: (id: string) => void }) {
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const weatherFromChat = searchParams.get("new") === "weather";
   const taskFromLink = searchParams.get("task") ?? undefined;
   const [listing, setListing] = useState<Listing>();
   const [selected, setSelected] = useState(taskFromLink);
-  const [editor, setEditor] = useState<Editor>();
+  const [manualEditor, setEditor] = useState<Editor>();
+  const canScheduleWeather = listing?.daily_weather === 1 && (listing.can_schedule_weather ?? listing.can_schedule);
+  const editor = manualEditor ?? (weatherFromChat && canScheduleWeather ? { template: "daily_weather" as const } : undefined);
   const [deleteTask, setDeleteTask] = useState<Task>();
   const [error, setError] = useState("");
   const [actionError, setActionError] = useState("");
@@ -391,9 +449,18 @@ export function HarnessScheduledTasks({ client, openMessage }: { client: Harness
     return () => { abort.abort(); window.clearTimeout(timer); document.removeEventListener("visibilitychange", onVisibility); };
   }, [client, revision]);
 
+  function closeEditor() {
+    setEditor(undefined);
+    if (weatherFromChat) {
+      const next = new URLSearchParams(searchParams);
+      next.delete("new");
+      setSearchParams(next, { replace: true });
+    }
+  }
+
   function update(task: Task) {
     setListing(value => value && { ...value, items: [task, ...value.items.filter(item => item.id !== task.id)] });
-    setSelected(task.id); setEditor(undefined); setMobileDetail(true); setRevision(value => value + 1);
+    setSelected(task.id); closeEditor(); setMobileDetail(true); setRevision(value => value + 1);
   }
   async function mutate(task: Task, mode: "pause" | "delete") {
     if (change.current) return;
@@ -415,9 +482,13 @@ export function HarnessScheduledTasks({ client, openMessage }: { client: Harness
         <button type="button" className="dara-primary" disabled={!listing?.can_schedule || busy} onClick={() => setEditor({})}>
           <Plus size={16} />新建任务</button>
       </div>
+      {listing?.daily_weather === 1 && <button type="button" className="dara-secondary dara-scheduled-weather-entry"
+        disabled={!canScheduleWeather || busy} onClick={() => setEditor({ template: "daily_weather" })}>
+        <CloudSun size={17} />每日天气</button>}
       {error && <p role="alert">{error} <button type="button" className="dara-secondary" onClick={() => setRevision(v => v + 1)}>重新读取</button></p>}
       {!listing && !error && <p role="status">正在读取任务…</p>}
       {listing?.unavailable_reason && <p role="status" className="dara-scheduled-muted">{listing.unavailable_reason}</p>}
+      {weatherFromChat && listing && !canScheduleWeather && <p role="status" className="dara-scheduled-muted">当前环境无法创建每日天气。</p>}
       {listing && Object.entries(groups).map(([value, label]) => {
         const tasks = listing.items.filter(task => task.status === value);
         return <section className="dara-scheduled-group" key={value} aria-label={label}><h2>{label}</h2>
@@ -449,8 +520,11 @@ export function HarnessScheduledTasks({ client, openMessage }: { client: Harness
         </section>}
       {!deleteTask && actionError && <p role="alert" className="dara-scheduled-action-error">{actionError}</p>}
     </div>
-    {editor && <EditorForm editor={editor} client={client} close={() => setEditor(undefined)} onSaved={update} />}
-    {deleteTask && <Dialog title="删除定时任务" className="dara-scheduled-dialog" close={() => { if (!busy) setDeleteTask(undefined); }}>
+    {editor && (editor.template === "daily_weather" || editor.task?.source.weather
+      ? <WeatherEditor task={editor.task} client={client} zones={zones} defaultZone={defaultZone} close={closeEditor} onSaved={update} />
+      : <EditorForm editor={editor} client={client} close={closeEditor} onSaved={update}
+        contextualBriefing={listing?.contextual_briefing === 1} />)}
+    {deleteTask && <Dialog title="删除定时任务" className="dara-scheduled-dialog dara-scheduled-confirm" close={() => { if (!busy) setDeleteTask(undefined); }}>
       <section className="dara-scheduled-delete">
         <p>删除「{deleteTask.name}」和它的运行记录？</p>
         {actionError && <p role="alert" className="dara-danger-text">{actionError}</p>}

@@ -1,5 +1,7 @@
 # DAClaw macOS App and DMG
 
+For the separate DaraOS Electron client, see [DaraOS for macOS](DaraOS-Desktop.md).
+
 This folder builds the familiar macOS distribution shape:
 
 ```text

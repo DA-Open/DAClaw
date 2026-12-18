@@ -21,11 +21,12 @@ function describeError(problem: unknown, apiKey?: string) {
   return apiKey && message.includes(apiKey) ? "服务未能完成操作，请核对模型配置后再试。" : message;
 }
 
-function ModelEditor({ client, profile, active, busy, run, save, cancel }: {
+function ModelEditor({ client, profile, active, busy, localMode, run, save, cancel }: {
   client: HarnessClient;
   profile?: ModelProfile;
   active: boolean;
   busy: boolean;
+  localMode: boolean;
   run: (action: () => Promise<void>, success?: string, sensitive?: string) => Promise<void>;
   save: (body: ModelDraft) => Promise<void>;
   cancel: () => void;
@@ -53,7 +54,10 @@ function ModelEditor({ client, profile, active, busy, run, save, cancel }: {
       onChange={event => setName(event.target.value)} placeholder="例如 工作模型" /></label>
     <label>模型服务 URL<input type="url" maxLength={512} value={url} required disabled={busy} spellCheck={false}
       onChange={event => { setUrl(event.target.value); setAvailable(undefined); }} placeholder="https://api.example.com/v1" /></label>
-    <p className="dara-settings-description">填写兼容 OpenAI Chat Completions 的服务基础 URL。</p>
+    <p className="dara-settings-description">{localMode
+      ? "填写可从本机直连的公网 HTTPS（443 端口）基础 URL，服务需兼容 OpenAI Chat Completions。"
+      : "填写兼容 OpenAI Chat Completions 的服务基础 URL。"}</p>
+    {localMode && <p className="dara-settings-description">模型请求不使用系统代理，也不支持 localhost、回环地址或本机 API。</p>}
     <label>API 密钥<input type="password" autoComplete="new-password" maxLength={512} value={secret}
       required={keyRequired} disabled={busy} placeholder={keyRequired ? "输入此服务的 API 密钥" : "留空保留原密钥"}
       onChange={event => { setSecret(event.target.value); setAvailable(undefined); }} /></label>
@@ -85,7 +89,7 @@ function ModelEditor({ client, profile, active, busy, run, save, cancel }: {
   </form>;
 }
 
-export function HarnessModelSettings({ client }: { client: HarnessClient }) {
+export function HarnessModelSettings({ client, localMode = false }: { client: HarnessClient; localMode?: boolean }) {
   const [view, setView] = useState<Profiles>();
   const [reload, setReload] = useState(0);
   const [panel, setPanel] = useState<Panel>();
@@ -161,7 +165,8 @@ export function HarnessModelSettings({ client }: { client: HarnessClient }) {
       </button>
     </div>
     {view.selection_required && <p className="dara-model-attention" role="status">
-      当前没有启用的个人模型。启用一条配置后，可继续普通文本聊天和 Dara 对话。
+      {localMode ? "当前没有启用的个人模型。添加服务地址和密钥后，可使用聊天和需要模型的数据任务。"
+        : "当前没有启用的个人模型。启用一条配置后，可继续普通文本聊天和 Dara 对话。"}
     </p>}
     <ul className="dara-model-list" aria-label="已保存的模型配置">
       {view.items.map(profile => {
@@ -195,17 +200,19 @@ export function HarnessModelSettings({ client }: { client: HarnessClient }) {
       title={panel.kind === "add" ? "添加模型配置" : panel.kind === "edit" ? "编辑模型配置" : "删除模型配置"}>
       {panel.kind === "delete" ? <div className="dara-dialog-form">
         <p>删除「{panel.profile.name}」及其保存的密钥？</p>
-        {panel.profile.id === view.active_id && <p>删除当前配置后，普通文本聊天和 Dara 对话需要重新启用个人模型。系统不会自动启用其他服务。</p>}
+        {panel.profile.id === view.active_id && <p>{localMode
+          ? "删除当前配置后，需要模型的聊天和数据任务须重新启用个人模型。"
+          : "删除当前配置后，普通文本聊天和 Dara 对话需要重新启用个人模型。系统不会自动启用其他服务。"}</p>}
         <div className="dara-settings-form-actions">
           <button type="button" className="dara-secondary" disabled={busy} onClick={() => show()}>取消</button>
-          <button type="button" className="dara-primary" disabled={busy} onClick={() => {
+          <button type="button" className="dara-primary dara-confirm-delete" disabled={busy} onClick={() => {
             void run(async () => {
               setView(await client.write<Profiles>(profilePath(panel.profile.id), "DELETE"));
               setPanel(undefined);
             }, "模型配置已删除。");
           }}>确认删除</button>
         </div>
-      </div> : <ModelEditor client={client} profile={panel.kind === "edit" ? panel.profile : undefined}
+      </div> : <ModelEditor client={client} profile={panel.kind === "edit" ? panel.profile : undefined} localMode={localMode}
         active={panel.kind === "edit" && panel.profile.id === view.active_id} busy={busy} run={run} save={save} cancel={() => show()} />}
       {notice}
     </Dialog>}

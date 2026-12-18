@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol
 
@@ -51,7 +51,9 @@ from ..interfaces import ArtifactStore
 from ..personal.memory_lookup import analysis_pack, effective_acceptance
 from ..storage.repositories import ArtifactRepository, Repositories
 from .checkers import query_evidence
-from .checkers.analysis_artifacts import chart_provenance, report_numbers
+from .checkers.analysis_artifacts import (
+    GRAIN_OUTPUT_CHECK, GRAIN_REVIEW_CHECK, GRAIN_REVIEW_TEXT, chart_provenance, report_numbers,
+)
 
 CHECKER_VERSION = "verifier@1"
 PASSED, FAILED, INCONCLUSIVE = VerificationStatus.PASSED, VerificationStatus.FAILED, VerificationStatus.INCONCLUSIVE
@@ -71,6 +73,8 @@ class CheckContext:
     artifacts: ArtifactStore
     actions: Sequence[Action] = ()
     artifact_records: ArtifactRepository | None = None
+    grain_review_refs: set[str] = field(default_factory=set)
+    grain_review_outputs: set[str] | None = None
 
     def target_names(self, spec: CheckSpec) -> list[str]:
         """Artifacts a document check applies to: ``artifact`` / ``artifacts``
@@ -351,6 +355,11 @@ class CapabilityVerifier:
             for required in pack.required_checks:
                 if required not in scheduled:
                     checks.append(await self._run(CheckSpec(id=required), ctx, pack, unverified))
+            if ctx.grain_review_refs:
+                checks.append(_result(GRAIN_REVIEW_CHECK, PASSED, GRAIN_REVIEW_TEXT, sorted(ctx.grain_review_refs)))
+            if ctx.grain_review_outputs is not None:
+                checks.append(_result(GRAIN_OUTPUT_CHECK, PASSED, "identified rendered outputs requiring grain review",
+                                      sorted(ctx.grain_review_outputs)))
 
         # The pack's result schema only checks the shape of the claim. A task
         # whose acceptance asks for nothing (no required artifacts, no checks,

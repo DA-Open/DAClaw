@@ -12,10 +12,21 @@ import sqlite3
 import time
 
 from harness.api.auth import token_digest
+from harness.api.device_exports import EXPORT_CALLS
+from harness.api.fixed_jobs import FIXED_JOB_CALLS
+from harness.api.local_devices import DEVICE_CALLS, EVIDENCE_CALLS, PAIR_CALL, WAIT_CALLS
+from harness.api.table_sync import SYNC_CALLS
+from harness.api.workspace_pages import SNAPSHOT_CALLS
+from .local_device_session import LOCAL_BRIDGE_PROBE
 
 
 _PAIRING_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
 _PAIRING_PATTERN = re.compile(r"[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{8}")
+_PERSONAL_DEVICE_PREFIX = "/personal-device"
+_PERSONAL_DEVICE_CALLS = (
+    {PAIR_CALL} | DEVICE_CALLS | EVIDENCE_CALLS | WAIT_CALLS | SYNC_CALLS | SNAPSHOT_CALLS | EXPORT_CALLS | FIXED_JOB_CALLS
+    | {LOCAL_BRIDGE_PROBE}
+)
 
 
 def _prepare(database):
@@ -40,8 +51,10 @@ class LoopbackPersonalSession:
     endpoint = "/me/browser-session"
     safe_methods = {"GET", "HEAD", "OPTIONS"}
 
-    def __init__(self, normal, personal, bearer: str, database: Path, authority: str, *, web_login=False):
+    def __init__(self, normal, personal, bearer: str, database: Path, authority: str, *,
+                 web_login=False, browser_can_mint=True):
         self.web_login = web_login
+        self.browser_can_mint = browser_can_mint
         self.normal = normal
         self.personal = personal
         self.bearer = bearer
@@ -95,7 +108,10 @@ class LoopbackPersonalSession:
         if method == "GET":
             if by_cookie:
                 self._persist(value)
-            await self._respond(send, 200, {"available": explicit or by_cookie, "remembered": by_cookie or (explicit and valid), "pairing": not explicit},
+            values = {"available": explicit or by_cookie, "remembered": by_cookie or (explicit and valid), "pairing": not explicit}
+            if not self.browser_can_mint:
+                values["pairing_admin"] = explicit
+            await self._respond(send, 200, values,
                                 self._cookie_header(value, self.lifetime) if by_cookie else None)
         elif not valid_origin:
             await self._respond(send, 403, {"message": "请从本机 DaraOS 页面操作。"})
@@ -153,6 +169,19 @@ class LoopbackPersonalSession:
         if scope["type"] != "http":
             await self.normal(scope, receive, send)
             return
+        path = scope["path"]
+        if self.web_login and (path == _PERSONAL_DEVICE_PREFIX or path.startswith(_PERSONAL_DEVICE_PREFIX + "/")):
+            device_path = path.removeprefix(_PERSONAL_DEVICE_PREFIX)
+            if (scope["method"], device_path) not in _PERSONAL_DEVICE_CALLS:
+                await self._respond(send, 404, {"message": "未找到设备接口。"})
+                return
+            # The device API still owns transport checks and both credentials.
+            headers = [(name, value) for name, value in scope["headers"] if name != b"cookie"]
+            await self.personal(
+                scope | {"path": device_path, "raw_path": device_path.encode("ascii"), "headers": headers},
+                receive, send,
+            )
+            return
         headers = dict(scope["headers"])
         auth = headers.get(b"authorization", b"")
         explicit = auth.startswith(b"Bearer ") and compare_digest(token_digest(auth[7:].decode("latin-1")), self.fingerprint)
@@ -169,7 +198,7 @@ class LoopbackPersonalSession:
                                 re.search(rb"(?:^|;\s*)dara_web_session=", headers.get(b"cookie", b"")))):
             await self.personal(scope, receive, send)
         elif scope["path"] == "/me/browser-pairing/code" and local_browser:
-            if method == "POST" and valid_origin and (explicit or by_cookie):
+            if method == "POST" and valid_origin and (explicit or by_cookie and self.browser_can_mint):
                 await self._respond(send, 200, {"code": mint_pairing_code(self.database)})
             else:
                 await self._respond(send, 403, {"message": "请在已连接的本人网页生成配对码。"})

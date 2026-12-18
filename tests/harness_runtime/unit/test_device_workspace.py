@@ -186,6 +186,41 @@ def test_active_writer_cannot_supply_mixed_file_content(tmp_path, monkeypatch):
     assert workspace.find_evidence(root, question)[0]["text"] == "待复核箱数：23"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX timestamp collision during a descriptor read")
+def test_same_tick_rewrite_cannot_mix_two_chunks(tmp_path, monkeypatch):
+    root = _project(tmp_path)
+    old = b"old-header\nold-body\n"
+    new = b"new-header\nnew-body\n"
+    path = _write(root, "notes.txt", old)
+    initial = path.stat()
+    real_read, real_stat, real_fstat = os.read, os.stat, os.fstat
+    rewritten = False
+
+    def same_tick(info):
+        # A same-size write with restored mtime can share the original ctime tick.
+        return initial if os.path.samestat(initial, info) else info
+
+    def change_between_chunks(fd, amount):
+        nonlocal rewritten
+        chunk = real_read(fd, amount)
+        if not rewritten and os.path.samestat(initial, real_fstat(fd)):
+            assert chunk == b"old-header\n"
+            path.write_bytes(new)
+            os.utime(path, ns=(initial.st_atime_ns, initial.st_mtime_ns))
+            rewritten = True
+        return chunk
+
+    with monkeypatch.context() as patch:
+        patch.setattr(workspace, "_CHUNK_BYTES", len(b"old-header\n"))
+        patch.setattr(os, "stat", lambda *a, **kw: same_tick(real_stat(*a, **kw)))
+        patch.setattr(os, "fstat", lambda fd: same_tick(real_fstat(fd)))
+        patch.setattr(os, "read", change_between_chunks)
+        with pytest.raises(workspace.WorkspaceReadError, match="named local text could not be read"):
+            workspace.find_evidence(root, "notes.txt 的内容是什么？")
+        assert rewritten
+    assert path.read_bytes() == new
+
+
 def test_limits_raise_without_returning_incomplete_results(tmp_path, monkeypatch):
     root = _project(tmp_path)
     _write(root, "交接.txt", "西库异常：封条破损")

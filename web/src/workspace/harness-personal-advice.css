@@ -1,0 +1,25 @@
+.dara-personal-advice-form fieldset {
+  display: grid;
+  gap: 10px;
+}
+.dara-personal-advice-form .dara-advice-consent {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.dara-personal-advice-form input[type="checkbox"] { width: auto; min-height: 0; }
+.dara-personal-advice-form :is(select, textarea) {
+  width: 100%;
+  padding: 8px;
+  border: 1px solid var(--dara-line);
+  border-radius: 8px;
+  background: var(--dara-side);
+  color: var(--dara-ink);
+}
+.dara-personal-advice-form fieldset > button { justify-self: start; margin: 0 0 4px; }
+.dara-scheduled-weather-entry {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 16px;
+}

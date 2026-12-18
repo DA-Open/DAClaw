@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { Database, FileSpreadsheet, Image, Search, X } from "lucide-react";
+import { Database, FileSpreadsheet, FileText, Image, Search, X } from "lucide-react";
 import { sourceKindFor } from "./harnessComposer";
 import type { ComposerSkill, ComposerSkillId, SourceKind } from "./harnessComposer";
 import "./harness-composer-menus.css";
@@ -59,9 +59,10 @@ export function ComposerPopover({ kind, close, children }: { kind: ComposerMenu;
     }}>{children}</div>;
 }
 
-export function AttachmentMenu({ singleTable, canAddTable, canAddImage, hasProject, selectFile, selectProject, skills, selectSkill, selected, loading, error, retry }: {
+export function AttachmentMenu({ singleTable, canAddTable, canAddImage, hasProject, selectFile, selectProject, selectText, textUnavailable, skills, selectSkill, selected, loading, error, retry }: {
   singleTable: boolean; canAddTable: boolean; canAddImage: boolean; hasProject: boolean; selectFile: (kind: SourceKind) => void;
   selectProject: () => void; skills: ComposerSkill[]; selectSkill: (skill: ComposerSkillId) => void; selected?: ComposerSkillId;
+  selectText: () => void; textUnavailable: string;
   loading: boolean; error: string; retry: () => void;
 }) {
   const plugins = skills.filter(skill => skill.enabled && sourceKindFor(skill.id));
@@ -70,12 +71,16 @@ export function AttachmentMenu({ singleTable, canAddTable, canAddImage, hasProje
       <h3>添加</h3>
       {canAddTable && <button type="button" className="dara-harness-menu-row" onClick={() => selectFile("table")}><FileSpreadsheet size={17} />选择本机数据表</button>}
       {canAddImage && <button type="button" className="dara-harness-menu-row" onClick={() => selectFile("image")}><Image size={17} />选择本机图片</button>}
+      {(canAddTable || canAddImage) && <p>添加数据表或图片会上传副本，不会关联本机文件夹。</p>}
+      <button type="button" className="dara-harness-menu-row" aria-label="引用文本文件" aria-describedby="dara-text-quote-help"
+        disabled={Boolean(textUnavailable)} onClick={selectText}>
+        <FileText size={17} /><span><strong>引用文本文件</strong><small id="dara-text-quote-help">{textUnavailable || "TXT 或 MD，先预览再确认发送"}</small></span>
+      </button>
       {canAddTable && hasProject && <button type="button" className="dara-harness-menu-row" onClick={selectProject}><Database size={17} />选择项目数据表</button>}
       {canAddTable && singleTable && <p>本机单表预览每次处理一张表。跨表分析需要支持多表的部署模型。</p>}
       {canAddTable && !hasProject && <p>已绑定的数据表可在所属项目的对话中选择。</p>}
       {loading && <p role="status">正在读取附件能力…</p>}
       {error && <p role="alert">{error} <button type="button" className="dara-secondary" onClick={retry}>重试</button></p>}
-      {!loading && !error && !canAddTable && !canAddImage && <p>当前没有可添加的文件类型。</p>}
     </section>
     {plugins.length > 0 && <section aria-label="插件">
       <h3>插件</h3>
@@ -85,8 +90,19 @@ export function AttachmentMenu({ singleTable, canAddTable, canAddImage, hasProje
   </div>;
 }
 
+function PicturePreview({ file }: { file: File }) {
+  const [src, setSrc] = useState<string>();
+  useEffect(() => {
+    const url = URL.createObjectURL(file);
+    setSrc(url);
+    return () => URL.revokeObjectURL(url);
+  }, [file]);
+  return src ? <img alt="待发送图片预览" src={src} width={36} height={36}
+    style={{ objectFit: "contain", borderRadius: 5 }} /> : null;
+}
+
 export function SelectedAttachments({ files, active, remove, retry, busy }: {
-  files: Partial<Record<SourceKind, { id: string; label: string; error?: string; uploaded?: object }[]>>;
+  files: Partial<Record<SourceKind, { id: string; label: string; error?: string; uploaded?: object; file?: File }[]>>;
   active?: SourceKind; remove: (kind: SourceKind, id: string) => void;
   retry: (kind: SourceKind, id: string) => void; busy: boolean;
 }) {
@@ -94,7 +110,8 @@ export function SelectedAttachments({ files, active, remove, retry, busy }: {
     {(["table", "image"] as const).flatMap(kind => (files[kind] ?? []).map(file => {
       const Icon = kind === "image" ? Image : FileSpreadsheet;
       return <span key={file.id} className="dara-harness-selected-file" aria-label={file.label} data-active={active === kind}>
-        <Icon size={15} aria-hidden="true" /><span title={file.label}>{file.label}</span>
+        {kind === "image" && file.file ? <PicturePreview file={file.file} /> : <Icon size={15} aria-hidden="true" />}
+        <span title={file.label}>{file.label}</span>
         {active !== kind && <small>已保留</small>}
         {file.error ? <button className="dara-upload-retry" type="button" disabled={busy} title={file.error} onClick={() => retry(kind, file.id)}>重试上传</button>
           : file.uploaded && <small>已上传</small>}

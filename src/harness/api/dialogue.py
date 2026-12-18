@@ -7,7 +7,7 @@ import hmac
 import json
 from pathlib import Path
 import re
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Header, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -25,6 +25,10 @@ from ..personal.dialogue_profile import watches
 
 class _Input(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+
+TableRevisions = Annotated[dict[Annotated[str, Field(min_length=1, max_length=160)],
+                                Annotated[int, Field(strict=True, ge=1, le=2**63 - 1)]], Field(max_length=12)]
 
 
 class ProjectIn(_Input):
@@ -76,6 +80,7 @@ class MessageIn(_Input):
     skills: list[Skill] | None = Field(default=None, max_length=4)
     attachment_ids: list[str] = Field(default_factory=list, max_length=12)
     source_ids: list[str] = Field(default_factory=list, max_length=12)
+    expected_revisions: TableRevisions | None = None
     workspace_evidence_id: str | None = Field(default=None, pattern=r"^evidence_[a-f0-9]{32}$")
     workspace_binding_id: str | None = Field(default=None, pattern=r"^workspace_[a-f0-9]{32}$")
     workspace_snapshot_id: str | None = Field(default=None, pattern=r"^snapshot_[a-f0-9]{32}$")
@@ -99,7 +104,7 @@ class MessageIn(_Input):
         workspace_inputs = (self.workspace_evidence_id, self.workspace_binding_id, self.workspace_snapshot_id)
         if any(workspace_inputs) and (
             self.mode != "text" or self.reply_to or self.source_ids or self.attachment_ids or self.skills is not None
-            or sum(value is not None for value in workspace_inputs) != 1
+            or self.expected_revisions is not None or sum(value is not None for value in workspace_inputs) != 1
         ):
             raise ValueError("workspace evidence requires a standalone project text message")
         return self
@@ -244,33 +249,60 @@ def routes(system):
 
     @router.get("/dialogue/skills")
     async def skills_catalog(request: Request):
-        result = {"items": catalog(system.policy, _actor(request), MODES, vision_available=dialogue.vision_enabled),
+        result = {"items": catalog(system.policy, _actor(request), MODES, vision_available=await dialogue.vision_available(_actor(request))),
                   "max_table_inputs": dialogue.max_table_inputs}
+        result["project_rename"] = 1
+        result["personal_advice"] = 1
+        if getattr(system, "feishu_bots", None) is not None and getattr(system, "dispatcher", None) is not None:
+            result["feishu_chat_sends"] = 1
+        desktop_browser = request.scope.get("dara.desktop_browser", False)
         if dialogue.transform.versions is not None:
             result["foreground_tables"] = {"uploads": 1, "versions": 1}
-        if local_devices is not None and local_devices.enabled(_actor(request)):
+            result["table_input_revisions"] = 1
+        if not desktop_browser and local_devices is not None and local_devices.enabled(_actor(request)):
             result["workspace_management"] = 1
-        if workspace_evidence is not None and workspace_evidence.enabled(_actor(request)):
+            bridge = getattr(request.app.state, "local_device_bridge", None)
+            if bridge is not None and bridge(request):
+                result["local_device_bridge"] = 1
+            session = getattr(request.app.state, "local_session_available", None)
+            if session is not None and session(request):
+                result["local_session"] = 1
+            folders = getattr(request.app.state, "local_folder_projects_available", None)
+            if folders is not None and folders(request):
+                result["local_folder_projects"] = 1
+            tree = getattr(request.app.state, "local_folder_tree_available", None)
+            if tree is not None and tree(request):
+                result["local_folder_tree"] = 1
+            discovery = getattr(request.app.state, "local_folder_discovery_available", None)
+            if discovery is not None and discovery(request):
+                result["local_folder_discovery"] = 1
+        if not desktop_browser and workspace_evidence is not None and workspace_evidence.enabled(_actor(request)):
             result["workspace_evidence"] = 1
-        if workspace_waits is not None and workspace_waits.enabled(_actor(request)):
+        if not desktop_browser and workspace_waits is not None and workspace_waits.enabled(_actor(request)):
             result["workspace_wait"] = 1
-        if workspace_pages is not None and workspace_pages.enabled(_actor(request)):
+        if not desktop_browser and workspace_pages is not None and workspace_pages.enabled(_actor(request)):
             result["workspace_pages"] = 1
             if workspace_pages.multi_enabled(_actor(request)):
                 result["workspace_multi_source"] = 1
         device_exports = getattr(dialogue, "device_exports", None)
-        if device_exports is not None and device_exports.enabled(_actor(request)):
+        if not desktop_browser and device_exports is not None and device_exports.enabled(_actor(request)):
             result["device_export"] = 1
             if device_exports.revisions_enabled(_actor(request)):
                 result["device_revision"] = 1
         table_syncs = getattr(dialogue, "table_syncs", None)
-        if table_syncs is not None and table_syncs.enabled(_actor(request)):
+        if not desktop_browser and table_syncs is not None and table_syncs.enabled(_actor(request)):
             result["table_sync"] = 1
         fixed_jobs = getattr(dialogue, "fixed_jobs", None)
-        if fixed_jobs is not None and fixed_jobs.enabled(_actor(request)):
+        if not desktop_browser and fixed_jobs is not None and fixed_jobs.enabled(_actor(request)):
             result["device_fixed_jobs"] = 1
         if recovery_enabled(dialogue, _actor(request)):
             result["dialogue_recovery"] = 1
+            if getattr(system.config, "project_report_updates", False):
+                result["project_report_updates"] = 1
+        from ..order_refunds import enabled as order_refunds_enabled
+
+        if order_refunds_enabled(dialogue, _actor(request)):
+            result["order_refund_reconciliation"] = 1
         return result
 
     @router.post("/projects", status_code=201)
@@ -286,6 +318,13 @@ def routes(system):
     @router.get("/projects/{project_id}")
     async def get_project(project_id: str, request: Request):
         return _conversation(await store.get("projects", project_id, _actor(request)))
+
+    @router.patch("/projects/{project_id}")
+    async def rename_project(project_id: str, payload: ProjectIn, request: Request):
+        name = payload.name.strip()
+        if not name or not name.isprintable():
+            raise InvalidRequest("请输入有效的项目名称。")
+        return _conversation(await store.rename_project(project_id, _actor(request), name))
 
     @router.get("/projects/{project_id}/sources")
     async def sources(project_id: str, request: Request):
@@ -514,9 +553,13 @@ def routes(system):
 
     @router.post("/conversations/{cid}/messages", status_code=202)
     async def send(cid: str, payload: MessageIn, request: Request,
-                   key: str | None = Header(None, alias="Idempotency-Key")):
+                   key: str | None = Header(None, alias="Idempotency-Key"), include_input_revisions: bool = False):
         actor = _actor(request)
         key = _idempotency(key)
+        if request.scope.get("dara.desktop_browser") and (
+            payload.workspace_binding_id or payload.workspace_snapshot_id or payload.workspace_evidence_id
+        ):
+            raise NotFound("local workspace submission requires the desktop")
         if payload.workspace_binding_id:
             if workspace_waits is None:
                 raise NotFound("local workspace questions are unavailable")
@@ -538,11 +581,16 @@ def routes(system):
 
             intent = analysis_intent(payload.text)
             if intent == "choose" and target is None:
-                choices = await dialogue.workflows.reuse_candidates(actor, cid)
+                if payload.expected_revisions is not None:
+                    raise InvalidRequest("请先选择要重新分析的历史任务。")
+                choices = await dialogue.workflows.reuse_candidates(actor, cid, include_revisions=include_input_revisions)
                 return {"reuse_candidates": choices, "message": (
                     "请选择要重新分析的历史任务。" if choices else "暂无可复用的分析，请选择当前可读的表格。")}
             if intent == "reuse" or (intent == "choose" and target is not None):
-                reused = await dialogue.workflows.reuse(actor, cid, key, payload.text, target, explicit=intent == "choose")
+                reused = await dialogue.workflows.reuse(
+                    actor, cid, key, payload.text, target, explicit=intent == "choose",
+                    expected_revisions=payload.expected_revisions,
+                )
                 if reused:
                     return _submission(reused) | {"workflow_id": reused["task_id"]}
             if intent == "report" and target is None:
@@ -550,7 +598,8 @@ def routes(system):
                 auto_report = target is not None
         entry = await dialogue.submit(actor, cid, key, payload.text, payload.mode,
                                       payload.source_ids, target, skills=payload.skills,
-                                      attachment_ids=payload.attachment_ids, auto_report=auto_report)
+                                      attachment_ids=payload.attachment_ids, auto_report=auto_report,
+                                      expected_revisions=payload.expected_revisions)
         response = _submission(entry)
         phrase = payload.text.strip().rstrip("。！!").casefold()
         unfollow = next((prefix for prefix in ("不再关注", "取消关注") if phrase.startswith(prefix)), None)
@@ -592,6 +641,11 @@ def routes(system):
                                      device_operation_id: str | None = Query(default=None, pattern=r"^export_[a-f0-9]{32}$")):
             view = await recovery_view(dialogue, _actor(request), cid, message_id, device_operation_id=device_operation_id)
             response.headers["Cache-Control"] = "no-store"
+            stage = view["workflow"]["transform"] if view.get("workflow") else view
+            if (getattr(system.config, "project_report_updates", False) and view["output"]["verified"]
+                    and view["output"]["available"]
+                    and any(item["source_id"] and not item["source_id"].startswith("att_") for item in stage["inputs"])):
+                view["report_updates_available"] = True
             return view
 
     @router.post("/conversations/{cid}/messages/{message_id}/retry", status_code=202)

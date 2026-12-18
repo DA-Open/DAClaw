@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from harness import dialogue_attachments, project_versions
-from harness.contracts import AgentRole, TaskStatus
+from harness import dialogue_attachments, project_preview, project_versions
+from harness.contracts import AgentRole, ErrorCode, TaskError, TaskOutcome, TaskStatus
 from harness.personal.analysis_types import VERSION_SOURCE
 from harness.runtime.models import ScriptedModelAdapter
 
@@ -103,10 +103,29 @@ async def test_99_duplicates_replay_and_restore_original_message_snapshot(repos,
         assert set(Path(source["path"]).parent.iterdir()) == known_files
 
         timeline = f"/conversations/{cid}/messages"
-        preview = await response_json(api.post(f"{timeline}/{turn['message_id']}/inputs/{source['id']}/preview"))
+        preview_path = f"{timeline}/{turn['message_id']}/inputs/{source['id']}/preview"
+        preview = await response_json(api.post(preview_path))
         assert preview["version_event"] == initial.id
+
+        async def parser_unavailable(*_):
+            return TaskOutcome(status=TaskStatus.FAILED,
+                               error=TaskError(code=ErrorCode.TOOL_ERROR, message="synthetic parser outage"))
+
+        with monkeypatch.context() as outage:
+            outage.setattr(project_preview, "execute_preview", parser_unavailable)
+            failed = await system.worker().run_once()
+        assert failed.task_id == preview["task_id"] and failed.status is TaskStatus.FAILED
+        assert (await response_json(api.post(preview_path)))["task_id"] == preview["task_id"]
+
+        retry_headers = {"Idempotency-Key": "historical-preview-retry"}
+        restarted = await response_json(api.post(preview_path, headers=retry_headers))
+        assert restarted["task_id"] != preview["task_id"]
+        assert restarted["revision"] == revision and restarted["version_event"] == initial.id
+        assert (await api.post(preview_path, headers=retry_headers)).json() == restarted
+        assert (await peer.post(preview_path, headers=retry_headers)).status_code == 404
         sampled = await system.worker().run_once()
-        assert sampled.task_id == preview["task_id"] and sampled.status is TaskStatus.SUCCEEDED, sampled.error
+        assert sampled.task_id == restarted["task_id"] and sampled.status is TaskStatus.SUCCEEDED, sampled.error
+        assert (await response_json(api.post(preview_path, headers=retry_headers)))["task_id"] == restarted["task_id"]
         assert (await response_json(api.get("/artifacts/" + sampled.result_ref)))["rows"] == [["28"], ["39"]]
         assert (await api.post(f"{timeline}/{turn['message_id']}/retry",
                                headers={"Idempotency-Key": "retry-stale"})).status_code == 409

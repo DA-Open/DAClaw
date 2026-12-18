@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Download } from "lucide-react";
 import { Dialog } from "./components";
 import { HarnessTransformRegistration } from "./HarnessTransformRegistration";
@@ -13,7 +13,7 @@ type Evidence = {
   nodes: { id: string; name: string; upstream: string[]; row_count?: number; sql?: string; sql_truncated?: boolean }[];
   queries: Sample[];
 };
-type Artifacts = { items: Artifact[]; evidence?: Evidence };
+type Artifacts = { items: (Artifact & { grain_review_required?: boolean })[]; evidence?: Evidence };
 type Loaded = { type: "text"; title: string; value: string } | { type: "html"; title: string; document: string; scripts: boolean }
   | { type: "evidence"; title: string; value: Evidence };
 type FileView = Exclude<Loaded, { type: "evidence" }>;
@@ -68,7 +68,8 @@ function saveFile(file: FileView) {
   setTimeout(() => URL.revokeObjectURL(anchor.href), 30000);
 }
 
-export function HarnessArtifacts({ client, conversation, message, flow, mode }: {
+export function HarnessArtifacts({ client, conversation, message, flow, mode, renderFullText }: {
+  renderFullText?: (text: string) => ReactNode;
   client: HarnessClient; conversation: Conversation; message: Message; flow?: Flow; mode?: Message["mode"];
 }) {
   const [artifacts, setArtifacts] = useState<Artifacts>();
@@ -142,14 +143,18 @@ export function HarnessArtifacts({ client, conversation, message, flow, mode }: 
   }
   const published = artifacts?.items.filter(item =>
     item.kind !== "result" || (!message.text && !(message.preview_truncated && message.full_text_url))) ?? [];
-  const transformId = flow?.transform_task_id || (mode === "transform" ? message.task_id : undefined);
+  const transformId = message.fixed_job ? undefined : (flow?.transform_task_id || (mode === "transform" ? message.task_id : undefined));
   const hasEvidence = !!(artifacts?.evidence?.sources.length || artifacts?.evidence?.output);
   const hasFullText = message.preview_truncated && !!message.full_text_url;
   if (!published.length && !hasEvidence && !hasFullText && !listError && !transformId) return null;
   return <section className="dara-data-artifacts" aria-label="本轮产物">
     <div>
-      {published.map(item => fileButtons(labels[item.kind], item.url, item.media_type.startsWith("text/html"),
-        item.verified_html_hash, item.kind !== "result"))}
+      {published.map(item => item.grain_review_required
+        ? <span key={item.url} className="dara-artifact-file" role="status">
+          {labels[item.kind]}口径待核。重新计算后可预览和下载。
+        </span>
+        : fileButtons(labels[item.kind], item.url, item.media_type.startsWith("text/html"),
+          item.verified_html_hash, item.kind !== "result"))}
       {hasFullText && fileButtons("完整正文", message.full_text_url!)}
       {transformId && <HarnessTransformRegistration key={transformId} client={client} taskId={transformId} />}
       {hasEvidence && <button type="button" disabled={loading} onClick={() => { void read(async () => {
@@ -163,7 +168,7 @@ export function HarnessArtifacts({ client, conversation, message, flow, mode }: 
     {preview && <Dialog title={preview.title} className="dara-data-preview" close={() => setPreview(undefined)}>
       {preview.type === "html" && <iframe sandbox={preview.scripts ? "allow-scripts" : ""} referrerPolicy="no-referrer"
         title={preview.title} srcDoc={preview.document} />}
-      {preview.type === "text" && <pre>{preview.value}</pre>}
+      {preview.type === "text" && (renderFullText?.(preview.value) ?? <pre>{preview.value}</pre>)}
       {preview.type === "evidence" && <ResultEvidence value={preview.value} />}
     </Dialog>}
   </section>;

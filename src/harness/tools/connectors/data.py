@@ -62,6 +62,7 @@ from ...contracts import (
 )
 from ...interfaces import ArtifactStore
 from ...personal.memory_lookup import VERSIONED_ANALYSIS
+from ...order_refunds_recipe import ANALYSIS_CAPABILITY as ORDER_REFUND_ANALYSIS
 from ...personal.transform_types import TRANSFORM_CAPABILITY
 from ...storage.repositories import TaskRepository
 from ..local_process import LocalProcessTerminated, run_local_module
@@ -79,6 +80,7 @@ LIST_LIMIT = 50
 LIST_MAX_SCAN = 5000
 
 _SUFFIXES = {".csv": "csv", ".tsv": "tsv", ".xlsx": "xlsx", ".parquet": "parquet", ".duckdb": "duckdb", ".ddb": "duckdb"}
+_WORKSHEET_KEY = "sheet:"
 # Keywords that parse as SELECT in DuckDB but are not reads (PRAGMA can change
 # settings such as enable_external_access). Refused before the query runs.
 _NOT_A_READ = re.compile(
@@ -221,8 +223,7 @@ def _restricted_connection(paths: list[Path], *, threads=2):
 
 def _create_source_views(con: duckdb.DuckDBPyConnection, source: ReadonlySource, index: int) -> None:
     if source.kind == "xlsx":
-        from ..workbook import excel_table
-        con.register(source.primary, excel_table(source.path))
+        _bind_recorded_workbook(con, source)
         return
     if source.kind == "duckdb":
         alias = f"source_db_{index}"
@@ -252,9 +253,57 @@ def _source(meta: dict) -> ReadonlySource:
     return ReadonlySource(Path(meta["path"]), meta["kind"], meta["primary"], meta["tables"])
 
 
+def _worksheet_view(title, view, table):
+    return {"title": title, "table": view, "row_count": table.num_rows,
+            "columns": [column[:96] for column in table.column_names[:8]], "column_count": table.num_columns}
+
+
+def _bind_recorded_workbook(con: duckdb.DuckDBPyConnection, source: ReadonlySource) -> list[dict] | None:
+    from ..workbook import excel_table, excel_tables
+
+    tables = source.tables
+    if not tables or tables == {source.primary: source.primary}:
+        # Older receipts named only a SQL view and did not record a sheet title.
+        con.register(source.primary, excel_table(source.path))
+        return None
+    views = {key.removeprefix(_WORKSHEET_KEY): view for key, view in tables.items() if key.startswith(_WORKSHEET_KEY)}
+    primary = [title for title, view in views.items() if view == source.primary]
+    if len(views) != len(tables) or len(primary) != 1 or len(set(views.values())) != len(views):
+        raise ValueError("invalid recorded worksheet aliases")
+    titles = primary + [title for title in views if title != primary[0]]
+    sheets, _ = excel_tables(source.path, titles)
+    descriptions = []
+    for title, table in sheets.items():
+        con.register(views[title], table)
+        descriptions.append(_worksheet_view(title, views[title], table))
+    return descriptions
+
+
+def _discover_workbook(con: duckdb.DuckDBPyConnection, path: Path, name: str, used: set[str]) -> dict:
+    from ..workbook import excel_tables
+
+    try:
+        sheets, limited = excel_tables(path)
+    except ValueError as exc:
+        raise ValueError(f"{exc}; data.profile lists the available worksheet titles without replacing the first sheet") from exc
+    tables = {}
+    worksheets = []
+    for title, table in sheets.items():
+        if isinstance(table, str):
+            worksheets.append({"title": title, "reason": table})
+            continue
+        view = _view_name(f"{name}_{_identifier(title)}", used) if tables else name
+        con.register(view, table)
+        # Distinguish a new single-sheet catalog whose title equals its SQL
+        # alias from the old first-sheet-only {alias: alias} representation.
+        tables[_WORKSHEET_KEY + title] = view
+        worksheets.append(_worksheet_view(title, view, table))
+    return tables, {"worksheets": worksheets, "worksheet_list_limited": limited}
+
+
 def register_source(path: Path, kind: str, hint: str, catalog: list[dict], registration: dict | None) -> dict:
     existing = [_source(meta) for meta in catalog]
-    used = {view for source in existing for view in source.tables.values()}
+    used = {view for source in existing for view in (source.tables or {source.primary: source.primary}).values()}
     name = _view_name(hint, used) if registration is None else registration["table"]
     if registration is not None and name in used:
         raise ValueError("previously registered table name is already in use")
@@ -264,7 +313,17 @@ def register_source(path: Path, kind: str, hint: str, catalog: list[dict], regis
         for i, source in enumerate(existing):
             _create_source_views(con, source, i)
         tables = {name: name}
-        if kind == "duckdb":
+        workbook = {}
+        if kind == "xlsx" and registration is None:
+            tables, workbook = _discover_workbook(con, path, name, used)
+        elif kind == "xlsx":
+            tables = registration["tables"] or tables
+            if any(view != name and view in used for view in tables.values()):
+                raise ValueError("previously registered worksheet alias is already in use")
+            worksheets = _bind_recorded_workbook(con, ReadonlySource(path, kind, name, tables))
+            if worksheets is not None:
+                workbook = {"worksheets": worksheets, "worksheet_list_limited": False}
+        elif kind == "duckdb":
             alias = f"source_db_{index}"
             con.execute(f"ATTACH {_literal(path)} AS {alias} (READ_ONLY)")
             rows = con.execute("SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = ? "
@@ -291,7 +350,7 @@ def register_source(path: Path, kind: str, hint: str, catalog: list[dict], regis
         digest = file_digest(path)
         columns, rows = _describe(con, name)
     return {"path": str(path), "kind": kind, "primary": name, "tables": tables,
-            "columns": columns, "row_count": rows, "sha256": digest, "size_bytes": path.stat().st_size}
+            "columns": columns, "row_count": rows, "sha256": digest, "size_bytes": path.stat().st_size} | workbook
 
 
 def run_readonly(con: duckdb.DuckDBPyConnection, sql: str) -> ReadonlyResult:
@@ -363,8 +422,9 @@ DATA_LIST = ToolSpec(
 DATA_CONNECT = ToolSpec(
     name="data.connect",
     description=(
-        "Register a local CSV, TSV, XLSX, Parquet or DuckDB file as a table this task can query. "
-        "Returns the table name and columns; use data.query to read rows."
+        "Register a local CSV, TSV, XLSX, Parquet or DuckDB file for this task. "
+        "For XLSX use the returned visible worksheet aliases to select the right sheet. "
+        "Use data.query to read rows."
     ),
     input_schema={
         "type": "object",
@@ -539,7 +599,7 @@ class DataConnector(_Base):
                 except PermissionError as exc:
                     return _failed(ErrorCode.FORBIDDEN, str(exc))
         if task:
-            if task.capability_ref in VERSIONED_ANALYSIS:
+            if task.capability_ref in VERSIONED_ANALYSIS or task.capability_ref == ORDER_REFUND_ANALYSIS:
                 versions = {source["path"]: source["sha256"] for source in session.views.values()}
         try:
             result, = await query_readonly([_source(meta) for meta in session.views.values()], [sql], preview=limit,
@@ -585,6 +645,9 @@ class DataConnector(_Base):
         }
         if versions:
             evidence.update(source_versions=versions, series_numeric_columns=result["series_numeric_columns"])
+        grain = result.get("join_grain")
+        if grain:
+            evidence["join_grain"] = grain
         json_ref = await self._artifacts.put(
             ArtifactInput(
                 scope_id=call.scope_id,
@@ -596,7 +659,7 @@ class DataConnector(_Base):
             )
         )
         # The model needs the reference to cite it; the preview alone does not carry it.
-        summary = f"query_ref: {json_ref.id}\n" + result["preview"]
+        summary = f"query_ref: {json_ref.id}\n" + _grain_summary(grain) + result["preview"]
         if len(summary) > INLINE_CHARS:
             summary = summary[:INLINE_CHARS] + "\n[preview truncated; read the csv artifact for the rows]"
         return ToolResult(
@@ -608,7 +671,7 @@ class DataConnector(_Base):
                 "columns": columns,
                 "row_count": total,
                 "row_count_capped": capped,
-            },
+            } | ({"join_grain": grain} if grain else {}),
             artifact_refs=[json_ref.id, csv_ref.id],
         )
 
@@ -692,6 +755,23 @@ def data_connectors(artifacts: ArtifactStore, *, tasks: TaskRepository | None = 
 
 
 # -- helpers -------------------------------------------------------------------
+
+
+def _grain_summary(review):
+    if not review:
+        return ""
+    if review["status"] == "suspected":
+        findings = "; ".join(
+            f'{row["table"]}.{json.dumps(row["column"][:120], ensure_ascii=False)} repeats from '
+            f'{row["other_table"]} on {row["matched_keys"]} matched key(s), up to {row["max_matches"]} matches per key'
+            for row in review["findings"]
+        )
+        return (f"JOIN grain review: possible repeated sum input. {findings}. "
+                "Check the requested grain and join-key multiplicity. If the right side only tests existence, "
+                "consider EXISTS; otherwise check whether pre-aggregation at the business key is appropriate.\n")
+    if review["status"] == "unknown":
+        return f'JOIN grain review: unknown ({review["reason"]}); verify the join grain independently.\n'
+    return ""
 
 
 def _describe(con: duckdb.DuckDBPyConnection, name: str) -> tuple[list[dict[str, str]], int]:
@@ -797,7 +877,27 @@ def _connected(name: str, meta: dict[str, Any], *, reused: bool) -> ToolResult:
         head += " -- already connected"
     body = ", ".join(f"{c['name']} {c['type']}" for c in columns) or "(no columns)"
     tables = meta["tables"].values()
-    if len(tables) > 1:
+    worksheets = meta.get("worksheets")
+    workbook = {}
+    if worksheets is not None:
+        lines = ["Visible worksheets (the first keeps the primary alias):"]
+        for sheet in worksheets:
+            title = json.dumps(sheet["title"], ensure_ascii=False)
+            if "table" not in sheet:
+                lines.append(f"- {title}: unavailable ({sheet['reason']})")
+                continue
+            preview = json.dumps(sheet["columns"][:4], ensure_ascii=False)
+            if len(preview) > 180:
+                preview = preview[:180] + "…"
+            lines.append(f"- {title} → {sheet['table']} ({sheet['row_count']:,} rows; column preview: {preview})")
+        limited = meta["worksheet_list_limited"]
+        if limited:
+            lines.append("Other visible worksheets were omitted by the workbook limit.")
+        # The full legacy primary schema remains in structured data.
+        body = body[:1200] + (" [column preview truncated]" if len(body) > 1200 else "")
+        body += "\n" + "\n".join(lines)
+        workbook = {"worksheets": worksheets, "worksheet_list_limited": limited}
+    elif len(tables) > 1:
         body += f"\nAlso registered from this file: {', '.join(t for t in tables if t != meta['primary'])}"
     return ToolResult(
         status=ToolStatus.SUCCEEDED,
@@ -810,7 +910,7 @@ def _connected(name: str, meta: dict[str, Any], *, reused: bool) -> ToolResult:
             "kind": meta["kind"],
             "sha256": meta.get("sha256"),
             "size_bytes": meta.get("size_bytes"),
-        },
+        } | workbook,
     )
 
 

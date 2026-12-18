@@ -55,6 +55,161 @@ async function screenshot(page, name) {
   if (evidence) await page.screenshot({ path: evidence + "/" + name + ".png", animations: "disabled" });
 }
 
+test("checking the website is manual, keeps the loaded build, and can defer or refresh", async t => {
+  const page = await context(t, { width: 904, height: 881 }, () => undefined);
+  const artifactCommit = process.env.DARA_SETTINGS_REAL_COMMIT;
+  const artifactVersion = process.env.DARA_SETTINGS_REAL_VERSION ?? "0.2.4";
+  const commit = artifactCommit ?? "a".repeat(40);
+  let status = 200;
+  let version = artifactVersion;
+  let siteCommit = commit;
+  let stampReads = 0;
+  await page.route("**/assets/dara-release.json", route => {
+    assert.equal(route.request().headers().authorization, undefined);
+    stampReads += 1;
+    return route.fulfill({ status, json: { version, commit: siteCommit, api_compat: "harness-v1", pg_schema: "0028" } });
+  });
+  await page.goto(origin);
+  await page.getByRole("button", { name: "验收身份的个人设置" }).click();
+  const settings = page.getByRole("dialog", { name: "设置" });
+  await settings.getByRole("button", { name: "版本", exact: true }).click();
+  const check = settings.getByRole("button", { name: "检查更新" });
+  await check.waitFor();
+  assert.equal(stampReads, 0);
+  assert.equal(await settings.getByRole("button", { name: "一键更新" }).count(), 0);
+  await check.click();
+  if (!artifactCommit) {
+    await settings.getByText("未记录", { exact: true }).waitFor();
+    await settings.getByText(/当前页面未记录构建版本/).waitFor();
+    assert.equal(await settings.getByRole("button", { name: "刷新加载" }).count(), 0);
+    assert.equal(stampReads, 1);
+    return;
+  }
+  await settings.getByText("已加载站点当前版本").waitFor();
+  assert.equal(await settings.getByText(commit.slice(0, 12), { exact: true }).getAttribute("title"), commit);
+  assert.equal(await settings.getByText("harness-v1", { exact: true }).count(), 1);
+
+  version = "9.8.7";
+  siteCommit = "c".repeat(40);
+  await check.click();
+  await settings.getByText("站点现可加载版本 9.8.7").waitFor();
+  await settings.getByText(artifactVersion, { exact: true }).waitFor();
+  await screenshot(page, "ui-release-version");
+  await settings.getByRole("button", { name: "暂不更新" }).click();
+  await settings.getByText("已暂缓刷新").waitFor();
+  assert.equal(await settings.getByRole("button", { name: "刷新加载" }).count(), 0);
+  status = 503;
+  await check.click();
+  await settings.getByText("无法读取站点版本，可以重试").waitFor();
+  status = 200;
+  await check.click();
+  await Promise.all([
+    page.waitForEvent("framenavigated", frame => frame === page.mainFrame()),
+    settings.getByRole("button", { name: "刷新加载" }).click(),
+  ]);
+  assert.equal(stampReads, 4);
+});
+
+test("a paired browser points to desktop settings and has no install action", async t => {
+  const page = await context(t, { width: 904, height: 881 }, path => path === "/me/browser-session"
+    ? { available: true, remembered: true, pairing_admin: false } : undefined);
+  await page.goto(origin);
+  await page.getByRole("button", { name: "验收身份的个人设置" }).click();
+  const settings = page.getByRole("dialog", { name: "设置" });
+  await settings.getByRole("button", { name: "版本", exact: true }).click();
+  await settings.getByText(/升级应用请回到桌面/).waitFor();
+  assert.equal(await settings.getByRole("button", { name: "一键更新" }).count(), 0);
+});
+
+test("Mac trial shows manual replacement and never offers the Windows updater", async t => {
+  const page = await context(t, { width: 904, height: 881 }, () => undefined);
+  await page.addInitScript(() => {
+    window.daraDesktop = {
+      macOS: true, credentialIsolation: false,
+      capabilities: async () => ({ remember: false, notifications: false }),
+      updates: {
+        watch: () => () => {},
+        status: async () => ({ status: "unconfigured", currentVersion: "0.2.6" }),
+      },
+    };
+  });
+  await page.goto(origin);
+  await page.getByRole("button", { name: "验收身份的个人设置" }).click();
+  const settings = page.getByRole("dialog", { name: "设置" });
+  await settings.getByRole("button", { name: "版本", exact: true }).click();
+  await settings.getByText(/Mac 试用版需手动替换应用/).waitFor();
+  assert.equal(await settings.getByRole("button", { name: /检查更新|一键更新/ }).count(), 0);
+});
+
+test("desktop shows inline check, defer, confirmation, progress and recoverable failure", async t => {
+  const page = await context(t, { width: 904, height: 881 }, () => undefined);
+  await page.addInitScript(() => {
+    let state = { status: "configured", currentVersion: "0.2.4" };
+    let watcher;
+    const history = [];
+    const set = (status, rest = {}) => {
+      state = { status, currentVersion: "0.2.4", ...rest };
+      watcher?.(state);
+      return state;
+    };
+    window.qaUpdates = { history, empty: true, finish: null };
+    window.daraDesktop = {
+      credentialIsolation: false,
+      capabilities: async () => ({ remember: false, notifications: false }),
+      updates: {
+        watch(listener) { watcher = listener; return () => { watcher = null; }; },
+        status: async () => state,
+        async check() {
+          history.push("check");
+          return window.qaUpdates.empty ? set("empty") :
+            set("available", { version: "0.2.5", notes: "<b>试验发布说明</b>\n第二行" });
+        },
+        async install() {
+          history.push("install");
+          set("downloading", { version: "0.2.5" });
+          await new Promise(resolve => { window.qaUpdates.finish = resolve; });
+          return set("integrity");
+        },
+        async dismiss() { history.push("dismiss"); return set("deferred"); },
+      },
+    };
+  });
+  let metadataRequests = 0;
+  await page.route("**/assets/dara-release.json", route => {
+    metadataRequests++;
+    return route.fulfill({ status: 500 });
+  });
+  const effects = () => page.evaluate(() => window.qaUpdates.history);
+  await page.goto(origin);
+  await page.getByRole("button", { name: "验收身份的个人设置" }).click();
+  const settings = page.getByRole("dialog", { name: "设置" });
+  await settings.getByRole("button", { name: "版本", exact: true }).click();
+  await settings.getByText("尚未检查更新").waitFor();
+  assert.deepEqual(await effects(), []);
+  const check = settings.getByRole("button", { name: "检查更新" });
+  await check.click();
+  await settings.getByText("发布渠道尚无正式版本").waitFor();
+  await page.evaluate(() => { window.qaUpdates.empty = false; });
+  await check.click();
+  await settings.getByText("可用版本 0.2.5").waitFor();
+  await settings.getByText(/<b>试验发布说明<\/b>/).waitFor();
+  await screenshot(page, "desktop-release-offer");
+  await settings.getByRole("button", { name: "暂不更新" }).click();
+  await settings.getByText("已暂缓更新").waitFor();
+  assert.deepEqual(await effects(), ["check", "check", "dismiss"]);
+  await check.click();
+  await settings.getByRole("button", { name: "一键更新" }).click();
+  await settings.getByText("正在下载并核验安装包…").waitFor();
+  assert.equal(await check.isDisabled(), true);
+  assert.equal(await settings.getByRole("button", { name: "一键更新" }).count(), 0);
+  await page.evaluate(() => window.qaUpdates.finish());
+  await settings.getByText("安装包长度或摘要不符").waitFor();
+  await check.click();
+  await settings.getByText("可用版本 0.2.5").waitFor();
+  assert.deepEqual(await effects(), ["check", "check", "dismiss", "check", "install", "check"]);
+  assert.equal(metadataRequests, 0);
+});
+
 test("personal account identifies the authentication method and explains disabled webpage and bot access", async t => {
   const reason = "此账号尚未开通网页关注。可将个人信息中的账号标识发给管理员申请开通。";
   const robotReason = "此账号尚未开通机器人管理。可将个人信息中的账号标识发给管理员申请开通。";
@@ -397,6 +552,75 @@ test("watch delivery reads legacy modes and writes converted quiet hours only af
   await screenshot(page, "watch-delivery-390");
 });
 
+test("Feishu menu is anchored, verifies a built-in bot and requires separate consent for private chat", async t => {
+  const path = "/me/feishu/bots";
+  const deployment = { id: "deployment", name: "飞书 CLI", app_id: "cli_example", verified: true,
+    upgrade_available: true, selected: true, status: "online", checked_at: "2026-12-09T00:00:00Z" };
+  const candidate = { ...deployment, id: "personal", verified: false, selected: false, upgrade_pending: true, upgrade_available: false };
+  let items = [deployment], receiving = false;
+  const calls = [];
+  const page = await context(t, { width: 717, height: 889 }, (url, _query, req) => {
+    if (!url.startsWith(path)) return;
+    if (req.method() === "POST") {
+      calls.push(url);
+      if (url === path) {
+        assert.deepEqual(req.postDataJSON(), { app_id: deployment.app_id, app_secret: "test-only", name: deployment.name, upgrade_deployment: true });
+        items = [deployment, candidate];
+      } else if (url === path + "/personal/verify") {
+        assert.deepEqual(req.postDataJSON(), {code: "123456"});
+        items = [{ ...candidate, verified: true, selected: true, upgrade_pending: false, inbound_can_enable: true }];
+      } else if (url === path + "/personal/inbound") {
+        assert.deepEqual(req.postDataJSON(), {enabled: true});
+        receiving = true;
+        items[0].inbound_enabled = true;
+      }
+    }
+    return { enabled: true, delivery_available: true, private_chat_available: true, items,
+      selected_id: items.find(bot => bot.selected)?.id, private_chat_status: receiving ? "connected" : "not_enabled" };
+  });
+  await page.goto(origin + "/settings");
+  const pane = page.getByRole("dialog", { name: "设置", exact: true });
+  await pane.getByRole("button", {name: "飞书", exact: true}).click();
+  const trigger = pane.getByRole("button", {name: "管理飞书 CLI"});
+  const menu = pane.getByRole("menu", {name: "管理飞书 CLI"});
+  await trigger.click();
+  await menu.waitFor();
+  const rect = await menu.boundingBox(), anchor = await trigger.boundingBox();
+  assert.ok(Math.abs(rect.x + rect.width - anchor.x - anchor.width) <= 6);
+  assert.ok(Math.abs(rect.y - anchor.y - anchor.height) <= 6);
+  assert.equal(await menu.getByRole("menuitem", {name: "打开飞书机器人"}).getAttribute("href"),
+    "https://applink.feishu.cn/client/bot/open?appId=cli_example");
+  await screenshot(page, "feishu-menu");
+  await page.keyboard.press("Escape");
+  await menu.waitFor({state: "hidden"});
+  assert.ok(await trigger.evaluate(el => document.activeElement === el));
+  await trigger.click();
+  await menu.getByRole("menuitem", {name: "检查连接"}).click();
+  await pane.getByText(/已更新「飞书 CLI」/).waitFor();
+  assert.deepEqual(calls, [path + "/deployment/check"]);
+  await trigger.click();
+  await menu.getByRole("menuitem", {name: "验证本人私聊"}).click();
+  const upgrade = page.getByRole("dialog", {name: "验证本人私聊"});
+  assert.equal(await upgrade.locator("input").count(), 1);
+  await screenshot(page, "feishu-upgrade");
+  await upgrade.getByLabel("应用密钥").fill("test-only");
+  await upgrade.getByRole("button", {name: "发送验证码"}).click();
+  const verify = page.getByRole("dialog", {name: "验证机器人"});
+  await verify.getByLabel("验证码", {exact: true}).waitFor();
+  assert.ok(deployment.selected && !candidate.selected);
+  await verify.getByRole("button", {name: "关闭弹窗"}).click();
+  await pane.getByText("私聊待验证", {exact: true}).waitFor();
+  await pane.getByRole("button", {name: "输入验证码"}).click();
+  await verify.getByLabel("验证码", {exact: true}).fill("123456");
+  await verify.getByRole("button", {name: "验证并连接"}).click();
+  await pane.getByRole("button", {name: "允许接收本人私聊"}).click();
+  assert.equal(receiving, false);
+  await page.getByRole("button", {name: "确认允许"}).click();
+  await pane.getByRole("button", {name: "停止接收私聊"}).waitFor();
+  assert.ok(receiving);
+  assert.deepEqual(calls, [path + "/deployment/check", path, path + "/personal/verify", path + "/personal/inbound"]);
+});
+
 test("Feishu bots stay on the account across refresh, switching and disconnecting", async t => {
   const path = "/me/feishu/bots";
   const records = [{ id: "deployment", name: "原有机器人", app_id: "cli_old", verified: true,
@@ -437,6 +661,9 @@ test("Feishu bots stay on the account across refresh, switching and disconnectin
   await row("原有机器人").getByRole("button", { name: "断开", exact: true }).waitFor();
   await pane.getByRole("button", { name: "添加机器人" }).click();
   const add = page.getByRole("dialog", { name: "添加飞书机器人" });
+  await add.getByText("在哪里找到这些信息？").click();
+  await add.getByText(/复制成员 ID/).waitFor();
+  await screenshot(page, "feishu-add");
   await add.getByLabel("机器人名称").fill("个人提醒");
   await add.getByLabel("应用 ID").fill("cli_work");
   await add.getByLabel("应用密钥").fill("test-only");
@@ -455,11 +682,26 @@ test("Feishu bots stay on the account across refresh, switching and disconnectin
   await row("个人提醒").getByRole("button", { name: "连接", exact: true }).waitFor();
   assert.equal(await pane.getByText(/当前接收提醒/).count(), 0);
   await pane.getByRole("button", { name: "管理个人提醒" }).click();
-  await page.getByRole("button", { name: "删除机器人", exact: true }).click();
+  const menu = pane.getByRole("menu", {name: "管理个人提醒"});
+  assert.equal(await menu.getByRole("menuitem", {name: "验证本人私聊"}).count(), 0);
+  await menu.getByRole("menuitem", { name: "删除机器人", exact: true }).click();
+  await screenshot(page, "feishu-delete");
+  assert.equal(records.length, 2);
   await page.getByRole("button", { name: "确认删除" }).click();
   await row("个人提醒").waitFor({ state: "detached" });
   await page.setViewportSize({ width: 390, height: 844 });
   assert.equal(await pane.evaluate(el => el.scrollWidth <= el.clientWidth), true);
+  assert.equal(records.length, 1);
+  await pane.getByRole("button", { name: "管理原有机器人" }).click();
+  const narrow = pane.getByRole("menu", {name: "管理原有机器人"});
+  await narrow.waitFor();
+  assert.ok(await narrow.evaluate(el => el.getBoundingClientRect().right <= innerWidth && el.getBoundingClientRect().left >= 0));
+  await screenshot(page, "feishu-menu-narrow");
+  await page.keyboard.press("Escape");
+  await pane.getByRole("button", { name: "添加机器人" }).click();
+  await add.getByText("在哪里找到这些信息？").click();
+  assert.ok(await add.evaluate(el => el.scrollWidth <= el.clientWidth));
+  await add.getByRole("button", { name: "取消" }).click();
   assert.equal(records.length, 1);
 });
 

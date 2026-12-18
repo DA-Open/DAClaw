@@ -37,6 +37,7 @@ class _Route:
     app_id: str | None = None
     secret: str | None = field(default=None, repr=False, compare=False)
     selected_since: datetime | None = None
+    selection_generation: str | None = None
 
     def includes(self, item):
         return self.selected_since is None or item.created_at >= self.selected_since
@@ -82,12 +83,12 @@ class NoticeDispatcher:
         self.reconcile_grace = timedelta(seconds=reconcile_grace_sec)
         self.feishu_bots = None
 
-    def _recipient_grant(self, scope_id: str, recipient: str):
+    def _recipient_grant(self, scope_id: str, recipient: str, *, personal_schedule=False):
         policy = self.delivery.policy
         tool = self.connector.spec.name
         grant = policy.user_grant(scope_id, AgentRole.PROACTIVE)
         if (grant and grant.recipients and recipient in grant.recipients
-                and (grant.tools is None or tool in grant.tools) and tool not in policy.disabled_tools
+                and (grant.tools is None or tool in grant.tools) and (personal_schedule or tool not in policy.disabled_tools)
                 and policy.check_recipient(tool, recipient, scope_id=scope_id, role=AgentRole.PROACTIVE).allowed):
             return grant
         return None
@@ -114,38 +115,48 @@ class NoticeDispatcher:
             return None
         return await self._route(scope_id, owner)
 
-    async def _route(self, scope_id, owner):
+    async def route_for_personal_schedule(self, actor: Actor):
+        """Allow opted-in account schedules without opening the model's send tool."""
+        if not self.feishu_bots or (actor.scope_id, actor.actor_id) not in self.feishu_bots.accounts:
+            return None
+        return await self._route(actor.scope_id, actor.actor_id, personal_schedule=True)
+
+    async def _route(self, scope_id, owner, *, personal_schedule=False):
         actor = Actor(scope_id=scope_id, actor_id=owner)
         registered = self.feishu_bots is not None and self.feishu_bots.manages(actor)
         selected = await self.feishu_bots.selected(actor) if registered else {"id": "deployment"}
         if not selected:
             return None
         since = datetime.fromisoformat(selected["selected_since"]) if selected.get("selected_since") else None
-        allowed = self._owner_recipients(scope_id, owner)
+        generation = selected.get("selection_generation")
         if selected["id"] == "deployment":
+            allowed = self._owner_recipients(scope_id, owner)
             if len(allowed) == 1:
                 app_id = self.feishu_bots.app_id if registered else None
                 return _Route(allowed[0], self._recipient_grant(scope_id, allowed[0]).ref,
-                              app_id=app_id, selected_since=since)
+                              app_id=app_id, selected_since=since, selection_generation=generation)
             return None
         # An existing personal grant stays the authorization anchor even though
         # Feishu assigns a different open_id to the same human in each app.
         binding = (self.actor_bindings or {}).get(scope_id, {}).get(owner)
         if binding:
-            grant = self._recipient_grant(scope_id, binding)
+            # The account's opted-in schedule only delivers through the selected,
+            # verified personal bot. The model tool and deployment route stay disabled.
+            grant = self._recipient_grant(scope_id, binding, personal_schedule=personal_schedule)
         else:
             # Only actors explicitly opted into self-managed personal bots get
             # here. An explicitly narrowed recipient/tool grant still applies.
             policy = self.delivery.policy
             tool = self.connector.spec.name
             grant = policy.user_grant(scope_id, AgentRole.PROACTIVE)
-            if (not grant or grant.recipients is not None or tool in policy.disabled_tools
+            if (not grant or grant.recipients is not None or (not personal_schedule and tool in policy.disabled_tools)
                     or (grant.tools is not None and tool not in grant.tools)):
                 return None
         if grant is None:
             return None
         return _Route(selected["recipient"], grant.ref, selected["id"],
-                      selected["app_id"], selected["app_secret"], selected_since=since)
+                      selected["app_id"], selected["app_secret"], selected_since=since,
+                      selection_generation=generation)
 
     async def dispatch_pending(self) -> None:
         repos = self.delivery.repos

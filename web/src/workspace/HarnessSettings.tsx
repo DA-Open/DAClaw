@@ -1,14 +1,18 @@
+import { HarnessAccountDeviceManagement } from "./HarnessDeviceManagement";
 import { HarnessFeishuSettings } from "./HarnessFeishuSettings";
 import { useEffect, useRef, useState } from "react";
-import { Archive, Bell, Brain, CircleUser, Cpu, Radio, Search, Send } from "lucide-react";
+import { Archive, Bell, Brain, CircleUser, Cpu, Info, Laptop, Radio, Search, Send } from "lucide-react";
 import { Dialog } from "./components";
 import { HarnessAccountAvatar } from "./HarnessAccountAvatar";
 import { HarnessArchivedSettings } from "./HarnessArchivedSettings";
+import { HarnessBuildSettings } from "./HarnessBuildSettings";
 import { HarnessMemorySettings } from "./HarnessMemorySettings";
 import { HarnessModelSettings } from "./HarnessModelSettings";
 import { HarnessWatchSettings } from "./HarnessWatchSettings";
 import { SettingsGroup, SettingsRow } from "./HarnessSettingsLayout";
-import type { BrowserSession, HarnessClient, Me, Page, Watch } from "./harnessClient";
+import type { BrowserSession, HarnessClient, Me, Page, Project, Watch } from "./harnessClient";
+import type { LocalSessionControls } from "./useHarnessLocalSession";
+import { desktopBridge } from "./desktopSession";
 
 const sections = {
   个人信息: { icon: CircleUser, description: "设置在对话中显示的昵称和头像。" },
@@ -17,7 +21,9 @@ const sections = {
   模型: { icon: Cpu, description: "个人模型用于文本聊天和 Dara 对话。数据专家和主动任务使用部署模型。" },
   主动服务: { icon: Radio, description: "管理个人提醒，查看关注任务的调度状态。" },
   关注: { icon: Bell, description: "管理关注指标的触发方式和提醒频率。" },
+  设备: { icon: Laptop, description: "查看配对设备、所属项目和设备授权。" },
   飞书: { icon: Send, description: "选择用哪个机器人接收 Dara 提醒。" },
+  版本: { icon: Info, description: "查看当前版本，按需检查更新。" },
 } as const;
 type Section = keyof typeof sections;
 const loginMethods = { feishu: "飞书登录", bearer: "访问令牌", local_session: "本机浏览器登录" };
@@ -35,11 +41,16 @@ const runtimeLabels: Record<string, string> = {
   result_ready: "已有提醒", silent: "上次检查未产生提醒", revoked: "关注已取消",
 };
 
-export function HarnessSettings({ feishuLogin, client, dara, me, onMe, close, signOut, onRestore }: {
+export function HarnessSettings({ feishuLogin, client, dara, me, onMe, close, signOut, onRestore, devices, localDeviceBridge, localSession,
+  showDevicesFirst, personalAdvice,
+  projects, onAccessChange, onProjectAccess }: {
+  onProjectAccess: (project: Project) => void;
   client: HarnessClient; dara?: string; me: Me; onMe: (value: Me) => void; close: () => void; signOut: () => Promise<void>;
   onRestore: () => Promise<void>; feishuLogin: boolean;
+  devices: boolean; localDeviceBridge: boolean; projects: Project[]; onAccessChange: () => void;
+  localSession?: LocalSessionControls; showDevicesFirst?: boolean; personalAdvice?: boolean;
 }) {
-  const [section, setSection] = useState<Section>("个人信息");
+  const [section, setSection] = useState<Section>(showDevicesFirst ? "设备" : "个人信息");
   const [filter, setFilter] = useState("");
   const [nickname, setNickname] = useState(me.nickname);
   const [avatar, setAvatar] = useState(me.avatar ?? null);
@@ -52,6 +63,7 @@ export function HarnessSettings({ feishuLogin, client, dara, me, onMe, close, si
   const [status, setStatus] = useState("");
   const [runtime, setRuntime] = useState<RuntimeStatus>();
   const [busy, setBusy] = useState(false);
+  const managedLocal = desktopBridge?.managedLocal === true;
 
   useEffect(() => {
     const ctrl = new AbortController();
@@ -60,7 +72,7 @@ export function HarnessSettings({ feishuLogin, client, dara, me, onMe, close, si
     if (section === "个人信息") void client.get<AccountIdentity>("/me/session", signal).then(value => {
       if (!signal.aborted) setIdentity(value);
     }).catch(report);
-    if (section === "个人信息") void client.browserSession(signal).then(value => {
+    if (section === "个人信息" || (section === "版本" && !desktopBridge)) void client.browserSession(signal).then(value => {
       if (!signal.aborted) setBrowserSession(value);
     }).catch(() => {});
     return () => ctrl.abort();
@@ -114,7 +126,7 @@ export function HarnessSettings({ feishuLogin, client, dara, me, onMe, close, si
 
   return <Dialog title="设置" close={close} className="dara-account-settings">
     <aside className="dara-settings-side"><label className="dara-settings-search"><Search size={16}/><input aria-label="搜索设置" placeholder="搜索设置" value={filter} onChange={e => setFilter(e.target.value)} /></label>
-    <nav aria-label="设置分类">{sectionNames.filter(name => name.includes(filter.trim())).map(name => {
+    <nav aria-label="设置分类">{sectionNames.filter(name => name !== "设备" || devices || localSession).filter(name => name.includes(filter.trim())).map(name => {
       const Icon = sections[name].icon;
       return <button type="button" key={name} disabled={busy} aria-pressed={section === name}
         onClick={() => {
@@ -123,7 +135,14 @@ export function HarnessSettings({ feishuLogin, client, dara, me, onMe, close, si
         }}><Icon size={17}/>{name}</button>;
     })}{!sectionNames.some(name => name.includes(filter.trim())) && <p>没有匹配的设置</p>}</nav></aside>
     <section className="dara-harness-settings-body dara-settings-pane" aria-label={section} key={section}>
-      <div className="dara-settings-page-title"><h2>{section}</h2><p>{sections[section].description}</p></div>
+      <div className="dara-settings-page-title"><h2>{section}</h2><p>{managedLocal && section === "模型"
+        ? "启用的个人模型用于本机聊天和需要模型的数据任务。固定计算可直接在本机执行。"
+        : sections[section].description}</p></div>
+      {section === "设备" && <>
+        {localSession && <LocalSessionSettings session={localSession} />}
+        {devices && <HarnessAccountDeviceManagement client={client} management={devices} localDeviceBridge={localDeviceBridge} appLocalSession={!!localSession}
+          projects={projects} onChange={onAccessChange} onProjectAccess={project => { close(); onProjectAccess(project); }} />}
+      </>}
       {section === "已归档对话" && <HarnessArchivedSettings client={client} onRestore={onRestore} />}
       {section === "个人信息" && <form onSubmit={event => {
         event.preventDefault();
@@ -161,35 +180,45 @@ export function HarnessSettings({ feishuLogin, client, dara, me, onMe, close, si
         </div>
         <SettingsGroup title="当前账号">
           {identity && <>
-            <SettingsRow title="登录方式" controls={<span>{loginMethods[identity.login_method] ?? "未知"}</span>} />
+            <SettingsRow title="登录方式" controls={<span>{managedLocal ? "本机私有账号" : loginMethods[identity.login_method] ?? "未知"}</span>} />
             <SettingsRow title="账号标识" description={<span title={identity.account_id}>{identity.account_id.slice(0, 12)}…{identity.account_id.slice(-6)}</span>}
               controls={button("复制账号标识", () => { void run(() => navigator.clipboard.writeText(identity.account_id), "已复制账号标识"); })} />
           </>}
-          {!feishuLogin && browserSession?.available && <SettingsRow title="本人账号" description={browserSession.remembered
+          {!managedLocal && !feishuLogin && browserSession?.available && <SettingsRow title="本人账号" description={browserSession.remembered
             ? "此浏览器可自动恢复本人登录。切换账号会结束这次登录。"
             : "可在此浏览器保留登录，重新打开网页时直接进入本人账号。"}
             controls={browserSession.remembered ? <span>已保持登录</span> : button("在此浏览器保持登录", () => {
               void run(async () => setBrowserSession(await client.write<BrowserSession>("/me/browser-session", "POST")), "已保持本人登录");
             })} />}
-          {!feishuLogin && browserSession?.available && <SettingsRow title="在另一浏览器使用本人账号"
-            description="生成的配对码在 5 分钟内有效，只能用一次。"
+          {!feishuLogin && browserSession?.available && browserSession.pairing_admin !== false &&
+          <SettingsRow title={managedLocal ? "在本机浏览器打开 DaraOS" : "在另一浏览器使用本人账号"}
+            description={managedLocal
+              ? "桌面运行时，可在本机浏览器使用同一账号的项目和对话。本机原件操作仍需在桌面批准。"
+              : "生成的配对码在 5 分钟内有效，只能用一次。"}
             controls={button("生成配对码", () => {
               void run(async () => {
                 const value = await client.write<{ code: string }>("/me/browser-pairing/code", "POST");
                 setPairingCode(value.code);
               }, "");
             })}>
+            {managedLocal && <div className="dara-harness-row">
+              <span>{window.location.origin}</span>
+              {button("复制浏览器地址", () => {
+                void run(() => navigator.clipboard.writeText(window.location.origin), "已复制浏览器地址");
+              })}
+            </div>}
             {pairingCode && <div className="dara-harness-row">
               <output aria-label="本人配对码">{pairingCode}</output>
               {button("复制配对码", () => { void run(() => navigator.clipboard.writeText(pairingCode), "已复制配对码"); })}
+              {managedLocal && <span>在浏览器选择「使用本人账号」并输入配对码。配对码 5 分钟内有效，只能使用一次。</span>}
             </div>}
           </SettingsRow>}
-          <SettingsRow title="切换账号" description={feishuLogin ? "返回登录页。换浏览器时，也可以用同一飞书账号登录。" : "返回登录页，使用另一账号连接。"}
-            controls={button("切换账号", () => { void run(signOut, ""); })} />
+          {!managedLocal && <SettingsRow title="切换账号" description={feishuLogin ? "返回登录页。换浏览器时，也可以用同一飞书账号登录。" : "返回登录页，使用另一账号连接。"}
+            controls={button("切换账号", () => { void run(signOut, ""); })} />}
         </SettingsGroup>
       </form>}
-      {section === "模型" && <HarnessModelSettings client={client} />}
-      {section === "记忆" && <HarnessMemorySettings client={client} enabled={me.use_memory} busy={busy}
+      {section === "模型" && <HarnessModelSettings client={client} localMode={managedLocal} />}
+      {section === "记忆" && <HarnessMemorySettings client={client} enabled={me.use_memory} busy={busy} personalAdvice={personalAdvice}
         onToggle={() => void run(async () =>
           onMe(await client.write<Me>("/me", "PATCH", { use_memory: !me.use_memory })))} />}
       {section === "主动服务" && <>
@@ -228,7 +257,27 @@ export function HarnessSettings({ feishuLogin, client, dara, me, onMe, close, si
       </>}
       {section === "关注" && <HarnessWatchSettings client={client} dara={dara} />}
       {section === "飞书" && <HarnessFeishuSettings client={client} nickname={me.nickname} />}
+      {section === "版本" && <HarnessBuildSettings pairedBrowser={browserSession?.pairing_admin === false} />}
       {status && <p role="status">{status}</p>}
     </section>
   </Dialog>;
+}
+
+function LocalSessionSettings({ session }: { session: LocalSessionControls }) {
+  const { state, busy, failed, refresh, connect, disconnect } = session;
+  useEffect(refresh, [refresh]);
+  const connected = state?.status === "connected";
+  const unavailable = failed || state?.status === "unavailable";
+  const status = connected ? "已连接" : unavailable ? "本机暂不可用" : busy ? "正在核验本机连接…" : "已断开";
+  return <SettingsGroup title="本机连接">
+    <SettingsRow title={<span role="status">{status}</span>} description={connected && state.verified_at
+      ? "最近核验：" + new Date(state.verified_at).toLocaleString()
+      : state?.status === "disconnected" && !state.auto_connect ? "已关闭自动连接，可在这里手动重新连接。" : undefined}
+      controls={connected ? <>
+        <button type="button" className="dara-secondary" disabled={busy} onClick={refresh}>重新核验</button>
+        <button type="button" className="dara-secondary" disabled={busy} onClick={disconnect}>断开本机</button>
+      </> : <button type="button" className="dara-secondary" disabled={busy} onClick={connect}>
+        {unavailable ? "重试连接" : "连接本机"}
+      </button>} />
+  </SettingsGroup>;
 }

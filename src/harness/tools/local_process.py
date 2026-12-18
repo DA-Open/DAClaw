@@ -50,6 +50,7 @@ def _environment() -> dict[str, str]:
     if (package_root.parent / "agent" / "data_agent" / "engine.py").is_file():
         roots.append(package_root.parent)
     env["PYTHONPATH"] = os.pathsep.join(map(str, roots))
+    env["PYTHONNOUSERSITE"] = "1"
     env["PYTHONUTF8"] = "1"
     env["OPENBLAS_NUM_THREADS"] = "1"
     env["OMP_NUM_THREADS"] = "1"
@@ -61,7 +62,7 @@ def _environment() -> dict[str, str]:
 async def run_local_module(module: str, request: dict, *, timeout: float, prefix: str):
     with TemporaryDirectory(prefix=prefix) as scratch:
         start = asyncio.create_task(asyncio.create_subprocess_exec(
-            sys.executable, "-m", module, cwd=scratch, env=_environment(),
+            sys.executable, "-s", "-m", module, cwd=scratch, env=_environment(),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         ))
         completion = None

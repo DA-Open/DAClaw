@@ -7,8 +7,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
-from ..contracts import InvalidRequest, InvalidTransition, NotFound, new_id, utcnow
+from ..contracts import Actor, IdempotencyConflict, InvalidRequest, InvalidTransition, NotFound, canonical_json, new_id, utcnow
 from ..personal.public_search import query_terms
+from ..personal.recommendations import valid_city
 from ..personal.web_page import normalize_public_url
 from ..personal.web_search import web_query
 
@@ -18,7 +19,7 @@ MAX_RULES = 32
 SUMMARY_LIMIT = 1800
 SEEN_LIMIT = 256
 VISIBLE = {"changed", "recommended", "searched"}
-TaskKind = Literal["web_change", "paper_search", "web_search"]
+TaskKind = Literal["web_change", "paper_search", "web_search", "local_workspace"]
 
 _HM = r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"
 _RULE_PUBLIC = ("id", "status", "created_at", "next_run_at", "last_run_at", "last_status")
@@ -64,10 +65,49 @@ class Delivery(_Input):
         return self
 
 
+class WorkspacePlan(_Input):
+    conversation_id: str = Field(min_length=1, max_length=100)
+    binding_id: str = Field(pattern=r"^workspace_[a-f0-9]{32}$")
+    binding_generation: int = Field(gt=0, strict=True)
+    device_generation: int = Field(gt=0, strict=True)
+    version: str = Field(pattern=r"^[a-f0-9]{64}$")
+    sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class DailyWeather(_Input):
+    city: str = Field(min_length=2, max_length=40)
+    activities: bool = Field(default=False, strict=True)
+    quiet_start: str | None = Field(default=None, pattern=_HM)
+    quiet_end: str | None = Field(default=None, pattern=_HM)
+
+    @model_validator(mode="after")
+    def check(self):
+        if not valid_city(self.city):
+            raise ValueError("请只填写公开查询的城市名称。")
+        if bool(self.quiet_start) != bool(self.quiet_end) or (self.quiet_start and self.quiet_start == self.quiet_end):
+            raise ValueError("请填写完整且不相同的静默起止时间。")
+        return self
+
+    def quiet(self, clock):
+        start, end = self.quiet_start, self.quiet_end
+        if not start:
+            return False
+        return start <= clock < end if start < end else clock >= start or clock < end
+
+    def timely(self, scheduled, now, zone):
+        local = now.astimezone(ZoneInfo(zone))
+        return (timedelta(0) <= now - scheduled < timedelta(hours=2)
+                and local.date() == scheduled.astimezone(ZoneInfo(zone)).date()
+                and not self.quiet(local.strftime("%H:%M")))
+
+
 class Source(_Input):
+    weather: DailyWeather | None = None
+    briefing: bool = Field(default=False, strict=True)
     url: str | None = Field(default=None, min_length=1, max_length=2048)
     query: str | None = Field(default=None, min_length=1, max_length=180)
     lookback_days: int | None = Field(default=None, strict=True, ge=1, le=90)
+    workspace: WorkspacePlan | None = None
 
 
 class TaskSpec(_Input):
@@ -82,9 +122,27 @@ class TaskSpec(_Input):
 
     @model_validator(mode="after")
     def check(self):
+        if self.source.briefing and (self.kind != "web_search" or self.source.weather or self.delivery.send_local_time):
+            raise ValueError("每期核实建议只适用于单独投递的普通网页搜索。")
+        if weather := self.source.weather:
+            if self.kind != "web_search" or self.schedule.kind != "daily":
+                raise ValueError("天气简报只支持每日定时搜索。")
+            if self.use_preferences and not weather.activities:
+                raise ValueError("发送纯天气时请关闭个人偏好。")
+            if weather.quiet(self.schedule.local_time):
+                raise ValueError("请把每日天气安排在静默时段以外。")
+            self.source.query = weather.city + "天气"
         if not self.name.isprintable():
             raise ValueError("请填写有效的任务名称。")
-        if self.kind == "web_change":
+        if (self.kind == "local_workspace") != (self.source.workspace is not None):
+            raise ValueError("需为本机计划确认原项目和文件版本。")
+        if self.kind == "local_workspace":
+            if (self.source.url or self.source.query or self.source.lookback_days or self.delivery.feishu
+                    or self.delivery.send_local_time or self.model_profile_id or self.use_preferences):
+                raise ValueError("本机待续接计划只接原会话与已确认的本机输入。")
+            if self.schedule.kind != "once":
+                raise ValueError("依赖本机文件版本的计划只运行一次。")
+        elif self.kind == "web_change":
             if self.source.url is None or self.source.query is not None or self.source.lookback_days is not None:
                 raise ValueError("网页变化任务需要一个公开 HTTPS 地址。")
             self.source.url = normalize_public_url(self.source.url)
@@ -100,6 +158,26 @@ class TaskSpec(_Input):
         if self.delivery.send_local_time and self.schedule.kind != "interval":
             raise ValueError("请仅在按间隔检查时设置独立的每日汇总时间。")
         return self
+
+    def timely(self, scheduled, now):
+        if self.source.weather:
+            return self.source.weather.timely(scheduled, now, self.schedule.timezone)
+        if not self.source.briefing:
+            return True
+        zone = ZoneInfo(self.schedule.timezone)
+        minutes = min(120, self.schedule.interval_minutes or 120)
+        return (timedelta(0) <= now - scheduled < timedelta(minutes=minutes)
+                and scheduled.astimezone(zone).date() == now.astimezone(zone).date())
+
+    def record(self):
+        data = self.model_dump(mode="json")
+        if not self.source.briefing:
+            data["source"].pop("briefing")
+        if not self.source.weather:
+            data["source"].pop("weather")
+        if self.kind != "local_workspace":
+            data["source"].pop("workspace")
+        return data
 
 
 class PreviewIn(_Input):
@@ -169,8 +247,27 @@ def _owner(actor):
     return {"scope_id": actor.scope_id, "actor_id": actor.actor_id}
 
 
+def local_plan_id(actor, key):
+    return "scheduled_" + uuid5(
+        NAMESPACE_URL, canonical_json(["daraos:folder-plan", actor.scope_id, actor.actor_id, key]),
+    ).hex
+
+
 def _rule_view(row):
-    return {**row["spec"], **{key: row[key] for key in _RULE_PUBLIC}}
+    result = {**row["spec"], **{key: row[key] for key in _RULE_PUBLIC}}
+    if row.get("feishu_authorization") is not None:
+        result["feishu_confirmation"] = row["feishu_authorization"].get("confirmation")
+    return result
+
+
+def _personal_feishu_authorization(route_key, now):
+    return {"route_key": route_key, "after": now.isoformat(), "confirmation": uuid4().hex}
+
+
+def _feishu_start(schedule, now):
+    if schedule.kind == "interval":
+        return next_due(schedule, now, now)
+    return first_due(schedule, now)
 
 
 def _new_run_id(rule, ordinal):
@@ -185,37 +282,97 @@ def _source_merge(first, second):
 
 
 class ScheduledTasks:
-    def __init__(self, dialogue_store, *, clock=utcnow):
+    def __init__(self, dialogue_store, *, clock=utcnow, workspace_waits=None):
         self.store, self.clock = dialogue_store, clock
+        self.workspace_waits = workspace_waits
+        self.local_account_gate = None
+        self.weather_preferences = None
+        self.context_preferences = None
+
+    def workspace_enabled(self, actor):
+        return self.workspace_waits is not None and self.workspace_waits.enabled(actor)
+
+    async def _workspace_authorization(self, tx, actor, spec):
+        if not self.workspace_enabled(actor):
+            raise NotFound("本机计划未开启。")
+        pin = spec.source.workspace
+        conversation = await tx.owned("conversations", pin.conversation_id, actor, lock=True)
+        device, binding = await self.workspace_waits._authorization(tx, actor, conversation, pin.binding_id, lock=True)
+        if (device["generation"], binding["generation"]) != (pin.device_generation, pin.binding_generation):
+            raise InvalidTransition("原目录授权已变化，请重新确认后另存计划。")
+        return conversation, device, binding
 
     async def list(self, actor):
         async with self.store.transaction() as tx:
             rows = await tx.rows("scheduled_rules", {**_owner(actor), "deleted_at": None},
                                  order="created_at", descending=True, limit=MAX_RULES)
-            return [_rule_view(row) for row in rows]
+            return [await self._visible_rule(tx, row) for row in rows]
 
     async def get(self, actor, task_id):
         async with self.store.transaction() as tx:
-            return _rule_view(await tx.owned("scheduled_rules", task_id, actor))
+            return await self._visible_rule(tx, await tx.owned("scheduled_rules", task_id, actor))
 
-    async def create(self, actor, spec, now, *, baseline=None):
-        next_run = first_due(spec.schedule, now)
-        values = {"id": new_id("scheduled"), **_owner(actor), "spec": spec.model_dump(mode="json"),
+    async def _visible_rule(self, tx, row):
+        view = _rule_view(row)
+        if row["spec"]["kind"] == "local_workspace" and row["last_status"] == "waiting_local":
+            runs = await tx.rows("scheduled_runs", {"task_id": row["id"]}, order="ordinal", descending=True, limit=1)
+            if runs:
+                view["last_status"] = (await self._run_view(tx, runs[0]))["status"]
+        return view
+
+    async def local_receipt(self, actor, key):
+        async with self.store.transaction() as tx:
+            row = await tx.owned("scheduled_rules", local_plan_id(actor, key), actor)
+            if row["spec"]["kind"] != "local_workspace":
+                raise NotFound("没有本机计划回执。")
+            return await self._visible_rule(tx, row)
+
+    async def create(self, actor, spec, now, *, baseline=None, key=None, feishu_route_key=None):
+        if key and (spec.source.weather or spec.source.briefing):
+            identity = "scheduled_" + uuid5(NAMESPACE_URL, canonical_json(
+                ["daraos:weather" if spec.source.weather else "daraos:briefing", actor.scope_id, actor.actor_id, key])).hex
+        else:
+            identity = local_plan_id(actor, key) if key is not None else new_id("scheduled")
+        values = {"id": identity, **_owner(actor), "spec": spec.record(),
                   "status": "enabled", "created_at": now, "updated_at": now, "deleted_at": None,
-                  "next_run_at": next_run, "last_run_at": None, "last_status": None, "lease_until": MINIMUM_LEASE,
+                  "last_run_at": None, "last_status": None, "lease_until": MINIMUM_LEASE,
                   "claim_token": None, "ordinal": 0, "digest": None, "sample": None, "seen": []} | (baseline or {})
+        if feishu_route_key:
+            values["feishu_authorization"] = _personal_feishu_authorization(feishu_route_key, now)
         async with self.store.transaction() as tx:
             await tx.lock_scope(actor.scope_id)
+            if spec.kind == "local_workspace":
+                await self._workspace_authorization(tx, actor, spec)
+            if key or spec.kind == "local_workspace":
+                existing = await tx.get("scheduled_rules", identity)
+                if existing is not None:
+                    if (existing["spec"] != values["spec"] or existing["deleted_at"] is not None
+                            or (existing["scope_id"], existing["actor_id"]) != (actor.scope_id, actor.actor_id)):
+                        raise IdempotencyConflict("原操作已用于另一份计划或计划已删除。")
+                    return _rule_view(existing)
             if len(await tx.rows("scheduled_rules", {**_owner(actor), "deleted_at": None}, limit=MAX_RULES)) >= MAX_RULES:
                 raise InvalidRequest("每个账号最多保留 32 个定时任务。")
-            return _rule_view(await tx.insert("scheduled_rules", values))
+            due = _feishu_start(spec.schedule, now) if feishu_route_key else first_due(spec.schedule, now)
+            return _rule_view(await tx.insert("scheduled_rules", values | {"next_run_at": due}))
 
-    async def edit(self, actor, task_id, spec, paused, now, *, expected, baseline=None):
+    async def edit(self, actor, task_id, spec, paused, now, *, expected, baseline=None,
+                   personal_feishu=False, confirm_feishu=False, feishu_route_key=None):
         async with self.store.transaction() as tx:
+            if spec.kind == "local_workspace" or expected["kind"] == "local_workspace":
+                await tx.lock_scope(actor.scope_id)
             current = await tx.owned("scheduled_rules", task_id, actor, lock=True)
-            if _rule_view(current) != expected:
+            if await self._visible_rule(tx, current) != expected:
                 raise InvalidTransition("定时任务已更新，请重新读取后再修改。")
             old = TaskSpec.model_validate(current["spec"])
+            if "local_workspace" in {old.kind, spec.kind}:
+                if old.kind != spec.kind or spec.source != old.source:
+                    raise InvalidTransition("请新建计划以确认不同的本机文件或授权。")
+                if current["status"] == "completed":
+                    if old == spec:
+                        return expected
+                    raise InvalidTransition("本机计划已经触发。请重新确认当前文件版本并另存计划。")
+                if paused is not True:
+                    await self._workspace_authorization(tx, actor, spec)
             state = current["status"]
             changed_schedule = spec.schedule != old.schedule
             changed_source = (spec.kind, spec.source) != (old.kind, old.source)
@@ -235,21 +392,43 @@ class ScheduledTasks:
                 next_state = "enabled"
             elif state == "paused":
                 next_run = None
-            if not changed_definition and next_state == state:
+            old_authorization = current.get("feishu_authorization")
+            authorization = old_authorization
+            if not spec.delivery.feishu:
+                authorization = None
+            elif paused is True and changed_definition and (personal_feishu or old_authorization is not None):
+                authorization = {}
+            elif (personal_feishu or old_authorization is not None) and paused is not True:
+                resuming = paused is False and state == "paused"
+                same_route = (old_authorization or {}).get("route_key") == feishu_route_key
+                if feishu_route_key and (confirm_feishu or (resuming and same_route)):
+                    authorization = _personal_feishu_authorization(feishu_route_key, now)
+                    if next_state == "enabled":
+                        next_run = _feishu_start(spec.schedule, now)
+                elif changed_definition:
+                    authorization = {}
+                if resuming and next_state == "enabled":
+                    next_run = _feishu_start(spec.schedule, now)
+            if not changed_definition and next_state == state and authorization == old_authorization:
                 return _rule_view(current)
-            changes = {"spec": spec.model_dump(mode="json"), "updated_at": now, "status": next_state,
+            changes = {"spec": spec.record(), "updated_at": now, "status": next_state,
                        "next_run_at": next_run, "claim_token": None, "lease_until": MINIMUM_LEASE}
             if changed_source:
                 changes.update(digest=None, sample=None, seen=[])
             elif state == "paused" and next_state == "enabled" and spec.kind == "web_change":
                 changes.update(digest=None, sample=None)
             changes.update(baseline or {})
-            if changed_definition or next_state == "paused":
+            if authorization != old_authorization:
+                changes["feishu_authorization"] = authorization
+            if changed_definition or next_state == "paused" or authorization != old_authorization:
                 await self._suppress_future(tx, task_id, now)
             return _rule_view(await tx.update("scheduled_rules", task_id, changes))
 
     async def delete(self, actor, task_id, now):
         async with self.store.transaction() as tx:
+            hint = await tx.owned("scheduled_rules", task_id, actor)
+            if hint["spec"]["kind"] == "local_workspace":
+                await tx.lock_scope(actor.scope_id)
             await tx.owned("scheduled_rules", task_id, actor, lock=True)
             await self._suppress_future(tx, task_id, now)
             await tx.update("scheduled_rules", task_id, {"deleted_at": now, "updated_at": now, "status": "deleted",
@@ -301,14 +480,28 @@ class ScheduledTasks:
 
     async def complete(self, claim, now, *, status, summary, sources=(), observed=None):
         async with self.store.transaction() as tx:
+            if claim["spec"]["kind"] == "local_workspace":
+                await tx.lock_scope(claim["scope_id"])
             owner = await self._claimed_rule(tx, claim, now)
             if owner is None:
                 return False
             spec = TaskSpec.model_validate(owner["spec"])
             scheduled = owner["next_run_at"]
+            if not spec.timely(scheduled, now):
+                status, summary, sources = "skipped", "已超出当天投递时段。", []
+            if status == "workspace_due":
+                status, summary, sources = await self._schedule_workspace(tx, owner, spec, now, scheduled)
             following = next_due(spec.schedule, now, scheduled)
             ordinal = owner["ordinal"] + 1
             run_id = _new_run_id(owner, ordinal)
+            if spec.source.weather or spec.source.briefing:
+                # Local clock slot, not a mutable ordinal, identifies the occurrence.
+                slot = scheduled.astimezone(ZoneInfo(spec.schedule.timezone)).isoformat(timespec="minutes")
+                run_id = _new_run_id(owner, ("weather:" if spec.source.weather else "briefing:") + slot)
+                if await tx.get("scheduled_runs", run_id):
+                    await tx.update("scheduled_rules", owner["id"], {"next_run_at": following,
+                                    "claim_token": None, "lease_until": MINIMUM_LEASE})
+                    return False
             row = {"id": run_id, "task_id": owner["id"], "scope_id": owner["scope_id"], "actor_id": owner["actor_id"],
                    "name": spec.name, "kind": spec.kind, "status": status, "summary": summary[:SUMMARY_LIMIT],
                    "sources": list(sources), "ordinal": ordinal, "created_at": now, "scheduled_at": scheduled,
@@ -326,6 +519,32 @@ class ScheduledTasks:
                  "next_run_at": following, "ordinal": ordinal, "claim_token": None,
                  "lease_until": MINIMUM_LEASE, **(observed or {})})
             return True
+
+    async def _schedule_workspace(self, tx, rule, spec, now, due):
+        from ..workspace_evidence import text_digest
+        from ..workspace_waits import WAIT_TTL
+
+        if now >= due + WAIT_TTL:
+            return "expired", "本机计划已超过本次续接时限。可以重新安排。", []
+        actor = Actor(scope_id=rule["scope_id"], actor_id=rule["actor_id"])
+        waits = self.workspace_waits
+        try:
+            conversation, device, binding = await self._workspace_authorization(tx, actor, spec)
+        except (InvalidTransition, NotFound):
+            return "revoked", "原会话或目录授权已变化，请重新核对计划。", []
+        try:
+            await waits.ensure_no_wait(tx, actor, conversation)
+        except InvalidTransition:
+            return "skipped", "原会话已有一道待续作的问题。本次已跳过。", []
+        key = "scheduled-local:" + text_digest(rule["id"] + ":" + due.isoformat())
+        pin = spec.source.workspace
+        planned = {"rule_id": rule["id"], "due": due.isoformat(), "rule_revision": rule["updated_at"].isoformat(),
+                   "version": pin.version, "sha256": pin.sha256}
+        wait = await waits.insert_wait(tx, conversation, key, spec.instruction, text_digest(spec.instruction),
+                                       device, binding, planned=planned)
+        return "waiting_local", "等待原设备确认同一版本的文件。", [
+            {"conversation_id": conversation["id"], "wait_id": wait["id"]},
+        ]
 
     async def _prepare_notice(self, tx, rule, spec, run, now):
         send_time = spec.delivery.send_local_time
@@ -361,16 +580,42 @@ class ScheduledTasks:
             rows = await tx.rows("scheduled_runs", where, order="ordinal", descending=True,
                                  lt={"ordinal": previous["ordinal"]} if before else None, limit=limit + 1)
             items = [await self._run_view(tx, row) for row in rows[:limit]]
-            return {"items": items, "next_before": items[-1]["id"] if len(rows) > limit else None}
+        items = await self.visible_advice(actor, items)
+        return {"items": items, "next_before": items[-1]["id"] if len(rows) > limit else None}
 
     async def _run_view(self, tx, row):
         notice = row
         if row["notice_id"] and row["notice_id"] != row["id"]:
             notice = await tx.get("scheduled_runs", row["notice_id"])
         published = notice["web_notice"] and notice["notice_at"] <= self.clock()
-        return {**{key: row[key] for key in _RUN_PUBLIC}, "message_id": notice["id"] if published else None,
-                "delivery": {"web": "recorded" if published else notice["web_status"],
-                             "feishu": notice["feishu_status"]}}
+        result = {**{key: row[key] for key in _RUN_PUBLIC}, "message_id": notice["id"] if published else None,
+                  "delivery": {"web": "recorded" if published else notice["web_status"],
+                               "feishu": notice["feishu_status"]}}
+        if row["kind"] == "local_workspace" and row["sources"]:
+            target = row["sources"][0]
+            actor = Actor(scope_id=row["scope_id"], actor_id=row["actor_id"])
+            result["workspace_wait"] = target
+            result["sources"] = []
+            try:
+                conversation = await tx.owned("conversations", target["conversation_id"], actor)
+                wait = await tx.get("entries", target["wait_id"])
+                from ..workspace_waits import WAITING_LOCAL, WorkspaceWaits, wait_view
+
+                WorkspaceWaits._match_wait(wait, conversation)
+                state = wait_view(wait)["status"]
+                if state == WAITING_LOCAL:
+                    state = await self.workspace_waits._status(tx, actor, conversation, wait) if self.workspace_enabled(actor) else "revoked"
+                result["status"] = state
+            except NotFound:
+                result["status"] = "revoked"
+            result["summary"] = {
+                "waiting_local": "等待原设备确认同一版本的文件。",
+                "submitted": "已将核对过的文件交给原会话。",
+                "revoked": "原会话或目录权限当前不可用。",
+                "cancelled": "已取消本次续作。",
+                "expired": "本次续作已过期。",
+            }[result["status"]]
+        return result
 
     async def notices(self, actor, *, since=None, limit=100):
         now = self.clock()
@@ -384,7 +629,7 @@ class ScheduledTasks:
                 rule = await tx.get("scheduled_rules", row["task_id"])
                 if rule and rule["deleted_at"] is None:
                     notices.append(row)
-            return notices
+        return await self.visible_advice(actor, notices)
 
     async def get_notice(self, actor, run_id):
         async with self.store.transaction() as tx:
@@ -392,7 +637,53 @@ class ScheduledTasks:
             await tx.owned("scheduled_rules", row["task_id"], actor)
             if not row["web_notice"] or row["notice_at"] > self.clock():
                 raise NotFound("该定时任务消息未发布或已撤回。")
-            return row
+        return (await self.visible_advice(actor, [row]))[0]
+
+    async def visible_advice(self, actor, rows):
+        # Keep the factual record stable. Resolve optional advice outside the
+        # transaction so revocation also applies to historical notice readback.
+        from ..personal.recommendations import preference_digest
+
+        # Read each subscription's current consent once, including for old receipts.
+        ids = {row["task_id"] for row in rows if row.get("sources") and "_advice" in row["sources"][0]}
+        permitted = {}
+        if ids:
+            async with self.store.transaction() as tx:
+                for task_id in sorted(ids):
+                    rule = await tx.get("scheduled_rules", task_id)
+                    if not rule or rule["deleted_at"] or any(rule[k] != v for k, v in _owner(actor).items()):
+                        continue
+                    spec = TaskSpec.model_validate(rule["spec"])
+                    if spec.use_preferences:
+                        if spec.source.briefing:
+                            permitted[task_id] = spec.source.query
+                        elif spec.source.weather and spec.source.weather.activities:
+                            permitted[task_id] = None
+        digests = {}
+        output = []
+        for row in rows:
+            sources = row.get("sources") or []
+            if not sources or "_advice" not in sources[0]:
+                output.append(row)
+                continue
+            source = dict(sources[0])
+            advice = source.pop("_advice")
+            topic = advice.get("topic")
+            approved = row["task_id"] in permitted and permitted[row["task_id"]] == topic
+            if approved and topic not in digests:
+                if topic:
+                    values = await self.context_preferences(actor, topic) if self.context_preferences else []
+                else:
+                    values = await self.weather_preferences(actor) if self.weather_preferences else []
+                digests[topic] = preference_digest(values)
+            current = digests.get(topic) if approved else None
+            public = [source, *sources[1:]]
+            summary = row["summary"]
+            if current and current == advice["digest"]:
+                summary += advice["text"]
+            output.append({**row, "sources": public, "summary": summary,
+                           **({"notice_sources": public, "notice_summary": summary} if "notice_id" in row else {})})
+        return output
 
     async def delivery_history(self, actor, limit=50):
         async with self.store.transaction() as tx:
@@ -406,7 +697,7 @@ class ScheduledTasks:
                     output.append(row)
                     if len(output) == limit:
                         break
-            return output
+        return await self.visible_advice(actor, output)
 
     async def claim_deliveries(self, now, limit=8):
         claims = []
@@ -419,32 +710,44 @@ class ScheduledTasks:
                     continue
                 row = await tx.get("scheduled_runs", item["id"], lock=True)
                 if row and row["ready"] and row["available_at"] <= now:
-                    claims.append(await tx.update("scheduled_runs", row["id"],
-                        {"claim_token": str(uuid4()), "available_at": now + LEASE}))
+                    claim = await tx.update("scheduled_runs", row["id"],
+                        {"claim_token": str(uuid4()), "available_at": now + LEASE})
+                    source = rule["spec"]["source"]
+                    if source.get("weather") or source.get("briefing"):
+                        claim = {**claim, "advice_rule": rule["spec"]}
+                    claims.append(claim)
         return claims
 
-    async def _claimed_delivery(self, tx, claim, now):
+    async def _claimed_delivery(self, tx, claim, now, *, route_key=None, personal_feishu=False):
         rule = await tx.get("scheduled_rules", claim["task_id"], lock=True)
         if not rule or rule["status"] not in {"enabled", "completed"}:
             return None
         row = await tx.get("scheduled_runs", claim["id"], lock=True)
         if (row and row["ready"] and claim.get("claim_token") and row["claim_token"] == claim["claim_token"]
                 and row["available_at"] > now):
+            if route_key is not None and not TaskSpec.model_validate(rule["spec"]).timely(row["scheduled_at"], now):
+                return None
+            authorization = rule.get("feishu_authorization")
+            if route_key is not None and (personal_feishu or authorization is not None):
+                if (not personal_feishu or not authorization or authorization["route_key"] != route_key
+                        or row["scheduled_at"] <= datetime.fromisoformat(authorization["after"])):
+                    return None
             return row
         return None
 
-    async def bind_route(self, claim, key, now):
+    async def bind_route(self, claim, key, now, *, personal_feishu=False, projected_summary=None):
         async with self.store.transaction() as tx:
-            row = await self._claimed_delivery(tx, claim, now)
+            row = await self._claimed_delivery(tx, claim, now, route_key=key, personal_feishu=personal_feishu)
             if row is None or (row["route_key"] and row["route_key"] != key):
                 return False
             await tx.update("scheduled_runs", row["id"], {"route_key": key,
-                "first_attempt_at": row["first_attempt_at"] or now, "attempts": row["attempts"] + 1})
+                "first_attempt_at": row["first_attempt_at"] or now, "attempts": row["attempts"] + 1,
+                **({"notice_summary": projected_summary} if projected_summary and not row["first_attempt_at"] else {})})
             return True
 
-    async def delivery_active(self, claim, key, now):
+    async def delivery_active(self, claim, key, now, *, personal_feishu=False):
         async with self.store.transaction() as tx:
-            row = await self._claimed_delivery(tx, claim, now)
+            row = await self._claimed_delivery(tx, claim, now, route_key=key, personal_feishu=personal_feishu)
             return row is not None and row["route_key"] == key
 
     async def finish_delivery(self, claim, now, status, receipt=None):

@@ -6,9 +6,10 @@
 .dara-harness-login h1 { font-size: 26px; font-weight: 700; }
 .dara-harness-login .dara-wordmark { margin-inline-start: -8px; }
 .dara-harness-login label, .dara-harness-settings-body label { display: grid; gap: 5px; }
-.dara-harness-login input, .dara-harness-settings-body :is(input:not([type="checkbox"]), select) {
+.dara-harness-login input:not([type="checkbox"]), .dara-harness-settings-body :is(input:not([type="checkbox"]), select) {
   min-width: 0; border: 1px solid var(--dara-line); border-radius: 8px; padding: 8px 10px; background: var(--dara-card);
 }
+.dara-harness-login .dara-desktop-remember { display: flex; align-items: center; gap: 8px; }
 .dara-harness-settings { width: min(620px, calc(100% - 26px)); }
 .dara-harness-tabs, .dara-harness-row { display: flex; gap: 7px; flex-wrap: wrap; align-items: center; }
 .dara-harness-tabs { margin-bottom: 12px; }

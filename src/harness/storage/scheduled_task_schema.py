@@ -3,8 +3,9 @@ import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import JSONB
 
 
-def scheduled_task_tables(metadata):
+def scheduled_task_tables(metadata, *, with_feishu_authorization=True):
     ts = sa.DateTime(timezone=True)
+    feishu_columns = [sa.Column("feishu_authorization", JSONB)] if with_feishu_authorization else []
     rules = sa.Table(
         "scheduled_task_rules", metadata,
         sa.Column("id", sa.Text, primary_key=True),
@@ -24,6 +25,7 @@ def scheduled_task_tables(metadata):
         sa.Column("digest", sa.Text),
         sa.Column("sample", sa.Text),
         sa.Column("seen", JSONB, nullable=False),
+        *feishu_columns,
     )
     sa.Index("ix_scheduled_owner", rules.c.scope_id, rules.c.actor_id, rules.c.created_at)
     sa.Index("ix_scheduled_due", rules.c.status, rules.c.next_run_at, rules.c.lease_until)

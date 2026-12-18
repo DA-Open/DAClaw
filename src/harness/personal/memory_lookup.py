@@ -106,9 +106,22 @@ class MainMemoryLookup:
             archive = BaselineBody.model_validate_json(await self.contents(task, record))
         except (NotFound, UnicodeError, ValidationError):
             return False
+        if record.source_ref != f"task:{archive.task_id}":
+            return False
+        from ..delivery.service import verified_result
+        from ..results.checkers.analysis_artifacts import GRAIN_OUTPUT_CHECK, GRAIN_REVIEW_CHECK
+
+        try:
+            original = await self.delivery.repos.tasks.get(task.scope_id, archive.task_id)
+            proof = await verified_result(self.delivery.repos, original, original.result_ref)
+        except NotFound:
+            return False
+        if proof and any(check.id in {GRAIN_REVIEW_CHECK, GRAIN_OUTPUT_CHECK} and check.evidence_refs
+                         for check in proof.checks):
+            return False
         # A version-store mount may stay authorized after access to the
         # underlying registered dataset was revoked. Recheck both identities.
-        return (bool(archive.sources) and record.source_ref == f"task:{archive.task_id}"
+        return (bool(archive.sources)
                 and all(self.delivery.policy.check_path(Path(source.path).resolve(),
                                                         scope_id=task.scope_id, role=AgentRole.MAIN).allowed
                         for source in archive.sources))

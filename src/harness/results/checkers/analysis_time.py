@@ -225,13 +225,17 @@ class HistoricalNumbers:
                 self.archived_evidence[archive.task_id] = await AnalysisEvidence.for_archive(
                     self.lookup.delivery.repos, self.evidence.artifacts, record,
                 )
-            table = await self.archived_evidence[archive.task_id].table(citation.query_ref)
+            archive_evidence = self.archived_evidence[archive.task_id]
+            table = await archive_evidence.table(citation.query_ref)
         except ARCHIVE_QUERY_ERRORS as error:
             raise AnalysisEvidenceError(
                 "cannot confirm the cited query's locked data versions. Restore its original query receipt "
                 "or say the archived value is unavailable."
             ) from error
 
+        archive_evidence.use_columns(table.ref, [citation.column])
+        if archive_evidence.take_grain_review_refs():
+            raise AnalysisEvidenceError("the archived measure requires join grain review; recompute it from its sources")
         cell = NumberReference(label="history", query_ref=citation.query_ref, row=citation.row,
                                column=citation.column, period=citation.period)
         if decimal(table.number(cell)) != decimal(archived_value):
@@ -395,7 +399,8 @@ class AnalysisTimeChecks:
             return await report_numbers(spec, ctx)
         intent = ctx.candidate.time_intent
         try:
-            history = await HistoricalNumbers.for_task(self.lookup, _reader(ctx), ctx.candidate.memory_refs)
+            evidence = _reader(ctx)
+            history = await HistoricalNumbers.for_task(self.lookup, evidence, ctx.candidate.memory_refs)
         except RENDER_ERRORS as error:
             return _failed(spec, error)
 
@@ -419,4 +424,5 @@ class AnalysisTimeChecks:
             return await history.fill(evidence, text, refs, allow_history=intent != "recompute",
                                       history_only=intent == "historical")
 
-        return await report_numbers(spec, ctx, check_text=check, fill_text=fill, history_only=intent == "historical")
+        return await report_numbers(spec, ctx, check_text=check, fill_text=fill, history_only=intent == "historical",
+                                    evidence=evidence)

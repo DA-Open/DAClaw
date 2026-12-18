@@ -12,6 +12,7 @@ import pyarrow
 from pyarrow.parquet import ParquetWriter
 
 from ..fixed_job_recipe import FixedJobPlan, MAX_GROUPS, MAX_INPUT_BYTES, OUTPUT_MODEL, csv_column, frequency_result
+from ..order_refunds_recipe import OUTPUT_MODEL as ORDER_REFUND_OUTPUT, RECIPE as ORDER_REFUND_RECIPE, summarize
 from ..personal.transform_types import DUCKDB_VERSION, PYARROW_VERSION, TransformArguments
 from .connectors.data import MAX_SOURCE_BYTES, _literal, _quoted, _restricted_connection, _SUFFIXES, file_digest
 from .connectors.data_sql import disable_network, limit_address_space, REPLY
@@ -78,14 +79,14 @@ def _check_model(con, table, name):
             "sample": _sample(con, table, columns)}
 
 
-def _bind_sources(con, inputs):
+def _bind_sources(con, inputs, worksheets):
+    workbooks = {}
     for index, (name, source) in enumerate(sorted(inputs.items())):
         path = Path(source["path"])
         kind = _SUFFIXES.get(path.suffix.lower())
         view = _quoted(f"_de_src_{name}")
         if kind == "xlsx":
-            from .workbook import excel_table
-            con.register(f"_de_src_{name}", excel_table(path))
+            workbooks.setdefault(path, {})[name] = worksheets.get(name)
             continue
         elif kind == "duckdb":
             database = _quoted(f"_de_db_{index}")
@@ -104,6 +105,20 @@ def _bind_sources(con, inputs):
         else:
             raise ValueError(f"unsupported registered source type: {kind}")
         con.execute(f"CREATE TEMP VIEW {view} AS SELECT * FROM {relation}")
+    if workbooks:
+        from .workbook import excel_table, excel_tables
+
+        for path, aliases in workbooks.items():
+            titles = list(aliases.values())
+            if titles == [None]:
+                alias, = aliases
+                con.register(f"_de_src_{alias}", excel_table(path))
+                continue
+            if None in titles or len(set(titles)) != len(titles):
+                raise ValueError("a repeated workbook input must name a different explicit worksheet for each alias")
+            tables, _ = excel_tables(path, titles)
+            for alias, title in aliases.items():
+                con.register(f"_de_src_{alias}", tables[title])
 
 
 def _write_parquet(con, query, output):
@@ -155,6 +170,34 @@ def _run_fixed_job(request, spec, inputs):
             "sha256": file_digest(output), "size_bytes": output.stat().st_size}
 
 
+def _run_order_refunds(request, spec, inputs):
+    plan = request["order_refunds"]
+    expected = {"orders_1", "refunds_1", "orders_2", "refunds_2"}
+    if plan["recipe"] != ORDER_REFUND_RECIPE or set(inputs) != expected or spec.output_model != ORDER_REFUND_OUTPUT:
+        raise ValueError("the admitted order and refund plan is unavailable")
+    results = summarize(plan, inputs)
+    output = Path(request["output_path"])
+    # Reuse the single-threaded Parquet path from fixed jobs instead of
+    # converting Python Decimal rows directly through Arrow in this child.
+    with _restricted_connection([], threads=1) as con:
+        con.execute("""CREATE TEMP TABLE _refund_totals (
+            month VARCHAR, order_rows BIGINT, refund_rows BIGINT,
+            gross_amount DECIMAL(26,2), refund_amount DECIMAL(26,2), net_amount DECIMAL(26,2),
+            matched_orders BIGINT, max_refunds BIGINT)""")
+        columns = [row[0] for row in con.execute("DESCRIBE _refund_totals").fetchall()]
+        rows = [[row[name] for name in columns] for row in results]
+        con.executemany("INSERT INTO _refund_totals VALUES (?, ?, ?, ?, ?, ?, ?, ?)", rows)
+        _write_parquet(con, "SELECT * FROM _refund_totals ORDER BY month", output)
+    if any(file_digest(Path(item["path"])) != item["sha256"] for item in inputs.values()):
+        raise ValueError("a confirmed source changed during reconciliation")
+    sample = {"columns": [{"name": name} for name in columns],
+              "rows": [[str(value) for value in row] for row in rows], "column_count": len(columns)}
+    model = {"name": ORDER_REFUND_OUTPUT, "status": "ok", "row_count": len(rows), "warnings": [],
+             "upstream": [f"source:{name}" for name in sorted(inputs)], "sample": sample}
+    return {"pipeline_version": plan["pipeline_version"], "models": [model], "source_samples": {},
+            "sha256": file_digest(output), "size_bytes": output.stat().st_size}
+
+
 def run_transform(request):
     spec = TransformArguments.model_validate(request["pipeline"])
     inputs = request["inputs"]
@@ -164,12 +207,21 @@ def run_transform(request):
         raise ValueError(f"transformations require DuckDB {DUCKDB_VERSION} and PyArrow {PYARROW_VERSION}")
     if request.get("fixed_job") is not None:
         return _run_fixed_job(request, spec, inputs)
-    paths = [Path(item["path"]) for item in inputs.values()]
-    if any(file_digest(Path(item["path"])) != item["sha256"] for item in inputs.values()):
+    if request.get("order_refunds") is not None:
+        return _run_order_refunds(request, spec, inputs)
+    expected = {}
+    for alias, item in inputs.items():
+        path = Path(item["path"])
+        digest = item["sha256"]
+        if expected.setdefault(path, digest) != digest:
+            raise ValueError("worksheet bindings for one source must have the same admitted version")
+        if alias in spec.worksheets and path.suffix.lower() != ".xlsx":
+            raise ValueError("worksheet selection requires a registered XLSX input")
+    if any(file_digest(path) != digest for path, digest in expected.items()):
         raise ValueError("a source differs from its admitted version")
-    with _restricted_connection(paths, threads=1) as con:
+    with _restricted_connection(list(expected), threads=1) as con:
         compiled = compile_pipeline(con, spec)
-        _bind_sources(con, inputs)
+        _bind_sources(con, inputs, spec.worksheets)
         source_samples = {}
         for alias in inputs:
             view = _quoted(f"_de_src_{alias}")
@@ -189,7 +241,7 @@ def run_transform(request):
         output = Path(request["output_path"])
         table = _quoted(f"_de_model_{spec.output_model}")
         _write_parquet(con, f"SELECT * FROM {table} ORDER BY ALL", output)
-    if any(file_digest(Path(item["path"])) != item["sha256"] for item in inputs.values()):
+    if any(file_digest(path) != digest for path, digest in expected.items()):
         raise ValueError("a source changed during its transformation")
     return {"pipeline_version": compiled.version, "models": models, "source_samples": source_samples,
             "sha256": file_digest(output), "size_bytes": output.stat().st_size}

@@ -131,3 +131,14 @@
     width: calc(100% - 20px);
   }
 }
+.dara-text-quote {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.dara-text-quote pre {
+  max-height: 12rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  font: inherit;
+}

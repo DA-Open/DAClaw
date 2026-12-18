@@ -1,0 +1,31 @@
+.dara-device-management,
+.dara-device-subgroup,
+.dara-device-code,
+.dara-device-help[open] {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+.dara-device-management { padding-bottom: 8px; }
+.dara-device-subgroup { padding-block: 8px; }
+.dara-device-subgroup h4 { color: var(--dara-muted); font-size: 0.9rem; font-weight: 600; }
+.dara-device-tools {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+.dara-device-tools p { flex: 1 1 12rem; }
+.dara-device-code {
+  justify-items: start;
+  padding: 12px;
+  background: var(--dara-tint);
+  border: 1px solid var(--dara-line);
+  border-radius: 8px;
+}
+.dara-device-management code, .dara-device-code { overflow-wrap: anywhere; }
+.dara-device-sync-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.dara-device-help { border-top: 1px solid var(--dara-line); padding: 10px 0; }
+.dara-device-help summary { cursor: pointer; font-weight: 600; }
+.dara-device-help ul { margin: 0; padding-inline-start: 18px; }

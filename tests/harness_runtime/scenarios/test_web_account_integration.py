@@ -404,3 +404,33 @@ async def test_model_key_rotation_conflicts_with_concurrent_destination_edit(rep
         assert stale.status_code == 409
         assert (await state(ACTOR)).selected()["api_key"] == "fixture-key-new-address"
         assert not observed
+
+
+async def test_personal_picture_turn_sends_pixels_only_to_active_actor_model(repos, tmp_path, model_service, monkeypatch):
+    from io import BytesIO
+    from PIL import Image
+
+    monkeypatch.setenv("DARAOS_HARNESS_VISION_ENABLED", "1")
+    endpoint, observed = model_service
+    system = build(tmp_path, repos, ScriptedModelAdapter(), endpoint)
+
+    async def enabled(api):
+        skills = await response_json(api.get("/dialogue/skills"))
+        return next(row["enabled"] for row in skills["items"] if row["id"] == "image_read")
+
+    async with system.lifespan(), clients(system) as (api, peer, _):
+        assert not await enabled(api)
+        await response_json(api.put("/me/model", json={"base_url": endpoint, "model": "vision", "api_key": "fixture-only"}))
+        assert await enabled(api) and not await enabled(peer)
+        cid = (await response_json(api.get("/conversations/dara")))["id"]
+        buf = BytesIO()
+        Image.new("RGB", (25, 40), "green").save(buf, format="PNG")
+        photo = await response_json(api.post(f"/conversations/{cid}/attachments", params={"filename": "snap.png"},
+                                            headers={"Idempotency-Key": "snap"}, content=buf.getvalue()))
+        assert not observed
+        await response_json(send(api, cid, "请解读这张图片。", "snap-msg", skills=["image_read"], attachment_ids=[photo["id"]]))
+        result = await system.worker().run_once()
+        assert result.status is TaskStatus.SUCCEEDED
+        _, _, payload = observed[0]
+        assert "data:image/png;base64," in str(payload["messages"])
+        assert "base64" not in str(await page(api, cid))

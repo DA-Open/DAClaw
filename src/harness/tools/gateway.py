@@ -101,6 +101,12 @@ def _refused(status: ToolStatus, code: ErrorCode, message: str, action_id: str |
     return ToolOutcome(action_id=action_id, status=status, error=TaskError(code=code, message=message))
 
 
+def _workbook_profile(args):
+    from .connectors.data_profile import WORKBOOK_PROFILE_SUFFIXES
+
+    return Path(args["path"]).suffix.lower() in WORKBOOK_PROFILE_SUFFIXES
+
+
 class _ReadBlocked(Exception):
     def __init__(self, status: ToolStatus, code: ErrorCode, message: str) -> None:
         self.outcome = _refused(status, code, message)
@@ -645,6 +651,20 @@ class ToolGateway:
                 allowed = False
             if not allowed:
                 raise _ReadBlocked(ToolStatus.FAILED, ErrorCode.NOT_FOUND, "result or artifact not found")
+        if artifact.task_id and artifact.media_type == "application/json" and (artifact.name or "").startswith("data-result-act_"):
+            action_id = artifact.name.removeprefix("data-result-")
+            action = next((item for item in await self._repos.actions.list_for_task(artifact.task_id)
+                           if item.id == action_id and item.tool == "data.profile"), None)
+            if action is not None:
+                try:
+                    producer = task if artifact.task_id == task.id else await self._repos.tasks.get(
+                        task.scope_id, artifact.task_id,
+                    )
+                except NotFound as exc:
+                    raise _ReadBlocked(ToolStatus.FAILED, ErrorCode.NOT_FOUND, "workbook profile source is unavailable") from exc
+                args = await self._recorded_read_args(producer, action)
+                if _workbook_profile(args):
+                    self._check_workbook_profile(await self._recorded_read_result(producer, action))
 
     async def _read_access(
         self, task: Task, tool: str, args: dict[str, Any], *, recorded: bool = False, delivered: bool = True,
@@ -790,6 +810,8 @@ class ToolGateway:
         args = await self._recorded_read_args(task, action)
         result = await self._recorded_read_result(task, action)
         await self._read_access(task, action.tool, args, recorded=True)
+        if action.tool == "data.profile" and _workbook_profile(args):
+            self._check_workbook_profile(result)
         if action.tool == "artifacts.read" and "byte_cursor" in args:
             try:
                 content = await self._artifacts.read(args["artifact_id"], Actor(scope_id=task.scope_id, actor_id=task.actor_id))
@@ -801,6 +823,15 @@ class ToolGateway:
                 raise _ReadBlocked(ToolStatus.FAILED, ErrorCode.TOOL_ERROR, "recorded byte page is not from this artifact")
             await self._read_access(task, action.tool, args, recorded=True)
         return args, result
+
+    @staticmethod
+    def _check_workbook_profile(result):
+        from .connectors.data_profile import WORKSHEET_VISIBILITY
+
+        profile = (result.data or {}).get("profile")
+        if not isinstance(profile, dict) or profile.get("worksheet_visibility") != WORKSHEET_VISIBILITY:
+            raise _ReadBlocked(ToolStatus.FAILED, ErrorCode.INVALID_REQUEST,
+                               "recorded workbook profile did not check worksheet visibility; run data.profile again")
 
     async def _query_connections(self, task: Task, query: Action | None) -> list[Action]:
         actions = await self._repos.actions.list_for_task(task.id)

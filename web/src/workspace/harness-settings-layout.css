@@ -80,3 +80,7 @@
   .dara-settings-row { padding-block: 11px; }
   .dara-settings-row-main { gap: 10px; }
 }
+.dara-settings-update-notes {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

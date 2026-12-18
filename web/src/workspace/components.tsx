@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { Check, PenLine, X } from "lucide-react";
 import daraCat from "./dara-cat.jpg";
+import "./harness-dialogs.css";
 
 export function Wordmark({ dark }: { dark: boolean }) {
   const filterId = useId();

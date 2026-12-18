@@ -1,12 +1,15 @@
 """Actor-owned preferences and watches used by the dialogue product."""
 from collections import OrderedDict
+from datetime import timedelta
 import re
 
 from ..contracts import MemoryKind, MemoryStatus, NotFound
+from ..dialogue_context import _terms
 from ..storage.memory_store import is_current
 from ..storage.runtime_controls import pause_keys
 from .dialogue_memory import observations_available, plain_personal_turn
 from .memory_lookup import memory_coordinates
+from .recommendations import advice_allowed, advice_rank, advice_topic, context_overlap, no_memory
 
 DISPLAY_VALUES = {
     "display.language": {"zh", "en"},
@@ -209,39 +212,107 @@ class PreferenceCompactor:
         return result
 
 
-async def prompt_preferences(dialogue, actor):
+_PREFERENCE_CANDIDATES = 40
+_RECENT_PREFERENCES = 12
+_PIN_FRESHNESS = timedelta(days=30)
+
+
+def _topic_matches(record, query):
+    tags = tuple(tag.casefold() for tag in record.tags if tag.casefold() != "pinned")
+    summary = record.summary.strip().casefold()
+    matches = query & _terms(" ".join((summary, *tags)))
+    if len(matches) != 1:
+        return len(matches)
+    term = next(iter(matches))
+    if not "\u3400" <= term[0] <= "\u9fff":
+        return 1
+    # A lone Chinese bigram inside a description often names a shared format,
+    # not a shared topic. A leading topic or an explicit tag still allows short names.
+    return int(summary.startswith(term) or term in tags)
+
+
+def _preference_rank(record, query, now):
+    matches = _topic_matches(record, query)
+    pinned = "pinned" in record.tags
+    # Relevance comes first. A pin breaks ties within a freshness band, so
+    # equal topical evidence from a recent correction outranks an old pin.
+    return (matches, record.updated_at > now - _PIN_FRESHNESS, bool(matches and pinned), record.updated_at, record.id)
+
+
+async def prompt_preferences(dialogue, actor, goal, *, project=False):
     profile = await dialogue.store.profile(actor)
-    if not profile["use_memory"]:
+    if not profile["use_memory"] or no_memory(goal):
         dialogue.preference_compactor.prune(actor)
         return {}
     service = dialogue.delivery.memory
-    records = await service.memories.list(actor.scope_id, now=dialogue.clock(), kinds=[MemoryKind.PREFERENCE],
-                                         statuses=[MemoryStatus.CONFIRMED], source_ref=f"user:{actor.actor_id}", limit=12)
+    now = dialogue.clock()
+    records = await service.memories.list(actor.scope_id, now=now, kinds=[MemoryKind.PREFERENCE],
+                                         statuses=[MemoryStatus.CONFIRMED], source_ref=f"user:{actor.actor_id}",
+                                         limit=_PREFERENCE_CANDIDATES)
+    query = _terms(goal)
+    topic = None if project else advice_topic(goal)
+    display, topical, global_rules, fallback = [], [], [], []
+    for index, record in enumerate(records):
+        report = any(tag.startswith("display.") for tag in record.tags)
+        if (report and (project or index >= _RECENT_PREFERENCES)) or not await authorized_preference(dialogue, record, actor):
+            continue
+        if report:
+            display.append(record)
+            continue
+        if "advice.context" in record.tags and not project and advice_allowed(goal):
+            overlap = context_overlap(record.summary, goal)
+            priority = 60 + overlap if overlap and "weather.city" not in record.tags else None
+        else:
+            priority = advice_rank(record, topic)
+        if priority is None:
+            continue
+        rank = _preference_rank(record, query, now)
+        if priority:
+            rank = (60 if topic == "weather" else priority, True, False, record.updated_at, record.id)
+        if rank[0]:
+            topical.append((rank, record))
+        elif index < _RECENT_PREFERENCES and not project:
+            # Past global language/detail rules still apply regardless of
+            # topic. A topical pin with no overlap stays out.
+            try:
+                compact = await dialogue.preference_compactor.get(dialogue, actor, record, 600)
+            except NotFound:
+                continue
+            if "dimension" in compact["semantics"]:
+                global_rules.append((rank, record))
+            elif "pinned" not in record.tags:
+                fallback.append((rank, record))
+
     result = {}
     remaining = 1600
     active = set()
     report_dimensions = set()
-    for record in records:
-        report = any(tag.startswith("display.") for tag in record.tags)
-        if (report and len(report_dimensions) >= len(DISPLAY_VALUES)) or (
-            not report and (len(result) - len(report_dimensions) >= 4 or remaining < 100)
-        ):
-            continue
-        if not await authorized_preference(dialogue, record, actor):
-            continue
+    for record in display:
+        if len(report_dimensions) >= len(DISPLAY_VALUES):
+            break
         try:
-            compact = await dialogue.preference_compactor.get(dialogue, actor, record, 100 if report else min(600, remaining))
+            compact = await dialogue.preference_compactor.get(dialogue, actor, record, 100)
         except NotFound:
             continue
-        if report:
-            semantics = compact["semantics"]
-            if not semantics or semantics["dimension"] in report_dimensions:
-                continue
-            report_dimensions.add(semantics["dimension"])
+        semantics = compact["semantics"]
+        if not semantics or semantics["dimension"] in report_dimensions:
+            continue
+        report_dimensions.add(semantics["dimension"])
         result[record.id] = compact
         active.add((record.id, record.version, record.content_ref))
-        if not report:
-            remaining -= len(compact["text"])
+    if (topic or any(rank[0] >= 60 for rank, _ in topical)) and global_rules:
+        topical = sorted(topical, key=lambda row: row[0], reverse=True)[:3]
+    ordinary = [*(topical or ([] if topic or not advice_allowed(goal) else fallback)), *global_rules]
+    for _, record in sorted(ordinary, key=lambda item: item[0], reverse=True):
+        if len(result) - len(report_dimensions) >= 4 or remaining < 100:
+            break
+        try:
+            compact = await dialogue.preference_compactor.get(dialogue, actor, record, min(600, remaining))
+        except NotFound:
+            continue
+        result[record.id] = compact
+        active.add((record.id, record.version, record.content_ref))
+        remaining -= len(compact["text"])
     dialogue.preference_compactor.prune(actor, active)
     return result
 

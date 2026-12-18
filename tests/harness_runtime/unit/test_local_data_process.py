@@ -26,14 +26,25 @@ async def test_profile_child_receives_only_trusted_environment(monkeypatch, tmp_
     spawn = asyncio.create_subprocess_exec
 
     async def inspect(executable, *args, **kwargs):
-        assert args == ("-m", "harness.tools.connectors.data_profile")
+        assert args == ("-s", "-m", "harness.tools.connectors.data_profile")
         assert executable == sys.executable
-        return await spawn(executable, "-c", "import json, os, sys; sys.stdin.buffer.readline(); print(json.dumps(dict(os.environ)))", **kwargs)
+        probe = """
+import json
+import os
+import sys
+
+sys.stdin.buffer.readline()
+print(json.dumps({"environment": dict(os.environ), "no_user_site": sys.flags.no_user_site}))
+"""
+        return await spawn(executable, args[0], "-c", probe, **kwargs)
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", inspect)
-    inherited = await data_profile._profile_dataset(tmp_path / "sales.csv")
+    observed = await data_profile._profile_dataset(tmp_path / "sales.csv")
+    inherited = observed["environment"]
     assert "DARAOS_HARNESS_DATABASE_DSN" not in inherited and "OPENAI_API_KEY" not in inherited
     assert str(tmp_path) not in inherited["PYTHONPATH"]
+    assert inherited["PYTHONNOUSERSITE"] == "1"
+    assert observed["no_user_site"] == 1
 
 
 @pytest.mark.asyncio

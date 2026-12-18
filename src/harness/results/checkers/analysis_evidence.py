@@ -41,6 +41,7 @@ class _QueryRecord(BaseModel):
     csv_ref: str
     source_versions: dict[str, str]
     series_numeric_columns: list[str]
+    join_grain: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -87,6 +88,7 @@ class AnalysisEvidence:
         self.actor = Actor(scope_id=task.scope_id, actor_id=task.actor_id)
         self._receipts: dict[str, dict[str, tuple[Action, ToolResult]]] = {}
         self._tables: dict[str, QueryTable] = {}
+        self._used_columns: dict[str, set[str]] = defaultdict(set)
         self._locks: dict[str, set[str]] | None = None
         self._source_aliases: dict[str, set[str]] = defaultdict(set)
 
@@ -151,6 +153,25 @@ class AnalysisEvidence:
             except (AnalysisEvidenceError, NotFound, ValidationError, UnicodeError, csv.Error):
                 continue
         return tables
+
+    def use_columns(self, ref: str, columns: Sequence[str]) -> None:
+        self._used_columns[ref].update(columns)
+
+    def take_grain_review_refs(self) -> set[str]:
+        refs = set()
+        for ref, columns in self._used_columns.items():
+            table = self._tables[ref]
+            review = table.record.join_grain or {}
+            findings = review.get("findings")
+            if review.get("status") != "suspected" or not isinstance(findings, list):
+                continue
+            for finding in findings:
+                outputs = finding.get("output_columns") if isinstance(finding, dict) else None
+                if isinstance(outputs, list) and any(isinstance(name, str) and name in columns for name in outputs):
+                    refs.add(ref)
+                    break
+        self._used_columns.clear()
+        return refs
 
     async def table(self, ref: str) -> QueryTable:
         if ref in self._tables:

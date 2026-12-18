@@ -8,7 +8,7 @@ from sqlalchemy.exc import DBAPIError
 
 from ..contracts import ActionStatus, HarnessError, InvalidTransition, NotFound, Subscription, TaskStatus
 from ..workspace_evidence import consumed_evidence, consumed_evidence_matches
-from ..workspace_pages import consumed_snapshot, snapshot_matches
+from ..workspace_pages import claimed_snapshot_reference, consumed_snapshot, snapshot_matches
 from ..workspace_waits import WAIT_ENTRY, WAITING_LOCAL
 from . import schema
 
@@ -27,9 +27,16 @@ _TABLES.update(local_devices=schema.local_devices, device_pairings=schema.device
 _TABLES["device_table_syncs"] = schema.device_table_syncs
 _TABLES.update(workspace_snapshots=schema.workspace_snapshots, workspace_sealed_artifacts=schema.workspace_sealed_artifacts)
 _TABLES["device_exports"] = schema.device_exports
+_TABLES.update(local_folder_projects=schema.local_folder_projects,
+               local_folder_open_receipts=schema.local_folder_open_receipts, project_methods=schema.dialogue_project_methods)
+_TABLES["report_input_updates"] = schema.dialogue_report_input_updates
+_TABLES["feishu_chat_sends"] = schema.dialogue_feishu_sends
+_TABLES.update(feishu_inbound=schema.dialogue_feishu_inbound, feishu_sockets=schema.dialogue_feishu_sockets)
 _NAMES = (*_NAMES, "web_rules", "web_changes", "scheduled_rules", "scheduled_runs", "research_runs", "research_run_exports",
           "version_receipts", "local_devices", "device_pairings", "workspace_bindings", "workspace_evidence", "device_table_syncs",
-          "workspace_snapshots", "workspace_sealed_artifacts", "device_exports")
+          "workspace_snapshots", "workspace_sealed_artifacts", "device_exports", "local_folder_projects",
+          "local_folder_open_receipts", "project_methods", "report_input_updates", "feishu_chat_sends",
+          "feishu_inbound", "feishu_sockets")
 _KEY = {name: "task_id" if name == "runs" else "id" for name in _NAMES}
 _TERMINAL = ("succeeded", "failed", "cancelled")
 _RESOURCE_FIELDS = ("sources", "selected", "attachments", "images", "notices", "personal_refs", "workspace_evidence_id",
@@ -174,6 +181,13 @@ class _Pg(_Owned):
             query = query.order_by(table.c[order].desc() if descending else table.c[order])
         if limit is not None:
             query = query.limit(limit)
+        return [dict(row) for row in (await self.conn.execute(query)).mappings()]
+
+    async def feishu_ready_replies(self, limit):
+        messages, tasks = schema.dialogue_feishu_inbound, schema.tasks
+        query = (sa.select(messages).outerjoin(tasks, tasks.c.id == messages.c.task_id)
+                 .where(messages.c.status == "queued", sa.or_(tasks.c.id.is_(None), tasks.c.status.in_(_TERMINAL)))
+                 .order_by(messages.c.created_at, messages.c.arrival, messages.c.id).limit(limit))
         return [dict(row) for row in (await self.conn.execute(query)).mappings()]
 
     async def insert(self, name, values):
@@ -359,8 +373,10 @@ class _Pg(_Owned):
         ))).mappings().first()
         return _event(row) if row else None
 
-    async def append_dataset_version(self, event):
+    async def append_event(self, event):
         return await self.tasks._db.append_event(self.conn, event)
+
+    append_dataset_version = append_event
 
     async def linked_subscriptions(self, actor, conversations):
         runs, entries, table = _TABLES["runs"], _TABLES["entries"], schema.subscriptions
@@ -454,8 +470,10 @@ class _Memory(_Owned):
         return deepcopy(next((event for event in self.engine.store.events
                               if event.scope_id == scope and event.id == event_id), None))
 
-    async def append_dataset_version(self, event):
+    async def append_event(self, event):
         return deepcopy(self.engine.store.append_event(event))
+
+    append_dataset_version = append_event
 
     async def remove_research_exports(self, run_id):
         for row in await self.rows("research_run_exports", {"run_id": run_id}):
@@ -491,6 +509,12 @@ class _Memory(_Owned):
         if order:
             rows.sort(key=lambda row: row[order], reverse=descending)
         return deepcopy(rows[:limit])
+
+    async def feishu_ready_replies(self, limit):
+        tasks = self.engine.store.tasks
+        ready = (row for row in self.engine.rows["feishu_inbound"].values() if row["status"] == "queued"
+                 and ((task := tasks.get(row["task_id"])) is None or task.status.terminal))
+        return deepcopy(sorted(ready, key=lambda row: (row["created_at"], row["arrival"], row["id"]))[:limit])
 
     async def insert(self, name, values):
         key = values[_KEY[name]]
@@ -733,11 +757,12 @@ class MemoryDialogue:
                 self.rows["workspace_bindings"].get(evidence["binding_id"]), task.id, now,
             ):
                 return False
-        if snapshot_id := entry["body"].get("workspace_snapshot_id"):
+        snapshot_id, snapshot_task = claimed_snapshot_reference(entry["body"], task.id)
+        if snapshot_id:
             snapshot = self.rows["workspace_snapshots"].get(snapshot_id)
             if not snapshot or not snapshot_matches(
                 snapshot, conv, self.rows["local_devices"].get(snapshot["device_id"]),
-                self.rows["workspace_bindings"].get(snapshot["binding_id"]), task.id, now,
+                self.rows["workspace_bindings"].get(snapshot["binding_id"]), snapshot_task, now,
             ):
                 return False
         return (conv["deleted_at"] is None and entry["task_id"] == task.id and entry["position"] > conv["cleared"]
@@ -798,14 +823,15 @@ async def pg_publishable(conn, task, now, *, task_repository=None):
             await consumed_evidence(tx, actor, conversation, evidence_id, task.id, now, lock=True)
         except NotFound:
             return False
-    if snapshot_id := row.body.get("workspace_snapshot_id"):
+    snapshot_id, snapshot_task = claimed_snapshot_reference(row.body, task.id)
+    if snapshot_id:
         from ..contracts import Actor
 
         tx = _Pg(conn, None)
         actor = Actor(scope_id=task.scope_id, actor_id=task.actor_id)
         conversation = await tx.get("conversations", task.conversation_id)
         try:
-            await consumed_snapshot(tx, actor, conversation, snapshot_id, task.id, now, lock=True)
+            await consumed_snapshot(tx, actor, conversation, snapshot_id, snapshot_task, now, lock=True)
         except NotFound:
             return False
     ids = {pin["id"] for pin in row.body["sources"] if not pin["id"].startswith("att_")}

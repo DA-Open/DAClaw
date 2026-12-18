@@ -63,6 +63,7 @@ from ..tools.gateway import reconciliation_history
 from . import errors
 from .auth import TokenAuth, bearer_token
 from .local_devices import DEVICE_CALLS, EVIDENCE_CALLS, PAIR_CALL, WAIT_CALLS, require_device_transport, routes as local_device_routes
+from .local_folder_remote import routes as local_folder_remote_routes
 from .device_exports import EXPORT_CALLS, routes as device_export_routes
 from .fixed_jobs import FIXED_JOB_CALLS, routes as fixed_job_routes
 from .table_sync import SYNC_CALLS, routes as table_sync_routes
@@ -215,6 +216,8 @@ def create_app(
     app.include_router(reconciliation_router(system))
     if local_devices is not None:
         app.include_router(local_device_routes(local_devices, workspace_evidence, workspace_waits))
+        if getattr(system.config, "remote_local_folders", False):
+            app.include_router(local_folder_remote_routes(local_devices, system.clock))
     if table_syncs is not None:
         app.include_router(table_sync_routes(system, table_syncs))
     if pages_configured:
@@ -558,8 +561,17 @@ def create_app(
     if dialogue:
         from .account import routes as account_routes
         from .dialogue import routes as dialogue_routes
+        from .feishu_chat import routes as feishu_chat_routes
         app.include_router(account_routes(system))
         app.include_router(dialogue_routes(system))
+        app.include_router(feishu_chat_routes(system))
+        if getattr(system.config, "project_report_updates", False):
+            from .report_input_updates import routes as update_routes
+
+            app.include_router(update_routes(system))
+        if getattr(system.config, "project_methods", False):
+            from .project_methods import routes as method_routes
+            app.include_router(method_routes(system))
         from .web_watches import routes as web_watch_routes
         app.include_router(web_watch_routes(system))
         if system.scheduled_tasks is not None:

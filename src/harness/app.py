@@ -436,6 +436,8 @@ def build_system(
     if dialogue is not None:
         from .dialogue_attachments import vision_model
         dialogue.vision_enabled = vision_model(model)
+        if not dialogue.vision_enabled and os.getenv("DARAOS_HARNESS_VISION_ENABLED") == "1":
+            dialogue.personal_vision = runner.personal_models
         builder = DialogueContext(builder, dialogue)
         gateway.dialogue = tasks.dialogue = runner.dialogue = delivery.dialogue = dialogue
     proactive = ProactiveController(repos, tasks, policy, memories=memory, versions=versions,
@@ -464,6 +466,12 @@ def build_system(
                                                if entry.get("personal_feishu") is True})
     dispatcher.feishu_bots = feishu_bots
     gateway.feishu_bots = feishu_bots
+    feishu_inbound = None
+    if dialogue is not None and config.feishu_private_inbound:
+        from .feishu_socket import FeishuSocket
+        from .personal.feishu_inbound import FeishuInbound
+        feishu_inbound = FeishuInbound(dialogue, feishu_bots, feishu, runtime_clock, FeishuSocket())
+        dialogue.feishu_inbound = feishu_inbound
 
     web_watches = web_watch_runner = scheduled_tasks = scheduled_runner = research_archive = None
     if dialogue is not None:
@@ -481,16 +489,24 @@ def build_system(
         research_archive = ResearchArchive(dialogue)
         from .personal.public_search import search_public
         from .personal.scheduled_preferences import scheduled_preferences
+        from .personal.recommendations import context_preferences, weather_preferences
         from .storage.scheduled_tasks import ScheduledTasks
         from .tasks.scheduled_tasks import ScheduledTaskRunner
-        scheduled_tasks = ScheduledTasks(dialogue.store, clock=runtime_clock)
+        scheduled_tasks = ScheduledTasks(
+            dialogue.store, clock=runtime_clock,
+            workspace_waits=dialogue.workspace_waits if config.planned_workspace_tasks else None,
+        )
         dialogue.scheduled_tasks = scheduled_tasks
         scheduled_runner = ScheduledTaskRunner(
             scheduled_tasks, read_public_page, search_public, runner.personal_models, repos.events,
             dispatcher, runtime_clock, auto_dispatch=config.feishu_auto_dispatch,
+            personal_feishu_accounts=feishu_bots.accounts if config.feishu_personal_schedules else (),
             account_gate=web_watch_runner.unavailable_reason, web_origin=config.public_web_origin,
             preferences=lambda actor: scheduled_preferences(dialogue, actor),
+            weather_preferences=lambda actor: weather_preferences(dialogue, actor, now=runtime_clock()),
+            context_preferences=lambda actor, topic: context_preferences(dialogue, actor, topic, now=runtime_clock()),
         )
+        scheduled_tasks.local_account_gate = scheduled_runner.local_unavailable_reason
 
     async def authorized_feishu_action(scope_id, task_id, args):
         task = await repos.tasks.get(scope_id, task_id)
@@ -507,6 +523,7 @@ def build_system(
         app_id = os.getenv(config.feishu_app_id_env, "")
         return {
             "auto_dispatch": config.feishu_auto_dispatch,
+            "personal_schedules": config.feishu_personal_schedules,
             "credentials_available": bool(app_id and os.getenv(config.feishu_app_secret_env)),
             "bot_app_id": app_id if re.fullmatch(r"cli_[a-zA-Z0-9]+", app_id) else None,
         }
@@ -529,6 +546,7 @@ def build_system(
         scheduler=Scheduler(repos, proactive, recovery, MockCalendarSource(), habits=habits, clock=clock,
                             data_workflows=dialogue.workflows if dialogue is not None else None,
                             web_watches=web_watch_runner, scheduled_tasks=scheduled_runner, research_archive=research_archive,
+                            feishu_inbound=feishu_inbound,
                             heartbeat_root=config.artifact_root, system_clock=runtime_clock,
                             dispatch_pending=dispatcher.dispatch_pending if config.feishu_auto_dispatch else None,
                             dispatch_configuration=feishu_dispatch_configuration),

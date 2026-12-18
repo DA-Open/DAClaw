@@ -64,8 +64,8 @@ def _matches_period(period: tuple[str, int] | None, candidate: str) -> bool:
                for cy, cm in (_period(match) for match in _PERIOD.finditer(candidate)))
 
 
-def _fallback_evidence(value: str, period: tuple[str, int] | None, tables: list[QueryTable]) -> str | None:
-    cells: dict[tuple[str, int, int], Decimal] = {}
+def _fallback_evidence(value: str, period: tuple[str, int] | None, tables: list[QueryTable]) -> tuple[str, str] | None:
+    cells: dict[tuple[str, int, int], tuple[str, Decimal]] = {}
     for table in tables:
         if table.columns.count("period") != 1:
             continue
@@ -79,13 +79,13 @@ def _fallback_evidence(value: str, period: tuple[str, int] | None, tables: list[
                     measured = decimal(row[col_index])
                 except AnalysisEvidenceError:
                     continue
-                cells[table.ref, row_index, col_index] = measured
+                cells[table.ref, row_index, col_index] = table.columns[col_index], measured
                 if len(cells) > 1:
                     return None
     if not cells:
         return None
-    (ref, _, _), measured = next(iter(cells.items()))
-    return ref if measured == decimal(value) else None
+    (ref, _, _), (column, measured) = next(iter(cells.items()))
+    return (ref, column) if measured == decimal(value) else None
 
 
 def _has_share_unit(text: str, number: re.Match[str]) -> bool:
@@ -143,6 +143,7 @@ async def verify_numbers(
                 raise AnalysisEvidenceError("the stated period does not match the number reference")
             if decimal(citation["value"]) != decimal(table.number(ref)):
                 raise AnalysisEvidenceError("a displayed number does not match its referenced query cell")
+            evidence.use_columns(ref.query_ref, [ref.column])
             used.append(ref.query_ref)
         remaining = _CITATION.sub(lambda m: " " * len(m[0]), line)
         if "<!--" in remaining and "da-ref:" in remaining:
@@ -158,7 +159,9 @@ async def verify_numbers(
                     "a number needs exactly one matching same-period evidence cell. "
                     "Use da-ref in Markdown or number_refs in render text."
                 )
-            used.append(matching)
+            ref, column = matching
+            evidence.use_columns(ref, [column])
+            used.append(ref)
     return list(dict.fromkeys(used))
 
 

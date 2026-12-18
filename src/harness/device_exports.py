@@ -10,8 +10,8 @@ from secrets import token_urlsafe
 from .contracts import IdempotencyConflict, InvalidRequest, InvalidTransition, NotFound, canonical_json, new_id
 from .delivery.service import verified_result
 from .device_labels import DEVICE_CREDENTIAL
-from .dialogue import ANALYSIS, CHAT_CAPABILITIES, message_ids
-from .dialogue_presentation import analysis_text, redact_text, secret_field
+from .dialogue import ANALYSIS_CAPABILITIES, CHAT_CAPABILITIES, message_ids
+from .dialogue_presentation import redact_text, secret_field
 from .results.checkers.analysis_evidence import ARCHIVE_QUERY_ERRORS, AnalysisEvidence
 from .workspace_evidence import _live, text_digest
 from .workspace_pages import PRIVATE_URI, consumed_snapshot
@@ -77,10 +77,10 @@ class DeviceExports:
 
     async def _choices(self, actor, cid, mid):
         conversation, task, verification, _ = await self._verified_turn(actor, cid, mid)
-        if task.capability_ref not in {*CHAT_CAPABILITIES, ANALYSIS}:
+        if task.capability_ref not in CHAT_CAPABILITIES | ANALYSIS_CAPABILITIES:
             return conversation, task, {}
         choices = {task.result_ref: None}
-        if task.capability_ref == ANALYSIS:
+        if task.capability_ref in ANALYSIS_CAPABILITIES:
             refs = dict.fromkeys(ref for check in verification.checks if check.id == "report_numbers" and check.status == "passed"
                                  for ref in check.evidence_refs if ref.startswith("art_"))
             for ref in list(refs)[:16]:
@@ -101,7 +101,7 @@ class DeviceExports:
         media = artifact.media_type.partition(";")[0]
         if artifact_id == task.result_ref and media in {"text/plain", "text/markdown"}:
             form, content_type = "txt", "text/plain"
-        elif query_ref and media == "text/csv" and task.capability_ref == ANALYSIS:
+        elif query_ref and media == "text/csv" and task.capability_ref in ANALYSIS_CAPABILITIES:
             reader = AnalysisEvidence(task, dialogue.delivery.artifacts, dialogue.repos.artifacts,
                                       await dialogue.repos.actions.list_for_task(task.id))
             try:
@@ -112,12 +112,17 @@ class DeviceExports:
                                                          for column in table.columns)
                     or any(not _clean_cell(value) for row in table.rows for value in row)):
                 raise NotFound("verified export table is unavailable")
+            # A whole-table CSV includes columns the conversation may not
+            # have quoted. Do not add prose to, or alter, its verified bytes.
+            reader.use_columns(table.ref, table.columns)
+            if reader.take_grain_review_refs():
+                raise NotFound("口径待核：该表包含可能重复计入的汇总列，请核对后重新分析再导出。")
             form, content_type = "csv", "text/csv"
         else:
             raise NotFound("exportable result not found")
         data = (await dialogue.delivery.artifacts.read(artifact_id, actor)).content
-        if form == "txt" and task.capability_ref == ANALYSIS:
-            data = analysis_text(data.decode("utf-8")).encode("utf-8")
+        if form == "txt" and task.capability_ref in ANALYSIS_CAPABILITIES:
+            data = (await dialogue.analysis_reply(task, data.decode("utf-8"))).encode("utf-8")
         if not 0 < len(data) <= MAX_EXPORT_BYTES or b"\0" in data:
             raise NotFound("exportable result not found")
         # CSV rows come from the verified table, excluding its header and embedded newlines.
@@ -226,6 +231,33 @@ class DeviceExports:
         return await self._prepare(actor, authenticated, key, conversation, binding_id, destination_digest,
                                    source, {"preview": preview})
 
+    async def report_copy(self, actor, authenticated, *, conversation_id, message_id, artifact_id, binding_id):
+        conversation, source, data = await self._source(actor, conversation_id, message_id, artifact_id)
+        if source["format"] != "txt":
+            raise NotFound("没有可另存的核验报告。")
+        entry = await self.store.run_entry(source["task_id"])
+        if entry and (origin := entry["body"].get("order_refund_origin")):
+            from .order_refunds import verified_method
+
+            proof = await verified_method(self.dialogue, actor, conversation_id, origin["task_id"])
+            caption = ["", "## 核算来源", f"- 原答复 `{message_id}`", f"- 核验产物 `{proof['verified_result_ref']}`"]
+            for item in proof["inputs"]:
+                role = "订单" if item["role"] == "orders" else "退款"
+                caption.append(f"- {item['month']} {role}，来源 `{item['source_id']}`，版本 {item['revision']}")
+            data = (data.decode("utf-8").rstrip() + "\n" + "\n".join(caption) + "\n").encode("utf-8")
+        if not 0 < len(data) <= 64 * 1024:
+            raise InvalidRequest("网页另存报告限 64 KiB，可使用原设备导出流程处理更大的文件。")
+        scope = {"conversation_id": conversation_id, "project_id": conversation["project_id"], "binding_id": binding_id}
+        async with self.store.transaction() as tx:
+            await tx.lock_scope(actor.scope_id)
+            device, binding = await self._grant(tx, actor, authenticated, scope)
+            await self._stable_turn(tx, actor, source, conversation_id, binding_id=binding_id)
+        return scope | {
+            "message_id": message_id, "artifact_id": artifact_id, "directory_id": binding["directory_id"],
+            "binding_generation": binding["generation"], "device_generation": device["generation"],
+            "text": data.decode("utf-8"), "sha256": sha256(data).hexdigest(), "size_bytes": len(data),
+        }
+
     async def prepare_revision(self, actor, authenticated, key, *, conversation_id, message_id, binding_id,
                                destination_digest, base_sha256):
         conversation, source, _, proposal, expires = await self._revision_source(
@@ -233,6 +265,25 @@ class DeviceExports:
         )
         return await self._prepare(actor, authenticated, key, conversation, binding_id, destination_digest,
                                    source, {"proposal": proposal}, source_expires=expires)
+
+    async def revision_preview(self, actor, authenticated, *, conversation_id, message_id, binding_id, base_sha256):
+        conversation, source, _, proposal, expires = await self._revision_source(
+            actor, conversation_id, message_id, binding_id, base_sha256,
+        )
+        scope = {"conversation_id": conversation_id, "project_id": conversation["project_id"], "binding_id": binding_id}
+        async with self.store.transaction() as tx:
+            await tx.lock_scope(actor.scope_id)
+            device, binding = await self._grant(tx, actor, authenticated, scope)
+            await self._stable_turn(tx, actor, source, conversation_id, binding_id=binding_id)
+            deadline = min(expires, device["expires_at"], binding["expires_at"])
+        return {
+            **scope, "message_id": message_id, "directory_id": binding["directory_id"],
+            "binding_generation": binding["generation"], "device_generation": device["generation"],
+            "task_id": source["task_id"], "artifact_id": source["artifact_id"], "snapshot_id": source["snapshot_id"],
+            "source_hash": source["source_hash"], "base_sha256": base_sha256,
+            "suggestion_sha256": source["suggestion_sha256"], "sha256": source["sha256"],
+            "size_bytes": source["size_bytes"], "proposal": proposal, "deadline": deadline,
+        }
 
     async def _prepare(self, actor, authenticated, key, conversation, binding_id,
                        destination_digest, source, preview, *, source_expires=None):

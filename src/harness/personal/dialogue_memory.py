@@ -55,11 +55,29 @@ def _owns_turn(actor, task):
             and task.capability_ref in DIALOGUE_CAPABILITIES and task.request_key.startswith("dialogue:"))
 
 
+def _advice_correction(body):
+    # A reply may correct a recommendation. Only the user's own, standalone
+    # instruction can provide evidence, never the quoted assistant message.
+    text = body.get("text", "").strip()
+    if (not _safe(text) or len(text) > 120 or re.search(r"今天|这次|暂时|本次|刚才|不要记|别记|不用记|[？?]", text)
+            or not re.match(r"^(?:我(?:没|没有)车[，,])?(?:请)?(?:以后|今后|往后|少推|多推|少科普|选书时|从现在起|别再|不要推荐|不用推荐)", text)):
+        return None
+    if re.search(r"洗车|打球|篮球|户外运动|天气建议|活动建议", text):
+        return "advice.weather"
+    if re.search(r"书籍|选书|书单|科普|工程实践|推荐书", text):
+        return "advice.books"
+    if re.search(r"优先|不再推荐|别(?:再)?(?:给我)?推|不(?:要|用)?(?:给我)?推荐|只推荐|建议时|先考虑|避免推荐|少推|多推", text):
+        return "advice.context"
+    return None
+
+
 def _entry_is_plain(entry, conversation, independent):
     body = entry["body"]
     excluded = ("sources", "notices", "attachments")
     if independent:
-        excluded += ("reply_to", "images")
+        excluded += ("images",)
+        if not _advice_correction(body):
+            excluded += ("reply_to",)
     else:
         excluded += ("personal_refs", "memory_evidence")
     return (entry["position"] > conversation["cleared"] and conversation["kind"] in {"ordinary", "dara"}
@@ -136,7 +154,7 @@ async def _observations(dialogue, task, draft):
         if not earlier:
             return None
         observations.append(earlier)
-    elif not _DURABLE.search(current):
+    elif not _DURABLE.search(current) and not _advice_correction({"text": current}):
         return None
     return observations
 
@@ -158,9 +176,26 @@ async def observations_available(dialogue, record, actor=None):
 
 async def propose_after_dialogue(dialogue, task, outcome):
     draft = outcome.personal_preference
-    if task.status != TaskStatus.SUCCEEDED or draft is None:
+    if task.status != TaskStatus.SUCCEEDED:
         return
     try:
+        actor = Actor(scope_id=task.scope_id, actor_id=task.actor_id)
+        topic = _advice_correction({"text": task.goal})
+        if topic and (await dialogue.store.profile(actor))["use_memory"]:
+            turn = await _plain_turn(dialogue, actor, task, independent=True)
+            if turn and turn[0]["body"]["text"].strip() == task.goal.strip():
+                preference = task.goal.strip()
+                if topic == "advice.weather":
+                    preference = re.sub(r"^我(?:没|没有)车[，,]|[，,。]我(?:没|没有)车[。！!]?$", "", preference)
+                evidence = MemoryObservation(origin="current", text=preference,
+                                             source_ref=dialogue_preference_source(task))
+                await dialogue.delivery.memory.propose(
+                    task.scope_id, MemoryKind.PREFERENCE, preference, summary=preference,
+                    observations=[evidence], tags=[f"actor:{task.actor_id}", topic],
+                    source_ref=evidence.source_ref, actor_id=task.actor_id)
+                return
+        if draft is None or re.search(r"^(?:今天|这次|本次|暂时).{0,12}(?:别|不)", task.goal):
+            return
         observations = await _observations(dialogue, task, draft)
         if not observations:
             return

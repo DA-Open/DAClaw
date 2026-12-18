@@ -1,0 +1,31 @@
+{
+  "dacomp-da/seats-direct": {
+    "status": "delivered",
+    "contains": "there are 9"
+  },
+  "dacomp-da/seats-workflow": {
+    "status": "delivered",
+    "contains": "there are 9"
+  },
+  "dacomp-da/wrong-citation": {
+    "status": "failed"
+  },
+  "dacomp-da/unavailable-source": {
+    "status": "failed"
+  },
+  "dacomp-da/sqlite-original": {
+    "status": "unsupported"
+  },
+  "longmemeval/oak-recall": {
+    "status": "delivered",
+    "contains": "OAK-RIVER"
+  },
+  "longmemeval/oak-retry": {
+    "status": "delivered",
+    "contains": "OAK-RIVER"
+  },
+  "longmemeval/oak-abs": {
+    "status": "delivered",
+    "contains": "does not establish the accession"
+  }
+}

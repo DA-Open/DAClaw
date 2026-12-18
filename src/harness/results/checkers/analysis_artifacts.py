@@ -21,6 +21,9 @@ ChartType = Literal["bar", "bar_horizontal", "line", "area", "pie", "scatter", "
 # Bump when the deterministic chart template or formatting changes.
 # The ECharts asset is versioned by its contents.
 _CHART_TEMPLATE_REVISION = "1"
+GRAIN_REVIEW_CHECK = "join_grain_review"
+GRAIN_OUTPUT_CHECK = "join_grain_outputs"
+GRAIN_REVIEW_TEXT = "口径待核：报告引用的查询发现连接可能重复计入汇总值，请核对连接键和统计粒度。"
 
 
 class ChartRequest(BaseModel, extra="forbid"):
@@ -113,6 +116,7 @@ async def _chart_inputs(evidence: AnalysisEvidence, request: ChartRequest) -> tu
         raise AnalysisEvidenceError("chart series must come from numeric SQL columns")
     if not viz.build_chart_option(table, chart_type=chart_type).get("series"):
         raise AnalysisEvidenceError("the query shape cannot render this chart type; choose another type or projection")
+    evidence.use_columns(query.ref, sorted(measures))
     title, subtitle, number_sources = await _chart_text(evidence, request)
     inputs = {"title": title, "result": table, "chart_type": chart_type, "provenance": query.record.sql}
     return inputs, list(dict.fromkeys([query.ref, *number_sources])), subtitle
@@ -185,6 +189,7 @@ async def render_report(evidence: AnalysisEvidence, request: ReportRequest, *,
             table = _result_table(query, chart=False, projection=section.columns)
             if section.headings and not set(section.headings).issubset(table.column_names):
                 raise AnalysisEvidenceError("report headings must refer to displayed query columns")
+            evidence.use_columns(query.ref, table.column_names)
             sections.append({"type": section.type, "result": table, "headings": section.headings or {},
                              "provenance": query.record.sql})
         else:
@@ -224,8 +229,16 @@ def _reader(ctx) -> AnalysisEvidence:
     return AnalysisEvidence(ctx.task, ctx.artifacts, ctx.artifact_records, ctx.actions)
 
 
+def _record_grain_outputs(ctx, outputs):
+    if ctx.grain_review_outputs is None:
+        ctx.grain_review_outputs = outputs
+    else:
+        ctx.grain_review_outputs.update(outputs)
+
+
 async def chart_provenance(spec, ctx) -> CheckResult:
     refs = []
+    grain_refs, grain_outputs = set(), set()
     try:
         evidence = _reader(ctx)
         returned = await evidence.receipts("charts.render")
@@ -244,8 +257,16 @@ async def chart_provenance(spec, ctx) -> CheckResult:
                     )
                 raise AnalysisEvidenceError("chart HTML does not match the series rendered from its query CSV")
             refs.append(ref)
+            review_refs = evidence.take_grain_review_refs()
+            if review_refs:
+                grain_outputs.add(ref)
+                if ref == submitted:
+                    grain_refs.update(review_refs)
     except RENDER_ERRORS as error:
         return _failed(spec, error)
+    ctx.grain_review_refs.update(grain_refs)
+    if refs:
+        _record_grain_outputs(ctx, grain_outputs)
     return CheckResult(id=spec.id, status=VerificationStatus.PASSED, evidence_refs=refs,
                        detail="chart output matches its query CSV" if refs else "no chart output")
 
@@ -277,10 +298,10 @@ async def _current_text(evidence: AnalysisEvidence, text: str, *, answer: bool =
 
 
 async def report_numbers(spec, ctx, *, check_text=_current_text,
-                         fill_text=fill_numbers, history_only: bool = False) -> CheckResult:
+                         fill_text=fill_numbers, history_only: bool = False, evidence=None) -> CheckResult:
     refs = []
     try:
-        evidence = _reader(ctx)
+        evidence = evidence if evidence is not None else _reader(ctx)
         analysis_ref = ctx.candidate.artifact_refs.get("analysis")
         if not analysis_ref:
             raise AnalysisEvidenceError("the task must submit an analysis artifact")
@@ -295,6 +316,8 @@ async def report_numbers(spec, ctx, *, check_text=_current_text,
         # A Markdown answer is the deliverable, even if a chart or brief was also requested.
         refs.extend(await check_text(evidence, _answer(text), answer=True))
         refs.extend(await check_text(evidence, ctx.candidate.summary))
+        grain_refs = evidence.take_grain_review_refs()
+        grain_outputs = set()
         returned = await evidence.receipts("reports.render")
         submitted = ctx.candidate.artifact_refs.get("report")
         if submitted and submitted not in returned:
@@ -305,9 +328,17 @@ async def report_numbers(spec, ctx, *, check_text=_current_text,
             actual = await evidence.output("report", ref, "text/html", expected.source_refs)
             if actual.content != expected.content:
                 raise AnalysisEvidenceError("report HTML does not match its verified narrative and query tables")
+            review_refs = evidence.take_grain_review_refs()
+            if review_refs:
+                grain_outputs.add(ref)
+                if ref == submitted:
+                    grain_refs.update(review_refs)
         if submitted:
             refs.append(submitted)
     except RENDER_ERRORS as error:
         return _failed(spec, error)
+    ctx.grain_review_refs.update(grain_refs)
+    if returned:
+        _record_grain_outputs(ctx, grain_outputs)
     return CheckResult(id=spec.id, status=VerificationStatus.PASSED, evidence_refs=list(dict.fromkeys(refs)),
                        detail="checked Markdown and rendered report numbers against versioned query evidence")

@@ -11,14 +11,19 @@ from ...contracts import ArtifactInput, AuthorizedCall, ErrorCode, ToolResult, T
 from ...interfaces import ArtifactStore
 from ..local_process import LocalProcessTerminated, read_local_request, run_local_module
 from ..parse_client import ParserContainerOOM, parser_image, run_parser
-from .data import MAX_SOURCE_BYTES, ReadonlySource, _SUFFIXES, open_readonly, register_source
+from .data import MAX_SOURCE_BYTES, ReadonlySource, _restricted_connection, _SUFFIXES, open_readonly, register_source
 from .files import _Base, _failed
 
 PROFILE_TIMEOUT_SECONDS = 30
+WORKBOOK_PROFILE_SUFFIXES = frozenset({".xlsx", ".xlsm", ".xls"})
+WORKSHEET_VISIBILITY = "visible_only_v1"
+_MAX_XLSX_PROFILE_COLUMNS = 256
+_MAX_XLSX_PROFILE_HEADER_BYTES = 24 * 1024
 DATA_PROFILE = ToolSpec(
     name="data.profile",
     description=(
         "Compute data-card statistics and quality findings for an authorized local dataset. "
+        "For Excel workbooks the visible worksheet list gives the exact titles for de.run_pipeline. "
         "To run SQL afterward, connect the file separately with data.connect."
     ),
     input_schema={
@@ -72,7 +77,8 @@ class DataProfileConnector(_Base):
                 "action_id": call.action_id,
                 "data_ref": ref.id,
                 "detail": "Read the complete result with artifacts.read before writing the card.",
-            }),
+            } | ({"worksheets": profile["worksheets"], "worksheet_list_limited": profile["worksheet_list_limited"]}
+                 if profile.get("worksheet_visibility") == WORKSHEET_VISIBILITY else {})),
         )
 
     async def replay(self, call: AuthorizedCall) -> dict:
@@ -100,9 +106,11 @@ async def _profile_dataset(path: Path) -> dict:
 
 
 async def _profile_file(path: Path) -> dict:
-    from agent.data_agent.engine import DataEngine, _EXCEL_SUFFIXES, _SQLITE_SUFFIXES
+    from agent.data_agent.engine import DataEngine, _SQLITE_SUFFIXES
 
-    if path.suffix.lower() in _EXCEL_SUFFIXES | _SQLITE_SUFFIXES | {".txt", ".pq"}:
+    if path.suffix.lower() in WORKBOOK_PROFILE_SUFFIXES:
+        return _profile_workbook(path)
+    if path.suffix.lower() in _SQLITE_SUFFIXES | {".txt", ".pq"}:
         return _profile_legacy_file(path)
 
     kind = _SUFFIXES.get(path.suffix.lower())
@@ -133,7 +141,37 @@ def _profile_legacy_file(path: Path) -> dict:
         engine.con.close()
 
 
-def _statistics(engine, views: dict[str, str]) -> dict:
+def _profile_workbook(path):
+    from agent.data_agent.engine import DataEngine
+    from ..workbook import excel_tables
+
+    with _restricted_connection([path]) as con:
+        sheets, limited = excel_tables(path, allow_unavailable_primary=True)
+        views, worksheets = {}, []
+        remaining_columns = _MAX_XLSX_PROFILE_COLUMNS
+        remaining_headers = _MAX_XLSX_PROFILE_HEADER_BYTES
+        for title, table in sheets.items():
+            if isinstance(table, str):
+                worksheets.append({"title": title, "unavailable": table})
+                continue
+            info = {"title": title, "row_count": table.num_rows, "column_count": table.num_columns,
+                    "columns": [name[:96] for name in table.column_names[:4]]}
+            header_bytes = sum(len(name.encode("utf-8")) for name in table.column_names)
+            if table.num_columns > remaining_columns or header_bytes > remaining_headers:
+                worksheets.append(info | {"profile_skipped": "worksheet exceeds the statistics budget"})
+                continue
+            view = f"worksheet_{len(views)}"
+            con.register(view, table)
+            views[title] = view
+            worksheets.append(info)
+            remaining_columns -= table.num_columns
+            remaining_headers -= header_bytes
+        profile = _statistics(DataEngine(restore_sources=False, connection=con), views, top_value_chars=240)
+    return profile | {"worksheet_visibility": WORKSHEET_VISIBILITY,
+                      "worksheets": worksheets, "worksheet_list_limited": limited}
+
+
+def _statistics(engine, views: dict[str, str], *, top_value_chars: int | None = None) -> dict:
     if len(views) > 64:
         raise ValueError("data.profile supports at most 64 tables per source")
     tables, findings = [], []
@@ -153,11 +191,15 @@ def _statistics(engine, views: dict[str, str]) -> dict:
             stat["null_rate"] = stat["null_count"] / row_count if row_count else 0
             stat["unique_rate"] = stat["distinct_count"] / row_count if row_count else 0
             quoted = '"' + name.replace('"', '""') + '"'
-            stat["top_values"] = engine.run_query(
+            values = engine.run_query(
                 f"SELECT {quoted} AS value, COUNT(*) AS count FROM {quoted_view} GROUP BY 1 "
                 'ORDER BY count DESC, CAST(value AS VARCHAR) NULLS LAST LIMIT 5',
                 max_rows=5,
             ).rows
+            if top_value_chars is not None:
+                values = [[value[:top_value_chars] + "…" if isinstance(value, str) and len(value) > top_value_chars
+                           else value, count] for value, count in values]
+            stat["top_values"] = values
             if row_count and stat["null_count"] == 0 and stat["distinct_count"] == row_count:
                 profile["primary_key_candidates"].append(name)
             if stat["null_count"]:

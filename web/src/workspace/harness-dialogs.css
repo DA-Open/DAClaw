@@ -1,0 +1,124 @@
+/* Settings, the memory reader and the schedule editor have their own scroll containers. */
+.dara-harness .dara-dialog:not(.dara-account-settings, .dara-memory-summary, .dara-scheduled-dialog) {
+  --panel-pad: clamp(16px, 3vw, 22px);
+  max-height: calc(100dvh - 28px);
+  max-width: calc(100vw - 24px);
+  padding: var(--panel-pad);
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  text-align: start;
+  font: 14px/1.55 "Segoe UI", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+}
+.dara-harness .dara-dialog:not(.dara-account-settings, .dara-memory-summary, .dara-scheduled-dialog) > .dara-dialog-inner > header {
+  position: sticky;
+  top: calc(-1 * var(--panel-pad));
+  z-index: 2;
+  margin: calc(-1 * var(--panel-pad)) 0 14px;
+  padding-block: var(--panel-pad) 6px;
+  background: var(--dara-card);
+  gap: 12px;
+}
+.dara-harness .dara-dialog > .dara-dialog-inner > header > h2 { min-width: 0; line-height: 1.35; overflow-wrap: anywhere; }
+.dara-harness .dara-dialog > .dara-dialog-inner > header > .dara-icon { flex: none; }
+.dara-harness .dara-dialog:not(.dara-account-settings) .dara-dialog-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  margin: 0;
+}
+.dara-harness .dara-dialog-form > label { font-weight: 550; gap: 6px; font-size: 13px; }
+.dara-harness .dara-dialog-form :is(input:not([type="checkbox"]), select) {
+  font-weight: 400;
+  font-size: 14px;
+  min-width: 0;
+  width: 100%;
+  min-height: 39px;
+  border: 1px solid var(--dara-line);
+  border-radius: 9px;
+  background: var(--dara-paper);
+  padding: 7px 10px;
+}
+.dara-harness .dara-dialog-form > p, .dara-harness .dara-recent-rename > p { line-height: 1.65; }
+.dara-harness .dara-dialog-form > :is(footer, .dara-feishu-actions, .dara-settings-form-actions, .dara-web-controls),
+.dara-harness :is(.dara-dialog-actions, .dara-recent-rename-actions) {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  border-top: 1px solid var(--dara-line);
+  margin-top: 3px;
+  padding-top: 14px;
+  gap: 8px;
+}
+.dara-harness .dara-dialog-form :is(.dara-primary, .dara-secondary),
+.dara-harness .dara-dialog-actions button {
+  min-height: 35px;
+  padding: 6px 13px;
+  border-radius: 9px;
+  font-size: 13px;
+  font-weight: 550;
+}
+.dara-harness .dara-dialog :is(.dara-confirm-delete, .dara-secondary.dara-danger-text) {
+  background: color-mix(in srgb, var(--dara-error) 11%, var(--dara-card));
+  color: var(--dara-error);
+}
+.dara-harness .dara-dialog :is(.dara-confirm-delete, .dara-secondary.dara-danger-text):enabled:hover {
+  background: var(--dara-error);
+  color: var(--dara-card);
+}
+.dara-harness .dara-dialog .dara-dialog-inner > :is([role="alert"], [role="status"]) { margin-top: 12px; font-size: 13px; }
+.dara-harness .dara-dialog [role="alert"] { color: var(--dara-error); overflow-wrap: anywhere; }
+.dara-harness .dara-dialog.dara-scheduled-confirm { width: min(430px, calc(100vw - 24px)); }
+.dara-harness .dara-dialog:is(.dara-feishu-dialog, .dara-feishu-chat-dialog, .dara-project-create) { width: min(474px, calc(100vw - 24px)); }
+.dara-harness .dara-dialog:is(.dara-model-dialog, .dara-search-dialog) { width: min(520px, calc(100vw - 24px)); }
+.dara-harness .dara-dialog.dara-data-preview { width: min(870px, calc(100vw - 24px)); }
+.dara-harness .dara-data-preview .dara-data-grid { border: 1px solid var(--dara-line); border-radius: 10px; max-height: 54dvh; }
+.dara-harness .dara-data-preview .dara-data-grid :is(td,th) { padding: 9px 12px; font-size: 13px; overflow-wrap: normal; }
+.dara-harness .dara-data-preview .dara-data-grid th { background: var(--dara-side); position: sticky; top: 0; white-space: nowrap; }
+.dara-data-preview .dara-dialog-inner > .dara-harness-selected-files { margin-block: 10px; padding: 0; }
+.dara-data-preview .dara-harness-selected-files .dara-chip[aria-pressed="true"] { background: var(--dara-tint); color: var(--dara-accent); }
+.dara-harness .dara-data-preview .dara-dialog-inner > small { color: var(--dara-muted); }
+.dara-harness .dara-data-preview .dara-dialog-inner > pre,
+.dara-reminder-dialog details pre {
+  padding: 12px;
+  background: var(--dara-paper);
+  border-radius: 10px;
+  font-size: 13px;
+  max-height: 50dvh;
+  overflow: auto;
+}
+.dara-harness .dara-dialog.dara-feishu-chat-dialog .dara-feishu-chat-form { grid-template-columns: minmax(0, 1fr); }
+.dara-harness .dara-search-dialog .dara-harness-settings-body > form,
+.dara-reminder-feedback {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: end;
+}
+.dara-search-dialog .dara-harness-settings-body article { padding: 13px; margin: 0; display: grid; gap: 8px; }
+.dara-search-dialog article p:first-child { font-weight: 600; }
+.dara-search-dialog article p + p { color: var(--dara-muted); }
+.dara-search-dialog .dara-harness-settings-body article button { justify-self: end; }
+.dara-table-picker .dara-harness-settings-body label.dara-table-choice {
+  border: 1px solid var(--dara-line);
+  border-radius: 10px;
+  padding: 10px 12px;
+  cursor: pointer;
+}
+.dara-table-picker .dara-table-choice:has(:checked) { border-color: var(--dara-accent); background: var(--dara-tint); }
+.dara-table-picker .dara-table-choice input { accent-color: var(--dara-accent); flex-shrink: 0; }
+.dara-project-options { display: grid; gap: 8px; }
+.dara-project-create .dara-project-options button {
+  display: flex; gap: 10px; align-items: center; width: 100%; padding: 12px;
+  border: 1px solid var(--dara-line); background: var(--dara-paper); border-radius: 10px;
+}
+.dara-project-options button:not(:disabled):hover { background: var(--dara-tint); color: var(--dara-accent); }
+.dara-reminder-dialog .dara-harness-row { border-top: 1px solid var(--dara-line); padding-top: 14px; }
+.dara-reminder-dialog summary { cursor: pointer; color: var(--dara-muted); }
+.dara-reminder-dialog .dara-harness-row a { color: var(--dara-accent); }
+@media (max-width: 480px) {
+  .dara-reminder-feedback { grid-template-columns: minmax(0, 1fr); }
+  .dara-harness .dara-dialog-form :is(.dara-primary, .dara-secondary) { min-height: 38px; }
+}

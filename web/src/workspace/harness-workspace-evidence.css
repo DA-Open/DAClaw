@@ -1,0 +1,67 @@
+.dara-workspace-composer {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  color: var(--dara-muted);
+  font-size: 13px;
+}
+.dara-workspace-composer > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.dara-workspace-evidence p, .dara-workspace-wait p, .dara-workspace-sources p { overflow-wrap: anywhere; }
+.dara-workspace-question { white-space: pre-wrap; }
+.dara-workspace-local-files {
+  display: grid;
+  gap: 8px;
+  border: 0;
+  min-width: 0;
+  padding: 0;
+}
+.dara-workspace-local-files > div { padding: 8px 0; border-bottom: 1px solid var(--dara-line); }
+.dara-workspace-local-files label { display: flex; align-items: baseline; gap: 8px; }
+.dara-workspace-local-files input[type="checkbox"] { flex: none; min-width: auto; }
+.dara-workspace-local-files strong { overflow-wrap: anywhere; }
+.dara-workspace-local-files pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 4px 0;
+  font: inherit;
+  color: var(--dara-muted);
+}
+.dara-workspace-binding-options { display: grid; gap: 6px; border: 0; padding: 0; min-width: 0; }
+.dara-workspace-binding-options legend { font-weight: 600; margin-block-end: 5px; }
+.dara-workspace-binding-options label {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 7px 0;
+  border-bottom: 1px solid var(--dara-line);
+}
+.dara-workspace-evidence .dara-workspace-binding-options input { min-width: auto; margin: 0; }
+.dara-workspace-binding-options span { overflow-wrap: anywhere; }
+.dara-workspace-binding-options :disabled + span { color: var(--dara-muted); }
+.dara-workspace-wait, .dara-workspace-sources {
+  padding: 10px 12px;
+  border: 1px solid var(--dara-line);
+  border-radius: 10px;
+  font-size: 13px;
+}
+.dara-workspace-wait { display: grid; gap: 8px; margin-block-end: 5px; }
+.dara-workspace-device-guide summary, .dara-workspace-sources summary { cursor: pointer; font-weight: 600; }
+.dara-workspace-device-guide li { margin-block-start: 5px; }
+.dara-workspace-device-guide code, .dara-workspace-sources code { overflow-wrap: anywhere; }
+.dara-workspace-device-guide > code, .dara-workspace-device-guide li code { display: block; color: var(--dara-muted); }
+.dara-workspace-sources ul { display: grid; gap: 8px; margin-block-start: 8px; }
+.dara-workspace-sources li { padding-block-start: 6px; border-top: 1px solid var(--dara-line); }
+.dara-workspace-sources li strong, .dara-workspace-sources p { overflow-wrap: anywhere; }
+.dara-workspace-wait p > strong { display: inline; padding: 0; font-size: inherit; }
+.dara-workspace-wait .dara-secondary, .dara-workspace-composer .dara-secondary {
+  border-radius: 7px;
+  padding: 4px 8px;
+  min-height: 28px;
+}

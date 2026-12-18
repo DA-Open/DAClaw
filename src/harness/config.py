@@ -131,10 +131,16 @@ class HarnessConfig:
     feishu_allowed_recipients: tuple[str, ...] = ()
     feishu_timeout_sec: float = 10.0
     feishu_auto_dispatch: bool = False
+    feishu_personal_schedules: bool = False
+    feishu_private_inbound: bool = False
     actor_model_key: str | None = field(default=None, repr=False)
     actor_model_test_endpoint: str | None = field(default=None, repr=False)
     public_web_origin: str | None = None
     model_call_measurement: bool = False
+    remote_local_folders: bool = False
+    planned_workspace_tasks: bool = False
+    project_methods: bool = False
+    project_report_updates: bool = False
 
     def __post_init__(self) -> None:
         if self.db_pool_size <= 0 or self.db_max_overflow < 0:
@@ -308,6 +314,10 @@ class HarnessConfig:
             habit_suggestions=get_bool("HABIT_SUGGESTIONS", True),
             dialogue_history_prefetch=get_bool("DIALOGUE_HISTORY_PREFETCH", True),
             model_call_measurement=get_bool("MODEL_CALL_MEASUREMENT", False),
+            remote_local_folders=get_bool("REMOTE_LOCAL_FOLDERS", False),
+            planned_workspace_tasks=get_bool("PLANNED_WORKSPACE_TASKS", False),
+            project_methods=get_bool("PROJECT_METHODS", False),
+            project_report_updates=get_bool("PROJECT_REPORT_UPDATES", False),
             pilot_clock=pilot_clock,
             feishu_base_url=get("FEISHU_BASE_URL") or cls.feishu_base_url,
             feishu_app_id_env=get("FEISHU_APP_ID_ENV") or cls.feishu_app_id_env,
@@ -317,4 +327,6 @@ class HarnessConfig:
             ),
             feishu_timeout_sec=float(get("FEISHU_TIMEOUT_SEC") or cls.feishu_timeout_sec),
             feishu_auto_dispatch=get_bool("FEISHU_AUTO_DISPATCH", False),
+            feishu_personal_schedules=get_bool("FEISHU_PERSONAL_SCHEDULES", False),
+            feishu_private_inbound=get_bool("FEISHU_PRIVATE_INBOUND", False),
         )

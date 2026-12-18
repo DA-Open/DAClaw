@@ -49,7 +49,8 @@ from ..contracts import (
 )
 from ..interfaces import AgentRunner, ContextBuilder
 from ..tools.local_process import LocalTaskCancelled
-from ..personal.transform_types import FIXED_JOB_CAPABILITY, RERUN_CAPABILITY
+from ..personal.transform_types import FIXED_JOB_CAPABILITY, ORDER_REFUND_CAPABILITY, RERUN_CAPABILITY
+from ..order_refunds_recipe import ANALYSIS_CAPABILITY as ORDER_REFUND_ANALYSIS
 from .service import TaskService
 
 log = logging.getLogger(__name__)
@@ -216,6 +217,17 @@ class Worker:
                 if self.transform is None:
                     return _infra_failure("device fixed jobs are unavailable")
                 return await self.transform.execute_fixed_job(task, execution)
+            if task.capability_ref == ORDER_REFUND_CAPABILITY:
+                if self.transform is None:
+                    return _infra_failure("project order and refund reconciliation is unavailable")
+                return await self.transform.execute_order_refunds(task, execution)
+            if task.capability_ref == ORDER_REFUND_ANALYSIS:
+                from ..order_refunds import present
+
+                dialogue = getattr(self.tasks, "dialogue", None)
+                if self.transform is None or dialogue is None:
+                    return _infra_failure("project order and refund analysis is unavailable")
+                return await present(dialogue, self.transform, task, execution)
             if self.transform is not None and task.capability_ref == RERUN_CAPABILITY:
                 dialogue = getattr(self.tasks, "dialogue", None)
                 if dialogue is not None:

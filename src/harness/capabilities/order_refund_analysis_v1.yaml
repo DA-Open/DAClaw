@@ -1,0 +1,20 @@
+id: order_refund_analysis
+version: "1"
+description: Present verified order and refund summaries with source-backed numbers and no causal inference.
+tools:
+  - data.connect
+  - data.query
+  - artifacts.write
+result_schema: schemas/data_analysis_v5_result.json
+result_artifact: analysis
+verifiers:
+  - artifact_readable
+  - required_sections
+  - analysis_time_evidence
+  - chart_provenance
+  - report_numbers
+required_checks:
+  - analysis_time_evidence
+  - chart_provenance
+  - report_numbers
+default_mode: analysis

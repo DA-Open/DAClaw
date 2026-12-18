@@ -3,6 +3,7 @@ import ReactMarkdown from "react-markdown";
 import type { Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { allowedMermaidSource, allowedMermaidSvg } from "./harnessMermaid";
+import { searchLink } from "./harnessSearchLink";
 import "./harness-answer-markdown.css";
 
 const mermaidTimeout = 8000;
@@ -89,11 +90,11 @@ function MermaidPreview({ source, dark }: { source: string; dark: boolean }) {
   </div>;
 }
 
-export default memo(function HarnessAnswerMarkdown({ text, dark }: { text: string; dark: boolean }) {
+export default memo(function HarnessAnswerMarkdown({ text, dark, search = false }: { text: string; dark: boolean; search?: boolean }) {
   const components = useMemo<Components>(() => ({
       a: ({ children, href }) => {
         if (!href) return <span>{children}</span>;
-        const external = new URL(href, window.location.href).origin !== window.location.origin;
+        const external = search || new URL(href, window.location.href).origin !== window.location.origin;
         return <a href={href} target={external ? "_blank" : undefined}
           rel="noopener noreferrer" referrerPolicy="no-referrer">{children}</a>;
       },
@@ -110,8 +111,10 @@ export default memo(function HarnessAnswerMarkdown({ text, dark }: { text: strin
       table: ({ children }) => <div className="dara-markdown-table" tabIndex={0} role="region" aria-label="Markdown 表格">
         <table>{children}</table>
       </div>,
-  }), [dark]);
+  }), [dark, search]);
   return <div className="dara-answer-markdown"><ReactMarkdown skipHtml remarkPlugins={[remarkGfm]}
-    urlTransform={(url, key) => key === "href" ? markdownLink(url) : undefined}
+    urlTransform={(url, key) => {
+      if (key === "href") return search ? searchLink(url)?.href : markdownLink(url);
+    }}
     components={components}>{text}</ReactMarkdown></div>;
 });

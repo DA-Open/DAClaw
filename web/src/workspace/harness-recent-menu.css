@@ -39,6 +39,13 @@
 .dara-recent-menu [role="separator"] { margin: 4px 3px; border-block-start: 1px solid var(--dara-line); }
 .dara-recent-menu-danger, .dara-recent-menu-danger .dara-recent-menu-icon, .dara-recent-menu-error { color: var(--dara-error); }
 .dara-recent-menu-error { margin: 5px 7px; font-size: 12px; overflow-wrap: anywhere; }
+.dara-action-menu:popover-open {
+  width: min(190px, calc(100vw - 16px));
+  border-radius: 13px;
+  padding: 6px;
+}
+.dara-action-menu .dara-recent-menu-item { min-height: 36px; gap: 10px; padding-inline: 10px; }
+.dara-action-menu .dara-recent-menu-item svg { flex: none; }
 .dara-conversation-unread {
   flex: none;
   width: 7px;

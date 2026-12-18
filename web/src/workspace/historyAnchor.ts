@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { convPath, HarnessError, pathId } from "./harnessClient";
-import type { Conversation, HarnessClient, Timeline } from "./harnessClient";
+import { hasWorkspaceContext, withoutWorkspaceContent } from "./harnessWorkspaceProjection";
+import type { Conversation, HarnessClient, Message, Timeline } from "./harnessClient";
 
 export function messageAnchor(pathname: string, search: string) {
   if (!/^\/chat\/[A-Za-z0-9_-]{1,128}$/.test(pathname)) return undefined;
@@ -14,12 +15,15 @@ type Located = { key: string; conversation?: Conversation; result?: Timeline; er
 const recheckMs = 12000;
 const missing = "这条消息已清除、删除或不再可访问。";
 
-export function useHistoricalMessage(client: HarnessClient, conversation: string | undefined, anchor: string | undefined) {
+export function useHistoricalMessage(client: HarnessClient, conversation: string | undefined, anchor: string | undefined,
+  historyVersion = 0) {
   const [view, setView] = useState<Located>();
   const [revision, setRevision] = useState(0);
   const [loading, setLoading] = useState(false);
   const paging = useRef<AbortController | undefined>(undefined);
-  const key = anchor && conversation ? conversation + "/" + anchor : undefined;
+  const expandedView = useRef(view);
+  useEffect(() => { expandedView.current = view; }, [view]);
+  const key = anchor && conversation ? conversation + "/" + anchor + "/" + historyVersion : undefined;
   const current = view?.key === key ? view : undefined;
 
   useEffect(() => {
@@ -53,12 +57,28 @@ export function useHistoricalMessage(client: HarnessClient, conversation: string
         }
         detail ??= await client.get<Conversation>(conversationPath, controller.signal);
         if (controller.signal.aborted) return;
+        const oldest = result.items[0].position;
+        const previousView = expandedView.current;
+        const olderDevices = previousView?.key === viewKey && previousView.expanded
+          ? previousView.result?.items.filter(item => item.position < oldest && hasWorkspaceContext(item)) ?? [] : [];
+        const checked = new Map<string, Message>();
+        // The anchor read cannot cover earlier pages already open in this view.
+        for (let start = 0; start < olderDevices.length && !controller.signal.aborted; start += 4) {
+          await Promise.all(olderDevices.slice(start, start + 4).map(async original => {
+            try {
+              const rows = await client.get<Timeline>(conversationPath + "/messages?limit=3&around=" + pathId(original.id), controller.signal);
+              checked.set(original.id, rows.items.find(item => item.id === original.id) ?? withoutWorkspaceContent(original));
+            } catch {
+              checked.set(original.id, withoutWorkspaceContent(original));
+            }
+          }));
+        }
+        if (controller.signal.aborted) return;
         setView(previous => {
           if (previous?.key !== viewKey || !previous.expanded || !previous.result) {
             return { key: viewKey, result, conversation: detail };
           }
-          const oldest = result.items[0].position;
-          const older = previous.result.items.filter(item => item.position < oldest);
+          const older = previous.result.items.filter(item => item.position < oldest).map(item => checked.get(item.id) ?? item);
           return {
             ...previous, conversation: detail, error: undefined, retryable: undefined,
             result: { ...result, before: previous.result.before, items: [...older, ...result.items] },

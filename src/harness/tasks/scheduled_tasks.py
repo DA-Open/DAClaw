@@ -9,8 +9,9 @@ from uuid import NAMESPACE_URL, uuid5
 from pydantic import ValidationError
 
 from ..contracts import Actor, HarnessError, InvalidTransition, canonical_json
-from ..personal.web_page import normalize_public_url
+from ..personal.web_page import evidence_excerpt, normalize_public_url
 from ..personal.web_search import search_web
+from ..personal.weather import forecast
 from ..runtime.models.base import ModelError
 from ..tools.connectors.feishu import RECONCILE_WINDOW
 from ..storage.runtime_controls import pause_keys
@@ -83,15 +84,37 @@ def notice_projection(run):
 
 class ScheduledTaskRunner:
     def __init__(self, store, reader, search, models, events, dispatcher, clock, *,
-                 auto_dispatch, account_gate=None, web_origin=None, preferences=None, web_search=search_web):
+                 auto_dispatch, personal_feishu_accounts=(), account_gate=None, web_origin=None, preferences=None,
+                 web_search=search_web, weather_preferences=None, context_preferences=None, weather_forecast=forecast):
         self.store, self.reader, self.search = store, reader, search
         self.models, self.events, self.dispatcher, self.clock = models, events, dispatcher, clock
         self.auto_dispatch, self.account_gate = auto_dispatch, account_gate
+        self.personal_feishu_accounts = frozenset(personal_feishu_accounts)
         self.web_origin, self.preferences = web_origin, preferences
         self.web_search = web_search
+        self.store.weather_preferences = weather_preferences
+        self.store.context_preferences = context_preferences
+        self.weather_forecast = weather_forecast
 
-    async def unavailable_reason(self, actor):
-        if self.models is None:
+    def personal_feishu_enabled(self, actor):
+        return (actor.scope_id, actor.actor_id) in self.personal_feishu_accounts
+
+    @staticmethod
+    def _route_key(actor, route, *, personal):
+        parts = [actor.scope_id, actor.actor_id, route.bot_id, route.app_id, route.recipient,
+                 route.grant_ref, route.selected_since.isoformat() if route.selected_since else None]
+        if personal:
+            parts.append(route.selection_generation)
+        return sha256(canonical_json(parts).encode()).hexdigest()
+
+    async def personal_feishu_key(self, actor, *, required=False):
+        route = await self.dispatcher.route_for_personal_schedule(actor)
+        if route is None and required:
+            raise InvalidTransition("请先在飞书设置中验证并选择你的私聊机器人，再保存定时投递。")
+        return self._route_key(actor, route, personal=True) if route else None
+
+    async def unavailable_reason(self, actor, *, weather=False):
+        if self.models is None and not weather:
             return "此部署未启用个人模型配置，暂时无法新建定时任务。"
         if self.account_gate is not None:
             return await self.account_gate(actor)
@@ -103,6 +126,13 @@ class ScheduledTaskRunner:
         if self.models is None:
             raise InvalidTransition("此部署未启用个人模型配置。")
         return await self.models.adapter_for(actor, profile_id)
+
+    async def local_unavailable_reason(self, actor):
+        if self.account_gate is not None:
+            return await self.account_gate(actor)
+        if (await self.events.pauses()).intersection(pause_keys(actor.scope_id, actor_id=actor.actor_id)):
+            return "后台检查已暂停，恢复调度后可以继续。"
+        return None
 
     async def baseline_for_once(self, spec):
         first_due(spec.schedule, self.clock())
@@ -127,6 +157,10 @@ class ScheduledTaskRunner:
                 return {"spec": None, "needs_clarification": clarification.strip()[:250]}
             kind = value["kind"]
             source = value["source"]
+            # Model-authored sources cannot opt into a city disclosure or advice.
+            if (source.get("weather") or source.get("briefing")
+                    or kind not in {"web_change", "paper_search", "web_search"}):
+                raise ValueError("planning public source required")
             if kind == "web_change":
                 # A preview may not introduce a guessed URL the actor did not provide.
                 supplied = re.findall(r"https://[^\s<>\"'，。；（）]+", payload.instruction)
@@ -148,7 +182,7 @@ class ScheduledTaskRunner:
                 "delivery": payload.delivery, "model_profile_id": payload.model_profile_id,
                 "use_preferences": payload.use_preferences})
             first_due(spec.schedule, self.clock())
-            return {"spec": spec.model_dump(mode="json"), "needs_clarification": None}
+            return {"spec": spec.record(), "needs_clarification": None}
         except (ValidationError, ValueError, TypeError, KeyError, AttributeError, HarnessError):
             return {"spec": None, "needs_clarification": "请补充明确的网页地址或论文主题，以及可执行的时间和重复方式。"}
 
@@ -162,12 +196,24 @@ class ScheduledTaskRunner:
 
     async def _run(self, claim):
         actor = _actor(claim)
-        if await self.unavailable_reason(actor):
+        spec = TaskSpec.model_validate(claim["spec"])
+        if spec.kind == "local_workspace":
+            from ..workspace_waits import WAIT_TTL
+
+            if self.clock() < claim["next_run_at"] + WAIT_TTL and await self.local_unavailable_reason(actor):
+                await self.store.defer(claim, self.clock())
+            else:
+                await self.store.complete(claim, self.clock(), status="workspace_due", summary="")
+            return
+        if not spec.timely(claim["next_run_at"], self.clock()):
+            await self.store.complete(claim, self.clock(), status="skipped", summary="已超出当天投递时段。")
+            return
+        if await self.unavailable_reason(actor, weather=bool(spec.source.weather)):
             await self.store.defer(claim, self.clock())
             return
-        spec = TaskSpec.model_validate(claim["spec"])
         try:
-            await self.require_model(actor, spec.model_profile_id)
+            if not spec.source.weather:
+                await self.require_model(actor, spec.model_profile_id)
         except (HarnessError, ModelError) as exc:
             await self.store.complete(claim, self.clock(), status="error", summary=exc.message)
             return
@@ -177,14 +223,15 @@ class ScheduledTaskRunner:
             if spec.kind == "web_change":
                 result = await self._web(spec, claim)
             elif spec.kind == "web_search":
-                result = await self._web_results(actor, spec, claim)
+                result = (await self._weather(actor, spec, claim) if spec.source.weather
+                          else await self._web_results(actor, spec, claim))
             else:
                 result = await self._papers(actor, spec, claim)
             if result is None:
                 return
         except (ConnectionError, TimeoutError, ValueError, HarnessError):
             result = {"status": "error", "summary": "暂时无法读取该公开来源，请检查源地址或稍后重试。"}
-        if await self.unavailable_reason(actor):
+        if await self.unavailable_reason(actor, weather=bool(spec.source.weather)):
             await self.store.defer(claim, self.clock())
             return
         await self.store.complete(claim, self.clock(), **result)
@@ -249,6 +296,36 @@ class ScheduledTaskRunner:
         used = (list(claim["seen"]) + delivered)[-SEEN_LIMIT:]
         return {"status": "recommended", "summary": "\n\n".join(summary), "sources": sources, "observed": {"seen": used}}
 
+    async def _weather(self, actor, spec, claim):
+        # Every local occurrence has a new forecast, even at a stable URL.
+        weather = spec.source.weather
+        from ..personal.recommendations import preference_digest
+
+        for attempt in range(2):
+            if attempt:
+                await asyncio.sleep(0.5)
+            now = self.clock()
+            if not weather.timely(claim["next_run_at"], now, spec.schedule.timezone):
+                return {"status": "skipped", "summary": "已超出当天投递时段。"}
+            if not await self.store.check_active(claim, now):
+                return None
+            report = await self.weather_forecast(weather.city, now)
+            if report:
+                break
+        if not report:
+            return {"status": "no_results", "summary": "本次未能核实当地今天的逐小时预报，已跳过过期或不完整的数据。"}
+        preferences = []
+        if spec.use_preferences and self.store.weather_preferences:
+            preferences = await self.store.weather_preferences(actor)
+        now = self.clock()
+        source = {"title": "Open-Meteo · 当地逐小时预报", "url": report.url}
+        summary = report.summary(now, activities=weather.activities, preferences=preferences)
+        if preferences and "\n活动建议\n" in summary:
+            facts = report.summary(now)
+            source["_advice"] = {"digest": preference_digest(preferences), "text": summary[len(facts):]}
+            summary = facts
+        return {"status": "searched", "summary": summary, "sources": [source]}
+
     async def _web_results(self, actor, spec, claim):
         try:
             result = await self.web_search(spec.source.query, limit=4)
@@ -259,7 +336,8 @@ class ScheduledTaskRunner:
         seen = set(claim["seen"])
         candidates = [(hit, sha256(canonical_json([hit["url"], hit["title"], hit["snippet"]]).encode()).hexdigest())
                       for hit in result["results"]]
-        fresh = [(hit, identity) for hit, identity in candidates if identity not in seen][:3]
+        briefing = spec.source.briefing
+        fresh = [(hit, identity) for hit, identity in candidates if briefing or identity not in seen][:3]
         if not fresh:
             return {"status": "unchanged", "summary": "本次搜到的公开来源与已报告的结果相同。"}
         hits = [hit for hit, _ in fresh]
@@ -269,12 +347,15 @@ class ScheduledTaskRunner:
         for material in materials[:2]:
             try:
                 page = await self.reader(material["url"])
-            except (ConnectionError, ValueError, TimeoutError):
+            except (ConnectionError, ValueError, TimeoutError, HarnessError):
                 continue
-            material["page_excerpt"] = page.text[:1400]
-            break
+            material["page_excerpt"] = evidence_excerpt(page.text, spec.source.query, 3200) if briefing else page.text[:1400]
+            if not briefing:
+                break
         if not await self.store.check_active(claim, self.clock()):
             return None
+        if briefing:
+            return await self._briefing(actor, spec, materials, claim)
         summary = ""
         try:
             model = await self.require_model(actor, spec.model_profile_id)
@@ -292,6 +373,60 @@ class ScheduledTaskRunner:
         return {"status": "searched", "summary": headline + "\n\n" + summary, "sources": sources,
                 "observed": {"seen": used}}
 
+    async def _briefing(self, actor, spec, materials, claim):
+        from ..personal.recommendations import ADVICE_POLICY, preference_digest
+
+        missing = {"status": "no_results", "summary": "未能在本期原文中核实相关事实，已跳过建议。"}
+        pages = [{"title": hit["title"], "text": hit["page_excerpt"], "url": hit["url"]}
+                 for hit in materials if hit.get("page_excerpt")]
+        if not pages:
+            return missing
+        topic = spec.source.query
+        preferences = []
+        if spec.use_preferences and self.store.context_preferences:
+            preferences = await self.store.context_preferences(actor, topic)
+        prompt = ADVICE_POLICY + """
+只输出 JSON 对象 {"findings":[{"source":1,"quote":"原文连续短句"}],"suggestion":"...","reason":"..."}。
+每条引用对应本期 pages 的序号（从1开始），必须逐字来自 text，保留日期、对象和限制，每条 8–180 字。
+筛选当前主题直接相关的事实，过期、互相冲突或无从确认的内容不要采用。没有可靠事实时返回空数组。
+建议和理由各一句中文，不添加链接、个人信息或引文没有的数据。没有合适建议时两项留空。"""
+        data = canonical_json({"topic": topic, "scheduled_at": claim["next_run_at"].isoformat(),
+                               "timezone": spec.schedule.timezone, "pages": pages, "preferences": preferences})
+        try:
+            model = await self.require_model(actor, spec.model_profile_id)
+            answer = _read_object(await model.complete_text(prompt, data, max_output_tokens=640))
+        except (ModelError, HarnessError, TypeError, ValueError):
+            return missing
+        findings = answer.get("findings")
+        if not isinstance(findings, list) or not 1 <= len(findings) <= 3:
+            return missing
+        facts, sources = [], []
+        for finding in findings:
+            if not isinstance(finding, dict):
+                return missing
+            index, excerpt = finding.get("source"), finding.get("quote")
+            if type(index) is not int or not 1 <= index <= len(pages):
+                return missing
+            page = pages[index - 1]
+            if (not isinstance(excerpt, str) or not 8 <= len(excerpt.strip()) <= 180
+                    or excerpt not in page["text"] or "://" in excerpt or "[…]" in excerpt):
+                return missing
+            source = {"title": page["title"], "url": page["url"]}
+            if source not in sources:
+                sources.append(source)
+            facts.append(f"[{sources.index(source) + 1}] " + " ".join(excerpt.split()))
+        # Only verbatim public evidence can enter the durable, non-revocable portion.
+        summary = "\n".join(facts)
+        suggestion, reason = (_reason_text(answer.get(key)) for key in ("suggestion", "reason"))
+        numbers = set(re.findall(r"\d+(?:\.\d+)?", suggestion + " " + reason))
+        if suggestion and reason and numbers.issubset(re.findall(r"\d+(?:\.\d+)?", summary)):
+            text = f"\n\n建议：{suggestion}\n依据：{reason}"
+            if preferences:
+                sources[0]["_advice"] = {"topic": topic, "digest": preference_digest(preferences), "text": text}
+            else:
+                summary += text
+        return {"status": "searched", "summary": summary, "sources": sources}
+
     async def _dispatch(self, delivery):
         result, receipt = await self._attempt(delivery)
         await self.store.finish_delivery(delivery, self.clock(), result, receipt=receipt)
@@ -300,24 +435,45 @@ class ScheduledTaskRunner:
         actor = _actor(row)
         reconciling = row["first_attempt_at"] is not None
         refused = "manual_confirmation_required" if reconciling else "suppressed"
-        if not self.auto_dispatch or await self.unavailable_reason(actor):
+        personal = self.personal_feishu_enabled(actor)
+        dynamic = bool(row.get("advice_rule"))
+        weather = bool(dynamic and row["advice_rule"]["source"].get("weather"))
+        if (not personal and not self.auto_dispatch) or await self.unavailable_reason(actor, weather=weather):
             return refused, None
-        route = await self.dispatcher.route_for_actor(actor.scope_id, actor.actor_id)
-        if route is None or (route.selected_since is not None and row["created_at"] < route.selected_since):
+
+        async def current_route():
+            if personal:
+                return await self.dispatcher.route_for_personal_schedule(actor)
+            return await self.dispatcher.route_for_actor(actor.scope_id, actor.actor_id)
+
+        route = await current_route()
+        time_field = "scheduled_at" if personal else "created_at"
+        if route is None or (route.selected_since is not None and row[time_field] < route.selected_since):
             return refused, None
-        route_key = sha256(canonical_json([actor.scope_id, actor.actor_id, route.bot_id, route.app_id, route.recipient,
-            route.grant_ref, route.selected_since.isoformat() if route.selected_since else None]).encode()).hexdigest()
+        route_key = self._route_key(actor, route, personal=personal)
         now = self.clock()
         first = row["first_attempt_at"] or now
-        if now - first >= RECONCILE_WINDOW or not await self.store.bind_route(row, route_key, now):
+        if now - first >= RECONCILE_WINDOW:
+            return refused, None
+
+        visible = (await self.store.visible_advice(actor, [row]))[0] if dynamic else row
+        notice = notice_projection(visible)
+        if dynamic and reconciling and row["notice_summary"] != notice["summary"]:
+            # Never retry an uncertain send with a changed body under its old UUID.
+            return refused, None
+        bound = {"projected_summary": notice["summary"]} if dynamic else {}
+        if not await self.store.bind_route(row, route_key, now, personal_feishu=personal, **bound):
             return refused, None
 
         async def authorized():
-            return (not await self.unavailable_reason(actor)
-                    and await self.store.delivery_active(row, route_key, self.clock())
-                    and await self.dispatcher.route_for_actor(actor.scope_id, actor.actor_id) == route)
+            if dynamic:
+                live = (await self.store.visible_advice(actor, [row]))[0]
+                if live["notice_summary"] != notice["summary"]:
+                    return False
+            return (not await self.unavailable_reason(actor, weather=weather)
+                    and await self.store.delivery_active(row, route_key, self.clock(), personal_feishu=personal)
+                    and await current_route() == route)
 
-        notice = notice_projection(row)
         links = [source["url"] for source in notice["sources"]][:5]
         if self.web_origin and row["web_notice"]:
             links.insert(0, f"{self.web_origin.rstrip('/')}/chat/dara?message={quote(row['id'], safe='')}")

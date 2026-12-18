@@ -152,7 +152,7 @@ export function WebWatches({ client }: { client: HarnessClient }) {
       {panel.action === "history" && <Changes client={client} rule={panel.rule} />}
       {panel.action === "delete" && <><p>删除「{panel.rule.name}」及其变化记录？</p><div className="dara-web-controls">
         <button type="button" className="dara-secondary" onClick={() => open()}>取消</button>
-        <button type="button" className="dara-primary" disabled={busy} onClick={() => { void change("DELETE", panel.rule); }}>确认删除</button></div></>}
+        <button type="button" className="dara-primary dara-confirm-delete" disabled={busy} onClick={() => { void change("DELETE", panel.rule); }}>确认删除</button></div></>}
       {actionError && <p role="alert">{actionError}</p>}
     </Dialog>}
   </section>;

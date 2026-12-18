@@ -22,7 +22,8 @@ from ..tools.local_process import LocalProcessTerminated, LocalTaskCancelled, ru
 from ..tools.parse_client import ParserContainerOOM, parser_image, run_parser
 from .analysis_types import VERSION_SOURCE
 from .transform_types import (
-    ENGINE, FIXED_JOB_CAPABILITY, FOREGROUND_TRANSFORMS, PREPARE_SOURCE, RERUN_CAPABILITY, TRANSFORM_CAPABILITIES, TRANSFORM_TOOL,
+    ENGINE, FIXED_JOB_CAPABILITY, FOREGROUND_TRANSFORMS, ORDER_REFUND_CAPABILITY, PREPARE_SOURCE, RERUN_CAPABILITY,
+    TRANSFORM_CAPABILITIES, TRANSFORM_TOOL,
     TransformArguments, TransformCommit, chain_identity, event_for, failed_event, key, lineage_for,
     normalized_path, version_matches, version_vector,
 )
@@ -32,6 +33,8 @@ TOOL = ToolSpec(
     description=(
         "Run a read-only SQL DAG over registered task datasets and prepare a derived Parquet. "
         "sources maps aliases to files, models gives name, layer (stg/int/fct), SQL and optional named parameters. "
+        "For XLSX, worksheets optionally maps source aliases to the exact visible titles listed by data.profile. "
+        "Use different aliases for different worksheets from the same authorized file. "
         "Use source('alias') and ref('model') in SQL. Submit the returned transform_manifest artifact."
     ),
     input_schema=TransformArguments.model_json_schema(),
@@ -194,10 +197,17 @@ class TransformService:
             raise PermissionError("transformation is not available for this task")
         spec = TransformArguments.model_validate(arguments)
         job = None
+        reconciliation = None
         if task.capability_ref == FIXED_JOB_CAPABILITY:
             job, fixed_source = await self._fixed_job(task)
             if spec != self._fixed_arguments(fixed_source):
                 raise PermissionError("only the admitted fixed recipe can use this task")
+        if task.capability_ref == ORDER_REFUND_CAPABILITY:
+            from ..order_refunds import plan_for
+
+            expected, reconciliation = await plan_for(self, task)
+            if spec != expected:
+                raise PermissionError("only the confirmed reconciliation recipe can use this task")
         sub = None
         if task.capability_ref == RERUN_CAPABILITY:
             sub, snapshot = await self.rerun_snapshot(task)
@@ -211,19 +221,28 @@ class TransformService:
             pins = version_vector(known)
         aliases = {}
         binding = {}
+        sheets_by_source = {}
         for alias, supplied in spec.sources.items():
             path = normalized_path(supplied)
             logical = path if path in pins else next((name for name, pin in pins.items() if pin["path"] == path), None)
             if logical is None:
                 raise PermissionError("pipeline sources must match the task's registered inputs")
+            worksheet = spec.worksheets.get(alias)
+            if worksheet is not None and Path(pins[logical]["path"]).suffix.lower() != ".xlsx":
+                raise ValueError("worksheet selection requires a registered XLSX input")
+            seen = sheets_by_source.setdefault(logical, set())
+            if seen and (worksheet is None or None in seen or worksheet in seen):
+                raise ValueError("a repeated workbook input must name a different explicit worksheet for each alias")
+            seen.add(worksheet)
             aliases[alias] = logical
             binding[alias] = pins[logical]
-        if len(aliases) != len(pins) or set(aliases.values()) != set(pins):
-            raise ValueError("the pipeline must name every task input exactly once")
+        if set(aliases.values()) != set(pins):
+            raise ValueError("the pipeline must name every task input")
         spec = spec.model_copy(update={"sources": aliases})
         pipeline = spec.model_dump(mode="json")
         source_dir = await self._output_directory(aliases)
-        stem = f"{spec.output_model}_{task.id.removeprefix('task_')}" if job is not None else spec.output_model
+        stem = (f"{spec.output_model}_{task.id.removeprefix('task_')}"
+                if job is not None or reconciliation is not None else spec.output_model)
         logical = str(source_dir / f"derived_{stem}.parquet")
         if Path(logical).exists() or logical in pins:
             raise ValueError("the derived name conflicts with a preconfigured input file")
@@ -249,6 +268,8 @@ class TransformService:
         decision = [ENGINE, pipeline]
         if job is not None:
             decision.extend((job["recipe"], job["column"]))
+        if reconciliation is not None:
+            decision = [ENGINE, reconciliation]
         lineage = lineage_for(task.scope_id, logical, key(decision), pins, sub.id if sub else None)
         if sub and lineage != snapshot["lineage"]:
             raise ValueError("registered transformation pipeline, parameters or input binding changed")
@@ -257,6 +278,9 @@ class TransformService:
             request["fixed_job"] = {field: job[field] for field in ("recipe", "column", "result")}
             request["fixed_job"]["pipeline_version"] = lineage["pipeline_version"]
             lineage.update(recipe=job["recipe"], column=job["column"], device_result_sha256=key(job["result"]))
+        if reconciliation is not None:
+            request["order_refunds"] = reconciliation | {"pipeline_version": lineage["pipeline_version"]}
+            lineage["recipe"] = reconciliation["recipe"]
         return request, logical, lineage
 
     async def authorized_action(self, scope, task_id, attempt_id, action_id):
@@ -339,6 +363,8 @@ class TransformService:
                     result={"total_rows": fixed["result"]["total_rows"], "group_count": len(fixed["result"]["groups"]),
                             "sha256": lineage["device_result_sha256"]},
                 )
+            elif reconciliation := request.get("order_refunds"):
+                manifest_fields["order_refunds"] = reconciliation
             else:
                 pipeline = request["pipeline"]
                 manifest_fields.update(pipeline=pipeline, files={
@@ -487,6 +513,18 @@ class TransformService:
         except (HarnessError, OSError, ValueError, KeyError) as exc:
             result = ToolOutcome(status=ToolStatus.FAILED, error=TaskError(code=ErrorCode.INVALID_REQUEST, message=str(exc)))
         return await self._verify_execution(task, result, "Verified full CSV column frequencies.")
+
+    async def execute_order_refunds(self, task, execution):
+        from ..order_refunds import plan_for
+
+        try:
+            spec, _ = await plan_for(self, task)
+            result = await self.gateway.invoke(execution, ToolCall(
+                tool=TRANSFORM_TOOL, args=spec.model_dump(mode="json"), logical_key="order-refunds",
+            ))
+        except (HarnessError, OSError, ValueError, KeyError) as exc:
+            result = ToolOutcome(status=ToolStatus.FAILED, error=TaskError(code=ErrorCode.INVALID_REQUEST, message=str(exc)))
+        return await self._verify_execution(task, result, "已核对两个确认月份的订单、退款和净额。")
 
     async def _verify_execution(self, task, result, summary):
         if result.status is not ToolStatus.SUCCEEDED:
