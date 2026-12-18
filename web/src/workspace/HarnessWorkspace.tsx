@@ -1,7 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
-import { ArrowUp, Bell, CalendarCheck, FlaskConical, Folder, Home, Menu, MessageSquare, Moon, PanelLeftClose, PanelLeftOpen, Plus, Puzzle, Settings, Sparkles, Sun, X } from "lucide-react";
+import { ArrowUp, Bell, CalendarCheck, CircleAlert, Clock3, FlaskConical, Folder, Home, Menu, MessageSquare, Moon, PanelLeftClose, PanelLeftOpen, Plus, Puzzle, Settings, ShieldAlert, Sparkles, Sun, X } from "lucide-react";
 import ResearchPage, { ResearchNav } from "../pages/ResearchPage";
 import { DaraOutline, DaraProfile, Dialog, Wordmark } from "./components";
 import { HarnessMessageInputs } from "./HarnessMessageInputs";
@@ -34,6 +34,7 @@ import { useProjectLocalFolder } from "./useLocalEvidenceFolder";
 import type { WorkspaceBinding, WorkspaceWaitReceipt } from "./workspaceEvidenceApi";
 import { HarnessMessageRecovery } from "./HarnessMessageRecovery";
 import { HarnessSearchTrace } from "./HarnessSearchTrace";
+import { DownloadFormula } from "./HarnessFormulaCopy";
 import { HarnessProjectFiles } from "./HarnessProjectFiles";
 import { HarnessProjectMenu, HarnessProjectSettings } from "./HarnessProjectMenu";
 import { HarnessLocalFolderDiscovery, type DiscoveryHandoff } from "./HarnessLocalFolderDiscovery";
@@ -84,6 +85,11 @@ type RecentDecision = { action: "rename" | "delete"; conversation: Conversation 
 const statuses: Record<string, string> = {
   queued: "已排队", running: "正在运行", waiting: "等待处理", cancelling: "正在取消", cancelled: "已取消", failed: "任务失败", succeeded: "已完成", unavailable: "内容不可用",
 };
+const dataFailures = {
+  verification_failed: { title: "结果未通过核验", next: "请核对源表和本次要求，再尝试运行。", icon: ShieldAlert },
+  model_error: { title: "模型执行出错", next: "可以稍后重试。若反复出现，请检查模型连接。", icon: CircleAlert },
+  budget_exhausted: { title: "本次运行已达到预算上限", next: "可以缩小数据范围或拆分要求，再发起任务。", icon: Clock3 },
+} satisfies Record<NonNullable<Message["failure_code"]>, { title: string; next: string; icon: typeof CircleAlert }>;
 const messagePath = (id: string) => convPath(id) + "/messages";
 const appearanceKey = (id: string) => "daraos-harness-theme:" + id;
 const draftsKey = (id: string) => "daraos-harness-drafts:" + id;
@@ -109,6 +115,9 @@ export function HarnessWorkspace({ id, research, workspaceEntry }: { id?: string
   const [session, setSession] = useState<Session>();
   const [token, setToken] = useState("");
   const [feishuLogin, setFeishuLogin] = useState(false);
+  const [desktopLogin, setDesktopLogin] = useState(false);
+  const [sharedLogin, setSharedLogin] = useState(false);
+  const [waiting, setWaiting] = useState(false);
   const [advancedLogin, setAdvancedLogin] = useState(false);
   const [canRememberDesktop, setCanRememberDesktop] = useState(false);
   const [rememberDesktop, setRememberDesktop] = useState(false);
@@ -151,7 +160,28 @@ export function HarnessWorkspace({ id, research, workspaceEntry }: { id?: string
       const client = new HarnessClient("");
       const login = await client.feishuLogin(abort.signal).catch(() => undefined);
       if (abort.signal.aborted) return;
+      if (login?.site && !desktopBridge && /^http:\/\/127\.0\.0\.1:\d+$/.test(login.site)) {
+        window.location.replace(login.site);
+        return;
+      }
       setFeishuLogin(Boolean(login?.enabled));
+      setSharedLogin(Boolean(login?.shared));
+      if (login?.shared) {
+        rememberSession("");
+        if (login.remembered) await connect("", abort.signal);
+        else {
+          if (new URLSearchParams(window.location.search).get("login")) setError("飞书登录未完成，请重试。");
+          setBusy(false);
+        }
+        return;
+      }
+      if (login?.desktop && desktopBridge?.managedLocal) {
+        setDesktopLogin(true);
+        rememberSession("");
+        if (login.remembered) await connect("", abort.signal);
+        else setBusy(false);
+        return;
+      }
       let restored = sessionToken();
       if (desktopBridge?.credentialIsolation) {
         const capabilities = await desktopBridge.capabilities().catch(() => undefined);
@@ -178,6 +208,40 @@ export function HarnessWorkspace({ id, research, workspaceEntry }: { id?: string
     void restore();
     return () => abort.abort();
   }, [connect]);
+
+  useEffect(() => {
+    if (!waiting) return;
+    const abort = new AbortController();
+    const client = new HarnessClient("");
+    const deadline = Date.now() + 300_000;
+    let timer: number;
+    async function poll() {
+      const status = await client.feishuLogin(abort.signal).catch(() => undefined);
+      if (abort.signal.aborted) return;
+      if (status?.desktop && status.remembered) {
+        setWaiting(false);
+        await connect("");
+      } else if (Date.now() >= deadline) {
+        setWaiting(false);
+        setError("登录请求已过期，请重试。");
+      } else timer = window.setTimeout(poll, 1600);
+    }
+    void poll();
+    return () => { abort.abort(); window.clearTimeout(timer); };
+  }, [waiting, connect]);
+
+  async function startDesktopLogin() {
+    setBusy(true);
+    setError("");
+    try {
+      await new HarnessClient("").write("/auth/feishu/start", "POST");
+      setWaiting(true);
+    } catch (problem) {
+      setError(problem instanceof Error ? problem.message : "无法启动登录，请检查网页服务。");
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function pair(code: string) {
     setBusy(true);
@@ -216,12 +280,18 @@ export function HarnessWorkspace({ id, research, workspaceEntry }: { id?: string
     }} autoComplete="off">
       <Wordmark dark={false} />
       <h1>{feishuLogin ? "登录 DaraOS" : "连接 DaraOS"}</h1>
-      {feishuLogin && <>
+      {desktopLogin && <>
+        <p>{waiting ? "请在浏览器确认登录，完成后会自动进入。" : "使用网页版的飞书账号，继续已有对话和项目。"}</p>
+        <button type="button" className="dara-primary" disabled={busy} onClick={() => void startDesktopLogin()}>
+          {waiting ? "重新打开浏览器" : "使用飞书登录"}
+        </button>
+      </>}
+      {feishuLogin && !desktopLogin && <>
         <button type="button" className="dara-primary" disabled={busy} onClick={() => {
           rememberSession("");
           window.location.assign("/api/harness/auth/feishu/start");
         }}>使用飞书登录</button>
-        <button type="button" className="dara-secondary" aria-expanded={advancedLogin} onClick={() => setAdvancedLogin(!advancedLogin)}>其他登录方式</button>
+        {!sharedLogin && <button type="button" className="dara-secondary" aria-expanded={advancedLogin} onClick={() => setAdvancedLogin(!advancedLogin)}>其他登录方式</button>}
       </>}
       {(!feishuLogin || advancedLogin) && <>
       <label>{pairing ? "本人配对码" : "Harness 访问令牌"}<input type="password" autoComplete="off" value={token} required
@@ -261,7 +331,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
   const [peek, setPeek] = useState<"home">();
   const [settings, setSettings] = useState(false);
   const [showDevicesFirst, setShowDevicesFirst] = useState(false);
-  const [taskId, setTaskId] = useState<string>();
+  const [taskDetails, setTaskDetails] = useState<{ id: string; failureTitle?: string }>();
   const [projectSettings, setProjectSettings] = useState<Project>();
   const [recentMenu, setRecentMenu] = useState<string>();
   const [recentDecision, setRecentDecision] = useState<RecentDecision>();
@@ -837,7 +907,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
         setSearchOpen(false);
         setHits(undefined);
         setReminder(undefined);
-        setTaskId(undefined);
+        setTaskDetails(undefined);
         setQuoteDraft(current => current?.attempt ? { ...current, attempt: undefined } : current);
         follow.current = true;
         if (new URLSearchParams(window.location.search).has("message")) navigate("/chat/dara", { replace: true });
@@ -1342,13 +1412,13 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
     return currentVisit.current === visit && (active?.kind !== "dara" || daraReadVersion.current === version);
   }
 
-  async function retryMessage(item: Message) {
+  async function retryMessage(item: Message, useSafeError = false) {
     if (!active || !item.reply_to) return;
     const version = daraReadVersion.current;
     try {
       await client.write(messagePath(active.id) + "/" + pathId(item.reply_to) + "/retry", "POST", undefined, key());
     } catch (error) {
-      if (isCurrentMessageView(version)) setError(String(error));
+      if (isCurrentMessageView(version)) setError(useSafeError ? "暂时无法重试，请稍后再试。" : String(error));
     }
   }
 
@@ -1527,7 +1597,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
             onClick={event => { event.preventDefault(); go("/scheduled"); }}><CalendarCheck size={16} />定时任务</Link>
           <Link to="/research" className="dara-project-row dara-research-link" aria-current={research ? "page" : undefined}
             onClick={event => { event.preventDefault(); go("/research"); }}><FlaskConical size={16} />科研</Link>
-          {research && <ResearchNav />}
+          {research && <ResearchNav workbench onNavigate={() => setDrawer(false)} />}
           {skillEntry}
           <section className="dara-project-section" aria-labelledby="dara-project-heading">
             <div className="dara-project-header"><h2 id="dara-project-heading">项目</h2>
@@ -1692,6 +1762,9 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
             }
             if (flow && flow.transform_task_id === item.task_id && flow.analysis_task_id && timelineTasks.has(flow.analysis_task_id)) return null;
             const dataTurn = user?.mode === "analysis" || user?.mode === "transform";
+            const failure = dataTurn && item.status === "failed" && !user?.workflow_id && !item.workflow_id && !item.search_trace
+              && item.failure_code && Object.hasOwn(dataFailures, item.failure_code) ? dataFailures[item.failure_code] : undefined;
+            const FailureIcon = failure?.icon;
             const combinedPrep = user?.mode === "transform" && !!user.workflow_id;
             const finished = dataTurn && item.status === "succeeded" && !combinedPrep;
             const trace = !dataTurn && item.status !== "unavailable" && item.status !== "revoked" && item.status !== "expired"
@@ -1699,7 +1772,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
             const subscribeWeather = !dataTurn && offersWeatherSchedule(user?.text ?? "", trace?.queries);
             const searchEnded = item.status === "cancelled" || item.status === "failed" || item.status === "succeeded"
               ? item.status : undefined;
-            const answer = combinedPrep || (trace && item.status !== "succeeded") ? undefined : item.text;
+            const answer = failure || combinedPrep || (trace && item.status !== "succeeded") ? undefined : item.text;
             const renderText = (value: string) => <Suspense fallback={trace ? null : <p>{value}</p>}>
               <HarnessAnswerMarkdown text={value} dark={dark} search={!!trace} />
             </Suspense>;
@@ -1709,28 +1782,38 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
             const detailTask = flow && needsAction(flow.analysis_status) ? flow.analysis_task_id
               : flow && needsAction(flow.transform_status) ? flow.transform_task_id
               : !dataTurn || needsAction(item.status) ? item.task_id : undefined;
-            const taskButton = detailTask && <button type="button" className="dara-task-details" onClick={() => setTaskId(detailTask)}>任务详情</button>;
+            const taskButton = detailTask && <button type="button" className="dara-task-details"
+              onClick={() => setTaskDetails({ id: detailTask, failureTitle: failure?.title })}>任务详情</button>;
+            const retryButton = item.status === "failed" && !flow && <button type="button" className="dara-secondary"
+              onClick={() => { void retryMessage(item, Boolean(failure)); }}>重试</button>;
             return <section className={turnClass} key={item.id} {...anchorProps}><div className={answer || trace ? "dara-assistant dara-assistant-markdown" : "dara-assistant"}>
               <div className="dara-assistant-mark">{id === "dara" ? <DaraOutline /> : <Sparkles size={17} />}</div><div className="dara-answer"><strong>{id === "dara" ? partnerName : "DaraOS"}</strong>
                 {flow && !finished && <p role="status">
                   整理（DE）· {statuses[flow.transform_status] ?? flow.transform_status} → 分析（DA）· {flow.analysis_status
                     ? statuses[flow.analysis_status] ?? flow.analysis_status : workflowEnded ? "未开始" : "等待整理"}
                 </p>}
+                {active?.project_id && item.status === "succeeded" && item.workbook_formula && capabilities.workbook_formulas === 1 &&
+                  <div className="dara-project-toolbar"><DownloadFormula client={client} project={active.project_id} cid={active.id}
+                    message={item.id} revision={item.workbook_formula.revision} source={item.workbook_formula.source_id}/></div>}
                 {trace && <HarnessSearchTrace key={searchEnded ? "result" : "live"} trace={trace} ended={searchEnded}>
                   {taskButton}
                 </HarnessSearchTrace>}
-                {answer ? renderText(answer) : !trace && !flow && !finished && !(item.workspace_wait && !item.task_id) && <p role="status">
+                {answer ? renderText(answer) : !failure && !trace && !flow && !finished && !(item.workspace_wait && !item.task_id) && <p role="status">
                   {statuses[item.status ?? "queued"] ?? item.status}{item.queue_position ? ` · 排队第 ${item.queue_position} 位` : ""}
                 </p>}
                 {active && <WorkspaceMessageDetails key={active.id + "/" + item.id + "/" + accessVersion}
                   client={client} conversationId={active.id} message={item}
                   localProject={localEvidenceFolder && capabilities.local_workspace_wait_resume === 1 ? active.project_id : undefined}
                   onRefresh={refreshAfterWorkspaceWait} />}
-                {!trace && !finished && item.progress && <p role="status">
+                {!failure && !trace && !finished && item.progress && <p role="status">
                   {item.progress.status === "running" ? "当前步骤" : "最近步骤"} · {item.progress.label} ·
                   {" "}{statuses[item.progress.status] ?? (item.progress.status === "needs_approval" ? "等待审批" : "等待确认")}
                 </p>}
-                {item.status === "failed" && !flow && <button type="button" className="dara-secondary" onClick={() => { void retryMessage(item); }}>重试</button>}
+                {failure && FailureIcon ? <div className="dara-data-failure" role="group" aria-label={failure.title}>
+                  <FailureIcon size={17} aria-hidden="true" />
+                  <div role="status"><strong>{failure.title}</strong><p>{failure.next}</p></div>
+                  <div className="dara-data-failure-actions">{taskButton}{retryButton}</div>
+                </div> : retryButton}
                 {item.status === "queued" && active && user?.mode === "text" && <button type="button" className="dara-secondary" onClick={async () => {
                   const extra = window.prompt("补充到这条正在排队的消息")?.trim();
                   if (extra) try {await client.write(messagePath(active.id) + "/" + pathId(user.id) + "/supplement", "POST", {text: extra}, key());}
@@ -1750,7 +1833,7 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
                 {active && !combinedPrep && <HarnessArtifacts client={client} conversation={active} message={item} mode={user?.mode}
                   renderFullText={trace ? renderText : undefined} flow={flow?.analysis_task_id === item.task_id ? flow : undefined} />}
                 {recoveryControl(item, true)}
-                {!trace && taskButton}
+                {!trace && !failure && taskButton}
                 {capabilities.personal_advice === 1 && item.status === "succeeded" && (trace || subscribeWeather) &&
                   <div className="dara-recovery-buttons">
                     {trace && <AdviceButton client={client} />}
@@ -1895,7 +1978,8 @@ function SignedWorkspace({ id, research, workspaceEntry, session, onMe, signOut,
       localSession={capabilities.local_session === 1 ? localSession : undefined} showDevicesFirst={showDevicesFirst}
       localDeviceBridge={capabilities.local_device_bridge === 1} projects={projects.items} onAccessChange={refreshAfterDeviceChange}
       onProjectAccess={item => setFileProject({ ...item, showDevices: true })} />}
-    {taskId && <HarnessTaskPanel key={taskId} id={taskId} client={client} close={() => setTaskId(undefined)} />}
+    {taskDetails && <HarnessTaskPanel key={taskDetails.id} id={taskDetails.id} failureTitle={taskDetails.failureTitle}
+      client={client} close={() => setTaskDetails(undefined)} />}
     {fileProject && <HarnessProjectFiles key={fileProject.id} project={fileProject} client={client} showDevices={fileProject.showDevices}
       capabilities={capabilities} localConnection={localConnection} accessVersion={accessVersion} onLocalVisit={updateLocalVisits}
       onDiscoveryHandoff={value => bringDiscoveredFile(fileProject.id, value)}

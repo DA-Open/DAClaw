@@ -31,4 +31,9 @@
 .dara-data-grid table { width: 100%; text-align: left; border-collapse: collapse; }
 .dara-data-grid :is(th, td) { padding: 6px; border-bottom: 1px solid var(--dara-line); }
 .dara-data-preview iframe { width: 100%; min-height: min(390px,54dvh); border: 1px solid var(--dara-line); border-radius: 8px; }
+.dara-chart-scroll { overflow-x: auto; border: 1px solid var(--dara-line); border-radius: 8px; }
+.dara-chart-scroll:focus-visible { outline: 2px solid var(--dara-accent); outline-offset: 2px; }
+.dara-data-preview .dara-chart-scroll iframe { display: block; min-width: 600px; border: 0; border-radius: 0; }
+.dara-chart-scroll-hint { display: none; font-size: 12px; }
+@media (max-width: 665px) { .dara-chart-scroll-hint { display: block; } }
 .dara-data-preview button.dara-secondary { margin-top: 6px; padding: 5px 8px; border-radius: 7px; }

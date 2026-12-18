@@ -16,7 +16,7 @@ export type ComposerSkillId = keyof typeof presentations;
 export type ComposerSkill = { id: ComposerSkillId; enabled: boolean } & typeof presentations[ComposerSkillId];
 
 const builtinIds = ["table_analysis", "charts", "image_read", "web_search"] as const;
-export const attachmentFormats = { table: ".csv,.tsv,.xlsx,.parquet,.duckdb,.ddb", image: ".png,.jpg,.jpeg,.webp" };
+export const attachmentFormats = { table: ".csv,.tsv,.xlsx,.parquet,.duckdb,.ddb,.sqlite,.sqlite3", image: ".png,.jpg,.jpeg,.webp" };
 
 export function acceptsAttachment(kind: SourceKind, file: File) {
   const extension = file.name.slice(file.name.lastIndexOf(".")).toLowerCase();

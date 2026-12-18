@@ -424,6 +424,14 @@ class DialogueRepository:
             run = await tx.get("runs", task_id)
             return await tx.get("entries", run["entry_id"]) if run else None
 
+    async def owned_run(self, actor, task_id):
+        async with self.transaction() as tx:
+            entry, conversation = await tx.run_binding(task_id)
+            # Retry keeps the old run link but replaces the task on the turn.
+            if not entry or entry["task_id"] != task_id:
+                raise NotFound("dialogue result is unavailable")
+            return entry, tx.require_owner(conversation, actor)
+
     async def remember_context_refs(self, actor, task, refs, *, field="personal_refs"):
         if field not in {"personal_refs", "memory_evidence"}:
             raise ValueError("bad dialogue evidence field")

@@ -1,10 +1,30 @@
 import asyncio
+import subprocess
 import sys
 
 import pytest
 
 from harness.tools import local_process
 from harness.tools.connectors import data_profile, data_sql
+
+
+@pytest.mark.parametrize("module", ["data_sql", "data_profile"])
+def test_data_child_avoids_unrelated_connector_dependencies(module, tmp_path):
+    probe = """
+import importlib
+import sys
+
+unrelated = {"httpx", "sqlalchemy"}
+assert not unrelated.intersection(sys.modules)
+importlib.import_module("harness.tools.connectors." + sys.argv[1])
+loaded = sorted(unrelated.intersection(sys.modules))
+assert not loaded, loaded
+"""
+    result = subprocess.run(
+        [sys.executable, "-B", "-s", "-c", probe, module],
+        cwd=tmp_path, env=local_process._environment(), capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_missing_seccomp_dependency_is_named(monkeypatch):
@@ -26,7 +46,7 @@ async def test_profile_child_receives_only_trusted_environment(monkeypatch, tmp_
     spawn = asyncio.create_subprocess_exec
 
     async def inspect(executable, *args, **kwargs):
-        assert args == ("-s", "-m", "harness.tools.connectors.data_profile")
+        assert args == ("-B", "-s", "-m", "harness.tools.connectors.data_profile")
         assert executable == sys.executable
         probe = """
 import json
@@ -36,7 +56,7 @@ import sys
 sys.stdin.buffer.readline()
 print(json.dumps({"environment": dict(os.environ), "no_user_site": sys.flags.no_user_site}))
 """
-        return await spawn(executable, args[0], "-c", probe, **kwargs)
+        return await spawn(executable, *args[:2], "-c", probe, **kwargs)
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", inspect)
     observed = await data_profile._profile_dataset(tmp_path / "sales.csv")
@@ -45,6 +65,25 @@ print(json.dumps({"environment": dict(os.environ), "no_user_site": sys.flags.no_
     assert str(tmp_path) not in inherited["PYTHONPATH"]
     assert inherited["PYTHONNOUSERSITE"] == "1"
     assert observed["no_user_site"] == 1
+
+
+@pytest.mark.asyncio
+async def test_local_module_does_not_write_bytecode_to_its_source_tree(monkeypatch, tmp_path):
+    source = tmp_path / "installed-source"
+    source.mkdir()
+    monkeypatch.setattr(local_process, "__file__", str(source / "harness/tools/local_process.py"))
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    (source / "fixture_dependency.py").write_text("VALUE = 73\n", encoding="utf-8")
+    (source / "fixture_worker.py").write_text(
+        "import json, sys\n"
+        "from fixture_dependency import VALUE\n"
+        "request = json.loads(sys.stdin.buffer.readline())\n"
+        "print(json.dumps({'value': VALUE, 'input': request['value']}))\n",
+        encoding="utf-8",
+    )
+    result = await local_process.run_local_module("fixture_worker", {"value": 4}, timeout=5, prefix="test-pyc-")
+    assert result == {"value": 73, "input": 4}
+    assert not list(source.rglob("*.pyc"))
 
 
 @pytest.mark.asyncio

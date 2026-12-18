@@ -300,7 +300,7 @@ function Analysis({ api, prefix }: { api: HarnessApi; prefix: string }) {
           });
         }}>
           <label>订阅的数据源路径<input required value={source} onChange={(event) => setSource(event.target.value)} /></label>
-          <label>新版文件<input required type="file" accept=".csv,.tsv,.parquet,.duckdb,.ddb"
+          <label>新版文件<input required type="file" accept=".csv,.tsv,.parquet,.duckdb,.ddb,.sqlite,.sqlite3"
             onChange={(event) => setUpload(event.target.files?.[0] ?? null)} /></label>
           <Button variant="outline" disabled={busy || !source.trim() || !upload}>登记并触发检查</Button>
         </form>

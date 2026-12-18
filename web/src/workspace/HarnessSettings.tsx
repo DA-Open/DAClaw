@@ -135,7 +135,9 @@ export function HarnessSettings({ feishuLogin, client, dara, me, onMe, close, si
         }}><Icon size={17}/>{name}</button>;
     })}{!sectionNames.some(name => name.includes(filter.trim())) && <p>没有匹配的设置</p>}</nav></aside>
     <section className="dara-harness-settings-body dara-settings-pane" aria-label={section} key={section}>
-      <div className="dara-settings-page-title"><h2>{section}</h2><p>{managedLocal && section === "模型"
+      <div className="dara-settings-page-title"><h2>{section}</h2><p>{managedLocal && feishuLogin && section === "模型"
+        ? "与网页版共用模型配置，修改后两端同时生效。"
+        : managedLocal && section === "模型"
         ? "启用的个人模型用于本机聊天和需要模型的数据任务。固定计算可直接在本机执行。"
         : sections[section].description}</p></div>
       {section === "设备" && <>
@@ -180,7 +182,7 @@ export function HarnessSettings({ feishuLogin, client, dara, me, onMe, close, si
         </div>
         <SettingsGroup title="当前账号">
           {identity && <>
-            <SettingsRow title="登录方式" controls={<span>{managedLocal ? "本机私有账号" : loginMethods[identity.login_method] ?? "未知"}</span>} />
+            <SettingsRow title="登录方式" controls={<span>{managedLocal && !feishuLogin ? "本机私有账号" : loginMethods[identity.login_method] ?? "未知"}</span>} />
             <SettingsRow title="账号标识" description={<span title={identity.account_id}>{identity.account_id.slice(0, 12)}…{identity.account_id.slice(-6)}</span>}
               controls={button("复制账号标识", () => { void run(() => navigator.clipboard.writeText(identity.account_id), "已复制账号标识"); })} />
           </>}
@@ -213,11 +215,13 @@ export function HarnessSettings({ feishuLogin, client, dara, me, onMe, close, si
               {managedLocal && <span>在浏览器选择「使用本人账号」并输入配对码。配对码 5 分钟内有效，只能使用一次。</span>}
             </div>}
           </SettingsRow>}
+          {managedLocal && feishuLogin && <SettingsRow title="桌面应用" description="与网页共用账号。本机文件夹仍需单独授权。"
+            controls={button("退出登录", () => { void run(signOut, ""); })} />}
           {!managedLocal && <SettingsRow title="切换账号" description={feishuLogin ? "返回登录页。换浏览器时，也可以用同一飞书账号登录。" : "返回登录页，使用另一账号连接。"}
             controls={button("切换账号", () => { void run(signOut, ""); })} />}
         </SettingsGroup>
       </form>}
-      {section === "模型" && <HarnessModelSettings client={client} localMode={managedLocal} />}
+      {section === "模型" && <HarnessModelSettings client={client} localMode={managedLocal && !feishuLogin} />}
       {section === "记忆" && <HarnessMemorySettings client={client} enabled={me.use_memory} busy={busy} personalAdvice={personalAdvice}
         onToggle={() => void run(async () =>
           onMe(await client.write<Me>("/me", "PATCH", { use_memory: !me.use_memory })))} />}

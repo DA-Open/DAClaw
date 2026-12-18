@@ -13,7 +13,8 @@ from agent.data_agent.artifacts import ResultTable
 from pydantic import BaseModel, Field, ValidationError
 
 from ...contracts import CheckResult, HarnessError, ToolResult, VerificationStatus
-from .analysis_evidence import AnalysisEvidence, AnalysisEvidenceError, NumberReference, QueryTable, decimal
+from .analysis_evidence import AnalysisEvidence, AnalysisEvidenceError, CsvOutputSchema, NumberReference, QueryTable, decimal
+from .analysis_stack import stack_intent_id, stack_review_guidance
 from .analysis_numbers import fill_numbers, verify_numbers
 
 ChartType = Literal["bar", "bar_horizontal", "line", "area", "pie", "scatter", "heatmap"]
@@ -81,7 +82,7 @@ def _number(value: str):
 
 def _result_table(query: QueryTable, *, chart: bool, projection: list[str] | None = None) -> ResultTable:
     names = projection if projection is not None else query.columns
-    if projection is not None and (len(set(names)) != len(names) or any(name not in query.columns for name in names)):
+    if len(set(names)) != len(names) or any(query.columns.count(name) != 1 for name in names):
         raise AnalysisEvidenceError("the requested render columns are not unique columns in this query")
     idx = [query.columns.index(name) for name in names] if projection is not None else range(len(names))
     numeric = set(query.record.series_numeric_columns)
@@ -111,12 +112,23 @@ async def _chart_inputs(evidence: AnalysisEvidence, request: ChartRequest) -> tu
     chart_type = request.chart_type or viz.select_chart_type(table)
     # Render numeric-looking text as a category or reject the shape. It cannot
     # silently become a measure when the executor identified it as SQL text.
-    measures = {name for name, role in viz._roles(table).items() if role == "measure"}
-    if not measures or not measures.issubset(query.record.series_numeric_columns):
+    roles = viz._roles(table)
+    measures = [name for name, role in roles.items() if role == "measure"]
+    if not measures or not set(measures).issubset(query.record.series_numeric_columns):
         raise AnalysisEvidenceError("chart series must come from numeric SQL columns")
-    if not viz.build_chart_option(table, chart_type=chart_type).get("series"):
-        raise AnalysisEvidenceError("the query shape cannot render this chart type; choose another type or projection")
-    evidence.use_columns(query.ref, sorted(measures))
+    if chart_type == "scatter" and len(measures) < 2:
+        raise AnalysisEvidenceError("scatter charts require two numeric output columns")
+    if chart_type == "heatmap":
+        categories = [name for name, role in roles.items() if role == "category"]
+        if len(categories) < 2:
+            raise AnalysisEvidenceError("heatmaps require two category output columns")
+        index = table.column_names.index(measures[0])
+        if any(row[index] is None for row in table.rows):
+            raise AnalysisEvidenceError("heatmap measure has missing cells; choose a chart that preserves missing values")
+    series = viz.build_chart_option(table, chart_type=chart_type).get("series", [])
+    if not any(any(point is not None for point in item.get("data", [])) for item in series):
+        raise AnalysisEvidenceError("the query produced no chartable points; choose another type or projection")
+    evidence.use_columns(query.ref, measures)
     title, subtitle, number_sources = await _chart_text(evidence, request)
     inputs = {"title": title, "result": table, "chart_type": chart_type, "provenance": query.record.sql}
     return inputs, list(dict.fromkeys([query.ref, *number_sources])), subtitle
@@ -173,11 +185,11 @@ async def render_chart(evidence: AnalysisEvidence, request: ChartRequest) -> Ren
 
 async def render_report(evidence: AnalysisEvidence, request: ReportRequest, *,
                         fill_text=fill_numbers, history_only: bool = False) -> RenderedOutput:
-    title, refs = await fill_text(evidence, request.title, request.number_refs)
+    title, refs = await _number_location("title", fill_text(evidence, request.title, request.number_refs))
     sections = []
-    for section in request.sections:
+    for index, section in enumerate(request.sections):
         if isinstance(section, NarrativeSection):
-            text, sources = await fill_text(evidence, section.text, section.number_refs)
+            text, sources = await _number_location(f"sections[{index}].text", fill_text(evidence, section.text, section.number_refs))
             refs.extend(sources)
             sections.append({"type": section.type, "text": text})
         elif history_only:
@@ -217,6 +229,13 @@ def render_error(error: Exception) -> str:
     if isinstance(error, AnalysisEvidenceError):
         return str(error)
     return "rendered output or its source evidence is invalid or unavailable"
+
+
+async def _number_location(location, operation):
+    try:
+        return await operation
+    except RENDER_ERRORS as error:
+        raise AnalysisEvidenceError(f"{location}: {render_error(error)}") from error
 
 
 def _failed(spec, error: Exception) -> CheckResult:
@@ -289,7 +308,7 @@ def _answer(text: str) -> str:
         if active:
             answer.append(line)
     if not "\n".join(answer).strip():
-        raise AnalysisEvidenceError("the analysis needs a nonempty Markdown Answer section")
+        raise AnalysisEvidenceError("analysis Answer: [invalid_reference] [answer_section] Add a nonempty Markdown Answer section.")
     return "\n".join(answer)
 
 
@@ -308,14 +327,31 @@ async def report_numbers(spec, ctx, *, check_text=_current_text,
         metadata = await evidence.records.get(ctx.task.scope_id, analysis_ref)
         if metadata.task_id != ctx.task.id:
             raise AnalysisEvidenceError("analysis must be a Markdown artifact of this task")
-        for ref in ctx.candidate.evidence_refs:
-            await evidence.table(ref)
-        text, problem = await ctx.read_text("analysis")
+        csv_schema = CsvOutputSchema.from_goal(ctx.task.goal)
+        stack_intent = stack_intent_id(ctx.task.goal) if not (csv_schema and csv_schema.stack) else None
+        if (csv_schema or stack_intent) and len(set(ctx.candidate.evidence_refs)) != 1:
+            raise AnalysisEvidenceError("CSV output requires exactly one final result query as evidence")
+        for index, ref in enumerate(ctx.candidate.evidence_refs):
+            table = await _number_location(f"evidence[{index}]", evidence.table(ref))
+            if csv_schema:
+                csv_schema.verify(table)
+            if stack_intent:
+                review = table.record.stack_review or {}
+                if review.get("intent") != stack_intent or review.get("status") != "matched" or table.record.row_count_capped:
+                    reason = review.get("reason") if review.get("intent") == stack_intent else None
+                    reason = reason or "parser_has_no_matching_review"
+                    raise AnalysisEvidenceError(
+                        f"evidence[{index}]: CSV append is unverified ({reason}). {stack_review_guidance(reason)}"
+                    )
+        text, _ = await ctx.read_text("analysis")
         if text is None:
-            raise AnalysisEvidenceError("the analysis Markdown is unavailable: " + problem)
+            raise AnalysisEvidenceError(
+                "analysis Answer: [invalid_reference] [analysis_artifact_unavailable] "
+                "Submit the readable Markdown artifact from this task."
+            )
         # A Markdown answer is the deliverable, even if a chart or brief was also requested.
-        refs.extend(await check_text(evidence, _answer(text), answer=True))
-        refs.extend(await check_text(evidence, ctx.candidate.summary))
+        refs.extend(await _number_location("analysis Answer", check_text(evidence, _answer(text), answer=True)))
+        refs.extend(await _number_location("summary", check_text(evidence, ctx.candidate.summary)))
         grain_refs = evidence.take_grain_review_refs()
         grain_outputs = set()
         returned = await evidence.receipts("reports.render")
@@ -324,7 +360,8 @@ async def report_numbers(spec, ctx, *, check_text=_current_text,
             raise AnalysisEvidenceError("report must be returned by reports.render on this task")
         for ref, (action, _) in returned.items():
             request = ReportRequest.model_validate(await evidence.tool_args(action))
-            expected = await render_report(evidence, request, fill_text=fill_text, history_only=history_only)
+            expected = await _number_location(f"report {ref}", render_report(
+                evidence, request, fill_text=fill_text, history_only=history_only))
             actual = await evidence.output("report", ref, "text/html", expected.source_refs)
             if actual.content != expected.content:
                 raise AnalysisEvidenceError("report HTML does not match its verified narrative and query tables")

@@ -22,6 +22,7 @@ from ..contracts import Actor
 ROOT = "/auth/feishu"
 PUBLIC = {ROOT + suffix for suffix in ("/start", "/callback", "/session", "/logout")}
 COOKIE = "dara_web_session"
+DESKTOP_RETURN = "dara_desktop_return"
 FLOW = "dara_feishu_flow"
 COOKIE_PATH = "/api/harness"
 SESSION_SECONDS = 30 * 86400
@@ -75,6 +76,7 @@ class FeishuLogin:
         local = url.scheme == "http" and url.hostname in {"localhost", "127.0.0.1", "::1"}
         if not url.hostname or url.username is not None or url.password is not None or url.path or url.query or url.fragment or (url.scheme != "https" and not local):
             raise ValueError("login origin must be an HTTPS origin or loopback HTTP")
+        self.desktop = None
         self.secure = not local
         self.authority = url.netloc
         self.app_id = app_id
@@ -109,11 +111,16 @@ class FeishuLogin:
 
     def router(self):
         routes = APIRouter(prefix=ROOT)
+        if self.desktop:
+            self.desktop.install(routes)
 
         @routes.get("/session")
         async def status(request: Request):
             remembered = bool(self.actor(request))
-            response = JSONResponse({"enabled": True, "remembered": remembered}, headers=PRIVATE_HEADERS)
+            result = {"enabled": True, "remembered": remembered}
+            if self.desktop:
+                result["shared"] = True
+            response = JSONResponse(result, headers=PRIVATE_HEADERS)
             if not remembered and COOKIE in request.cookies:
                 self.cookie(response, COOKIE, "", 0, "lax")
             return response
@@ -133,6 +140,9 @@ class FeishuLogin:
             response = RedirectResponse("https://accounts.feishu.cn/open-apis/authen/v1/authorize?" + query,
                                         status_code=303, headers=PRIVATE_HEADERS)
             self.cookie(response, FLOW, verifier, 600, "lax")
+            target = request.query_params.get("desktop", "")
+            if self.desktop and re.fullmatch("[a-f0-9]{48}", target):
+                self.cookie(response, DESKTOP_RETURN, digest(state) + "." + target, 600, "lax")
             return response
 
         @routes.get("/callback")
@@ -146,8 +156,14 @@ class FeishuLogin:
                 claimed = db.execute("DELETE FROM login_flows WHERE state=? AND browser=? AND expires>?",
                                      (digest(params.get("state", "")), digest(verifier), now)).rowcount
             def finish(reason=""):
-                response = RedirectResponse(self.origin + "/" + ("?login=" + reason if reason else ""),
-                                            status_code=303, headers=PRIVATE_HEADERS)
+                path = "/" + ("?login=" + reason if reason else "")
+                flow, _, target = request.cookies.get(DESKTOP_RETURN, "").partition(".")
+                if (self.desktop and not reason and flow == digest(params.get("state", ""))
+                        and re.fullmatch("[a-f0-9]{48}", target)):
+                    path = COOKIE_PATH + ROOT + "/desktop?request=" + target
+                response = RedirectResponse(self.origin + path, status_code=303, headers=PRIVATE_HEADERS)
+                if self.desktop:
+                    self.cookie(response, DESKTOP_RETURN, "", 0, "lax")
                 self.cookie(response, FLOW, "", 0, "lax")
                 return response
 

@@ -17,7 +17,9 @@ from .personal.search_trace import search_revision, search_trace
 from .personal.transform_types import FIXED_JOB_CAPABILITY, FOREGROUND_TRANSFORMS
 from .order_refunds_recipe import ANALYSIS_CAPABILITY as ORDER_REFUND_ANALYSIS
 from .personal.dialogue_memory import observations_available
-from .personal.recommendations import ADVICE_POLICY, advice_allowed, decision_request, no_memory
+from .personal.recommendations import (
+    ADVICE_POLICY, STATUS_CHECK, advice_allowed, choice_guidance, decision_request, no_memory, review_status,
+)
 from .personal.dialogue_profile import PreferenceCompactor, authorized_preference, current_fact, current_preference, prompt_preferences
 from .results.checkers.analysis_artifacts import GRAIN_OUTPUT_CHECK, GRAIN_REVIEW_CHECK, GRAIN_REVIEW_TEXT
 from .results.checkers.analysis_time import allowed_time_intents
@@ -574,10 +576,7 @@ class Dialogue:
                 sub = await self.repos.subscriptions.get(actor.scope_id, task.subscription_id)
                 await self.check_legacy_subscription_owner(actor, sub)
             return
-        row = await self.store.run_entry(task.id)
-        if not row or row["task_id"] != task.id:
-            raise NotFound("dialogue result is unavailable")
-        conversation = await self.store.get("conversations", row["conversation_id"], actor)
+        row, conversation = await self.store.owned_run(actor, task.id)
         inbound_id = row["body"].get("feishu_inbound_id")
         if current and inbound_id and (self.feishu_inbound is None or not await self.feishu_inbound.permitted(actor, inbound_id)):
             raise NotFound("Feishu private chat authorization changed")
@@ -1031,7 +1030,13 @@ class Dialogue:
             user["inputs"] = inputs
         assistant |= {"status": task.status.value, "task_id": task.id, "text": content,
                       "created_at": task.updated_at} | preview
+        if formula := body.get("workbook_formula"):
+            assistant["workbook_formula"] = {key: formula[key] for key in ("source_id", "revision", "version_event")}
         if task.capability_ref in FOREGROUND_TRANSFORMS | ANALYSIS_CAPABILITIES:
+            if task.status is TaskStatus.FAILED and task.error and task.error.code in {
+                ErrorCode.VERIFICATION_FAILED, ErrorCode.MODEL_ERROR, ErrorCode.BUDGET_EXHAUSTED,
+            }:
+                assistant["failure_code"] = task.error.code.value
             if not task.status.terminal and row["projection"].startswith("{"):
                 progress = json.loads(row["projection"]).get("progress")
                 if progress:
@@ -1141,6 +1146,9 @@ class Dialogue:
         await self.task_guard(task)
         actor = Actor(scope_id=task.scope_id, actor_id=task.actor_id)
         entry = await self.store.run_entry(task.id)
+        if entry["body"].get("workbook_formula"):
+            from .workbook_formulas import model_context
+            return model_context(task, base)
         conversation, rows = await self.store.page(
             actor, entry["conversation_id"], before=entry["position"], limit=continuity.RECENT_ROWS)
         preferences = {}
@@ -1155,8 +1163,7 @@ class Dialogue:
         tools = [tool for tool in tools if (tool.name == PAGE_TOOL) == bool(snapshot_id)]
         allow_memory = not no_memory(entry["body"]["text"])
         if not allow_memory:
-            tools = [tool for tool in tools if tool.name not in
-                     {"dialogue.search_facts", "dialogue.read_fact", "dialogue.read_preference", "memory.read"}]
+            tools = [tool for tool in tools if tool.name != "memory.read" and not tool.name.startswith("dialogue.")]
         if base.checkpoint is not None:
             saved_local = next((message for message in base.messages if message.get("kind") == LOCAL_TARGET_KIND), None)
             if saved_local and json.loads(saved_local["content"]).get("place_source") == "default":
@@ -1245,10 +1252,19 @@ class Dialogue:
                          "requested_session": plan.session, "intent": plan.intent})
         if task.capability_ref == CHAT and is_chat and not local:
             goal = entry["body"]["text"]
-            if plan or decision_request(goal):
-                # Attach guidance only to this turn, leaving cached history untouched.
-                if advice_allowed(goal):
+            relevant = [p["ref"] for p in preferences.values() if p.get("contextual_advice")]
+            if plan or relevant or decision_request(goal):
+                # Link this turn to authorized versions without copying anyone's text into the brief.
+                if not allow_memory:
+                    brief["content"] += "\n\nUse only the current request and verified sources. Omit unsolicited advice."
+                elif advice_allowed(goal):
                     brief["content"] += "\n\n" + ADVICE_POLICY
+                    if relevant:
+                        brief["content"] += (
+                            "\nCheck whether these constraints change an available option or the next step. "
+                            "Use only relevant, compatible ones and keep their references private: " + canonical_json(relevant))
+                    if guidance := choice_guidance(goal):
+                        brief["content"] += " " + guidance
                 else:
                     brief["content"] += "\n\nReturn only the requested facts. Do not add recommendations."
                 if plan:
@@ -1256,6 +1272,8 @@ class Dialogue:
                         " Verify each important detail against a dated source or a page actually read. "
                         "Use an available follow-up facet for missing decisive evidence. Cite nearby HTTPS "
                         "links from the receipt. A link alone is not an answer.")
+            elif not entry["body"].get("skills") and continuity.plain_history_row(entry) and review_status(goal):
+                brief["content"] += "\n\n" + STATUS_CHECK
         messages = [system, brief]
         if local:
             facts = local.payload()

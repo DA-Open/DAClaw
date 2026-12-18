@@ -20,6 +20,7 @@ from tempfile import TemporaryDirectory
 import asyncpg
 import httpx
 from starlette.datastructures import Headers
+from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 import uvicorn
 
@@ -28,7 +29,9 @@ from harness.api.app import create_app
 from harness.api.auth import TokenAuth, token_digest
 from harness.app import build_system
 from harness.config import HarnessConfig
-from harness.contracts import AgentRole, RunLane
+from harness.contracts import AgentRole, HarnessError, RunLane
+from harness.evaluation_profile import product_profile
+from scripts.harness.desktop_evaluations import DesktopEvaluations, take_model
 from harness.storage.migrate import upgrade
 from scripts.harness.desktop_runtime_state import (
     LocalIdentity, NativePathUnavailable, native_postgres_paths, own_windows_process_tree, private_directory, state_lock,
@@ -193,7 +196,23 @@ def _spec(owner, token, version_root):
             "features": {scope: features}}
 
 
-def _managed_browser(app, api, token: str, origin: str, browser_db):
+async def _register_folder(scope, receive, lab):
+    request = Request(scope, receive)
+    try:
+        length = int(request.headers.get("content-length", "0"))
+        if (not 0 < length <= 8192 or request.headers.get("content-type") != "application/json"
+                or "transfer-encoding" in request.headers):
+            raise ValueError
+        data = await request.json()
+        if (not isinstance(data, dict) or set(data) != {"purpose", "path"}
+                or not all(isinstance(v, str) for v in data.values())):
+            raise ValueError
+        return JSONResponse(lab.grant(**data), headers={"Cache-Control": "no-store"})
+    except (OSError, TypeError, ValueError, HarnessError, RuntimeError, RecursionError):
+        return Response(status_code=400)
+
+
+def _managed_browser(app, api, token: str, origin: str, browser_db, evaluations=None, site=None):
     """Share the account with an explicitly paired browser, through the API alone."""
     authorization = ("Bearer " + token).encode("ascii")
     expected_host = origin.removeprefix("http://")
@@ -204,8 +223,8 @@ def _managed_browser(app, api, token: str, origin: str, browser_db):
         else:
             await api(scope | {"dara.desktop_browser": True}, receive, send)
 
-    session = LoopbackPersonalSession(browser_api, browser_api, token, browser_db, expected_host,
-                                      browser_can_mint=False)
+    session = None if site else LoopbackPersonalSession(
+        browser_api, browser_api, token, browser_db, expected_host, browser_can_mint=False)
 
     async def guard(scope, receive, send):
         path = scope.get("path", "")
@@ -217,6 +236,18 @@ def _managed_browser(app, api, token: str, origin: str, browser_db):
         if (headers.getlist("host") != [expected_host] or client is None or client[0] != _HOST):
             await Response(status_code=404)(scope, receive, send)
             return
+        supplied = headers.getlist("authorization")
+        authorized = len(supplied) == 1 and hmac.compare_digest(supplied[0].encode("latin-1"), authorization)
+        if path == "/_dara/evaluation-folder":
+            if (evaluations is None or not authorized or scope["method"] != "POST"
+                    or headers.getlist("origin") != [origin] or scope.get("query_string")
+                    or "cookie" in headers or any(key.startswith("sec-fetch-") for key in headers)
+                    or site and not await site.active()):
+                response = Response(status_code=403)
+            else:
+                response = await _register_folder(scope, receive, evaluations)
+            await response(scope, receive, send)
+            return
         if not path.startswith(_API_PREFIX + "/"):
             device_alias = path == "/personal-device" or path.startswith("/personal-device/")
             # The bridge verifies this in-process challenge with its own secret.
@@ -225,8 +256,10 @@ def _managed_browser(app, api, token: str, origin: str, browser_db):
             else:
                 await app(scope, receive, send)
             return
-        supplied = headers.getlist("authorization")
         if not supplied:
+            if site:
+                await site.browser(path, scope, receive, send)
+                return
             if scope["method"] in _MODIFY and headers.getlist("origin") != [origin]:
                 await Response(status_code=403)(scope, receive, send)
                 return
@@ -234,9 +267,15 @@ def _managed_browser(app, api, token: str, origin: str, browser_db):
             await session(scope | {"path": stripped_path, "raw_path": stripped_path.encode("utf-8"),
                                    "root_path": ""}, receive, send)
             return
-        if (len(supplied) != 1 or not hmac.compare_digest(supplied[0].encode("latin-1"), authorization)
-                or (scope["method"] in _MODIFY and headers.getlist("origin") != [origin])):
+        if not authorized or (scope["method"] in _MODIFY and headers.getlist("origin") != [origin]):
             await Response(status_code=401)(scope, receive, send)
+            return
+        if site and await site.handle(path, scope, receive, send):
+            return
+        if evaluations and path == _API_PREFIX + "/research/evaluations/workbench":
+            stripped_path = path.removeprefix(_API_PREFIX)
+            await api(scope | {"dara.desktop_eval": True, "path": stripped_path,
+                               "raw_path": stripped_path.encode("utf-8"), "root_path": ""}, receive, send)
             return
         result = None
         if path == _BROWSER_SESSION and scope["method"] in {"GET", "DELETE"}:
@@ -246,6 +285,8 @@ def _managed_browser(app, api, token: str, origin: str, browser_db):
         if result is not None:
             await JSONResponse(result, headers={"Cache-Control": "no-store"})(scope, receive, send)
             return
+        if site:
+            scope = site.authorize(scope)
         await app(scope, receive, send)
 
     return guard
@@ -262,7 +303,7 @@ def _server(app):
     ))
 
 
-async def _running(dsn, postgres, folder, web_dist, identity, token, nonce, stop):
+async def _running(dsn, postgres, folder, web_dist, identity, token, nonce, stop, evaluation_key=None):
     owner = identity.owner
     config = HarnessConfig(
         database_dsn=dsn, artifact_root=folder / "artifacts", data_version_root=folder / "versions",
@@ -274,6 +315,11 @@ async def _running(dsn, postgres, folder, web_dist, identity, token, nonce, stop
     os.environ.setdefault("DARAOS_HARNESS_VISION_ENABLED", "1")
     system = build_system(config, _PersonalOnly(), policy_spec=spec)
     system.runner.personal_model_owner = owner
+    evaluations = system.research_evaluations
+    profile = product_profile(config, evaluations.features.get(owner.scope_id))
+    lab = DesktopEvaluations(owner, folder / "evaluations", system.personal_models,
+                             features=profile, environment_key=evaluation_key)
+    evaluations.local = lab
     lanes = [RunLane.FOREGROUND, RunLane.BACKGROUND]
     auth = TokenAuth(spec["tokens"])
 
@@ -282,7 +328,8 @@ async def _running(dsn, postgres, folder, web_dist, identity, token, nonce, stop
         bridge = create_bridge(api_origin, owner, folder / "device", bridge_origin, web_dist)
         api = create_app(system, auth)
         api_server = _server(api)
-        bridge_server = _server(_managed_browser(bridge, api, token, bridge_origin, folder / "browser-sessions.sqlite"))
+        bridge_server = _server(_managed_browser(bridge, api, token, bridge_origin,
+                                                 folder / "browser-sessions.sqlite", lab))
         async with system.lifespan():
             database_exit = asyncio.create_task(postgres.wait())
             services = {
@@ -319,6 +366,7 @@ async def _running(dsn, postgres, folder, web_dist, identity, token, nonce, stop
                 stop.set()
                 api_server.should_exit = bridge_server.should_exit = True
                 shutdown.cancel()
+                await lab.close()
                 # Waiting on postgres must not delay its graceful shutdown below.
                 database_exit.cancel()
                 _, pending = await asyncio.wait(services | {shutdown}, timeout=6)
@@ -328,6 +376,7 @@ async def _running(dsn, postgres, folder, web_dist, identity, token, nonce, stop
 
 
 async def _run(args, nonce, token):
+    evaluation_key = take_model(os.environ)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     if sys.platform == "darwin":
@@ -339,6 +388,11 @@ async def _run(args, nonce, token):
     try:
         with state_lock(folder):
             _phase(folder, "state")
+            if (folder / "desktop-site.json").exists():
+                from scripts.harness.desktop_site import serve_shared
+                _phase(folder, "services")
+                await serve_shared(folder, args.web_dist, token, nonce, stop, evaluation_key)
+                return
             identity = LocalIdentity.load(folder)
             for child in ("versions", "artifacts", "device"):
                 private_directory(folder / child)
@@ -354,7 +408,7 @@ async def _run(args, nonce, token):
                         if stop.is_set():
                             return
                         _phase(folder, "services")
-                        await _running(dsn, postgres, folder, args.web_dist, identity, token, nonce, stop)
+                        await _running(dsn, postgres, folder, args.web_dist, identity, token, nonce, stop, evaluation_key)
             except NativePathUnavailable:
                 _phase(folder, "database_path")
                 raise

@@ -507,6 +507,7 @@ async def test_revocation_during_model_call_discards_answer(repos, tmp_path):
         assert (await api.get(f"/tasks/{request['task_id']}/trace")).status_code == 404
         text = (await page(api, cid))["items"]
         assert text[0]["text"] == "Analyze this table" and text[1]["status"] == "unavailable"
+        assert "failure_code" not in text[1]
 
 
 async def test_scope_pause_allows_both_conversations_and_global_pause_stops_workers(repos, tmp_path):
@@ -527,7 +528,7 @@ async def test_scope_pause_allows_both_conversations_and_global_pause_stops_work
 
 
 async def test_retry_refuses_superseded_source_version(repos, tmp_path):
-    model = ScriptedModelAdapter([result_step("incomplete analysis")])
+    model = ScriptedModelAdapter([result_step("incomplete analysis") for _ in range(2)])
     system = setup(tmp_path, repos, model)
     path = tmp_path / "dataset.csv"
     path.touch()
@@ -537,7 +538,11 @@ async def test_retry_refuses_superseded_source_version(repos, tmp_path):
         await upload(api, path, "baseline", b"seats\n7\n")
         source = await response_json(api.post(f"/projects/{project}/sources", json={"path": str(path)}))
         turn = await response_json(send(api, cid, "run analysis", "failed", mode="analysis", source_ids=[source["id"]]))
-        assert (await system.worker().run_once()).status is TaskStatus.FAILED
+        failed = await system.worker().run_once()
+        assert failed.status is TaskStatus.FAILED
+        reply = (await page(api, cid))["items"][1]
+        assert reply["failure_code"] == "verification_failed"
+        assert not reply["text"] and "incomplete analysis" not in str(reply)
         await upload(api, path, "updated", b"seats\n9\n")
         response = await api.post(f"/conversations/{cid}/messages/{turn['message_id']}/retry",
                                   headers={"Idempotency-Key": "obsolete"})

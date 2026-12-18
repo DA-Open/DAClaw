@@ -58,6 +58,19 @@
 .dara-nav-item-actions > .dara-icon { width: 28px; }
 .dara-task-details { font-size: 12px; color: var(--dara-muted); margin-top: 8px; }
 .dara-task-details:hover { text-decoration: underline; }
+.dara-data-failure {
+  display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 5px 9px;
+  width: min(100%, 480px); margin-block: 8px; padding: 10px 12px;
+  border: 1px solid var(--dara-line); border-radius: 10px; background: var(--dara-card);
+}
+.dara-data-failure > svg { margin-top: 3px; color: var(--dara-error); }
+.dara-data-failure > div > strong { padding: 0; color: var(--dara-ink); font-size: 14px; }
+.dara-data-failure > div > p { margin: 2px 0 0; color: var(--dara-muted); font-size: 13px; }
+.dara-data-failure-actions { grid-column: 2; display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; }
+.dara-data-failure-actions > button { min-height: 34px; margin: 0; padding-inline: 8px; border-radius: 7px; }
+@media (max-width: 760px) {
+  .dara-data-failure-actions > button { min-height: 40px; }
+}
 .dara-file-action { display: grid; gap: 6px; }
 .dara-harness .dara-chip:disabled { opacity: .55; cursor: default; }
 .dara-harness .dara-mobile-data-shortcut { display: none; min-width: 0; }
@@ -67,12 +80,7 @@
 }
 @media (max-width: 760px) {
   .dara-harness .dara-mobile-data-shortcut { display: block; }
-  .dara-harness .dara-harness-more-skills { padding-inline: 6px; }
   .dara-harness .dara-topbar-group { gap: 3px; }
-}
-@media (max-width: 360px) {
-  .dara-harness .dara-harness-more-skills { width: 38px; justify-content: center; }
-  .dara-harness .dara-harness-more-skills span { display: none; }
 }
 .dara-account-settings { width: min(1120px, 96vw); height: min(780px, 92dvh); max-height: 96dvh; padding: 0; overflow: hidden; }
 .dara-account-settings > .dara-dialog-inner { display: grid; grid-template-columns: clamp(170px, 23%, 240px) minmax(0, 1fr); grid-template-rows: auto minmax(0,1fr); height: 100%; }

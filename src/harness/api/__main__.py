@@ -20,6 +20,7 @@ import argparse
 import asyncio
 import contextlib
 import logging
+import os
 import sys
 
 from ..app import build_system, load_policy_file
@@ -82,6 +83,13 @@ def main(argv: list[str] | None = None) -> int:
                     await scheduler
 
     login = configured_login()
+    if digest := os.getenv("DARAOS_LOGIN_DESKTOP_DIGEST"):
+        from .desktop_login import DesktopAuth, DesktopLogin
+        if not login or len(login.bindings) != 1 or args.host != "127.0.0.1" or not config.remote_local_folders:
+            raise ValueError("desktop sign-in requires a local Feishu site with the remote folder bridge")
+        owner, = login.bindings.values()
+        login.desktop = DesktopLogin(login, owner, digest)
+        auth = DesktopAuth(spec.get("tokens") or [], login.desktop)
     app = create_app(system, auth, lifespan=lifespan, web_login=login)
 
     uvicorn.run(app, host=args.host, port=args.port, access_log=login is None, log_level="info" if args.verbose else "warning")

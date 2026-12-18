@@ -6,7 +6,8 @@ import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import DBAPIError
 
-from ..contracts import ActionStatus, HarnessError, InvalidTransition, NotFound, Subscription, TaskStatus
+from ..contracts import ActionStatus, HarnessError, InvalidTransition, MemoryKind, MemoryStatus, NotFound, Subscription, TaskStatus
+from .memory_store import is_current
 from ..workspace_evidence import consumed_evidence, consumed_evidence_matches
 from ..workspace_pages import claimed_snapshot_reference, consumed_snapshot, snapshot_matches
 from ..workspace_waits import WAIT_ENTRY, WAITING_LOCAL
@@ -21,6 +22,8 @@ _NAMES = (*_NAMES, "attachments")
 _TABLES.update(web_rules=schema.web_watch_rules, web_changes=schema.web_watch_changes)
 _TABLES.update(scheduled_rules=schema.scheduled_task_rules, scheduled_runs=schema.scheduled_task_runs)
 _TABLES.update(research_runs=schema.research_runs, research_run_exports=schema.research_run_exports)
+_TABLES["research_evaluation_runs"] = schema.research_evaluation_runs
+_TABLES["research_formal_evaluation_runs"] = schema.research_formal_evaluation_runs
 _TABLES["version_receipts"] = schema.dataset_version_receipts
 _TABLES.update(local_devices=schema.local_devices, device_pairings=schema.device_pairings,
                workspace_bindings=schema.workspace_bindings, workspace_evidence=schema.workspace_evidence)
@@ -33,6 +36,7 @@ _TABLES["report_input_updates"] = schema.dialogue_report_input_updates
 _TABLES["feishu_chat_sends"] = schema.dialogue_feishu_sends
 _TABLES.update(feishu_inbound=schema.dialogue_feishu_inbound, feishu_sockets=schema.dialogue_feishu_sockets)
 _NAMES = (*_NAMES, "web_rules", "web_changes", "scheduled_rules", "scheduled_runs", "research_runs", "research_run_exports",
+          "research_evaluation_runs", "research_formal_evaluation_runs",
           "version_receipts", "local_devices", "device_pairings", "workspace_bindings", "workspace_evidence", "device_table_syncs",
           "workspace_snapshots", "workspace_sealed_artifacts", "device_exports", "local_folder_projects",
           "local_folder_open_receipts", "project_methods", "report_input_updates", "feishu_chat_sends",
@@ -105,6 +109,10 @@ def memory_check_baseline_live(store, sub):
 class _Owned:
     async def owned(self, table, key, actor, *, lock=False, include_deleted=False):
         row = await self.get(table, key, lock=lock)
+        return self.require_owner(row, actor, include_deleted=include_deleted)
+
+    @staticmethod
+    def require_owner(row, actor, *, include_deleted=False):
         if (not row or (row["scope_id"], row["actor_id"]) != (actor.scope_id, actor.actor_id)
                 or (row.get("deleted_at") and not include_deleted)):
             raise NotFound("conversation or project not found")
@@ -153,6 +161,17 @@ class _Pg(_Owned):
             query = query.with_for_update()
         row = (await self.conn.execute(query)).mappings().first()
         return dict(row) if row else None
+
+    async def run_binding(self, task_id):
+        runs, entries, conv = (_TABLES[name] for name in ("runs", "entries", "conversations"))
+        query = sa.select(entries, conv).select_from(
+            runs.join(entries, runs.c.entry_id == entries.c.id).join(conv, entries.c.conversation_id == conv.c.id)
+        ).where(runs.c.task_id == task_id)
+        row = (await self.conn.execute(query)).mappings().first()
+        if row is None:
+            return None, None
+        return ({column.key: row[column] for column in entries.c},
+                {column.key: row[column] for column in conv.c})
 
     async def message_by_key(self, cid, key, *, preferred="turn"):
         table = _TABLES["entries"]
@@ -280,17 +299,41 @@ class _Pg(_Owned):
         await self.conn.execute(schema.tasks.update().where(schema.tasks.c.id == task.id)
             .values(goal=goal, updated_at=now, version=task.version + 1))
 
-    async def profile(self, actor, changes):
+    async def profile(self, actor, changes, *, lock=False):
         table = schema.dialogue_profiles
         owner = {"scope_id": actor.scope_id, "actor_id": actor.actor_id}
+        defaults = {"nickname": "", "use_memory": True, "memory_epoch": 0}
         if changes:
-            values = owner | {"nickname": "", "use_memory": True} | changes
+            updates = dict(changes)
+            values = owner | defaults | changes
+            if "use_memory" in changes:
+                requested = changes["use_memory"]
+                values["memory_epoch"] = int(not requested)
+                updates["memory_epoch"] = table.c.memory_epoch + sa.case(
+                    (table.c.use_memory.is_distinct_from(requested), 1), else_=0)
             statement = insert(table).values(values).on_conflict_do_update(
-                index_elements=[table.c.scope_id, table.c.actor_id], set_=changes).returning(*table.c)
+                index_elements=[table.c.scope_id, table.c.actor_id], set_=updates).returning(*table.c)
         else:
             statement = sa.select(table).where(table.c.scope_id == actor.scope_id, table.c.actor_id == actor.actor_id)
+            if lock:
+                statement = statement.with_for_update()
         row = (await self.conn.execute(statement)).mappings().first()
-        return dict(row) if row else {"nickname": "", "use_memory": True}
+        if row is None and lock:
+            # Lock the implicit defaults too, including a racing first profile edit.
+            await self.conn.execute(insert(table).values(owner | defaults).on_conflict_do_nothing())
+            row = (await self.conn.execute(statement)).mappings().one()
+        return dict(row) if row else defaults
+
+    async def paper_revisions_current(self, actor, revisions, now):
+        table = schema.memories
+        ids = [ref.rpartition("@")[0] for ref in revisions]
+        rows = (await self.conn.execute(sa.select(table.c.id, table.c.version).where(
+            table.c.id.in_(ids), table.c.scope_id == actor.scope_id, table.c.source_ref == f"user:{actor.actor_id}",
+            table.c.kind == MemoryKind.PREFERENCE, table.c.status == MemoryStatus.CONFIRMED,
+            table.c.subject_ref.is_(None), table.c.ended_at.is_(None),
+            sa.or_(table.c.expires_at.is_(None), table.c.expires_at > now),
+        ).order_by(table.c.id).with_for_update())).all()
+        return {f"{row.id}@{row.version}" for row in rows} == set(revisions)
 
     async def create_task(self, task, *, replay=False):
         result = await self.tasks._create(self.conn, task)
@@ -492,6 +535,12 @@ class _Memory(_Owned):
     async def get(self, name, key, *, lock=False):
         return deepcopy(self.engine.rows[name].get(key))
 
+    async def run_binding(self, task_id):
+        run = await self.get("runs", task_id)
+        entry = await self.get("entries", run["entry_id"]) if run else None
+        conversation = await self.get("conversations", entry["conversation_id"]) if entry else None
+        return entry, conversation
+
     async def message_by_key(self, cid, key, *, preferred="turn"):
         rows = await self.rows("entries", {"conversation_id": cid, "key": key})
         messages = [row for row in rows if row["kind"] in {"turn", WAIT_ENTRY}]
@@ -587,14 +636,27 @@ class _Memory(_Owned):
         self.engine.store.tasks[task.id] = task.model_copy(update={
             "goal": goal, "updated_at": now, "version": task.version + 1})
 
-    async def profile(self, actor, changes):
+    async def profile(self, actor, changes, *, lock=False):
         key = (actor.scope_id, actor.actor_id)
         previous = self.engine.rows["profiles"].get(key)
-        value = (previous or {"nickname": "", "use_memory": True}) | changes
+        current = {"nickname": "", "use_memory": True, "memory_epoch": 0} | (previous or {})
+        value = current | changes
+        if value["use_memory"] != current["use_memory"]:
+            value["memory_epoch"] += 1
         if changes:
             self.undo.append(("profiles", key, previous))
             self.engine.rows["profiles"][key] = value
         return value
+
+    async def paper_revisions_current(self, actor, revisions, now):
+        for ref in revisions:
+            identity, _, version = ref.rpartition("@")
+            record = self.engine.store.memories.get(identity)
+            if (record is None or record.scope_id != actor.scope_id or record.source_ref != f"user:{actor.actor_id}"
+                    or record.kind != MemoryKind.PREFERENCE or record.status != MemoryStatus.CONFIRMED
+                    or record.subject_ref is not None or not is_current(record, now) or str(record.version) != version):
+                return False
+        return True
 
     async def create_task(self, task, *, replay=False):
         result = self.engine.tasks._create(task)

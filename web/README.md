@@ -4,7 +4,9 @@ Browser-based dashboard for managing DAClaw Agent configuration, API keys, and m
 
 DaraOS chat opens at `/`. Use Feishu sign-in when enabled for the deployment, or connect with a deployment-issued Harness token. The permanent Dara conversation at `/chat/dara`, projects, and message history are read from Harness. Personal model API keys are stored on the server.
 
-Select **数据专家** and use **＋** to choose tables from local files or project sources. The composer uses the table limit reported by the deployment. The local overview adapter accepts one table. **科研** opens the benchmark and synthesis views at `/research/leaderboard` and `/research/synthesis`; connected mode reads them through the Harness API.
+Select **数据专家** and use **＋** to choose tables from local files or project sources. The composer uses the table limit reported by the deployment. The local overview adapter accepts one table.
+
+In a connected workspace, **科研 → 评测** opens `/research/evaluations`. Bookmarks to `/research/evaluations/formal` open the same page. The managed desktop app can select a dataset, choose a range, confirm usage and open the local result folder. Browsers only show the current account's available scores. The old tabs are limited to the disconnected demo. See the [workbench contract](../src/harness/README.md#research-evaluation-api) and [score import instructions](../docker/harness/README.md#score-import).
 
 Set `VITE_DARA_HARNESS=0` before dev or build to use the standalone browser demo with IndexedDB, demo accounts, and the synthetic order table. [Connected Web configuration and verification](../docs/plans/2026-12-09-dara-web-integration.md)
 

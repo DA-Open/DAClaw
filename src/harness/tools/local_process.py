@@ -62,7 +62,7 @@ def _environment() -> dict[str, str]:
 async def run_local_module(module: str, request: dict, *, timeout: float, prefix: str):
     with TemporaryDirectory(prefix=prefix) as scratch:
         start = asyncio.create_task(asyncio.create_subprocess_exec(
-            sys.executable, "-s", "-m", module, cwd=scratch, env=_environment(),
+            sys.executable, "-B", "-s", "-m", module, cwd=scratch, env=_environment(),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         ))
         completion = None

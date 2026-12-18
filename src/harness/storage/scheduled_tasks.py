@@ -1,5 +1,6 @@
 """Account-owned schedules, completion history, and a fenced delivery outbox."""
 from datetime import datetime, time, timedelta, timezone
+from hashlib import sha256
 import re
 from typing import Literal
 from uuid import NAMESPACE_URL, uuid4, uuid5
@@ -9,7 +10,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validato
 
 from ..contracts import Actor, IdempotencyConflict, InvalidRequest, InvalidTransition, NotFound, canonical_json, new_id, utcnow
 from ..personal.public_search import query_terms
-from ..personal.recommendations import valid_city
+from ..personal.recommendations import advice_allowed, personal_scope, valid_city
 from ..personal.web_page import normalize_public_url
 from ..personal.web_search import web_query
 
@@ -24,6 +25,7 @@ TaskKind = Literal["web_change", "paper_search", "web_search", "local_workspace"
 _HM = r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"
 _RULE_PUBLIC = ("id", "status", "created_at", "next_run_at", "last_run_at", "last_status")
 _RUN_PUBLIC = ("id", "task_id", "status", "created_at", "scheduled_at", "summary", "sources")
+_LEGACY_BRIEFING_ADVICE = re.compile(r"^(\[1\] .+?)\n\n建议：[^\n]+\n依据：[^\n]+$", re.S)
 
 
 class _Input(BaseModel):
@@ -169,6 +171,15 @@ class TaskSpec(_Input):
         return (timedelta(0) <= now - scheduled < timedelta(minutes=minutes)
                 and scheduled.astimezone(zone).date() == now.astimezone(zone).date())
 
+    def permits_advice(self):
+        return advice_allowed(self.instruction) and advice_allowed(self.source.query or "")
+
+    def permits_personalization(self):
+        return self.use_preferences and personal_scope(self.instruction) and personal_scope(self.source.query or "")
+
+    def advice_revision(self, updated_at):
+        return sha256(canonical_json([self.record(), updated_at.isoformat()]).encode()).hexdigest()
+
     def record(self):
         data = self.model_dump(mode="json")
         if not self.source.briefing:
@@ -274,11 +285,50 @@ def _new_run_id(rule, ordinal):
     return "scheduledrun_" + uuid5(NAMESPACE_URL, f"daraos:scheduled:{rule['id']}:{ordinal}").hex
 
 
+def _legacy_briefing_facts(row):
+    # Ordinary searches use the ordinal ID. Weather uses a time slot too,
+    # but its native forecast format has no numbered-quotation body.
+    if (row.get("kind") == "web_search" and row.get("status") == "searched" and row.get("ordinal") is not None
+            and row["id"] != _new_run_id({"id": row["task_id"]}, row["ordinal"])
+            and (match := _LEGACY_BRIEFING_ADVICE.fullmatch(row["summary"]))):
+        return match[1]
+    return None
+
+
+def scheduled_advice(row):
+    sources = row.get("sources") or []
+    return sources[0].get("_advice") if sources else None
+
+
 def _source_merge(first, second):
     sources = {s.get("id") or s["url"]: s for s in first}
     for item in second:
         sources.setdefault(item.get("id") or item["url"], item)
     return list(sources.values())[:12]
+
+
+def paper_choice(row):
+    return next((source["_paper"] for source in (row.get("notice_sources") or row.get("sources") or ())
+                 if "_paper" in source), None)
+
+
+def personal_paper_choice(row):
+    choice = paper_choice(row)
+    return choice if choice and choice.get("digest") else None
+
+
+def paper_route_envelope(profile):
+    envelope = profile.get("feishu_envelope")
+    return sha256(envelope).hexdigest() if envelope else None
+
+
+def _paper_ids(row):
+    return [source["id"] for source in (row.get("notice_sources") or row["sources"]) if "id" in source]
+
+
+def _public_sources(sources):
+    return [{key: value for key, value in source.items() if key != "_paper"} for source in sources
+            if source.keys() != {"_paper"}]
 
 
 class ScheduledTasks:
@@ -288,6 +338,95 @@ class ScheduledTasks:
         self.local_account_gate = None
         self.weather_preferences = None
         self.context_preferences = None
+        self.paper_preferences = None
+        self.paper_publication_paused = None
+
+    async def paper_authorized(self, actor, row, *, spec=None):
+        choice = personal_paper_choice(row)
+        if choice is None:
+            return True
+        profile = await self.store.profile(actor)
+        if not profile["use_memory"] or choice.get("memory_epoch") != profile.get("memory_epoch"):
+            return False
+        if spec is None:
+            async with self.store.transaction() as tx:
+                rule = await tx.get("scheduled_rules", row["task_id"])
+                if not rule or rule["deleted_at"] or any(rule[k] != v for k, v in _owner(actor).items()):
+                    return False
+                spec = TaskSpec.model_validate(rule["spec"])
+        if spec.kind != "paper_search" or not spec.permits_personalization() or self.paper_preferences is None:
+            return False
+        live = await self.paper_preferences(actor, spec)
+        return live.digest == choice["digest"]
+
+    async def _paper_allowed(self, tx, actor, row, rule, now, *, feishu=False, profile=None):
+        choice = personal_paper_choice(row)
+        if choice is None:
+            return True
+        spec = TaskSpec.model_validate(rule["spec"])
+        if (spec.kind != "paper_search" or not spec.permits_personalization()
+                or any(rule[key] != value for key, value in _owner(actor).items())):
+            return False
+        if profile is None:
+            profile = await tx.profile(actor, {}, lock=True)
+        if feishu and (not choice.get("route_key") or choice.get("route_envelope") != paper_route_envelope(profile)):
+            return False
+        revisions = choice.get("revisions")
+        return (isinstance(revisions, list) and bool(revisions) and profile["use_memory"]
+                and choice.get("memory_epoch") == profile["memory_epoch"]
+                and await tx.paper_revisions_current(actor, revisions, now))
+
+    async def paper_seen(self, claim, digest, memory_epoch):
+        # A prepared notice reserves its candidates until it is published or
+        # suppressed, but only a completed publication advances durable seen.
+        seen = set(claim["seen"])
+        async with self.store.transaction() as tx:
+            owner = await tx.get("scheduled_rules", claim["id"])
+            if owner:
+                seen.update(owner["seen"])
+            ready = await tx.rows("scheduled_runs", {"task_id": claim["id"], "ready": True})
+            pending_web = await tx.rows("scheduled_runs", {"task_id": claim["id"],
+                                                           "web_notice": True, "web_status": "scheduled"})
+        for row in {row["id"]: row for row in (*ready, *pending_web)}.values():
+            choice = paper_choice(row)
+            if choice and row["notice_id"] == row["id"]:
+                personal = personal_paper_choice(row)
+                if personal is None or (personal["digest"] == digest and personal.get("memory_epoch") == memory_epoch):
+                    seen.update(_paper_ids(row))
+        return seen
+
+    async def _mark_papers_seen(self, tx, owner, row, *, ids=None):
+        delivered = _paper_ids(row) if ids is None else ids
+        seen = list(dict.fromkeys([*owner["seen"], *delivered]))[-SEEN_LIMIT:]
+        await tx.update("scheduled_rules", owner["id"], {"seen": seen})
+
+    async def publish_papers(self, now, *, actor=None):
+        where = {"kind": "paper_search", "web_notice": True, "web_status": "scheduled"}
+        if actor is not None:
+            where.update(_owner(actor))
+        async with self.store.transaction() as tx:
+            rows = await tx.rows("scheduled_runs", where, lt={"notice_at": now + timedelta(microseconds=1)},
+                                 order="notice_at")
+        for prepared in rows:
+            owner_actor = Actor(scope_id=prepared["scope_id"], actor_id=prepared["actor_id"])
+            if (paper_choice(prepared) and self.paper_publication_paused
+                    and await self.paper_publication_paused(owner_actor)):
+                continue
+            allowed = await self.paper_authorized(owner_actor, prepared)
+            async with self.store.transaction() as tx:
+                owner = await tx.get("scheduled_rules", prepared["task_id"], lock=True)
+                if not owner or owner["status"] not in {"enabled", "completed"}:
+                    continue
+                row = await tx.get("scheduled_runs", prepared["id"], lock=True)
+                if (not row or not row["web_notice"] or row["web_status"] != "scheduled"
+                        or row["notice_sources"] != prepared["notice_sources"] or row["notice_summary"] != prepared["notice_summary"]):
+                    continue
+                if allowed and await self._paper_allowed(tx, owner_actor, row, owner, now):
+                    await tx.update("scheduled_runs", row["id"], {"web_status": "recorded"})
+                    if paper_choice(row):
+                        await self._mark_papers_seen(tx, owner, row)
+                else:
+                    await tx.update("scheduled_runs", row["id"], {"web_notice": False, "web_status": "suppressed"})
 
     def workspace_enabled(self, actor):
         return self.workspace_waits is not None and self.workspace_waits.enabled(actor)
@@ -438,12 +577,20 @@ class ScheduledTasks:
     async def _suppress_future(self, tx, task_id, now):
         ready = await tx.rows("scheduled_runs", {"task_id": task_id, "ready": True})
         unpublished = await tx.rows("scheduled_runs", {"task_id": task_id, "web_notice": True}, gt={"notice_at": now})
-        for row in {r["id"]: r for r in (*ready, *unpublished)}.values():
+        prepared = await tx.rows("scheduled_runs", {"task_id": task_id, "kind": "paper_search",
+                                                   "web_notice": True, "web_status": "scheduled"})
+        for row in {r["id"]: r for r in (*ready, *unpublished, *(r for r in prepared if paper_choice(r)))}.values():
             patch = {}
             if row["ready"]:
-                patch.update(ready=False, claim_token=None, delivery_updated_at=now,
-                             feishu_status="unknown" if row["first_attempt_at"] else "suppressed")
-            if row["web_notice"] and row["notice_at"] > now:
+                started_paper = personal_paper_choice(row) and row["first_attempt_at"] is not None
+                if started_paper:
+                    # Keep the exact claim so an in-flight provider acknowledgement can settle.
+                    patch.update(ready=False, delivery_updated_at=now,
+                                 feishu_status="manual_confirmation_required")
+                else:
+                    patch.update(ready=False, claim_token=None, delivery_updated_at=now,
+                                 feishu_status="unknown" if row["first_attempt_at"] else "suppressed")
+            if row["web_notice"] and (row["notice_at"] > now or (paper_choice(row) and row["web_status"] == "scheduled")):
                 patch.update(web_notice=False, web_status="suppressed")
             await tx.update("scheduled_runs", row["id"], patch)
 
@@ -549,12 +696,12 @@ class ScheduledTasks:
     async def _prepare_notice(self, tx, rule, spec, run, now):
         send_time = spec.delivery.send_local_time
         send_at = _wall_after(now, spec.schedule.timezone, send_time) if send_time else now
-        if send_time:
+        if send_time and not personal_paper_choice(run):
             pending = await tx.rows("scheduled_runs", {"task_id": rule["id"], "notice_at": send_at},
                                     order="ordinal", descending=True, limit=1)
             if pending:
                 existing = pending[0]
-                if existing["web_notice"] or existing["ready"]:
+                if not personal_paper_choice(existing) and (existing["web_notice"] or existing["ready"]):
                     previous = existing["notice_summary"] or existing["summary"]
                     await tx.update("scheduled_runs", existing["id"],
                         {"notice_count": existing["notice_count"] + 1,
@@ -570,6 +717,7 @@ class ScheduledTasks:
                    ready=spec.delivery.feishu, available_at=send_at, delivery_updated_at=now)
 
     async def runs(self, actor, task_id, *, before=None, limit=30):
+        await self.publish_papers(self.clock(), actor=actor)
         async with self.store.transaction() as tx:
             await tx.owned("scheduled_rules", task_id, actor)
             where = {"task_id": task_id, **_owner(actor)}
@@ -588,9 +736,16 @@ class ScheduledTasks:
         if row["notice_id"] and row["notice_id"] != row["id"]:
             notice = await tx.get("scheduled_runs", row["notice_id"])
         published = notice["web_notice"] and notice["notice_at"] <= self.clock()
+        if paper_choice(notice):
+            published = published and notice["web_status"] == "recorded"
         result = {**{key: row[key] for key in _RUN_PUBLIC}, "message_id": notice["id"] if published else None,
                   "delivery": {"web": "recorded" if published else notice["web_status"],
                                "feishu": notice["feishu_status"]}}
+        if scheduled_advice(row) is None and (facts := _legacy_briefing_facts(row)):
+            result["summary"] = facts
+        if (row["status"] == "recommended" and paper_choice(notice) and not published
+                and notice["feishu_status"] != "succeeded"):
+            result.update(sources=[], summary="论文简讯尚未投递。")
         if row["kind"] == "local_workspace" and row["sources"]:
             target = row["sources"][0]
             actor = Actor(scope_id=row["scope_id"], actor_id=row["actor_id"])
@@ -619,6 +774,7 @@ class ScheduledTasks:
 
     async def notices(self, actor, *, since=None, limit=100):
         now = self.clock()
+        await self.publish_papers(now, actor=actor)
         async with self.store.transaction() as tx:
             where = {**_owner(actor), "web_notice": True}
             rows = await tx.rows("scheduled_runs", where, lt={"notice_at": now + timedelta(microseconds=1)},
@@ -627,59 +783,103 @@ class ScheduledTasks:
             notices = []
             for row in rows:
                 rule = await tx.get("scheduled_rules", row["task_id"])
-                if rule and rule["deleted_at"] is None:
+                if (rule and rule["deleted_at"] is None
+                        and (not paper_choice(row) or row["web_status"] == "recorded")):
                     notices.append(row)
         return await self.visible_advice(actor, notices)
 
     async def get_notice(self, actor, run_id):
+        await self.publish_papers(self.clock(), actor=actor)
         async with self.store.transaction() as tx:
             row = await tx.owned("scheduled_runs", run_id, actor)
             await tx.owned("scheduled_rules", row["task_id"], actor)
-            if not row["web_notice"] or row["notice_at"] > self.clock():
+            if (not row["web_notice"] or row["notice_at"] > self.clock()
+                    or (paper_choice(row) and row["web_status"] != "recorded")):
                 raise NotFound("该定时任务消息未发布或已撤回。")
         return (await self.visible_advice(actor, [row]))[0]
 
+    async def advice_memory_epoch(self, actor):
+        profile = await self.store.profile(actor)
+        return profile["memory_epoch"] if profile["use_memory"] else None
+
+    async def advice_preferences(self, actor, topic):
+        if topic is None:
+            return await self.weather_preferences(actor) if self.weather_preferences else []
+        return await self.context_preferences(actor, topic) if self.context_preferences else []
+
+    async def _advice_state(self, actor, task_ids, *, check_epoch):
+        permitted = {}
+        epoch = None
+        if not task_ids:
+            return permitted, epoch
+        async with self.store.transaction() as tx:
+            for task_id in sorted(task_ids):
+                rule = await tx.get("scheduled_rules", task_id)
+                if not rule or rule["deleted_at"] or any(rule[k] != v for k, v in _owner(actor).items()):
+                    continue
+                spec = TaskSpec.model_validate(rule["spec"])
+                weather = spec.source.weather and spec.source.weather.activities
+                if spec.permits_advice() and (spec.source.briefing or weather):
+                    topic = spec.source.query if spec.source.briefing else None
+                    permitted[task_id] = (topic, spec.permits_personalization(),
+                                          spec.advice_revision(rule["updated_at"]))
+            if check_epoch:
+                profile = await tx.profile(actor, {})
+                if profile["use_memory"]:
+                    epoch = profile["memory_epoch"]
+        return permitted, epoch
+
     async def visible_advice(self, actor, rows):
-        # Keep the factual record stable. Resolve optional advice outside the
-        # transaction so revocation also applies to historical notice readback.
+        # Preference lookup stays outside the transaction. Recheck authority
+        # after lookup before adding any private text to a receipt.
         from ..personal.recommendations import preference_digest
 
-        # Read each subscription's current consent once, including for old receipts.
-        ids = {row["task_id"] for row in rows if row.get("sources") and "_advice" in row["sources"][0]}
-        permitted = {}
-        if ids:
-            async with self.store.transaction() as tx:
-                for task_id in sorted(ids):
-                    rule = await tx.get("scheduled_rules", task_id)
-                    if not rule or rule["deleted_at"] or any(rule[k] != v for k, v in _owner(actor).items()):
-                        continue
-                    spec = TaskSpec.model_validate(rule["spec"])
-                    if spec.use_preferences:
-                        if spec.source.briefing:
-                            permitted[task_id] = spec.source.query
-                        elif spec.source.weather and spec.source.weather.activities:
-                            permitted[task_id] = None
+        entries = [(row, scheduled_advice(row)) for row in rows]
+        ids = {row["task_id"] for row, advice in entries if advice}
+        private = any(advice and advice.get("digest") for _, advice in entries)
+        permitted, epoch = await self._advice_state(actor, ids, check_epoch=private)
         digests = {}
-        output = []
-        for row in rows:
-            sources = row.get("sources") or []
-            if not sources or "_advice" not in sources[0]:
-                output.append(row)
+        for row, advice in entries:
+            if not advice or not advice.get("digest") or epoch is None or advice.get("memory_epoch") != epoch:
                 continue
-            source = dict(sources[0])
-            advice = source.pop("_advice")
+            scope = permitted.get(row["task_id"])
             topic = advice.get("topic")
-            approved = row["task_id"] in permitted and permitted[row["task_id"]] == topic
-            if approved and topic not in digests:
-                if topic:
-                    values = await self.context_preferences(actor, topic) if self.context_preferences else []
-                else:
-                    values = await self.weather_preferences(actor) if self.weather_preferences else []
-                digests[topic] = preference_digest(values)
-            current = digests.get(topic) if approved else None
+            if scope and scope[1] and scope[0] == topic and scope[2] == advice.get("revision") and topic not in digests:
+                digests[topic] = preference_digest(await self.advice_preferences(actor, topic))
+        if digests:
+            permitted, current_epoch = await self._advice_state(actor, ids, check_epoch=True)
+            if current_epoch != epoch:
+                digests.clear()
+
+        output = []
+        for row, advice in entries:
+            if paper_choice(row):
+                visible = "notice_id" not in row or row.get("web_status") == "recorded" or row.get("feishu_status") == "succeeded"
+                output.append({**row, "sources": _public_sources(row["sources"]) if visible else [],
+                    **({"notice_sources": _public_sources(row["notice_sources"]) if visible else [],
+                        "notice_summary": row["notice_summary"] if visible else "论文简讯尚未投递。",
+                        "summary": row["summary"] if visible else "论文简讯尚未投递。"} if "notice_id" in row else {})})
+                continue
+            if advice is None:
+                # Earlier briefings put public advice into their factual body
+                # without the subscription revision needed for replay.
+                facts = _legacy_briefing_facts(row)
+                output.append(row if not facts else {**row, "summary": facts,
+                    **({"notice_summary": facts} if "notice_id" in row else {})})
+                continue
+            sources = row["sources"]
+            source = dict(sources[0])
+            source.pop("_advice")
+            topic = advice.get("topic")
+            scope = permitted.get(row["task_id"])
+            version = advice.get("revision")
+            digest = advice.get("digest")
+            approved = scope and scope[0] == topic and version == scope[2]
             public = [source, *sources[1:]]
             summary = row["summary"]
-            if current and current == advice["digest"]:
+            if approved and (not digest or (
+                scope[1] and advice.get("memory_epoch") == epoch and digests.get(topic) == digest
+            )):
                 summary += advice["text"]
             output.append({**row, "sources": public, "summary": summary,
                            **({"notice_sources": public, "notice_summary": summary} if "notice_id" in row else {})})
@@ -710,6 +910,16 @@ class ScheduledTasks:
                     continue
                 row = await tx.get("scheduled_runs", item["id"], lock=True)
                 if row and row["ready"] and row["available_at"] <= now:
+                    if personal_paper_choice(row):
+                        actor = Actor(scope_id=row["scope_id"], actor_id=row["actor_id"])
+                        started = row["first_attempt_at"] is not None
+                        if started or not await self._paper_allowed(tx, actor, row, rule, now, feishu=True):
+                            await tx.update("scheduled_runs", row["id"], {
+                                "ready": False, "delivery_updated_at": now,
+                                "feishu_status": "manual_confirmation_required" if started else "suppressed",
+                                **({} if started else {"claim_token": None}),
+                            })
+                            continue
                     claim = await tx.update("scheduled_runs", row["id"],
                         {"claim_token": str(uuid4()), "available_at": now + LEASE})
                     source = rule["spec"]["source"]
@@ -740,24 +950,62 @@ class ScheduledTasks:
             row = await self._claimed_delivery(tx, claim, now, route_key=key, personal_feishu=personal_feishu)
             if row is None or (row["route_key"] and row["route_key"] != key):
                 return False
-            await tx.update("scheduled_runs", row["id"], {"route_key": key,
-                "first_attempt_at": row["first_attempt_at"] or now, "attempts": row["attempts"] + 1,
-                **({"notice_summary": projected_summary} if projected_summary and not row["first_attempt_at"] else {})})
+            choice = personal_paper_choice(row)
+            if choice:
+                if choice.get("route_key") != key or row["first_attempt_at"] is not None:
+                    return False
+                update = {"route_key": key}
+            else:
+                update = {"route_key": key, "first_attempt_at": row["first_attempt_at"] or now,
+                          "attempts": row["attempts"] + 1}
+            if projected_summary and not row["first_attempt_at"]:
+                update["notice_summary"] = projected_summary
+            await tx.update("scheduled_runs", row["id"], update)
             return True
 
-    async def delivery_active(self, claim, key, now, *, personal_feishu=False):
+    async def start_paper_delivery(self, claim, actor, key, now, *, personal_feishu, envelope):
         async with self.store.transaction() as tx:
             row = await self._claimed_delivery(tx, claim, now, route_key=key, personal_feishu=personal_feishu)
-            return row is not None and row["route_key"] == key
+            if row is None or row["route_key"] != key or row["first_attempt_at"] is not None:
+                return False
+            rule = await tx.get("scheduled_rules", row["task_id"])
+            profile = await tx.profile(actor, {}, lock=True)
+            if (profile.get("feishu_envelope") != envelope
+                    or not await self._paper_allowed(tx, actor, row, rule, now, feishu=True, profile=profile)):
+                return False
+            await tx.update("scheduled_runs", row["id"], {"first_attempt_at": now, "attempts": row["attempts"] + 1})
+            return True
+
+    async def delivery_active(self, claim, key, now, *, personal_feishu=False, memory_epoch=None):
+        async with self.store.transaction() as tx:
+            row = await self._claimed_delivery(tx, claim, now, route_key=key, personal_feishu=personal_feishu)
+            if row is None or row["route_key"] != key:
+                return False
+            if memory_epoch is None:
+                return True
+            actor = Actor(scope_id=row["scope_id"], actor_id=row["actor_id"])
+            profile = await tx.profile(actor, {}, lock=True)
+            return profile["use_memory"] and profile["memory_epoch"] == memory_epoch
 
     async def finish_delivery(self, claim, now, status, receipt=None):
         async with self.store.transaction() as tx:
             row = await self._claimed_delivery(tx, claim, now)
             if row is None:
-                return False
-            retry = status == "retry" and row["attempts"] < 3
+                # Revocation or lease expiry can stop new sends, but cannot erase a real receipt.
+                owner = await tx.get("scheduled_rules", claim["task_id"], lock=True)
+                row = await tx.get("scheduled_runs", claim["id"], lock=True) if owner else None
+                if (row is None or not personal_paper_choice(row) or row["first_attempt_at"] is None
+                        or not claim.get("claim_token") or row["claim_token"] != claim["claim_token"]):
+                    return False
+            choice = personal_paper_choice(row)
+            retry = status == "retry" and not choice and row["attempts"] < 3
             final = ("unknown" if retry else "manual_confirmation_required") if status == "retry" else status
             await tx.update("scheduled_runs", row["id"],
                 {"ready": retry, "claim_token": None, "feishu_status": final, "receipt": receipt,
                  "delivery_updated_at": now, "available_at": now + timedelta(minutes=1)})
+            if final == "succeeded" and paper_choice(row):
+                owner = await tx.get("scheduled_rules", row["task_id"])
+                # A late send belongs to the query that produced it, not a replacement query.
+                if not choice or choice.get("source") == owner["spec"]["source"]:
+                    await self._mark_papers_seen(tx, owner, row, ids=_paper_ids(row)[:5])
             return True

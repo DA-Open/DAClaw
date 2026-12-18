@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 
 from .contracts import NotFound, TaskStatus
 from .dialogue_presentation import redact_text
+from .personal.recommendations import no_memory
 from .dialogue_local_public import LocalPublicTarget, local_privacy_text, local_queries, resolve_local_public
 
 _FRESH = re.compile(r"今[日天早晚]|明[日天]|昨天|这周|本周|周末|本月|今年|最新|最近|近期|当前|现在|刚刚|盘[前中后]|早报|晚报|"
@@ -152,8 +153,9 @@ def _research_intent(topic):
 
 def permits_public_body(body):
     text = body["text"]
+    public = local_privacy_text(text)
     return (body["mode"] == "text" and not any(body.get(key) for key in _ATTACHMENT_KEYS)
-            and not no_web(text) and not private_web(local_privacy_text(text)))
+            and not no_web(text) and not private_web(public) and not no_memory(public))
 
 
 def _topic(text):

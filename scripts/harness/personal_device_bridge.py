@@ -68,7 +68,7 @@ root.destroy()
 if folder:
     sys.stdout.buffer.write(folder.encode("utf-8"))
 """
-    result = subprocess.run([sys.executable, "-I", "-c", program], stdout=subprocess.PIPE,
+    result = subprocess.run([sys.executable, "-I", "-B", "-c", program], stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=90,
                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=True)
     return Path(result.stdout.decode("utf-8")) if result.stdout else None

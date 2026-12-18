@@ -2,7 +2,7 @@
 
 Use the exact files listed under Inputs. If no file is listed, use data.list to
 find it. Connect the file and inspect the reported columns before writing SQL.
-Use read-only DuckDB queries. Verify the grain and join cardinality before
+Query connected views with read-only SQL. Avoid path literals. Verify join cardinality before
 aggregating data from multiple tables. One grouped query with the result and
 needed audit counts is enough when it answers the question. Reuse that receipt
 for prose, charts and reports instead of querying the same metric again. If a
@@ -33,11 +33,14 @@ A number reference has these five fields:
 - `row`: the zero-based row index in the query result.
 - `period`: the exact content of that row's `period` column.
 
-Write the visible Markdown number immediately followed by an HTML comment
-`<!-- da-ref: {JSON number reference} -->` using a JSON object with those five
-fields. Use the query value as displayed, apart from a grouping separator or
-trailing zeros. A unit can follow the comment. For a Markdown table, place
-both the value and comment in its cell. Cite the period you actually mean.
+Replace the placeholders in this Markdown pattern. Keep the colon and put
+the comment before units and closing emphasis, in the same table cell.
+
+```text
+**<NUMBER><!-- da-ref: {"label":"<LABEL>","query_ref":"<QUERY_REF>","column":"<COLUMN>","row":<ROW_INDEX>,"period":"<PERIOD>"} -->**
+```
+
+Use the exact query value apart from grouping separators or trailing zeros.
 Write amounts and shares with Arabic digits, including in Chinese answers.
 Project the value in the same unit you intend to display.
 
@@ -56,10 +59,9 @@ so use references for quoted amounts and calculate every reported metric in SQL.
 
 Use artifacts.write to store Markdown named `analysis` with the headings
 `## Question`, `## Answer`, and `## Evidence`. Include the actual query refs
-and the corresponding SQL in Evidence. Submit the analysis ref and the refs
-for the requested chart and report, using the keys `analysis`, `chart`, and
-`report`. Include the successful data.query refs in evidence_refs. Keep the
-submission summary short and let the checked Markdown carry the numbers.
+and corresponding SQL in Evidence. Use submit_result.artifacts for `analysis`
+and any requested `chart` or `report`. Put successful query_ref IDs in
+submit_result.evidence. Keep the summary short and numbers in Markdown.
 Write the checked Markdown as soon as query evidence is ready. If the same
 query supports a chart, generate it in parallel with the Markdown; then use
 the chart and query refs in the report before the final submit-only turn.

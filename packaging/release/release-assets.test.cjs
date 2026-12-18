@@ -86,6 +86,16 @@ test('separate personal Web proxy keeps device routing restrictions and works wi
   assert(output.includes('~^GET:/api/harness/conversations/[^/]+/messages/[^/]+/inputs/[^/]+/lineage$ 0;'));
   assert(output.includes('~^(GET|PATCH):/api/harness/data-transforms/[^/]+/registration$ 0;'));
   assert(output.includes('~^POST:/api/harness/data-transforms/[^/]+/register$ 0;'));
+  assert(output.includes('~^GET:/api/harness/research/evaluations/workbench$ 0;'));
+  assert(!output.includes('POST:/api/harness/research/evaluations/'));
+  assert(output.includes('~^GET:/api/harness/research/evaluations/catalog$ 0;'));
+  assert(output.includes('~^GET:/api/harness/research/evaluations/runs$ 0;'));
+  assert(output.includes('~^GET:/api/harness/research/evaluations/runs/eval_[a-f0-9]+$ 0;'));
+  assert(!output.includes('~^(GET|POST):/api/harness/research/evaluations/runs$ 0;'));
+  assert(output.includes('~^GET:/api/harness/research/evaluations/formal/catalog$ 0;'));
+  assert(output.includes('~^GET:/api/harness/research/evaluations/formal/runs$ 0;'));
+  assert(output.includes('~^GET:/api/harness/research/evaluations/formal/runs/eval_[a-f0-9]+$ 0;'));
+  assert(!output.includes('~^(GET|POST):/api/harness/research/evaluations/formal/runs$ 0;'));
   assert(!output.includes('/feishu/webhook'));
   assert(!output.includes('/local-folder/discovery'));
   assert(!output.includes('location = /api/harness/version'));

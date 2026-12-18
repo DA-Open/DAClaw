@@ -64,12 +64,17 @@ from ...interfaces import ArtifactStore
 from ...personal.memory_lookup import VERSIONED_ANALYSIS
 from ...order_refunds_recipe import ANALYSIS_CAPABILITY as ORDER_REFUND_ANALYSIS
 from ...personal.transform_types import TRANSFORM_CAPABILITY
+from ...results.checkers.analysis_evidence import AnalysisEvidenceError, CsvOutputSchema
+from ...results.checkers.analysis_stack import StackSource, resolve_stack, stack_intent_id
 from ...storage.repositories import TaskRepository
 from ..local_process import LocalProcessTerminated, run_local_module
 from ..parse_client import ParserContainerOOM, parser_image, run_parser
 
 INLINE_ROWS = 20
 MAX_ROWS = 10_000
+MAX_FULL_CSV_ROWS = 50_000
+# A complete artifact must fit the existing single-request artifact download.
+MAX_FULL_CSV_BYTES = 5 * 1024 * 1024
 INLINE_CHARS = 6_000
 MAX_SQL_CHARS = 20_000
 MAX_SOURCE_BYTES = 500 * 1024 * 1024
@@ -79,7 +84,8 @@ LIST_DEPTH = 3
 LIST_LIMIT = 50
 LIST_MAX_SCAN = 5000
 
-_SUFFIXES = {".csv": "csv", ".tsv": "tsv", ".xlsx": "xlsx", ".parquet": "parquet", ".duckdb": "duckdb", ".ddb": "duckdb"}
+_SUFFIXES = {".csv": "csv", ".tsv": "tsv", ".xlsx": "xlsx", ".parquet": "parquet", ".duckdb": "duckdb", ".ddb": "duckdb",
+             ".sqlite": "sqlite", ".sqlite3": "sqlite"}
 _WORKSHEET_KEY = "sheet:"
 # Keywords that parse as SELECT in DuckDB but are not reads (PRAGMA can change
 # settings such as enable_external_access). Refused before the query runs.
@@ -102,6 +108,7 @@ _STRING_LITERAL = re.compile(
     re.DOTALL,
 )
 _PATH_LITERAL = re.compile(rb"[/\\~]|\.(?:csv|tsv|parquet|json|jsonl|ndjson|db|duckdb|xlsx|gz|zst)", re.IGNORECASE)
+_ASCII_CLEANUP_LITERAL = re.compile(r"\[\^(?:[a-zA-Z0-9 _-]*[a-zA-Z]-[a-zA-Z][a-zA-Z0-9 _-]*)\]")
 
 
 def _failed(code: ErrorCode, message: str) -> ToolResult:
@@ -175,6 +182,21 @@ class ReadonlyResult:
     rows: list[tuple]
     row_count: int
     capped: bool
+    csv: str | None = None
+
+
+class FullCsvLimit(ValueError):
+    """An explicit export cannot produce a complete artifact within its limits."""
+
+
+class _BoundedCsvBuffer(io.StringIO):
+    size = 0
+
+    def write(self, text: str) -> int:
+        self.size += len(text.encode("utf-8"))
+        if self.size > MAX_FULL_CSV_BYTES:
+            raise FullCsvLimit(f"complete CSV exceeds the {MAX_FULL_CSV_BYTES:,}-byte limit")
+        return super().write(text)
 
 
 def file_digest(path: Path) -> str:
@@ -224,6 +246,15 @@ def _restricted_connection(paths: list[Path], *, threads=2):
 def _create_source_views(con: duckdb.DuckDBPyConnection, source: ReadonlySource, index: int) -> None:
     if source.kind == "xlsx":
         _bind_recorded_workbook(con, source)
+        return
+    if source.kind == "sqlite":
+        from ..sqlite_snapshot import read_tables
+
+        snapshots = read_tables(source.path)
+        if not source.tables or snapshots.keys() != source.tables.keys():
+            raise ValueError("SQLite source tables changed")
+        for label, view in source.tables.items():
+            con.register(view, snapshots[label])
         return
     if source.kind == "duckdb":
         alias = f"source_db_{index}"
@@ -323,6 +354,16 @@ def register_source(path: Path, kind: str, hint: str, catalog: list[dict], regis
             worksheets = _bind_recorded_workbook(con, ReadonlySource(path, kind, name, tables))
             if worksheets is not None:
                 workbook = {"worksheets": worksheets, "worksheet_list_limited": False}
+        elif kind == "sqlite":
+            from ..sqlite_snapshot import read_tables
+
+            snapshots = read_tables(path)
+            tables = {label: _view_name(f"{name}_{label}", used) if i else name
+                      for i, label in enumerate(snapshots)}
+            if registration is not None and tables != registration["tables"]:
+                raise ValueError("SQLite source tables changed")
+            for label, view in tables.items():
+                con.register(view, snapshots[label])
         elif kind == "duckdb":
             alias = f"source_db_{index}"
             con.execute(f"ATTACH {_literal(path)} AS {alias} (READ_ONLY)")
@@ -353,23 +394,43 @@ def register_source(path: Path, kind: str, hint: str, catalog: list[dict], regis
             "columns": columns, "row_count": rows, "sha256": digest, "size_bytes": path.stat().st_size} | workbook
 
 
-def run_readonly(con: duckdb.DuckDBPyConnection, sql: str) -> ReadonlyResult:
+def run_readonly(con: duckdb.DuckDBPyConnection, sql: str, *, full_csv: bool = False) -> ReadonlyResult:
     """Run one read-only statement under the same gate as data.query."""
     problem = _check_select(con, sql)
     if problem is not None:
         raise ValueError(problem)
+    if full_csv:
+        cursor = con.execute(sql)
+        columns = [str(column[0]) for column in cursor.description]
+        buffer = _BoundedCsvBuffer()
+        writer = csv.writer(buffer, lineterminator="\n")
+        writer.writerow(columns)
+        rows = []
+        while batch := cursor.fetchmany(128):
+            if len(rows) + len(batch) > MAX_FULL_CSV_ROWS:
+                raise FullCsvLimit(f"complete CSV exceeds the {MAX_FULL_CSV_ROWS:,}-row limit")
+            writer.writerows(batch)
+            rows.extend(batch)
+        return ReadonlyResult(columns=columns, rows=rows, row_count=len(rows), capped=False, csv=buffer.getvalue())
     rows, columns = _run(con, sql, MAX_ROWS)
     total, capped = _count(con, sql, len(rows))
     return ReadonlyResult(columns=columns, rows=rows, row_count=total, capped=capped)
 
 
-async def query_readonly(sources, statements, *, preview=None, rows=None, digests=None, series_columns=False, authority=None):
+async def query_readonly(sources, statements, *, preview=None, rows=None, digests=None, series_columns=False,
+                         authority=None, full_csv=False, quality_review=False, stack_schema=None):
     request = {
         "sources": [asdict(source) | {"path": str(source.path)} for source in sources],
         "statements": statements, "preview": preview, "rows": rows, "digests": digests or {},
     }
     if series_columns:
         request["series_columns"] = True
+    if full_csv:
+        request["full_csv"] = True
+    if quality_review:
+        request["quality_review"] = True
+    if stack_schema is not None:
+        request["stack_schema"] = stack_schema
     return await _sql_process(request, authority)
 
 
@@ -383,6 +444,8 @@ async def _sql_process(request, authority=None):
                                         timeout=SQL_TIMEOUT_SECONDS, prefix="daraos-sql-")
     if "memory_limit" in result:
         raise duckdb.OutOfMemoryException(result["memory_limit"])
+    if "csv_limit" in result:
+        raise FullCsvLimit(result["csv_limit"])
     if "invalid" in result:
         raise ValueError(result["invalid"])
     if "error" in result:
@@ -443,9 +506,10 @@ DATA_CONNECT = ToolSpec(
 DATA_QUERY = ToolSpec(
     name="data.query",
     description=(
-        "Run one read-only SQL query (SELECT or WITH ... SELECT) over the tables connected in this task. "
+        "Run one read-only DuckDB SQL query (SELECT or WITH ... SELECT) over the tables connected in this task. "
+        "Use explicit AS aliases for computed columns. "
         "Returns columns, the exact row count and a preview; the full result and the SQL are stored as "
-        "artifacts. Cite the returned query_ref in the result as evidence."
+        "artifacts. For an explicitly requested complete CSV, set full_csv=true. Cite the returned query_ref."
     ),
     input_schema={
         "type": "object",
@@ -457,6 +521,8 @@ DATA_QUERY = ToolSpec(
                 "maximum": 200,
                 "description": f"Preview rows to return (default {INLINE_ROWS}).",
             },
+            "full_csv": {"type": "boolean", "description":
+                         f"Require a complete CSV of up to {MAX_FULL_CSV_ROWS:,} rows and 5 MiB. Does not change preview size."},
         },
         "required": ["sql"],
         "additionalProperties": False,
@@ -480,10 +546,11 @@ class DataConnector(_Base):
 
     spec = DATA_CONNECT
 
-    def __init__(self, artifacts: ArtifactStore, *, tasks: TaskRepository | None = None, versions=None) -> None:
+    def __init__(self, artifacts: ArtifactStore, *, tasks: TaskRepository | None = None, versions=None, dialogue=None) -> None:
         self._artifacts = artifacts
         self._tasks = tasks
         self._versions = versions
+        self._dialogue = dialogue
         self._sessions: dict[tuple[str, str, str], _Session] = {}
 
     # -- session -----------------------------------------------------------
@@ -573,6 +640,30 @@ class DataConnector(_Base):
 
     # -- data.query --------------------------------------------------------
 
+    async def _stack_sources(self, task, views):
+        selected = list(dict.fromkeys(str(Path(ref.removeprefix("file:")).expanduser().resolve())
+                                      for ref in task.input_refs if ref.startswith("file:")))
+        if not 2 <= len(selected) <= 12:
+            raise AnalysisEvidenceError("select_two_to_twelve_tabular_inputs")
+        sources = []
+        for path in selected:
+            matches = [view for view in views if path in (view["path"], view.get("logical_source"))]
+            if len(matches) != 1:
+                raise AnalysisEvidenceError("connect_each_selected_source_once")
+            view = matches[0]
+            if len(view["tables"]) != 1:
+                raise AnalysisEvidenceError("confirm_sheet_or_table_for_each_source")
+            filename = Path(view.get("logical_source") or path).name
+            parts = self._versions.private_parts(path) if self._versions else ()
+            if parts:
+                row = await self._dialogue.lookup("attachments", parts[2]) if self._dialogue and len(parts) >= 4 else None
+                if (not row or not row["ready"] or row["scope_id"] != task.scope_id or row["actor_id"] != task.actor_id
+                        or (path != row["logical"] and Path(path).parent != Path(row["logical"]).parent)):
+                    raise AnalysisEvidenceError("source_names_unavailable")
+                filename = row["name"]
+            sources.append(StackSource(view["primary"], filename, tuple(col["name"] for col in view["columns"])))
+        return sources
+
     async def _query(self, call: AuthorizedCall) -> ToolResult:
         sql = str(call.args.get("sql", "")).strip()
         try:
@@ -601,11 +692,34 @@ class DataConnector(_Base):
         if task:
             if task.capability_ref in VERSIONED_ANALYSIS or task.capability_ref == ORDER_REFUND_ANALYSIS:
                 versions = {source["path"]: source["sha256"] for source in session.views.values()}
+        full_csv = call.args.get("full_csv", False)
+        if type(full_csv) is not bool or (full_csv and not versions):
+            return _failed(ErrorCode.INVALID_REQUEST, "full_csv requires a boolean and a version-locked analysis task")
+        review_options = {}
+        stack_intent, stack_problem = None, None
+        schema = None
+        if versions:
+            review_options["quality_review"] = True
+            try:
+                schema = CsvOutputSchema.from_goal(task.goal)
+            except AnalysisEvidenceError:
+                schema = None  # The final verifier rejects malformed output declarations.
+            if not (schema and schema.stack) and (stack_intent := stack_intent_id(task.goal)):
+                try:
+                    schema = resolve_stack(task.goal, await self._stack_sources(task, session.views.values()),
+                                           output_columns=schema.columns if schema else None)
+                except AnalysisEvidenceError as exc:
+                    stack_problem = str(exc)
+            if schema is not None and schema.stack is not None:
+                review_options["stack_schema"] = schema.model_dump(mode="json")
         try:
             result, = await query_readonly([_source(meta) for meta in session.views.values()], [sql], preview=limit,
-                                           digests=versions, series_columns=bool(versions), authority=call)
+                                           digests=versions, series_columns=bool(versions), authority=call,
+                                           **({"full_csv": True} if full_csv else {}), **review_options)
             if versions and "series_numeric_columns" not in result:
                 return _failed(ErrorCode.TOOL_ERROR, "SQL executor did not return versioned query column metadata")
+        except FullCsvLimit as exc:
+            return _failed(ErrorCode.LIMITS_EXCEEDED, str(exc))
         except ValueError as exc:
             return _failed(ErrorCode.INVALID_REQUEST, str(exc))
         except TimeoutError:
@@ -616,7 +730,18 @@ class DataConnector(_Base):
             return _failed(ErrorCode.LIMITS_EXCEEDED, str(exc))
         except (duckdb.Error, OSError) as exc:
             return _failed(ErrorCode.TOOL_ERROR, _short(f"query failed: {exc}"))
+        if stack_intent:
+            review = result.get("stack_review")
+            if schema and review and review.get("contract") == schema.stack_digest():
+                result["stack_review"] = review | {"intent": stack_intent}
+            else:
+                result["stack_review"] = {"intent": stack_intent, "status": "unknown",
+                                          "reason": stack_problem or "parser_has_no_matching_review"}
         columns, total, capped = result["columns"], result["row_count"], result["capped"]
+        csv_bytes = result["csv"].encode("utf-8")
+        if full_csv and (result.get("full_csv") is not True or capped
+                         or total > MAX_FULL_CSV_ROWS or len(csv_bytes) > MAX_FULL_CSV_BYTES):
+            return _failed(ErrorCode.TOOL_ERROR, "SQL executor did not return a complete bounded CSV")
         query_id = new_id("q")
         source_paths = dict.fromkeys(
             path for source in session.views.values()
@@ -629,7 +754,7 @@ class DataConnector(_Base):
                 task_id=call.task_id,
                 name=f"query/{query_id}.csv",
                 media_type="text/csv",
-                content=result["csv"].encode("utf-8"),
+                content=csv_bytes,
                 source_refs=[f"sql:{query_id}", f"action:{call.action_id}", *source_refs],
             )
         )
@@ -645,9 +770,13 @@ class DataConnector(_Base):
         }
         if versions:
             evidence.update(source_versions=versions, series_numeric_columns=result["series_numeric_columns"])
+        if full_csv:
+            evidence["full_csv"] = True
         grain = result.get("join_grain")
         if grain:
             evidence["join_grain"] = grain
+        quality = {key: result[key] for key in ("data_quality", "stack_review", "join_coverage") if key in result}
+        evidence.update(quality)
         json_ref = await self._artifacts.put(
             ArtifactInput(
                 scope_id=call.scope_id,
@@ -659,7 +788,10 @@ class DataConnector(_Base):
             )
         )
         # The model needs the reference to cite it; the preview alone does not carry it.
-        summary = f"query_ref: {json_ref.id}\n" + _grain_summary(grain) + result["preview"]
+        export = ("Full CSV ready. To deliver it, use this query_ref as the sole submit_result.evidence entry.\n"
+                  if full_csv else "")
+        summary = (f"query_ref: {json_ref.id}\n" + export + _grain_summary(grain) + _quality_summary(quality)
+                   + _normalization_note(sql) + result["preview"])
         if len(summary) > INLINE_CHARS:
             summary = summary[:INLINE_CHARS] + "\n[preview truncated; read the csv artifact for the rows]"
         return ToolResult(
@@ -671,7 +803,7 @@ class DataConnector(_Base):
                 "columns": columns,
                 "row_count": total,
                 "row_count_capped": capped,
-            } | ({"join_grain": grain} if grain else {}),
+            } | ({"join_grain": grain} if grain else {}) | ({"full_csv": True} if full_csv else {}) | quality,
             artifact_refs=[json_ref.id, csv_ref.id],
         )
 
@@ -686,6 +818,7 @@ class DataQueryConnector(DataConnector):
         self._artifacts = connect._artifacts
         self._tasks = connect._tasks
         self._versions = connect._versions
+        self._dialogue = connect._dialogue
 
 
 class DataListConnector(DataConnector):
@@ -748,9 +881,9 @@ class DataListConnector(DataConnector):
         )
 
 
-def data_connectors(artifacts: ArtifactStore, *, tasks: TaskRepository | None = None, versions=None) -> list:
+def data_connectors(artifacts: ArtifactStore, *, tasks: TaskRepository | None = None, versions=None, dialogue=None) -> list:
     """The data tools, sharing one session registry."""
-    connect = DataConnector(artifacts, tasks=tasks, versions=versions)
+    connect = DataConnector(artifacts, tasks=tasks, versions=versions, dialogue=dialogue)
     return [connect, DataQueryConnector(connect), DataListConnector(connect)]
 
 
@@ -772,6 +905,37 @@ def _grain_summary(review):
     if review["status"] == "unknown":
         return f'JOIN grain review: unknown ({review["reason"]}); verify the join grain independently.\n'
     return ""
+
+
+def _normalization_note(sql: str) -> str:
+    if re.search(r"\bregexp_replace\s*\(", sql, flags=re.IGNORECASE) and _ASCII_CLEANUP_LITERAL.search(sql):
+        return ("Identity review: an ASCII-only cleanup can merge unrelated non-Latin names or leave empty keys. "
+                "Check original labels and corroborating keys in the leading groups before using the ranking.\n")
+    return ""
+
+
+def _quality_summary(quality):
+    lines = []
+    if review := quality.get("stack_review"):
+        detail = (f"source row counts {json.dumps(review['source_rows'], ensure_ascii=False)}"
+                  if review["status"] == "matched" else review["reason"])
+        lines.append(f"Declared CSV stack: {review['status']} ({detail}).")
+        if review["status"] != "matched":
+            lines.append("Keep source identity, legitimate repeats and missing values. Use only declared conversions.")
+    if profile := quality.get("data_quality"):
+        # Zero alone is a normal observation. Retain all counts on the receipt,
+        # but spend context on the distinction only where some data is absent.
+        if columns := [row for row in profile["columns"] if row["null"] or row["blank"]]:
+            shown = "; ".join(f"{row['name'][:48]!r} null={row['null']}, blank={row['blank']}, zero={row['zero']}"
+                              for row in columns[:4])
+            lines.append(f"Value counts in {profile['scope']} ({profile['rows']} rows): {shown}.")
+            lines.append("Do not infer zero from missing data without an explicit rule.")
+    if coverage := quality.get("join_coverage"):
+        counts = "; ".join(f"{side['table']} unmatched={side['unmatched_rows']}/{side['rows']}, "
+                           f"missing key={side['missing_key_rows']}, repeated keys={side['repeated_keys']}"
+                           for side in coverage["sides"])
+        lines.append(f"Join key coverage before the join: {counts}. Key matches alone do not prove entity identity.")
+    return "\n".join([*lines, ""]) if lines else ""
 
 
 def _describe(con: duckdb.DuckDBPyConnection, name: str) -> tuple[list[dict[str, str]], int]:
@@ -815,11 +979,14 @@ def _check_select(con: duckdb.DuckDBPyConnection, sql: str) -> str | None:
     if _FILE_FUNCS.search(sql):
         return "sql may not read files: query the tables registered by data.connect"
     if _has_path_literal(sql):
-        return "sql may not name a file path: query the tables registered by data.connect"
+        return ("sql may not name a file path: query the tables registered by data.connect. "
+                "If text cleanup triggered this check, simplify it with lower, trim, or replacements for observed text.")
     try:
         statements = con.extract_statements(sql)
     except duckdb.Error as exc:
-        return f"cannot parse sql: {_short(str(exc))}"
+        details = _short(str(exc))
+        return (f"cannot parse sql: {details}. For aliases, use explicit AS and a simple or double-quoted identifier. "
+                "Correct the indicated expression and reuse valid query receipts where possible.")
     if len(statements) != 1:
         return f"run one statement at a time (got {len(statements)})"
     if statements[0].type != duckdb.StatementType.SELECT:

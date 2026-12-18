@@ -32,6 +32,14 @@ def _deny(method, path):
     )
 
 
+def test_project_formula_routes_only_accept_explicit_operations():
+    prefix = "/projects/p1/conversations/c1/workbook-formulas/"
+    for action in ("prompt", "submit", "copy"):
+        assert not _deny("POST", prefix + action)
+        assert _deny("GET", prefix + action)
+    assert _deny("POST", prefix + "overwrite")
+
+
 def test_public_rules_cover_only_the_device_routes_and_preserve_existing_dialogue():
     device_calls = DEVICE_CALLS | EVIDENCE_CALLS | {PAIR_CALL} | WAIT_CALLS | SYNC_CALLS | SNAPSHOT_CALLS
     device_calls |= EXPORT_CALLS | FIXED_JOB_CALLS
@@ -101,3 +109,21 @@ async def test_only_configured_ingress_can_forward_device_tls(peer, scheme, forw
     transport = httpx.ASGITransport(app=ProxyHeadersMiddleware(app, trusted_hosts=INGRESS), client=(peer, 8080))
     async with httpx.AsyncClient(transport=transport, base_url=f"{scheme}://test") as client:
         assert (await client.get("/device/v1/status", headers=forwarded)).status_code == expected
+
+
+@pytest.mark.parametrize("base", ["/research/evaluations", "/research/evaluations/formal"])
+def test_research_evaluation_methods_are_allowlisted(base):
+    path = base + "/runs/eval_" + "a" * 64
+    allowed = {("GET", base + "/catalog"), ("GET", base + "/runs"), ("GET", path),
+               ("GET", "/research/evaluations/workbench")}
+    assert _deny("POST", "/research/evaluations/workbench")
+    assert _deny("POST", base + "/runs")
+    assert _deny("POST", path + "/cancel")
+    for method, route in allowed:
+        assert not _deny(method, route)
+        assert _deny("PATCH", route)
+        assert _deny(method, route + "/unknown")
+    assert _deny("GET", path + "/cancel")
+    assert _deny("POST", path)
+    assert _deny("GET", base + "/runs/other")
+    assert not _deny("GET", "/research/runs/synthesis/files/jsonl")

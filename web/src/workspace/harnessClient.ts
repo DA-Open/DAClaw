@@ -32,11 +32,13 @@ export type SearchTrace = {
 };
 export type Message = WorkspaceMessageFields & {
   search_trace?: SearchTrace;
+  workbook_formula?: { source_id: string; revision: number; version_event: string };
   fixed_job?: FixedJob;
   inputs?: MessageInput[];
   reused_from_message_id?: string;
   id: string; position: number; version: number; kind: "user" | "assistant" | "reminder";
   status?: Status; text?: string; task_id?: string; reply_to?: string; result_ref?: string; workflow_id?: string;
+  failure_code?: "verification_failed" | "model_error" | "budget_exhausted";
   mode?: "text" | "transform" | "analysis";
   channel?: "feishu";
   notice?: { kind?: string; summary?: string; title?: string; topic?: string; status?: string; delivery?: { channel: string; status: string } };
@@ -167,7 +169,7 @@ export class HarnessClient {
 
   async feishuLogin(signal?: AbortSignal) {
     const timeout = AbortSignal.timeout(4000);
-    return this.json<{ enabled: boolean; remembered: boolean }>("/auth/feishu/session", {
+    return this.json<{ enabled: boolean; remembered?: boolean; desktop?: boolean; site?: string; shared?: boolean }>("/auth/feishu/session", {
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
   }
@@ -183,6 +185,16 @@ export class HarnessClient {
     } catch (problem) {
       if (!(problem instanceof HarnessError) || ![401, 404, 405].includes(problem.status)) throw problem;
     }
+  }
+
+  async formulaCopy(path: string, request: object) {
+    const response = await this.request(path + "/copy", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(request),
+    });
+    if (!response.headers.get("Content-Type")?.startsWith("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")) {
+      throw new HarnessError(502, "未收到有效的 Excel 副本。");
+    }
+    return response.blob();
   }
 
   async researchFile(rows: Record<string, unknown>[], format: string) {

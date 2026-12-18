@@ -48,17 +48,21 @@ if ($LASTEXITCODE -ne 0) { throw 'Source extraction failed.' }
 # This Python workbench needs only the production Harness source and its
 # existing parser and presentation modules. No checkout or config is shipped.
 foreach ($relative in @('src/harness', 'agent/data_agent', 'agent/__init__.py',
+    'environments/benchmarks/harness_product', 'packaging/release/candidate-version.txt',
     'tools/patch_parser.py', 'tools/__init__.py', 'daclaw_constants.py', 'LICENSE')) {
     $destination = Join-Path $application $relative
     New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path $snapshot $relative) -Destination $destination -Recurse
 }
+Set-Content -LiteralPath (Join-Path $application 'benchmark-revision.txt') -Value $sha -Encoding ascii
 $scriptOutput = Join-Path $application 'scripts/harness'
 New-Item -ItemType Directory -Path $scriptOutput | Out-Null
 Get-ChildItem -LiteralPath (Join-Path $snapshot 'scripts/harness') -File | Where-Object {
-    $_.Name -match '^(desktop_.*|local_.*|personal_device_bridge|remote_folder_bridge)\.py$'
+    $_.Name -match '^(desktop_.*|local_.*|personal_device_bridge|remote_folder_bridge|evaluation_downloads)\.py$' -or
+        $_.Name -eq 'evaluation_downloads_sources.json'
 } | Copy-Item -Destination $scriptOutput
-foreach ($name in @('desktop_local_runtime.py', 'remote_folder_bridge.py')) {
+foreach ($name in @('desktop_local_runtime.py', 'remote_folder_bridge.py', 'desktop_evaluations.py',
+    'desktop_evaluation_data.py', 'evaluation_downloads.py', 'evaluation_downloads_sources.json')) {
     if (!(Test-Path -LiteralPath (Join-Path $scriptOutput $name))) { throw "Source revision lacks $name." }
 }
 
@@ -96,7 +100,8 @@ from io import BytesIO
 from pathlib import Path
 from zoneinfo import ZoneInfo, reset_tzpath
 
-import tkinter, asyncpg, duckdb, pyarrow, cryptography, pandas, tzdata
+import tkinter, asyncpg, duckdb, pyarrow, cryptography, pandas, tzdata, scipy
+from lxml import etree
 from openpyxl import Workbook
 
 assert not site.ENABLE_USER_SITE

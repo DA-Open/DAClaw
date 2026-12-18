@@ -1,26 +1,48 @@
-"""Offline product compatibility runner and separate synthetic scoring."""
+"""Product compatibility runner and separate synthetic scoring."""
 import argparse
 import asyncio
 from collections import Counter, defaultdict
 import json
+import os
 from pathlib import Path
 import platform
 import subprocess
 from tempfile import TemporaryDirectory
 
+from harness.evaluation_profile import isolated_profile
+from harness.research_evaluation_formal import packaged_origin
+
 from . import demo
 from .inputs import TRACKS, Unsupported, identifier, normalize
-from .product import digest, loopback_url, run_case, write_json
+from .product import FORMAL_MODEL, digest, formal_config, loopback_url, run_case, write_json
 
 
 def revision():
     root = Path(__file__).resolve().parents[3]
-    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
-    diff = subprocess.check_output(["git", "diff", "--binary", "HEAD", "--", "src/harness"], cwd=root)
-    untracked = subprocess.check_output(["git", "ls-files", "-z", "--others", "--exclude-standard", "src/harness"], cwd=root)
+    origin = packaged_origin(root)
+    if origin:
+        return {**origin,
+                "candidate_version": (root / "packaging/release/candidate-version.txt").read_text().strip(),
+                "adapter_sha256": {p.name: digest(p.read_bytes()) for p in sorted(Path(__file__).parent.glob("*.py"))},
+                "python": platform.python_version(), "platform": platform.platform()}
+    # Never pass the model credential to Git or any of its helper processes.
+    binary = os.environ.get("DARA_EVAL_GIT", "git")
+    if binary != "git" and not Path(binary).is_absolute():
+        raise ValueError("expected absolute git executable")
+    env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "LANG", "LC_ALL")
+           if k in os.environ}
+
+    def git(*args):
+        return subprocess.check_output([binary, *args], cwd=root, env=env, timeout=15)
+
+    sha, *tree = git("rev-parse", "HEAD", "HEAD^{tree}").decode("ascii").splitlines()
+    inputs = ("src/harness", "environments/benchmarks/harness_product", "packaging/release/candidate-version.txt")
+    diff = git("diff", "--binary", "HEAD", "--", *inputs)
+    untracked = git("ls-files", "-z", "--others", "--exclude-standard", *inputs)
     additions = {name: digest((root / name).read_bytes()) for name in untracked.decode().split("\0") if name}
     adapter = {path.name: digest(path.read_bytes()) for path in sorted(Path(__file__).parent.glob("*.py"))}
-    return {"commit": sha, "tracked_harness_diff_sha256": digest(diff),
+    return {"candidate_version": (root / "packaging/release/candidate-version.txt").read_text().strip(),
+            "commit": sha, "tree": tree[0] if tree else None, "tracked_harness_diff_sha256": digest(diff),
             "tracked_harness_dirty": bool(diff), "untracked_harness_sha256": additions,
             "adapter_sha256": adapter,
             "python": platform.python_version(), "platform": platform.platform()}
@@ -36,6 +58,12 @@ def workload(args, scratch):
 
 
 async def run(args):
+    formal = getattr(args, "formal_gpt", False)
+    if formal and (args.demo or args.loopback_url or args.model):
+        raise ValueError("formal GPT uses an explicit workload and fixed model")
+    if formal:
+        formal_config().api_key()
+    model_name = FORMAL_MODEL if formal else args.model
     args.output.mkdir(parents=True)
     with TemporaryDirectory(prefix="allowed-data-", dir=args.output) as scratch:
         samples, root = workload(args, Path(scratch))
@@ -43,14 +71,17 @@ async def run(args):
             raise ValueError("the workload is empty")
         if len(samples) > args.max_cases:
             raise ValueError("workload exceeds --max-cases; make an explicit subset")
-        metadata = revision() | {"official_judge": False, "model": args.model if args.loopback_url else "scripted",
+        metadata = revision() | {"product_profile": isolated_profile().model_dump(mode="json"),
+                                 "reasoning_effort": formal_config().reasoning_effort if formal else None,
+                                 "official_judge": False, "model": model_name if args.loopback_url or formal else "scripted",
                                  "backend": "isolated ASGI Harness with memory repositories",
                                  "max_adapter_calls_per_case": args.max_calls, "max_cases": args.max_cases,
                                  "max_task_retries": args.retries, "workflow_retries": 0,
                                  "wire": "loopback OpenAI Chat, SDK retries disabled"
-                                         if args.loopback_url else "none (scripted)"}
+                                         if args.loopback_url else ("OpenAI Responses, SDK retries disabled" if formal else "none (scripted)")}
         write_json(args.output / "run.json", metadata)
         reports, hypotheses, seen = [], [], set()
+        quota_exhausted = False
         for index, (suite, raw) in enumerate(samples):
             label = f"case-{index + 1:04}"
             public_id = label
@@ -62,17 +93,26 @@ async def run(args):
                     raise ValueError("duplicate case identifier")
                 seen.add((suite, public_id))
                 case = normalize(suite, raw, root)
-                result = await run_case(case, args.output / label, max_calls=args.max_calls, retries=args.retries,
-                                        url=args.loopback_url, model_name=args.model)
             except (Unsupported, ValueError) as exc:
                 result = {"status": "unsupported" if isinstance(exc, Unsupported) else "invalid",
                           "reason": str(exc), "adapter_calls": 0, "cost_usd": None}
                 (args.output / label).mkdir(exist_ok=True)
+            else:
+                if quota_exhausted:
+                    (args.output / label).mkdir()
+                    result = {"status": "not_run", "reason": "insufficient_quota",
+                              "adapter_calls": 0, "cost_usd": None}
+                else:
+                    result = await run_case(case, args.output / label, max_calls=args.max_calls, retries=args.retries,
+                                            url=args.loopback_url, model_name=model_name, formal_gpt=formal)
+                    quota_exhausted = formal and any(c.get("provider_failure") == "insufficient_quota"
+                                                     for c in result.get("model_inputs", []))
             result.update({"id": public_id, "suite": suite, "directory": label})
             write_json(args.output / label / "result.json", result)
             reports.append(result)
             if suite == "longmemeval":
-                hypotheses.append({"question_id": public_id, "hypothesis": result.get("hypothesis") or ""})
+                hypotheses.append({"question_id": public_id, "hypothesis": (
+                    result.get("hypothesis") or "") if result["status"] == "delivered" else ""})
     statuses = Counter(item["status"] for item in reports)
     write_json(args.output / "summary.json", {
         "denominator": len(reports), "statuses": dict(statuses), "cases": reports, "model_score": None,
@@ -124,6 +164,8 @@ def main():
     runner.add_argument("--output", type=Path, required=True)
     runner.add_argument("--loopback-url")
     runner.add_argument("--model")
+    runner.add_argument("--formal-gpt", action="store_true",
+                        help="send non-demo inputs to gpt-6.2-sol via OPENAI_API_KEY (billable)")
     runner.add_argument("--max-calls", type=int, default=10)
     runner.add_argument("--max-cases", type=int, default=20)
     runner.add_argument("--retries", type=int, default=1,
@@ -137,15 +179,21 @@ def main():
         score(args)
         return
     if args.demo:
-        if any((args.suite, args.input, args.data_root, args.loopback_url, args.model)):
+        if any((args.suite, args.input, args.data_root, args.loopback_url, args.model, args.formal_gpt)):
             parser.error("--demo uses only invented built-in data and a scripted model")
     else:
-        if not all((args.input, args.suite, args.loopback_url, args.model)):
+        if args.formal_gpt:
+            if args.loopback_url or args.model or not args.suite or not args.input:
+                parser.error("--formal-gpt requires --suite and --input without --loopback-url or --model")
+        elif not all((args.input, args.suite, args.loopback_url, args.model)):
             parser.error("custom inputs require --suite, --input, --loopback-url and --model")
         if args.suite == "dacomp-da" and args.data_root is None:
             parser.error("DAComp-DA requires --data-root")
         try:
-            loopback_url(args.loopback_url)
+            if args.loopback_url:
+                loopback_url(args.loopback_url)
+            elif args.formal_gpt:
+                formal_config().api_key()
         except ValueError as exc:
             parser.error(str(exc))
     if not (1 <= args.max_calls <= 30 and 1 <= args.max_cases <= 100 and 0 <= args.retries <= 2):

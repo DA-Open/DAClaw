@@ -268,7 +268,7 @@ async def test_papers_confirmed_option_queries_deduplicates_and_exposes_repair(b
 
             async def search(query, *, lookback_days, limit):
                 read.append((query, lookback_days, limit))
-                paper = {"id": "2501.00010", "title": "Long-running agents", "summary": "Synthetic article",
+                paper = {"id": "2501.00010", "title": "Long-running agents", "summary": "针对长会话的评估包含跨轮对照。",
                          "url": "https://arxiv.org/abs/2501.00010", "published": "2030-06-30"}
                 return [paper, paper]
 
@@ -283,7 +283,8 @@ async def test_papers_confirmed_option_queries_deduplicates_and_exposes_repair(b
             newest, = (await run_list(api, row["id"]))["items"]
             assert len(newest["sources"]) == 1 and "包含跨轮对照" in newest["summary"] and "不可出现" not in newest["summary"]
             assert read == [("long term memory", 3, 8)]
-            assert prefs == [OWNER.actor_id] and adapter.calls[0][1]["preferences"] == ["关注长会话的评估方法"]
+            assert set(prefs) == {OWNER.actor_id} and adapter.calls[0][1]["preferences"] == ["长会话的评估"]
+            assert len(adapter.calls) == 1 and len(adapter.calls[0][1]["papers"]) == 1
             clock.advance(901)
             await runner.tick()
             assert (await run_list(api, row["id"]))["items"][0]["status"] == "unchanged"

@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import binascii
+import hmac
 import ipaddress
 import json
 import os
@@ -23,6 +24,7 @@ from .openai_chat import OpenAIChatAdapter
 
 
 _PROXY_DNS_POOL = ipaddress.ip_network("198.18.0.0/15")
+_EVALUATION_REVISION_KEY = os.urandom(32)
 _PUBLIC_DNS_URL = "https://1.1.1.1/dns-query"
 _MODEL_ID_ERRORS = ("model_not_found", "invalid_model", "model_not_supported", "unsupported_model")
 
@@ -315,6 +317,30 @@ class PersonalModels:
 
     async def profiles(self, actor):
         return self._collection(await self._state(actor))
+
+    async def evaluation(self, actor, profile_id, *, revision=None, effort="low", payload=None):
+        """Pin one private profile without exporting the provider credential to a solver."""
+        data = self._require_profile(await self._state(actor), profile_id)
+        binding = json.dumps([actor.scope_id, actor.actor_id, profile_id, data], sort_keys=True).encode()
+        current = hmac.digest(_EVALUATION_REVISION_KEY, binding, "sha256").hex()
+        if revision is not None and revision != current:
+            raise InvalidTransition("评测配置已变更，请重新确认。")
+        if payload is None:
+            base = model_base(data["base_url"], self.test_endpoint)
+            return {"model": data["model"], "revision": current, "recipient": base.raw_host.decode("ascii")}
+        if (not revision or payload.get("model") != data["model"]
+                or effort not in ("low", "medium", "high") or payload.get("reasoning_effort") != effort
+                or not isinstance(payload.get("messages"), list)):
+            raise InvalidRequest("评测请求与已选模型不符。")
+        adapter = PersonalModel(data, self.test_endpoint)
+        params = {k: payload[k] for k in ("model", "messages", "tools", "tool_choice", "reasoning_effort",
+                                          "response_format", "temperature") if k in payload}
+        limit = payload.get("max_tokens", payload.get("max_completion_tokens", 4096))
+        if type(limit) is not int or limit < 1:
+            raise InvalidRequest("无效的输出上限。")
+        params[adapter.config.max_tokens_param] = min(4096, limit)
+        result = await adapter._complete(params)
+        return result.model_dump(mode="json", exclude_none=True)
 
     async def _state(self, actor):
         return self._open(actor, (await self.store.profile(actor)).get("model_envelope"))

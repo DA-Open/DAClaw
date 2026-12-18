@@ -6,6 +6,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from ..contracts import Actor, HarnessError, MemoryKind, MemoryObservation, NotFound, TaskStatus
 from ..dialogue_presentation import redact_text
+from .recommendations import enduring_preference, no_memory
 
 log = logging.getLogger(__name__)
 _DURABLE = re.compile(
@@ -20,6 +21,7 @@ _SENSITIVE = re.compile(
     r"social security|private key)\b)",
     re.IGNORECASE,
 )
+MEMORY_REFUSAL = "本轮未允许使用个人记忆。"
 DIALOGUE_CAPABILITIES = {"dialogue_text@1", "dialogue_text@2"}
 _HISTORY_TURNS = 8
 _MODEL_FIELD = {
@@ -55,12 +57,27 @@ def _owns_turn(actor, task):
             and task.capability_ref in DIALOGUE_CAPABILITIES and task.request_key.startswith("dialogue:"))
 
 
+_DECLINES_STORAGE = re.compile(
+    r"不要记(?:下|住|录)|别记(?:下|住|录)|不(?:要|用)保存|不要存入|"
+    r"\b(?:do not|don['’]t|never)\s+(?:save|store|remember|record)\b", re.I,
+)
+
+
+def _may_learn(text):
+    return not (no_memory(text) or _DECLINES_STORAGE.search(text)) and enduring_preference(text)
+
+
 def _advice_correction(body):
     # A reply may correct a recommendation. Only the user's own, standalone
     # instruction can provide evidence, never the quoted assistant message.
     text = body.get("text", "").strip()
     if (not _safe(text) or len(text) > 120 or re.search(r"今天|这次|暂时|本次|刚才|不要记|别记|不用记|[？?]", text)
-            or not re.match(r"^(?:我(?:没|没有)车[，,])?(?:请)?(?:以后|今后|往后|少推|多推|少科普|选书时|从现在起|别再|不要推荐|不用推荐)", text)):
+            or not _may_learn(text)):
+        return None
+    if re.match(r"^(?:(?:以后|今后|往后|从现在起).{0,50}?我(?:更)?(?:偏好|倾向于)|"
+                r"(?:from now on|in (?:the )?future)[,\s]+I (?:would )?prefer\b)", text, re.I):
+        return "advice.context"
+    if not re.match(r"^(?:我(?:没|没有)车[，,])?(?:请)?(?:以后|今后|往后|少推|多推|少科普|选书时|从现在起|别再|不要推荐|不用推荐)", text):
         return None
     if re.search(r"洗车|打球|篮球|户外运动|天气建议|活动建议", text):
         return "advice.weather"
@@ -102,7 +119,7 @@ async def plain_personal_turn(dialogue, actor, task, *, independent=False):
 
 
 async def eligible_turn(dialogue, task):
-    if not _safe(task.goal):
+    if not _safe(task.goal) or no_memory(task.goal) or _DECLINES_STORAGE.search(task.goal):
         return False
     actor = Actor(scope_id=task.scope_id, actor_id=task.actor_id)
     return ((await dialogue.store.profile(actor))["use_memory"] and
@@ -128,7 +145,7 @@ async def _previous_observation(dialogue, actor, conversation, entry, text):
         if not _entry_is_plain(row, conversation, independent=True) or text not in row["body"]["text"]:
             continue
         prior = await dialogue.tasks.get(actor.scope_id, row["task_id"])
-        if _owns_turn(actor, prior) and prior.status is TaskStatus.SUCCEEDED and _safe(prior.goal):
+        if _owns_turn(actor, prior) and prior.status is TaskStatus.SUCCEEDED and _safe(prior.goal) and _may_learn(prior.goal):
             return MemoryObservation(origin="earlier", text=text, source_ref=dialogue_preference_source(prior))
     return None
 
@@ -176,7 +193,7 @@ async def observations_available(dialogue, record, actor=None):
 
 async def propose_after_dialogue(dialogue, task, outcome):
     draft = outcome.personal_preference
-    if task.status != TaskStatus.SUCCEEDED:
+    if task.status != TaskStatus.SUCCEEDED or not _may_learn(task.goal):
         return
     try:
         actor = Actor(scope_id=task.scope_id, actor_id=task.actor_id)

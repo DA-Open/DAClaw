@@ -1,4 +1,5 @@
-.dara-workspace[data-route="research"] {
+/* The formal workbench shares the chat palette, including the sidebar. */
+.dara-workspace[data-route="research"]:not(:has(.dara-formal-evaluation, .dara-workbench)) {
   --dara-paper: #fff;
   --dara-side: #f5f5f5;
   --dara-card: #fff;
@@ -11,7 +12,7 @@
   --dara-on-accent: #fff;
   --dara-shadow: 0 14px 42px -24px #0005;
 }
-.dara-workspace[data-route="research"][data-theme="dark"] {
+.dara-workspace[data-route="research"][data-theme="dark"]:not(:has(.dara-formal-evaluation, .dara-workbench)) {
   --dara-paper: #000;
   --dara-side: #101010;
   --dara-card: #151515;
@@ -65,4 +66,74 @@
   .dara-research-offline { padding: 17px; }
 }
 
-.dara-sidebar-scroll .dara-research-nav { flex-direction: column; align-items: stretch; margin: 0 0 6px 20px; }
+.dara-sidebar-scroll .dara-research-nav {
+  flex-direction: column;
+  align-items: stretch;
+  margin: 2px 0 8px 20px;
+  padding-inline-start: 4px;
+  border-inline-start: 1px solid var(--dara-line);
+}
+.dara-sidebar-scroll .dara-research-nav a { gap: 7px; min-height: 34px; padding-inline: 8px; }
+.dara-sidebar-scroll .dara-research-nav svg { display: block; }
+.dara-sidebar-scroll .dara-research-nav a:focus-visible { outline-offset: -2px; }
+
+.dara-evaluation { max-width: 1060px; margin: auto; padding: clamp(16px, 3vw, 34px); color: var(--dara-ink); }
+.dara-evaluation-intro { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; margin-bottom: 22px; }
+.dara-evaluation-intro h1 { font-size: 28px; font-weight: 700; }
+.dara-evaluation-intro p { flex-basis: 100%; }
+.dara-evaluation-modes { width: fit-content; padding: 2px; border: 1px solid var(--dara-line); border-radius: 9px; }
+.dara-evaluation-modes a { padding-inline: 8px; }
+.dara-evaluation p, .dara-evaluation small { color: var(--dara-muted); font-size: 13px; line-height: 1.6; }
+.dara-evaluation-intro code { color: var(--dara-ink); }
+.dara-evaluation-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; gap: 16px; }
+.dara-evaluation-panel {
+  display: grid; gap: 12px; padding: 16px; border: 1px solid var(--dara-line);
+  border-radius: 12px; background: var(--dara-card); min-width: 0;
+}
+.dara-evaluation-panel h2 { font-size: 16px; font-weight: 650; }
+.dara-evaluation-header { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px; }
+.dara-evaluation-header > span { font-size: 12px; color: var(--dara-muted); }
+.dara-evaluation-cards, .dara-evaluation-runs, .dara-evaluation-results { display: grid; gap: 8px; min-width: 0; }
+.dara-evaluation-card {
+  display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px;
+  border: 1px solid var(--dara-line); border-radius: 8px; cursor: pointer;
+}
+.dara-evaluation-card:has(:checked) { background: var(--dara-side); border-color: var(--dara-muted); }
+.dara-evaluation-card:has(:disabled) { cursor: default; }
+.dara-evaluation-card:not(:has(:disabled)):hover { background: var(--dara-side); }
+.dara-evaluation-card input { margin-top: 5px; flex-shrink: 0; accent-color: var(--dara-accent); }
+.dara-evaluation-card strong, .dara-evaluation-history strong { display: block; font-size: 14px; font-weight: 600; }
+.dara-evaluation-card small, .dara-evaluation-history small { display: block; }
+.dara-evaluation-button {
+  justify-self: start; min-height: 36px; display: inline-flex; justify-content: center; align-items: center; gap: 7px;
+  padding: 6px 10px; border: 1px solid var(--dara-line); border-radius: 8px; font-size: 13px;
+}
+.dara-evaluation-button:hover:not(:disabled) { background: var(--dara-hover); }
+.dara-evaluation-primary, .dara-evaluation-primary:hover:not(:disabled) {
+  color: var(--dara-on-accent); background: var(--dara-accent); border-color: var(--dara-accent);
+}
+.dara-evaluation-primary:hover:not(:disabled) { opacity: .85; }
+.dara-evaluation-button:disabled { opacity: .48; cursor: default; }
+.dara-evaluation-link { color: var(--dara-ink); text-decoration: underline; }
+.dara-evaluation-history { max-height: 315px; overflow: auto; padding: 2px; }
+.dara-evaluation-history button {
+  width: 100%; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 8px;
+  align-items: center; text-align: left; padding: 8px; border-radius: 8px;
+}
+.dara-evaluation-history button:is(:hover, [aria-pressed="true"]) { background: var(--dara-side); }
+.dara-evaluation-results > li { padding-top: 9px; border-top: 1px solid var(--dara-line); min-width: 0; overflow-wrap: anywhere; }
+.dara-evaluation-results summary { cursor: pointer; font-size: 13px; }
+.dara-evaluation-results details ul { list-style: disc; padding-inline-start: 18px; color: var(--dara-muted); font-size: 13px; }
+.dara-evaluation-digest { overflow-wrap: anywhere; }
+.dara-evaluation-error { padding: 7px 9px; border-inline-start: 2px solid currentColor; }
+.dara-evaluation-grade { width: fit-content; font-size: 15px; }
+.dara-evaluation-grade[data-grade="passed"] { color: var(--dara-accent); }
+.dara-evaluation-metrics { display: grid; gap: 6px; min-width: 0; font-size: 13px; }
+.dara-evaluation-metrics > div { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 10px; }
+.dara-evaluation-metrics dt { color: var(--dara-muted); }
+.dara-evaluation-metrics dd { margin: 0; overflow-wrap: anywhere; }
+.dara-evaluation-digest > summary { cursor: pointer; font-size: 13px; }
+
+@media (max-width: 840px) {
+  .dara-evaluation-grid { grid-template-columns: minmax(0, 1fr); }
+}

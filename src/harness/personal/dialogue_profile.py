@@ -4,12 +4,15 @@ from datetime import timedelta
 import re
 
 from ..contracts import MemoryKind, MemoryStatus, NotFound
-from ..dialogue_context import _terms
 from ..storage.memory_store import is_current
 from ..storage.runtime_controls import pause_keys
 from .dialogue_memory import observations_available, plain_personal_turn
 from .memory_lookup import memory_coordinates
-from .recommendations import advice_allowed, advice_rank, advice_topic, context_overlap, no_memory
+from .recommendations import (
+    WEAK_PREFERENCE_LIMIT, advice_rank, advice_topic, enduring_preference, no_memory, other_beneficiary,
+    personal_scope, preference_action, preference_decision, preference_match, preference_terms,
+    supports_weak_preference,
+)
 
 DISPLAY_VALUES = {
     "display.language": {"zh", "en"},
@@ -192,47 +195,60 @@ class PreferenceCompactor:
                     and (memory_id, version, content_ref) not in active):
                 self.entries.pop(key, None)
 
-    async def get(self, dialogue, actor, record, limit):
+    async def get(self, dialogue, actor, record, limit, *, review=False):
         key = (actor.scope_id, actor.actor_id, record.id, record.version, record.content_ref, limit)
         try:
-            result = self.entries[key]
+            result, enduring = self.entries[key]
         except KeyError:
             current, text = await dialogue.delivery.memory.read(actor.scope_id, actor.actor_id, record.id)
             if current.version != record.version or current.content_ref != record.content_ref:
                 raise NotFound("memory not found")
+            enduring = enduring_preference(text)
             compact, requires_original = _compact_preference(text, limit)
             result = {"ref": f"memory:{record.id}@{record.version}", "text": compact,
                       "truncated": len(text) > limit, "requires_original": requires_original,
                       "semantics": preference_semantics(record, text)}
         await current_preference(dialogue, actor, result["ref"])
-        self.entries[key] = result
+        self.entries[key] = (result, enduring)
         self.entries.move_to_end(key)
         if len(self.entries) > 64:
             self.entries.popitem(last=False)
+        if not (review or enduring):
+            raise NotFound("preference does not apply beyond its original scope")
         return result
 
 
 _PREFERENCE_CANDIDATES = 40
 _RECENT_PREFERENCES = 12
 _PIN_FRESHNESS = timedelta(days=30)
+_ADVICE_ORDER = 60
 
 
-def _topic_matches(record, query):
-    tags = tuple(tag.casefold() for tag in record.tags if tag.casefold() != "pinned")
-    summary = record.summary.strip().casefold()
-    matches = query & _terms(" ".join((summary, *tags)))
-    if len(matches) != 1:
-        return len(matches)
-    term = next(iter(matches))
-    if not "\u3400" <= term[0] <= "\u9fff":
-        return 1
-    # A lone Chinese bigram inside a description often names a shared format,
-    # not a shared topic. A leading topic or an explicit tag still allows short names.
-    return int(summary.startswith(term) or term in tags)
+_PREFERENCE_REVIEW = re.compile(
+    r"(?:查看|看看|核对|检查|列出|说一下|管理|修改|撤回|忘掉|删除).{0,24}(?:我(?:的|现在的|保存的)|已保存的)"
+    r".{0,16}(?:偏好|记忆|边界|设置)|"
+    r"\b(?:show|list|review|check|manage|remove|delete|forget)\s+(?:me\s+)?my\s+"
+    r"(?:saved\s+)?(?:preferences?|memor(?:y|ies)|settings)\b", re.I,
+)
+_LEGACY_DISPLAY = re.compile(
+    r"(?:回答|对话|整理|输出|呈现)(?:风格|格式|版式)|(?:用色|配色|字体|字号)$|^display\b|"
+    r"\b(?:response|answer|output|presentation) (?:style|format|layout)\b", re.I,
+)
 
 
-def _preference_rank(record, query, now):
-    matches = _topic_matches(record, query)
+_PRESENTATION_LANGUAGE = re.compile(
+    r"回答|补充说明|列步骤|段落|章节|表格|图表|项目符号|版式|排版|字体|字号|[\u3400-\u9fff]色|"
+    r"\b(?:answers?|diagrams?|tables?|bullets?|layout|headings?|paragraphs?)\b", re.I,
+)
+
+
+def presentation_preference(record, compact):
+    semantics = compact["semantics"]
+    return bool(semantics.get("dimension") or semantics.get("rules") or
+                (_LEGACY_DISPLAY.search(record.summary) and _PRESENTATION_LANGUAGE.search(compact["text"])))
+
+
+def _preference_rank(record, matches, now):
     pinned = "pinned" in record.tags
     # Relevance comes first. A pin breaks ties within a freshness band, so
     # equal topical evidence from a recent correction outranks an old pin.
@@ -249,9 +265,12 @@ async def prompt_preferences(dialogue, actor, goal, *, project=False):
     records = await service.memories.list(actor.scope_id, now=now, kinds=[MemoryKind.PREFERENCE],
                                          statuses=[MemoryStatus.CONFIRMED], source_ref=f"user:{actor.actor_id}",
                                          limit=_PREFERENCE_CANDIDATES)
-    query = _terms(goal)
-    topic = None if project else advice_topic(goal)
-    display, topical, global_rules, fallback = [], [], [], []
+    subject_allows_preferences = personal_scope(goal)
+    review = not project and not other_beneficiary(goal) and bool(_PREFERENCE_REVIEW.search(goal))
+    query = preference_terms(goal)
+    decision = preference_decision(goal) and not review
+    topic = advice_topic(goal) if subject_allows_preferences and not project else None
+    display, topical, global_rules = [], [], []
     for index, record in enumerate(records):
         report = any(tag.startswith("display.") for tag in record.tags)
         if (report and (project or index >= _RECENT_PREFERENCES)) or not await authorized_preference(dialogue, record, actor):
@@ -259,29 +278,38 @@ async def prompt_preferences(dialogue, actor, goal, *, project=False):
         if report:
             display.append(record)
             continue
-        if "advice.context" in record.tags and not project and advice_allowed(goal):
-            overlap = context_overlap(record.summary, goal)
-            priority = 60 + overlap if overlap and "weather.city" not in record.tags else None
-        else:
-            priority = advice_rank(record, topic)
-        if priority is None:
+        overlap, weak = preference_match(record, query) if subject_allows_preferences or review else (0, None)
+        if review and "weather.city" not in record.tags:
+            topical.append((_preference_rank(record, overlap, now), record, None))
             continue
-        rank = _preference_rank(record, query, now)
-        if priority:
-            rank = (60 if topic == "weather" else priority, True, False, record.updated_at, record.id)
-        if rank[0]:
-            topical.append((rank, record))
-        elif index < _RECENT_PREFERENCES and not project:
-            # Past global language/detail rules still apply regardless of
-            # topic. A topical pin with no overlap stays out.
+        rank = _preference_rank(record, overlap, now)
+        explicitly_scoped = any(tag.startswith("advice.") or tag == "weather.city" for tag in record.tags)
+        if subject_allows_preferences:
+            if "advice.context" in record.tags and not project:
+                priority = rank[0] if "weather.city" not in record.tags else None
+            else:
+                priority = advice_rank(record, topic)
+            if priority is None:
+                continue
+            if priority:
+                # Confirmed corrections keep their freshness ordering.
+                rank = (_ADVICE_ORDER, True, False, record.updated_at, record.id)
+            if rank[0]:
+                topical.append((rank, record, None))
+                continue
+            if decision and weak and not explicitly_scoped:
+                topical.append(((1, False, False, record.updated_at, record.id), record, weak))
+                continue
+        if index < _RECENT_PREFERENCES and not project and not explicitly_scoped:
             try:
                 compact = await dialogue.preference_compactor.get(dialogue, actor, record, 600)
             except NotFound:
                 continue
-            if "dimension" in compact["semantics"]:
-                global_rules.append((rank, record))
-            elif "pinned" not in record.tags:
-                fallback.append((rank, record))
+            legacy_display = (subject_allows_preferences and "pinned" not in record.tags
+                              and _LEGACY_DISPLAY.search(record.summary)
+                              and _PRESENTATION_LANGUAGE.search(compact["text"]))
+            if "dimension" in compact["semantics"] or legacy_display:
+                global_rules.append((rank, record, None))
 
     result = {}
     remaining = 1600
@@ -300,16 +328,34 @@ async def prompt_preferences(dialogue, actor, goal, *, project=False):
         report_dimensions.add(semantics["dimension"])
         result[record.id] = compact
         active.add((record.id, record.version, record.content_ref))
-    if (topic or any(rank[0] >= 60 for rank, _ in topical)) and global_rules:
-        topical = sorted(topical, key=lambda row: row[0], reverse=True)[:3]
-    ordinary = [*(topical or ([] if topic or not advice_allowed(goal) else fallback)), *global_rules]
-    for _, record in sorted(ordinary, key=lambda item: item[0], reverse=True):
-        if len(result) - len(report_dimensions) >= 4 or remaining < 100:
+    reserve_display = bool(global_rules and (topic or any(rank[0] >= _ADVICE_ORDER for rank, _, _ in topical)))
+    ordinary = [*topical, *global_rules]
+    weak_reads = 0
+    for rank, record, weak in sorted(ordinary, key=lambda item: item[0], reverse=True):
+        selected = len(result) - len(report_dimensions)
+        if selected >= 4 or remaining < 100:
             break
+        if reserve_display and rank[0] and selected >= 3:
+            continue
+        if weak:
+            if weak_reads >= WEAK_PREFERENCE_LIMIT:
+                continue
+            weak_reads += 1
         try:
-            compact = await dialogue.preference_compactor.get(dialogue, actor, record, min(600, remaining))
+            compact = await dialogue.preference_compactor.get(dialogue, actor, record, min(600, remaining), review=review)
         except NotFound:
             continue
+        presentation = presentation_preference(record, compact)
+        if weak and (presentation or compact["truncated"] or not supports_weak_preference(compact["text"], weak, query)):
+            continue
+        if rank[0] >= _ADVICE_ORDER:
+            compact = compact | {"record_updated_at": record.updated_at.isoformat()}
+        if subject_allows_preferences and not review and not project and rank[0] and not presentation:
+            tagged_advice = "advice.context" in record.tags
+            ordinary_advice = (not any(tag.startswith("advice.") for tag in record.tags)
+                               and (decision or preference_action(compact["text"])))
+            if tagged_advice or ordinary_advice:
+                compact = compact | {"contextual_advice": True}
         result[record.id] = compact
         active.add((record.id, record.version, record.content_ref))
         remaining -= len(compact["text"])

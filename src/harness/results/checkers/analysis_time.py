@@ -15,8 +15,9 @@ from .analysis_evidence import (
     ARCHIVE_QUERY_ERRORS, AnalysisEvidence, AnalysisEvidenceError, NumberReference, QueryTable, decimal,
 )
 from .analysis_numbers import (
-    _CITATION, _COMMENT, _NON_AMOUNT, _NUMBER, _NUMBER_TEXT, _PERIOD, _PLACEHOLDER,
-    _has_spelled_out_quantity, _matches_period, fill_numbers, verify_numbers,
+    _CITATION, _COMMENT, _NON_AMOUNT, _NUMBER, _NUMBER_TEXT, _PLACEHOLDER, _REFERENCE_MARKER, _UNIT,
+    ReportPeriod, _has_spelled_out_quantity, _mask_calendar, _matches_period, _reference_placement_hint,
+    fill_numbers, verify_numbers,
 )
 from .analysis_periods import ReportPeriods
 
@@ -81,9 +82,9 @@ _HISTORY_LINE = re.compile(r"当时|历史|此前|上次|旧版|过去|\b(?:hist
 _ARCHIVED_QUERY_RANGE = re.compile(r"按归档查询范围|\bas queried in the archive\b", re.I)
 _CALENDAR_RANGE = re.compile(r"\b(?:19|20)\d{2}\b|(?:19|20)\d{2}年|季度|[年月周]度|\b(?:quarter|weekly|yearly)\b", re.I)
 _HISTORY = re.compile(
-    rf"(?<![\d.])(?P<value>{_NUMBER_TEXT})[ \t]*<!--\s*da-history:\s*(?P<ref>\{{[^\r\n]*?\}})\s*-->"
+    rf"(?<![A-Za-z\d_.])(?P<value>{_NUMBER_TEXT})(?P<unit>[ \t]*(?:{_UNIT}))?[ \t]*"
+    rf"<!--\s*da-history:\s*(?P<ref>\{{[^\r\n]*?\}})\s*-->"
 )
-_REFERENCE_MARKER = re.compile(r"<!--\s*da-(?:ref|history)(?![\w-])", re.I)
 
 
 def _asks_for_both(goal: str) -> bool:
@@ -260,11 +261,14 @@ class HistoricalNumbers:
         for index, line in enumerate(text.splitlines()):
             visible = _COMMENT.sub(lambda m: " " * len(m[0]), line)
             current = _HISTORY.sub(lambda m: " " * len(m[0]), line)
-            if _REFERENCE_MARKER.search(_CITATION.sub("", current)):
-                raise AnalysisEvidenceError(
-                    "use <!-- da-ref: {...} --> or <!-- da-history: {...} --> immediately after the number, "
+            remaining = _CITATION.sub(lambda m: " " * len(m[0]), current)
+            if marker := _REFERENCE_MARKER.search(remaining):
+                hint = _reference_placement_hint(remaining, (
+                    "[invalid_reference] [misplaced_reference] "
+                    "use <!-- da-ref: {...} --> or <!-- da-history: {...} --> immediately after the number or unit, "
                     "before any closing Markdown emphasis marks"
-                )
+                ))
+                raise AnalysisEvidenceError(f"line {index + 1}, column {marker.start() + 1}: {hint}")
             matches = list(_HISTORY.finditer(line))
             labels = []
             if matches:
@@ -319,8 +323,8 @@ class HistoricalNumbers:
             return stripped.sources + current
 
         rendered, sources = await fill_numbers(evidence, text, refs, check=check)
-        rendered = _HISTORY.sub(lambda match: match["value"], rendered)
-        return _CITATION.sub(lambda match: match["value"], rendered), sources
+        rendered = _HISTORY.sub(lambda match: match["value"] + (match["unit"] or ""), rendered)
+        return _CITATION.sub(lambda match: match["value"] + (match["unit"] or ""), rendered), sources
 
 
 def _mask(line: str, spans: list[tuple[int, int]]) -> str:
@@ -330,13 +334,14 @@ def _mask(line: str, spans: list[tuple[int, int]]) -> str:
 
 
 def _mentions_number(text: str) -> bool:
-    return bool("da-ref:" in text or _NUMBER.search(_PERIOD.sub(" ", _NON_AMOUNT.sub(" ", text)))
+    return bool("da-ref:" in text or _NUMBER.search(_mask_calendar(_NON_AMOUNT.sub(" ", text)))
                 or _has_spelled_out_quantity(text))
 
 
-def _historical_period_matches(period, cited_period: str, visible: str) -> bool:
+def _historical_period_matches(period: ReportPeriod | tuple[str, int] | None, cited_period: str, visible: str) -> bool:
     if period is not None:
-        return _matches_period(period, cited_period)
+        # Older month-only references have no day component.
+        return _matches_period((*period, None) if len(period) == 2 else period, cited_period)
     # Earlier whole-version overviews stored the non-calendar label "current".
     # That label proves no specific month, year, or other calendar span.
     return (cited_period == "current" and bool(_ARCHIVED_QUERY_RANGE.search(visible))

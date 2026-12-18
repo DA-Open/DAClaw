@@ -449,6 +449,11 @@ async def test_fact_catalog_requires_current_versioned_read_and_drops_revoked_ca
         fact = await response_json(api.post("/memories", json={
             "kind": "fact", "text": "实际编号 " + _FACT_DETAIL, "summary": "计划会议实验台编号", "tags": ["实验台"],
         }))
+        # The relevant fact must survive more than one page of newer records.
+        for index in range(34):
+            await response_json(api.post("/memories", json={
+                "kind": "fact", "text": f"日常信息 {index}", "summary": f"日常信息 {index}",
+            }))
         await response_json(api.post("/memories", json={
             "kind": "fact", "text": _CANDIDATE_DETAIL, "summary": "尚待确认实验台", "status": "candidate",
         }))

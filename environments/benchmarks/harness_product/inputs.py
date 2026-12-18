@@ -6,7 +6,7 @@ import json
 import re
 
 
-DATA_SUFFIXES = {".csv", ".parquet", ".xlsx"}
+DATA_SUFFIXES = {".csv", ".parquet", ".xlsx", ".sqlite", ".sqlite3"}
 MAX_INPUT = 16 * 1024 * 1024
 TRACKS = ("dacomp-da", "longmemeval")
 
@@ -24,9 +24,10 @@ class Case:
     question_date: str = ""
     data: tuple[tuple[str, bytes], ...] = ()
     transform: str = ""
+    export_csv: bool = False
 
     def message(self):
-        if self.suite == "dacomp-da":
+        if self.suite in {"dacomp-da", "trial-text"}:
             return self.question
         transcript = [{"date": date, "turns": [{"role": role, "content": body} for role, body in turns]}
                       for date, turns in self.history]
@@ -43,6 +44,8 @@ class Case:
                 for name, body in self.data]
         public = {"suite": self.suite, "id": self.id, "message": self.message(),
                   "transform": self.transform, "data": data}
+        if self.export_csv:
+            public["export_csv"] = True
         return sha256(json.dumps(public, ensure_ascii=False, sort_keys=True).encode()).hexdigest(), data
 
 
@@ -102,6 +105,18 @@ def normalize(suite, raw, data_root=None):
         data, remaining = [], MAX_INPUT
         for name in files:
             body = input_file(data_root, name, remaining)
+            if Path(name).suffix.lower() in {".sqlite", ".sqlite3"}:
+                from harness.tools.sqlite_snapshot import read_tables
+                from tempfile import TemporaryDirectory
+
+                # Check the exact bytes going into the project, never a second read of the input.
+                with TemporaryDirectory() as folder:
+                    snapshot = Path(folder) / "source.sqlite"
+                    snapshot.write_bytes(body)
+                    try:
+                        read_tables(snapshot)
+                    except ValueError as exc:
+                        raise Unsupported("unsupported sqlite snapshot") from exc
             data.append((name, body))
             remaining -= len(body)
         return Case(suite, case_id, question, data=tuple(data), transform=transform)

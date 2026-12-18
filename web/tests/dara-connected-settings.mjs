@@ -705,6 +705,68 @@ test("Feishu bots stay on the account across refresh, switching and disconnectin
   assert.equal(records.length, 1);
 });
 
+for (const theme of ["light", "dark"]) {
+  test(`Feishu menu fits and keeps keyboard focus through resize and zoom (${theme})`, async t => {
+    const page = await context(t, { width: 904, height: 881 }, path => path === "/me/feishu/bots" ? {
+      enabled: true, delivery_available: true, selected_id: "test",
+      items: [{ id: "test", name: "验收机器人", app_id: "cli_test", verified: true, selected: true, status: "online" }],
+    } : undefined);
+    await page.addInitScript(value => localStorage.setItem("daraos-harness-theme:settings-browser", value), theme);
+    await page.goto(origin + "/settings");
+    const settings = page.getByRole("dialog", { name: "设置", exact: true });
+    await settings.getByRole("button", { name: "飞书", exact: true }).click();
+    assert.equal(await page.locator(".dara-workspace").getAttribute("data-theme"), theme);
+    const trigger = settings.getByRole("button", { name: "管理验收机器人" });
+    const menu = settings.getByRole("menu", { name: "管理验收机器人" });
+    const firstItem = menu.getByRole("menuitem", { name: "打开飞书机器人" });
+    const lastItem = menu.getByRole("menuitem", { name: "删除机器人" });
+
+    for (const width of [904, 717, 390, 320]) {
+      await page.setViewportSize({ width, height: 844 });
+      await trigger.focus();
+      await page.keyboard.press("Enter");
+      await menu.waitFor();
+      const box = await menu.boundingBox();
+      assert.ok(box.x >= 0 && box.x + box.width <= width && box.y >= 0 && box.y + box.height <= 844,
+        `menu outside the ${width}px viewport: ${JSON.stringify(box)}`);
+      assert.equal(await firstItem.evaluate(el => document.activeElement === el), true);
+      await page.keyboard.press("End");
+      assert.equal(await lastItem.evaluate(el => document.activeElement === el), true);
+      await page.keyboard.press("ArrowDown");
+      assert.equal(await firstItem.evaluate(el => document.activeElement === el), true);
+      await screenshot(page, `feishu-menu-${theme}-${width}`);
+      await page.keyboard.press("Escape");
+      await menu.waitFor({ state: "hidden" });
+      assert.equal(await trigger.evaluate(el => document.activeElement === el), true);
+      assert.equal(await settings.evaluate(el => el.open), true);
+    }
+
+    await page.setViewportSize({ width: 904, height: 844 });
+    await trigger.click();
+    await menu.waitFor();
+    await page.keyboard.press("End");
+    await page.setViewportSize({ width: 320, height: 540 });
+    const fitsViewport = () => {
+      const box = document.querySelector('[role="menu"]:popover-open')?.getBoundingClientRect();
+      const { offsetLeft, offsetTop, width, height } = visualViewport;
+      return box?.width > 0 && box.left >= offsetLeft && box.right <= offsetLeft + width
+        && box.top >= offsetTop && box.bottom <= offsetTop + height;
+    };
+    await page.waitForFunction(fitsViewport);
+    assert.equal(await lastItem.evaluate(el => document.activeElement === el), true);
+    const session = await page.context().newCDPSession(page);
+    await session.send("Emulation.setPageScaleFactor", { pageScaleFactor: 2 });
+    assert.equal(await page.evaluate(() => visualViewport.scale), 2);
+    await page.waitForFunction(fitsViewport);
+    assert.equal(await lastItem.evaluate(el => document.activeElement === el), true);
+    await screenshot(page, `feishu-menu-${theme}-zoom`);
+    await session.send("Emulation.setPageScaleFactor", { pageScaleFactor: 1 });
+    await settings.getByRole("heading", { name: "飞书", exact: true }).click();
+    await menu.waitFor({ state: "hidden" });
+    assert.equal(await trigger.getAttribute("aria-expanded"), "false");
+    assert.equal(await settings.evaluate(el => el.open), true);
+  });
+}
 
 test("personal memory adds facts with local expiry and persists typed display preferences", async t => {
   const confirmed = [];
@@ -754,4 +816,139 @@ test("personal memory adds facts with local expiry and persists typed display pr
   assert.equal(confirmed[0].pinned, false);
   assert.deepEqual(confirmed[1].tags, ["display.language"]);
   assert.equal(confirmed[1].text, "en");
+});
+
+for (const theme of ["light", "dark"]) {
+  test(`ordinary memory explains when it applies and supports cancel, pause, and withdrawal (${theme})`, async t => {
+    let enabled = true;
+    const confirmed = [];
+    const writes = [];
+    const page = await context(t, { width: 904, height: 881 }, (path, _url, request) => {
+      if (path === "/me") {
+        if (request.method() === "PATCH") {
+          const data = request.postDataJSON();
+          writes.push(data);
+          enabled = data.use_memory;
+        }
+        return { nickname: "验收身份", use_memory: enabled };
+      }
+      if (path === "/dialogue/skills") return { items: [], personal_advice: 1 };
+      if (path === "/me/memory") return { confirmed, candidates: [] };
+      if (path === "/memories" && request.method() === "POST") {
+        const data = request.postDataJSON();
+        writes.push(data);
+        confirmed.push({ ...data, id: "manual", source: "manual", status: "confirmed" });
+        return confirmed[0];
+      }
+      if (path === "/memories/manual/forget" && request.method() === "POST") {
+        writes.push(path);
+        return confirmed.pop();
+      }
+    });
+    await page.addInitScript(value => localStorage.setItem("daraos-harness-theme:settings-browser", value), theme);
+    await page.goto(origin + "/settings");
+    const settings = page.getByRole("dialog", { name: "设置", exact: true });
+    await settings.getByRole("button", { name: "记忆", exact: true }).click();
+    assert.equal(await page.locator(".dara-workspace").getAttribute("data-theme"), theme);
+    const settingsPage = settings.getByRole("region", { name: "记忆偏好" });
+    await settingsPage.getByText(/普通聊天和 Dara 会按话题参考相关的已确认记忆/).waitFor();
+    await settingsPage.getByText(/数据报告采用已确认的展示偏好/).waitFor();
+    await settingsPage.getByText(/定时简报需在对应任务里单独允许使用偏好/).waitFor();
+    await settingsPage.getByText(/关闭后暂停使用，已保存的记忆仍保留/).waitFor();
+    await settings.getByRole("button", { name: "管理天气城市" }).waitFor();
+    await screenshot(page, `memory-scope-${theme}`);
+    await settingsPage.getByRole("button", { name: "打开记忆摘要" }).click();
+    const summary = page.getByRole("dialog", { name: "记忆摘要" });
+    const add = summary.getByRole("button", { name: "添加个人偏好" });
+    const title = summary.getByRole("textbox", { name: "记忆标题", exact: true });
+    const body = summary.getByRole("textbox", { name: "偏好内容", exact: true });
+    const save = summary.getByRole("button", { name: "保存偏好", exact: true });
+    await add.press("Enter");
+    const help = summary.getByText(/标题写清在什么情况下适用，正文写具体偏好、限制或取舍/);
+    await help.waitFor();
+    const helpId = await help.getAttribute("id");
+    assert.ok(helpId);
+    assert.equal(await title.getAttribute("aria-describedby"), helpId);
+    assert.equal(await body.getAttribute("aria-describedby"), helpId);
+    for (const width of [904, 717, 390, 320]) {
+      await page.setViewportSize({ width, height: 844 });
+      assert.ok(await summary.evaluate(dialog => dialog.scrollWidth <= dialog.clientWidth));
+      await screenshot(page, `memory-preference-${theme}-${width}`);
+    }
+    assert.equal(await save.isEnabled(), false);
+    await title.fill("比较方案时");
+    await title.press("Tab");
+    assert.ok(await body.evaluate(el => document.activeElement === el));
+    await body.fill("优先说明时间成本，遇到紧急任务时先列最短路径。");
+    await summary.getByRole("button", { name: "取消", exact: true }).press("Enter");
+    await add.waitFor();
+    assert.deepEqual(writes, []);
+    await add.press("Enter");
+    assert.equal(await title.inputValue(), "");
+    await title.fill("比较方案时");
+    await body.fill("优先说明时间成本，紧急情况先列最短路径。");
+    await save.press("Enter");
+    await summary.getByText("优先说明时间成本，紧急情况先列最短路径。", { exact: true }).waitFor();
+    assert.deepEqual(writes, [{ kind: "preference", summary: "比较方案时",
+      text: "优先说明时间成本，紧急情况先列最短路径。", tags: [], expires_at: null }]);
+    await summary.getByRole("button", { name: "关闭弹窗" }).press("Enter");
+    await settingsPage.getByRole("switch", { name: "启用记忆", checked: true }).press("Space");
+    await settingsPage.getByRole("switch", { name: "启用记忆", checked: false }).waitFor();
+    assert.deepEqual(writes.at(-1), { use_memory: false });
+    await settingsPage.getByRole("button", { name: "打开记忆摘要" }).click();
+    await summary.getByText("比较方案时", { exact: true }).waitFor();
+    const forget = summary.getByRole("button", { name: "忘记记忆" });
+    page.once("dialog", dialog => dialog.dismiss());
+    await forget.press("Enter");
+    await summary.getByText("比较方案时", { exact: true }).waitFor();
+    assert.equal(writes.length, 2);
+    page.once("dialog", dialog => dialog.accept());
+    await forget.press("Enter");
+    await summary.getByText("暂无已确认的记忆。").waitFor();
+    assert.equal(writes.at(-1), "/memories/manual/forget");
+  });
+}
+
+test("a candidate describes its scope, keeps edits pending, and requires explicit confirmation", async t => {
+  let candidate = { id: "candidate", status: "candidate", source: "inferred", kind: "preference",
+    summary: "写说明", text: "简明一些" };
+  const writes = [];
+  const page = await context(t, { width: 390, height: 844 }, (path, _url, request) => {
+    if (path === "/me/memory") return candidate.status === "candidate"
+      ? { candidates: [candidate], confirmed: [] } : { candidates: [], confirmed: [candidate] };
+    if (path === "/memories/candidate") return { text: candidate.text, record: { tags: ["fixture"] } };
+    if (path === "/memories/candidate/revise") {
+      const data = request.postDataJSON();
+      writes.push({ path, data });
+      candidate = { ...candidate, ...data, id: "revised" };
+      return candidate;
+    }
+    if (path === "/memories/revised/confirm") {
+      writes.push({ path });
+      candidate = { ...candidate, status: "confirmed" };
+      return candidate;
+    }
+  });
+  await page.goto(origin + "/settings");
+  const settings = page.getByRole("dialog", { name: "设置", exact: true });
+  await settings.getByRole("button", { name: "记忆", exact: true }).click();
+  await settings.getByRole("button", { name: "打开记忆摘要" }).click();
+  const summary = page.getByRole("dialog", { name: "记忆摘要" });
+  const pending = summary.getByRole("region", { name: "待确认的记忆" });
+  const active = summary.getByRole("region", { name: "已确认的记忆" });
+  await pending.getByText(/候选在确认前不会用于个性化/).waitFor();
+  await pending.getByRole("button", { name: "编辑候选" }).press("Enter");
+  await pending.getByText(/标题写清在什么情况下适用，正文写具体偏好、限制或取舍/).waitFor();
+  await pending.getByRole("textbox", { name: "记忆标题", exact: true }).fill("写操作说明时");
+  await pending.getByRole("textbox", { name: "记忆正文", exact: true }).fill("列出必要步骤，遇到高风险操作时补充失败后的恢复方法。");
+  await screenshot(page, "memory-candidate-390");
+  await pending.getByRole("button", { name: "保存候选" }).press("Enter");
+  await pending.getByText("写操作说明时", { exact: true }).waitFor();
+  await active.getByText("暂无已确认的记忆。").waitFor();
+  assert.deepEqual(writes, [{ path: "/memories/candidate/revise", data: { summary: "写操作说明时",
+    text: "列出必要步骤，遇到高风险操作时补充失败后的恢复方法。", tags: ["fixture"], expires_at: null } }]);
+  await pending.getByRole("button", { name: "确认记忆" }).press("Enter");
+  await active.getByText("写操作说明时", { exact: true }).waitFor();
+  await pending.getByText("暂无待确认的记忆。").waitFor();
+  assert.deepEqual(writes.at(-1), { path: "/memories/revised/confirm" });
 });

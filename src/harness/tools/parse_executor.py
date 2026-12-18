@@ -29,6 +29,7 @@ from ..personal.dataset_versions import DatasetVersions
 from ..personal.transform import TransformService
 from ..personal.transform_types import FIXED_JOB_CAPABILITY, TransformArguments
 from ..results.artifacts import FileArtifactStore
+from ..results.checkers.analysis_evidence import CsvOutputSchema
 from ..tasks.proactive_controller import ProactiveController, active, resources_allowed
 from ..storage.postgres import PgRepositories
 from .transform_transfer import send_output
@@ -76,6 +77,9 @@ class Query(_Input):
     rows: int | None
     digests: dict[str, str]
     series_columns: bool = False
+    full_csv: bool = Field(default=False, strict=True)
+    quality_review: bool = Field(default=False, strict=True)
+    stack_schema: CsvOutputSchema | None = None
     isolate_network: bool
 
 
@@ -436,12 +440,20 @@ class Parser:
             elif action.tool == direct and request.operation == "query":
                 if request.payload["statements"] != [args["sql"].strip()]:
                     raise ValueError("parser statement differs from the registered action")
+                if request.payload["full_csv"] != (args.get("full_csv") is True):
+                    raise ValueError("parser complete CSV mode differs from the registered action")
             elif not (action.tool == "data.query" and request.operation == "connect"):
                 raise ValueError("parser operation differs from the registered action")
         else:
             known = await self._watch_sources(task, request, policy)
 
         requested = _paths(request.operation, request.payload)
+        if request.operation == "query" and (request.payload["full_csv"] or request.payload["quality_review"]
+                                             or request.payload["stack_schema"] is not None):
+            if (not request.action_id or request.payload["preview"] is None
+                    or set(request.payload["digests"]) != set(requested)
+                    or any(not known.get(raw) or known[raw] != request.payload["digests"][raw] for raw in requested)):
+                raise ValueError("parser analysis review requires a preview and registered locked input versions")
         authorized = {}
         for raw in requested:
             _relative(raw, ROOTS)
@@ -494,7 +506,8 @@ class Parser:
         await asyncio.gather(*recovering, return_exceptions=True)
 
     async def run(self, request):
-        payload = _PAYLOADS[request.operation].model_validate(request.payload).model_dump()
+        validated = _PAYLOADS[request.operation].model_validate(request.payload)
+        payload = validated.model_dump(mode="json" if request.operation == "query" else "python")
         if request.operation == "transform" and payload["fixed_job"] is None:
             del payload["fixed_job"]
         request = request.model_copy(update={"payload": payload})

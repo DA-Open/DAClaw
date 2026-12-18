@@ -24,7 +24,35 @@ docker compose -p daraos-pilot -f docker-compose.harness.yml ps
 
 ### Database head
 
-本版本唯一的 Alembic head 为 `0021`。部署前用 `PYTHONPATH=src python -m harness.storage.migrate heads` 核对。Compose 的 `migrate` 服务执行 `upgrade`，默认升级到当前 head，完成后 API 和 Worker 才启动。共享试用通过内网 HTTPS 代理或 SSH 端口转发连接回环入口。浏览器开发使用 `cd web && npm run dev:harness`，开发代理指向本机独立 API 的 8090 端口。
+部署前用 `PYTHONPATH=src python -m harness.storage.migrate heads` 核对当前代码唯一的迁移目标，升级后与数据库 `alembic_version` 表比对。Compose 的 `migrate` 服务执行 `upgrade`，默认升级到当前 head，完成后 API 和 Worker 才启动。
+
+`0030` 引入独立的正式评测表，`0031` 为论文待发内容记录账号的记忆授权代次。升级或回退前先暂停个性化调度，核对在途发送回执并备份数据库。旧执行器不识别新的代次，回退后先保持个性化投递暂停。
+
+共享试用通过内网 HTTPS 代理或 SSH 端口转发连接回环入口。浏览器开发使用 `cd web && npm run dev:harness`，开发代理指向本机独立 API 的 8090 端口。
+
+### Score import
+
+网页版「科研 → 评测」仅展示当前账号可读的成绩。管理员可在有相同源码与依赖的环境中导入用户选定的终态 `score.json`。先核实归属，再指定真实的 `scope_id` 与 `actor_id`。文件未经签名，不能充当独立审计证明。导入不会上传题库、对话和过程文件。
+
+```sh
+# Run from the checkout with the Harness environment activated.
+export DARA_EVAL_SCORE_DIRECTORY=/srv/dara/private-scores
+PYTHONPATH=src:. python -m scripts.harness.import_evaluation_scores \
+  --scope "$SCOPE_ID" --actor "$ACTOR_ID" /path/to/batch/score.json
+```
+
+目录需预先创建。导入时以 API 运行账号或相同 UID 写入私有文件，确保该账号可读。单账号上限为 1000 条且归档不超过 1 MiB。导入脚本在源码中运行。重复导入同一条成绩会去重，同一编号出现不同内容时拒绝整次更新。Compose 可加一个覆盖文件，仅给 `api` 挂载只读归档。
+
+```yaml
+services:
+  api:
+    environment:
+      DARA_EVAL_SCORE_DIRECTORY: /private-scores
+    volumes:
+      - /srv/dara/private-scores:/private-scores:ro
+```
+
+使用 `docker compose -f docker-compose.harness.yml -f scores.yml config --quiet` 检查合并后的配置。启用前核对导入文件归属和读取权限。不同账号分开导入，关闭展示时移除这段挂载和环境变量。网页不提供发起评测或上传归档的接口。
 
 ### 项目设备配对与凭据
 

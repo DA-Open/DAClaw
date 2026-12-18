@@ -17,7 +17,8 @@ runtime = bundle / "Contents/Resources/dara/runtime"
 for name in ("initdb", "pg_ctl", "postgres"):
     subprocess.run([runtime / "postgresql/bin" / name, "--version"], check=True)
 subprocess.run([runtime / "python/bin/python3.13", "-sB", "-c",
-                "from scripts.harness import desktop_local_runtime; import duckdb, pyarrow, pandas, asyncpg"],
+                "from scripts.harness import desktop_local_runtime; from lxml import etree; "
+                "import duckdb, pyarrow, pandas, asyncpg, scipy"],
                env={"HOME": os.environ["HOME"], "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
                     "PYTHONPATH": "src:.", "PYTHONUTF8": "1"}, cwd=runtime.parent / "app", check=True)
 for iteration in range(2):

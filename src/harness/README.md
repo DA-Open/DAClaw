@@ -953,3 +953,91 @@ The deployment bot can receive scheduled reminders without being a personal chat
 Use **Settings → Feishu** to save your own bot and verify the private destination through its one-time code. To send from a conversation, choose **Send to Feishu** or type a direct command such as `给飞书发：你好`. Check the exact text and verified destination before confirming. A successful send shows the provider's receipt. If the result is unknown, check the original record before sending again. Scheduled messages require a separate opt-in on each rule.
 
 To receive private messages in **Your Dara**, verify the personal Open ID for that Feishu app and then explicitly allow private chat. An email-verified recipient can use outgoing features and must complete Open ID verification before turning on receive. In the Feishu console, enable the bot, grant private message receive/send permissions, subscribe to `im.message.receive_v1` using a persistent connection, and publish the configuration. Keep the Dara Scheduler, Worker and a configured chat model running. The installed Windows app runs those services while open. Hosted Harness enables the feature only after setting `DARAOS_HARNESS_FEISHU_PRIVATE_INBOUND=1` on its API, Worker and Scheduler, with the same actor vault key and explicitly permitted accounts. This adds no public callback route. Moving to a different selected bot requires opting in again. [Feishu persistent connection documentation](https://open.feishu.cn/document/ukTMukTMukTM/uYDNxYjL2QTM24iN0EjN/event-subscription-configure-)
+
+## Research evaluation API
+
+The connected workspace opens **科研 → 评测** at `/research/evaluations`.
+Both desktop and browser read `GET /research/evaluations/workbench`.
+Only the managed desktop window can use `POST /research/evaluations/workbench`.
+The native directory picker issues short-lived references. The client chooses
+a registered suite, a range and an optional output location, then confirms
+the model call limit before starting. An interrupted batch keeps its local
+receipts and does not automatically resubmit tasks. For setup, see the
+[desktop workflow](../../environments/benchmarks/harness_product/README.md#local-workbench).
+
+A browser only displays scores available to its authenticated account.
+Hosted API instances can read [operator-imported results](../../docker/harness/README.md#score-import).
+They do not receive a desktop's result folders or run tasks on page load.
+
+### Internal regression API
+
+The following fixed-case routes are for internal clients. The public gateway
+and browser session adapters reject evaluation writes.
+
+| Method and path | Purpose |
+| --- | --- |
+| `GET /research/evaluations/catalog` | Available cards and reasons for disabled cards |
+| `POST /research/evaluations/runs` | Queue a run and return 202. Supply `Idempotency-Key` and a body containing only `cases`, with one or two distinct registered IDs after deduplication |
+| `GET /research/evaluations/runs` | Recent account history, newest first. The `limit` query parameter accepts 1 to 50 |
+| `GET /research/evaluations/runs/{id}` | Run status and the validated receipt |
+| `POST /research/evaluations/runs/{id}/cancel` | Cancel a queued run or request cancellation of an active one |
+
+The registered IDs are `data`, `memory`, `sheet`, `events`, and `replan`. The API and
+Scheduler use the same absolute `DARA_EVAL_ROOT` and need the workbench module in
+their source bundle. The Scheduler writes artifacts under that root's `runs`
+directory. The Excel card also requires `spreadsheet/case.json`,
+`spreadsheet/input.xlsx`, and `DARA_EVAL_SOFFICE`. The catalog explains
+unavailable configuration.
+
+Migration 0029 adds account-scoped run records. The Scheduler runs one offline
+job at a time across enabled instances, with a 150-second subprocess deadline.
+During cancellation it retains the slot until the subprocess exits. On shutdown
+it stops the child and retains the 180-second lease from the time of claim.
+After a restart, queued runs may wait out that lease. The next enabled Scheduler
+records the interrupted run as timed out, or cancelled if cancellation had
+already been requested. Interrupted runs require a fresh submission.
+Completed offline history contains scripted validation receipts.
+
+### Formal evaluation
+
+The internal single-sample API under `/research/evaluations/formal` supports
+catalog, history, detail and cancellation. Its POST `/runs` accepts
+one registered `suite`, `confirm_paid: true` and the `Idempotency-Key` header.
+Read `GET /research/evaluations/formal/catalog` as the signed-in user. Select
+from `benchmarks` and use that entry's `available`, `inputs`, `assessment_kind`
+and `max_model_calls`. The legacy `cards` list and top-level two-call limit
+cover only AppWorld and SpreadsheetBench. The other 22 fixed samples have
+their own limits in [research_benchmarks.py](research_benchmarks.py).
+The solver uses `gpt-6.2-sol` with low reasoning effort. A completed run can
+still have a failed or absent grade. Check `result.grading` for the task and
+`result.assessment` for component checks, pending reviews and their scope.
+Migration 0030 adds the separate formal table.
+
+Formal evaluation is disabled by default. On matching API and Scheduler
+deployments, set `DARA_EVAL_FORMAL_ENABLED=1`, a nonempty JSON array in
+`DARA_EVAL_FORMAL_ACTORS` containing objects with only `scope_id` and
+`actor_id`, and `DARA_EVAL_FORMAL_KEY_ENV` to the name
+`OPENAI_API_KEY` or `OPENAI_OFFICIAL_KEY`. The selected credential is mapped
+only into the solve process. The four samples in `PERSONAL` require the
+`OPENAI_OFFICIAL_KEY` selection. Configure an absolute `DARA_EVAL_ROOT`,
+provide Git in a checkout or the packaged revision marker, and supply
+`DARA_APPWORLD_PYTHON` for AppWorld or
+`DARA_EVAL_SOFFICE` for SpreadsheetBench. The API shows a fixed reason when
+the account or environment is ineligible. A configured Scheduler checks the
+actor allowlist again before execution. See the [benchmark setup and assessment
+guide](../../environments/benchmarks/harness_product/README.md) for simulation
+runtimes, the optional `DARA_METRIC_PYTHON` CSV grader and data requirements.
+
+`DARA_EVAL_FORMAL_MAX_RUNS` defaults to 2 and accepts 1–20. It limits the
+number of distinct formal runs ever admitted by the database. A retry with
+the same key does not reserve another run. Failure and cancellation preserve
+the audit record and reservation. Queued confirmations expire after ten
+minutes. Once claimed, solve and grade each have a 240-second deadline and
+share a 540-second lease. A restart waits out an abandoned claim and records
+the interrupted attempt as ungraded. It never retries a paid attempt.
+
+The solve process creates its own output directory under `DARA_EVAL_ROOT/runs`.
+An independent process grades a verified submission with a key-free environment.
+Both write local artifacts. The API publishes only allowlisted receipt fields,
+and accepts a grade only if it matches the registered suite, task and model
+submission digest. Formal runs do not publish a leaderboard entry.

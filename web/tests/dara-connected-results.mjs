@@ -17,6 +17,102 @@ const fullText="/conversations/saved-chat/messages/saved-turn:assistant/artifact
 const reply = { id: "saved-turn:assistant", position: 1, version: 1, kind: "assistant", status: "succeeded",
   text: "这是已保存的回复。", reply_to: user.id, preview_truncated: true, full_text_url: fullText };
 
+test("standalone data failure codes show one safe reason and one pair of existing actions", async t => {
+  const browser = await chromium.launch({ executablePath: process.env.DARA_CHROMIUM });
+  t.after(() => browser.close());
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const page = await context.newPage();
+  page.setDefaultTimeout(10_000);
+  const base = "/conversations/saved-chat";
+  const raw = "RAW_FIXTURE_PRIVATE_PROVIDER_ERROR";
+  const turns = [
+    { key: "verify", mode: "analysis", code: "verification_failed", title: "结果未通过核验", hint: /核对源表/ },
+    { key: "model", mode: "transform", code: "model_error", title: "模型执行出错", hint: /模型连接/ },
+    { key: "budget", mode: "analysis", code: "budget_exhausted", title: "本次运行已达到预算上限", hint: /缩小数据范围/ },
+    { key: "legacy", mode: "analysis" },
+    { key: "unknown", mode: "analysis", code: "__proto__" },
+    { key: "workflow", mode: "analysis", code: "verification_failed", workflow: "existing-flow" },
+    { key: "search", mode: "text", code: "model_error", search: { phase: "failed", queries: [], sources: [] } },
+    { key: "unavailable", mode: "analysis", code: "budget_exhausted", status: "unavailable" },
+  ];
+  const items = turns.flatMap(({ key, mode, code, title, workflow, search, status }, position) => [
+    { id: key + ":user", kind: "user", position: position + 1, version: 1, text: "请求 " + key, mode, workflow_id: workflow },
+    { id: key + ":assistant", kind: "assistant", position: position + 1, version: 1, reply_to: key + ":user",
+      status: status ?? "failed", task_id: status === "unavailable" ? undefined : key + "-task", failure_code: code,
+      text: title ? raw : undefined, search_trace: search },
+  ]);
+  const requests = [];
+  await page.addInitScript(() => {
+    sessionStorage.setItem("daraos-harness-session", "data-failure-fixture");
+    localStorage.setItem("daraos-harness-theme:data-failure-fixture", "dark");
+  });
+  await context.route("**/*", route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    if (url.origin !== origin) return route.abort();
+    if (!url.pathname.startsWith("/api/harness/")) return route.continue();
+    const path = decodeURIComponent(url.pathname.slice("/api/harness".length));
+    if (path.startsWith("/tasks/") || request.method() !== "GET") requests.push([request.method(), path]);
+    if (path === base + "/messages/verify:user/retry") return route.fulfill({ status: 503, json: { message: raw } });
+    const records = {
+      "/me/session": { account_id: "data-failure-fixture" },
+      "/me": { nickname: "验收身份" },
+      "/conversations": { items: [conversation] },
+      [base]: conversation,
+      [base + "/messages"]: { items: url.searchParams.has("after") ? [] : items, after: "cursor" },
+      [base + "/data-workflows/existing-flow"]: { id: "existing-flow", phase: "failed", transform_status: "succeeded",
+        transform_task_id: "prep-task", analysis_status: "failed", analysis_task_id: "workflow-task",
+        analysis_error: { code: "verification_failed", message: "已有工作流失败提示" } },
+      "/conversations/dara": { id: "dara-1", title: "Dara", kind: "dara", pinned: false },
+      "/projects": { items: [] },
+      "/dialogue/skills": { items: [] },
+      "/tasks/verify-task": { status: "failed", goal: "示例分析", error: { message: raw },
+        pending_approvals: [], unsettled_actions: [] },
+    };
+    return route.fulfill(records[path] ? { json: records[path] } : { status: 404, json: {} });
+  });
+
+  await page.goto(origin + "/chat/saved-chat");
+  await page.getByText("已有工作流失败提示", { exact: true }).waitFor();
+  assert.equal(await page.locator(".dara-workspace").getAttribute("data-theme"), "dark");
+  assert.equal(await page.locator(".dara-data-failure").count(), 3);
+  assert.equal(await page.getByText("任务失败", { exact: true }).count(), 2);
+  await page.getByText("内容不可用", { exact: true }).waitFor();
+  assert.equal(await page.getByText(raw, { exact: true }).count(), 0);
+  assert.deepEqual(requests, []);
+  for (const { key, title, hint } of turns.filter(item => item.title)) {
+    const card = page.getByRole("group", { name: title, exact: true });
+    await card.getByText(hint).waitFor();
+    const turn = page.locator(".dara-turn").filter({ has: card });
+    const details = turn.getByRole("button", { name: "任务详情", exact: true });
+    const retry = turn.getByRole("button", { name: "重试", exact: true });
+    assert.equal(await details.count(), 1);
+    assert.equal(await retry.count(), 1);
+    assert.equal((await details.boundingBox()).y, (await retry.boundingBox()).y);
+    assert.ok(await card.evaluate(el => el.scrollWidth <= el.clientWidth));
+    if (process.env.DARA_FAILURE_EVIDENCE) await card.screenshot({ path: join(process.env.DARA_FAILURE_EVIDENCE, key + "-failure.png") });
+  }
+  const verification = page.getByRole("group", { name: "结果未通过核验", exact: true });
+  await verification.getByRole("button", { name: "任务详情", exact: true }).click();
+  const panel = page.getByRole("dialog", { name: "任务详情", exact: true });
+  await panel.getByText("结果未通过核验", { exact: true }).waitFor();
+  assert.equal(await panel.getByText(raw, { exact: true }).count(), 0);
+  await panel.getByRole("button", { name: "关闭弹窗" }).click();
+  const [retryResponse] = await Promise.all([
+    page.waitForResponse(response => response.request().method() === "POST" &&
+      decodeURIComponent(new URL(response.url()).pathname).endsWith(base + "/messages/verify:user/retry")),
+    verification.getByRole("button", { name: "重试", exact: true }).click(),
+  ]);
+  assert.equal(retryResponse.status(), 503);
+  await page.getByRole("alert").filter({ hasText: "暂时无法重试，请稍后再试。" }).waitFor();
+  assert.equal(await page.getByText(raw).count(), 0);
+  assert.deepEqual(requests, [["GET", "/tasks/verify-task"], ["POST", base + "/messages/verify:user/retry"]]);
+  await page.setViewportSize({ width: 1160, height: 880 });
+  await page.getByRole("button", { name: "切换浅色" }).click();
+  assert.equal(await page.locator(".dara-workspace").getAttribute("data-theme"), "light");
+  if (process.env.DARA_FAILURE_EVIDENCE) await verification.screenshot({ path: join(process.env.DARA_FAILURE_EVIDENCE, "verify-light.png") });
+});
+
 test("saved results show only conclusions and let readers open bounded calculation evidence", async t => {
   const browser = await chromium.launch({ executablePath: process.env.DARA_CHROMIUM });
   t.after(() => browser.close());
@@ -103,6 +199,14 @@ test("saved results show only conclusions and let readers open bounded calculati
   await page.getByRole("button", {name:"图表", exact:true}).click();
   const chartDialog = page.getByRole("dialog", {name:"图表"});
   await chartDialog.frameLocator("iframe").getByText("本轮图表", {exact:true}).waitFor();
+  const viewport = page.viewportSize();
+  await page.setViewportSize({ width: 390, height: 850 });
+  const chartRegion = chartDialog.getByRole("region", { name: "图表预览" });
+  assert.ok(await chartRegion.evaluate(el => el.scrollWidth > el.clientWidth));
+  await chartRegion.focus();
+  await page.keyboard.press("ArrowRight");
+  await page.waitForFunction(() => document.querySelector(".dara-chart-scroll").scrollLeft > 0);
+  await page.setViewportSize(viewport);
   await chartDialog.getByRole("button", {name:"关闭弹窗"}).click();
   const chartDownload = page.waitForEvent("download");
   await page.getByRole("button", {name:"下载图表"}).click();

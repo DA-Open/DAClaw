@@ -11,6 +11,14 @@ from ..project_preview import attachment_pin, message_pin, start_preview
 from .dialogue import TableRevisions, _idempotency
 
 
+class RankedPreview(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    column: int = Field(ge=0, lt=8)
+    descending: bool
+    expected_revision: int = Field(ge=1)
+
+
 class ReuseIn(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     text: str = Field(min_length=1, max_length=8000)
@@ -95,8 +103,10 @@ def routes(system):
         return await flows.restart(request.state.actor, cid, flow_id, _idempotency(key), analysis_only=analysis_only)
 
     @router.post("/projects/{pid}/sources/{sid}/preview", status_code=202)
-    async def preview(pid: str, sid: str, request: Request, key: str | None = Header(None, alias="Idempotency-Key")):
-        return await start_preview(system, request.state.actor, pid, sid, _idempotency(key) if key is not None else None)
+    async def preview(pid: str, sid: str, request: Request, key: str | None = Header(None, alias="Idempotency-Key"),
+                      ranking: RankedPreview | None = None):
+        return await start_preview(system, request.state.actor, pid, sid, _idempotency(key) if key is not None else None,
+                                   ranking=ranking)
 
     @router.post("/conversations/{cid}/attachments/{aid}/preview", status_code=202)
     async def preview_attachment(cid: str, aid: str, request: Request, key: str | None = Header(None, alias="Idempotency-Key")):

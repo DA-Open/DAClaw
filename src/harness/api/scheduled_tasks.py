@@ -8,6 +8,44 @@ from .errors import ApiError
 from .local_devices import _evidence_key
 
 
+async def _pause_and_confirm(tasks, actor, expected, spec, clock):
+    """Only replan past scheduler ticks. Never replace a concurrent user edit."""
+    from ..contracts import InvalidTransition, canonical_hash
+    from ..cross_app import Change, Conflict, Resource, Snapshot, Unconfirmed, reconcile
+
+    identifier = expected["id"]
+    latest = expected
+
+    async def read(owner):
+        nonlocal latest
+        latest = await tasks.get(owner, identifier)
+        if any(latest[k] != expected[k] for k in TaskSpec.model_fields):
+            raise InvalidTransition("任务内容已变化，请核对后重新暂停。")
+        return Snapshot(canonical_hash(latest), latest["status"])
+
+    async def pause(owner, revision, value, key):
+        if value != "paused" or revision != canonical_hash(latest):
+            raise Conflict
+        try:
+            await tasks.edit(owner, identifier, spec, True, clock(), expected=latest)
+        except InvalidTransition:
+            if await tasks.get(owner, identifier) == latest:
+                raise
+            raise Conflict from None
+
+    async def plan(view):
+        return Change("schedule", "paused")
+
+    try:
+        await reconcile(actor, "pause:" + identifier, {"schedule": Resource(read, pause)}, plan,
+                        lambda view: view["schedule"].value in {"paused", "completed"},
+                        permitted=lambda owner, name, op: owner == actor and name == "schedule",
+                        max_steps=3)
+    except (TimeoutError, ConnectionError, Unconfirmed, RuntimeError) as exc:
+        raise InvalidTransition("暂时无法确认暂停结果，请刷新任务列表。") from exc
+    return latest
+
+
 def routes(system):
     router = APIRouter(prefix="/me/scheduled-tasks")
     tasks = system.scheduled_tasks
@@ -87,6 +125,9 @@ def routes(system):
                 await runner.require_model(actor, spec.model_profile_id)
         if spec.kind == "local_workspace" and (payload.paused is False or (changes and payload.paused is not True)):
             await require_local_account(request)
+        if (payload.paused is True and not changes and not spec.delivery.feishu
+                and spec.kind != "local_workspace" and expected["status"] == "enabled"):
+            return await _pause_and_confirm(tasks, actor, expected, spec, runner.clock)
         baseline = None
         reset_baseline = (spec.source != previous.source or spec.schedule != previous.schedule
                           or (payload.paused is False and expected["status"] == "paused"))

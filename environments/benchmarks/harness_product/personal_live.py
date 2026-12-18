@@ -1,0 +1,171 @@
+"""Run proactive benchmark environments with explicitly injected Dara models."""
+import asyncio
+from collections import Counter
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from harness.contracts import Acceptance, ContextBundle, RemainingBudget
+from harness.proactive_progress import observation_key, terminal_state
+
+from .interactive_worker import native_context
+from .personal_p1 import _pinned_source
+
+
+_CHILD = Path(__file__).with_name("personal_live_native.py")
+_MAX_WIRE = 4 * 1024 * 1024
+_ROLES = {"pare": {"observe", "user", "execute"}, "halo": {"agent"}}
+
+
+class NativeBudgetExhausted(ValueError):
+    """Combined or simulator-side model budget denied the next request."""
+
+
+def _write(path, data):
+    with path.open("x", encoding="utf-8") as stream:
+        json.dump(data, stream, ensure_ascii=False, allow_nan=False, indent=2)
+
+
+async def _call(child, callbacks, audit, cap, counts):
+    while line := await child.stdout.readline():
+        view = json.loads(line)
+        if not isinstance(view, dict):
+            raise RuntimeError("malformed native model turn")
+        role = view.get("role")
+        if (view.get("type") != "turn" or not isinstance(role, str) or role not in callbacks
+                or not isinstance(view.get("messages"), list)):
+            raise RuntimeError("invalid or unexpected native model turn")
+        request = {"role": role, "number": counts[role] + 1, "request_sha256": sha256(line).hexdigest(),
+                   "observation_sha256": observation_key(role, view)}
+        try:
+            if sum(counts.values()) >= cap:
+                raise NativeBudgetExhausted("native model callback cap exhausted")
+            counts[role] += 1
+            reply = await callbacks[role](view)
+        except NativeBudgetExhausted:
+            request["outcome"] = "budget_stop"
+            audit.write(json.dumps(request) + "\n")
+            audit.flush()
+            child.stdin.write(b'{"stop":"model_call_budget"}\n')
+            await child.stdin.drain()
+            return await child.wait()
+        except Exception as exc:
+            request["outcome"] = "callback_error"
+            audit.write(json.dumps(request) + "\n")
+            audit.flush()
+            raise RuntimeError(f"{role} callback failed ({type(exc).__name__})") from exc
+        if not isinstance(reply, str) or not reply.strip() or len(reply.encode("utf-8")) > _MAX_WIRE // 2:
+            raise RuntimeError("expected a bounded nonempty text reply")
+        request["outcome"] = "reply"
+        audit.write(json.dumps(request) + "\n")
+        audit.flush()
+        child.stdin.write(json.dumps({"text": reply}, ensure_ascii=False).encode("utf-8") + b"\n")
+        await child.stdin.drain()
+    return await child.wait()
+
+
+async def run_live(dataset, data, out, *, case, callbacks, native_python=None, repeat=1, max_calls=100,
+                   max_turns=10, timeout=240, pare_execute_iterations=1):
+    """Select one published case and repeat fresh native runs.
+
+    Callbacks accept a role and role-local messages, and return native-protocol text.
+    The selected case, private oracle, and scoring artifacts never enter callback payloads.
+    """
+    if (dataset not in _ROLES or set(callbacks) != _ROLES[dataset] or not all(map(callable, callbacks.values()))
+            or not isinstance(case, str) or not case or len(case) > 300
+            or any(type(value) is not int or not 1 <= value <= bound for value, bound in
+                   ((repeat, 20), (max_calls, 500), (max_turns, 100), (timeout, 3600)))):
+        raise ValueError("invalid proactive benchmark selection or limits")
+    if type(pare_execute_iterations) is not int or not 1 <= pare_execute_iterations <= 20:
+        raise ValueError("PARE execute iterations must be between 1 and 20")
+    data, out = Path(data).resolve(strict=True), Path(out).resolve()
+    source = _pinned_source(dataset, data).resolve(strict=True)
+    if out.is_relative_to(data) or out.is_relative_to(source):
+        raise ValueError("write results outside the public input directory")
+    if native_python is None:
+        import sys
+        native_python = sys.executable
+    binary = Path(native_python).resolve(strict=True)
+    out.mkdir(parents=True, exist_ok=False)
+    env = {key: os.environ[key] for key in ("SYSTEMROOT", "WINDIR") if key in os.environ}
+    trials = []
+    for index in range(repeat):
+        trial = out / f"trial-{index:03}"
+        trial.mkdir()
+        receipt = trial / "native.json"
+        counts = Counter()
+        row = {"trial": index, "status": "failed", "path": trial.name}
+        try:
+            with TemporaryDirectory(prefix="dara-proactive-live-") as cwd, (
+                trial / "native.log"
+            ).open("xb") as log, (trial / "model-calls.jsonl").open("x", encoding="utf-8") as audit:
+                settings = (["--pare-execute-iterations", str(pare_execute_iterations)] if dataset == "pare" else [])
+                child = await asyncio.create_subprocess_exec(
+                    str(binary), "-I", "-B", "-X", "utf8", str(_CHILD), dataset, str(source), case,
+                    str(trial), str(max_turns), str(index + 1), *settings, cwd=cwd,
+                    env=env | dict.fromkeys(("TEMP", "TMP", "TMPDIR"), cwd), limit=_MAX_WIRE,
+                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=log,
+                )
+                try:
+                    async with asyncio.timeout(timeout):
+                        code = await _call(child, callbacks, audit, max_calls, counts)
+                finally:
+                    child.stdin.close()
+                    if child.returncode is None:
+                        try:
+                            child.kill()
+                        except ProcessLookupError:
+                            pass
+                        await child.wait()
+            if code or not receipt.is_file():
+                raise RuntimeError(f"native process exit {code}; see native.log")
+            row.update(json.loads(receipt.read_bytes()))
+        except (ValueError, OSError, RuntimeError, TimeoutError) as exc:
+            row["error"] = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
+        if dataset == "pare":
+            complete = row["status"] == "native_evaluated"
+            row["goal_progress"] = terminal_state(
+                ("native_trace", "terminal_state"),
+                {"native_trace": row.get("trace_sha256"), "terminal_state": row.get("terminal_state_sha256")},
+                rejected=complete and row["native_task_success"] is False,
+            )
+        row["model_calls"] = dict(counts)
+        _write(trial / "receipt.json", row)
+        trials.append(row)
+    result = {"dataset": dataset, "case": case, "source_snapshot": source.name,
+              "official_score": None, "trials_requested": repeat,
+              "trials_failed": sum(row["status"] in {"failed", "incomplete", "budget_exhausted"} for row in trials),
+              "trials": trials}
+    _write(out / "run.json", result)
+    return result
+
+
+def dara_text(adapter, *, max_output_tokens=2048):
+    """Preserve the benchmark's text/JSON protocol through Dara's model adapter."""
+    if type(max_output_tokens) is not int or max_output_tokens < 16:
+        raise ValueError("invalid output token limit")
+    output_limit = max_output_tokens
+
+    async def choose(view, *, worker_context=None, max_output_tokens=None):
+        messages = view["messages"]
+        if not messages or any(
+            row["role"] not in ("system", "user", "assistant") or not isinstance(row["content"], str)
+            for row in messages
+        ):
+            raise ValueError("unexpected message in text-only proactive model protocol")
+        goal = "Follow the simulated environment protocol."
+        context = (native_context(worker_context, messages, [], goal) if worker_context is not None else ContextBundle(
+            task_id="proactive-" + view["role"], goal=goal,
+            acceptance=Acceptance(), messages=messages, tool_specs=[],
+            remaining_budget=RemainingBudget(model_calls=1, tool_calls=0, total_tokens=output_limit,
+                                             seconds=0, fraction=1),
+        ))
+        cap = min(output_limit, max_output_tokens or output_limit)
+        step = await adapter.next_step(context, max_output_tokens=cap)
+        if step.tool_calls or step.candidate is None:
+            raise ValueError("expected a native-protocol text reply")
+        return (step.candidate.summary, step) if worker_context is not None else step.candidate.summary
+
+    return choose

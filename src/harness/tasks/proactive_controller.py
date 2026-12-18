@@ -19,6 +19,7 @@ from ..contracts import (
     TaskRef, TaskRequest, TaskStatus, TriggerType, Usage, utcnow,
 )
 from ..proactive_types import DataEvent, default_daily_budget
+from ..proactive_progress import verified_terminal_task
 from ..personal.calendar_admission import decide_personal
 from ..personal.calendar_types import PersonalWindowEvent
 
@@ -98,7 +99,7 @@ def daily_budget_reached(used: Usage, budget: Usage) -> bool:
 def decide(sub, event, tasks, records, daily_usage, now, scope_limit, allowed):
     data = card_trigger_data(event)
     own = [t for t in tasks if t.subscription_id == sub.id]
-    success = {t.id: t for t in own if t.status == TaskStatus.SUCCEEDED}
+    success = {t.id for t in own if verified_terminal_task(t)}
     prior = [r for r in records if r.task_id in success]
     decision, reason, kind = "admit", "new_version", "diff" if prior else "baseline"
     if not active(sub, now):

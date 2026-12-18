@@ -1015,6 +1015,7 @@ daytona = [
 ]
 dev = [
     { name = "debugpy" },
+    { name = "lxml" },
     { name = "mcp" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
@@ -1041,11 +1042,17 @@ harness = [
     { name = "uvicorn", extra = ["standard"] },
 ]
 harness-macos = [
+    { name = "lxml" },
     { name = "pandas", marker = "sys_platform == 'darwin'" },
+    { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "scipy", version = "1.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "tzdata", marker = "sys_platform == 'darwin'" },
 ]
 harness-windows = [
+    { name = "lxml" },
     { name = "pandas", marker = "sys_platform == 'win32'" },
+    { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "scipy", version = "1.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "tzdata", marker = "sys_platform == 'win32'" },
 ]
 homeassistant = [
@@ -1187,8 +1194,11 @@ requires-dist = [
     { name = "jinja2", specifier = ">=3.1.5,<4" },
     { name = "jsonschema", marker = "extra == 'harness'", specifier = ">=4,<5" },
     { name = "lark-oapi", marker = "extra == 'feishu'", specifier = ">=1.5.3,<2" },
+    { name = "lxml", marker = "extra == 'harness-macos'", specifier = ">=6,<7" },
+    { name = "lxml", marker = "extra == 'harness-windows'", specifier = ">=6,<7" },
     { name = "markdown", marker = "extra == 'matrix'", specifier = ">=3.6,<4" },
     { name = "mautrix", extras = ["encryption"], marker = "extra == 'matrix'", specifier = ">=0.20,<1" },
+    { name = "lxml", marker = "extra == 'dev'", specifier = ">=6,<7" },
     { name = "mcp", marker = "extra == 'dev'", specifier = ">=1.2.0,<2" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = ">=1.2.0,<2" },
     { name = "mistralai", marker = "extra == 'mistral'", specifier = ">=2.3.0,<3" },
@@ -1224,6 +1234,8 @@ requires-dist = [
     { name = "pyyaml", specifier = ">=6.0.2,<7" },
     { name = "requests", specifier = ">=2.33.0,<3" },
     { name = "rich", specifier = ">=14.3.3,<15" },
+    { name = "scipy", marker = "extra == 'harness-macos'", specifier = ">=1.15,<2" },
+    { name = "scipy", marker = "extra == 'harness-windows'", specifier = ">=1.15,<2" },
     { name = "simple-term-menu", marker = "extra == 'cli'", specifier = ">=1.0,<2" },
     { name = "slack-bolt", marker = "extra == 'messaging'", specifier = ">=1.18.0,<2" },
     { name = "slack-bolt", marker = "extra == 'slack'", specifier = ">=1.18.0,<2" },

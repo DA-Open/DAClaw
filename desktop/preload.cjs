@@ -18,6 +18,13 @@ if (process.isMainFrame) {
     macOS: process.platform === 'darwin',
     managedLocal: process.argv.includes('--dara-managed-local'),
     capabilities: () => ipcRenderer.invoke('dara:desktop-capabilities'),
+    async pickEvaluationFolder(purpose) {
+      try {
+        return await ipcRenderer.invoke('dara:pick-evaluation-folder', purpose);
+      } catch {
+        throw new Error('无法选择评测目录。');
+      }
+    },
     login: (token, remember) => ipcRenderer.invoke('dara:session-login', token, remember),
     restore: () => ipcRenderer.invoke('dara:session-restore'),
     forget: () => ipcRenderer.invoke('dara:session-forget'),

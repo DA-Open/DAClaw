@@ -193,7 +193,9 @@ class LoopbackPersonalSession:
         method = scope["method"]
         # The managed preview routes browser login to the private database. Its API
         # validates the OAuth session itself; never translate this cookie into the owner bearer.
-        if self.web_login and (scope["path"].startswith("/auth/feishu/") or
+        native = b"Bearer dara-native-"
+        if self.web_login and (auth.startswith(native) or headers.get(b"x-dara-user-authorization", b"").startswith(native)
+                               or scope["path"].startswith("/auth/feishu/") or
                                (not auth and not scope["path"].startswith("/me/browser-") and
                                 re.search(rb"(?:^|;\s*)dara_web_session=", headers.get(b"cookie", b"")))):
             await self.personal(scope, receive, send)

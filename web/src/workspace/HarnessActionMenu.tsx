@@ -13,27 +13,47 @@ export function HarnessActionMenu({ label, disabled, children, onOpenChange }: {
 
   useLayoutEffect(() => {
     const popup = menu.current;
-    if (!open || !popup) return;
+    const anchor = button.current;
+    if (!open || !popup || !anchor) return;
+    const viewport = window.visualViewport;
+    const margin = 8;
+    const gap = 4;
     const position = () => {
-      const anchor = button.current;
-      if (!anchor) return;
+      const left = (viewport?.offsetLeft ?? 0) + margin;
+      const top = (viewport?.offsetTop ?? 0) + margin;
+      const right = left + (viewport?.width ?? document.documentElement.clientWidth) - 2 * margin;
+      const bottom = top + (viewport?.height ?? window.innerHeight) - 2 * margin;
+      popup.style.maxWidth = Math.max(0, right - left) + "px";
+      popup.style.maxHeight = Math.max(0, bottom - top) + "px";
+      const { width, height } = popup.getBoundingClientRect();
+      // beforetoggle can commit React state while the native popover still has no box.
+      if (!width || !height) return;
       const rect = anchor.getBoundingClientRect();
-      const width = popup.offsetWidth, height = popup.offsetHeight;
-      const beside = rect.right + width + 12 <= document.documentElement.clientWidth && !anchor.closest("dialog");
-      const y = beside ? rect.top : rect.bottom + height + 12 <= window.innerHeight ? rect.bottom + 4 : rect.top - height - 4;
-      popup.style.left = Math.max(8, beside ? rect.right + 4 : rect.right - width) + "px";
-      popup.style.top = Math.max(8, Math.min(y, window.innerHeight - height - 8)) + "px";
+      const beside = rect.right + gap + width <= right && !anchor.closest("dialog");
+      const below = rect.bottom + gap + height <= bottom;
+      const x = beside ? rect.right + gap : rect.right - width;
+      const y = beside ? rect.top : below ? rect.bottom + gap : rect.top - height - gap;
+      popup.style.left = Math.max(left, Math.min(x, right - width)) + "px";
+      popup.style.top = Math.max(top, Math.min(y, bottom - height)) + "px";
+      if (!popup.hasAttribute("data-positioned")) {
+        popup.setAttribute("data-positioned", "");
+        popup.querySelector<HTMLElement>('[role="menuitem"]:not(:disabled)')?.focus({preventScroll: true});
+      }
     };
     position();
-    popup.querySelector<HTMLElement>('[role="menuitem"]:not(:disabled)')?.focus({preventScroll: true});
     const observer = new ResizeObserver(position);
     observer.observe(popup);
     window.addEventListener("scroll", position, true);
     window.addEventListener("resize", position);
+    viewport?.addEventListener("resize", position);
+    viewport?.addEventListener("scroll", position);
     return () => {
+      popup.removeAttribute("data-positioned");
       observer.disconnect();
       window.removeEventListener("scroll", position, true);
       window.removeEventListener("resize", position);
+      viewport?.removeEventListener("resize", position);
+      viewport?.removeEventListener("scroll", position);
     };
   }, [open]);
 

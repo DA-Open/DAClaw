@@ -17,6 +17,7 @@ type DesktopBridge = {
   login(token: string, remember: boolean): Promise<boolean>;
   restore(): Promise<string | null>;
   forget(): Promise<void>;
+  pickEvaluationFolder?(kind: "dataset" | "output" | "download"): Promise<{ ref: string; label: string } | null>;
   notifyConversation(message: { conversationId: string; messageId?: string }): void;
 };
 

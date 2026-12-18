@@ -6,6 +6,13 @@ const { parseArgs } = require('node:util');
 const { localOriginFor, parseLaunchArgs, readConfig, trustedAppPage } = require('./contract.cjs');
 
 const systemEnvironment = ['SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP', 'LOCALAPPDATA', 'USERPROFILE'];
+const evaluationKeyNames = new Set(['OPENAI_API_KEY', 'OPENAI_OFFICIAL_KEY']);
+const evaluationPaths = [
+  'DARA_EVAL_SOFFICE', 'DARA_APPWORLD_PYTHON', 'DARA_EVAL_SHEET_GRADER', 'DARA_EVAL_GAIA2_PYTHON',
+  'DARA_EVAL_GAIA2_CLOCK', 'DARA_EVAL_TAU2_PYTHON', 'DARA_EVAL_MAB_PYTHON', 'DARA_EVAL_NODE',
+  'DARA_EVAL_PARE_PYTHON', 'DARA_EVAL_HALO_PYTHON', 'DARA_METRIC_PYTHON',
+  'DARA_EVAL_APPWORLD_GRADER', 'DARA_EVAL_APPWORLD_GRADER_SHA256', 'DARA_EVAL_GAIA2_ARCHIVE',
+];
 
 function desktopLaunch(args, { packaged, executable, localAppData, environment, platform = process.platform, resourcesPath }) {
   if (!packaged || args.some((arg) => arg === '--config' || arg.startsWith('--config='))) {
@@ -31,6 +38,25 @@ function desktopLaunch(args, { packaged, executable, localAppData, environment, 
   const env = {};
   for (const name of mac ? ['HOME', 'TMPDIR', 'USER', 'LOGNAME'] : systemEnvironment) {
     if (environment[name]) env[name] = environment[name];
+  }
+  const evaluationKey = environment.DARA_EVAL_FORMAL_KEY_ENV;
+  // Carry the same explicit public hostname list as the web service, never its proxy or keys.
+  const modelHosts = environment.DARAOS_HARNESS_MODEL_PUBLIC_DNS_HOSTS;
+  if (modelHosts && /^[a-z0-9., -]{1,2048}$/i.test(modelHosts)) {
+    env.DARAOS_HARNESS_MODEL_PUBLIC_DNS_HOSTS = modelHosts;
+  }
+  if (environment.DARA_EVAL_LOCAL_ENABLED === '1') {
+    env.DARA_EVAL_LOCAL_ENABLED = '1';
+    for (const name of evaluationPaths) {
+      if (typeof environment[name] === 'string' && environment[name].trim()) env[name] = environment[name];
+    }
+    if (environment.DARA_EVAL_DATASCI_RUNTIME === 'wsl-ubuntu-docker') {
+      env.DARA_EVAL_DATASCI_RUNTIME = 'wsl-ubuntu-docker';
+    }
+    if (evaluationKeyNames.has(evaluationKey)) {
+      env.DARA_EVAL_FORMAL_KEY_ENV = evaluationKey;
+      if (environment[evaluationKey]) env[evaluationKey] = environment[evaluationKey];
+    }
   }
   if (mac) env.LANG = 'en_US.UTF-8';
   env.PATH = mac ? '/usr/bin:/bin:/usr/sbin:/sbin' : [path.dirname(python), path.join(environment.SYSTEMROOT || 'C:\\Windows', 'System32')].join(path.delimiter);

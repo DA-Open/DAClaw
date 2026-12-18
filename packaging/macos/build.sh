@@ -26,7 +26,7 @@ ditto desktop/node_modules/electron/dist/Electron.app "$bundle"
 resources="$bundle/Contents/Resources"
 rm "$resources/default_app.asar"
 mkdir "$resources/app"
-cp desktop/{main,bridge,local-runtime,contract,credentials,preload,updates,update-ui,update-windows}.cjs "$resources/app/"
+cp desktop/{main,bridge,local-runtime,contract,credentials,preload,evaluation-folder,updates,update-ui,update-windows}.cjs "$resources/app/"
 node -e 'const pkg=require("./desktop/package.json");require("fs").writeFileSync(process.argv[1], JSON.stringify({name:pkg.name,main:pkg.main,productName:"DaraOS",version:process.env.VITE_DARA_RELEASE_VERSION}))' "$resources/app/package.json"
 mv "$bundle/Contents/MacOS/Electron" "$bundle/Contents/MacOS/DaraOS"
 python3 packaging/macos/info.py "$bundle" "$version"
@@ -36,8 +36,13 @@ mv web-dist "$root/"
 cp LICENSE daclaw_constants.py "$root/app/"
 cp -R agent/{data_agent,__init__.py} "$root/app/agent/"
 cp tools/{patch_parser,__init__}.py "$root/app/tools/"
-cp scripts/harness/{desktop_*,local_*,personal_device_bridge,remote_folder_bridge}.py "$root/app/scripts/harness/"
+cp scripts/harness/{desktop_*,local_*,personal_device_bridge,remote_folder_bridge,evaluation_downloads}.py "$root/app/scripts/harness/"
+cp scripts/harness/evaluation_downloads_sources.json "$root/app/scripts/harness/"
 cp -R src/harness "$root/app/src/"
+mkdir -p "$root/app/environments/benchmarks" "$root/app/packaging/release"
+cp -R environments/benchmarks/harness_product "$root/app/environments/benchmarks/"
+cp packaging/release/candidate-version.txt "$root/app/packaging/release/"
+printf '%s\n' "$sha" > "$root/app/benchmark-revision.txt"
 
 # Copy a relocatable, managed interpreter. The target computer needs no development tools.
 uv python install 3.13.13 --install-dir "$work/cpython" --no-bin
@@ -67,7 +72,23 @@ name="DaraOS-$version-macOS-$arch"
 mkdir "$work/image"
 mv "$bundle" "$work/image/"
 ln -s /Applications "$work/image/Applications"
-hdiutil create -quiet -volname DaraOS -srcfolder "$work/image" -format UDZO "$out/$name.dmg"
+# A failed diskimages-helper can leave its target behind on hosted runners.
+# Retry only creation. Never reuse a partial image or skip verification.
+du -sh "$work/image"
+df -h "$out"
+for attempt in 1 2 3; do
+  image="$work/image-$attempt.dmg"
+  echo "Creating $name.dmg (attempt $attempt)"
+  if hdiutil create -volname DaraOS -srcfolder "$work/image" -format UDZO "$image"; then
+    mv "$image" "$out/$name.dmg"
+    break
+  fi
+  if [[ "$attempt" == 3 ]]; then
+    echo "DMG creation failed after $attempt attempts" >&2
+    exit 1
+  fi
+  sleep "$((attempt * 5))"
+done
 hdiutil verify "$out/$name.dmg"
 mkdir "$work/installed 跨平台"
 mkdir "$work/mount"

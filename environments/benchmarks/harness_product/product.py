@@ -1,35 +1,46 @@
 """Send an unlabelled case through authenticated Harness API and Workers."""
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import ipaddress
 import json
-import secrets
+import os
+import re
 import time
 from urllib.parse import urlsplit
 
 import httpx
 from openai import AsyncOpenAI
 
-from harness.api.app import create_app
-from harness.api.auth import TokenAuth, token_digest
-from harness.app import build_system
-from harness.config import HarnessConfig
-from harness.contracts import Limits
-from harness.runtime.models import ScriptedModelAdapter
+from harness.contracts import EventType, Limits
+from harness.evaluation_profile import isolated_profile, solver_relay, solver_settings
+from harness.runtime.models import ScriptedModelAdapter, create_adapter
 from harness.runtime.models.base import ModelError
 from harness.runtime.models.config import ModelConfig
 from harness.runtime.models.openai_chat import OpenAIChatAdapter
 
 from . import demo
+from .session import ACTOR as ACTOR, SCOPE, product_session
 
 
-SCOPE = "harness-product-bench"
-ACTOR = "fixture-owner"
 LIMIT_TOOLS = 24
 LIMIT_SECONDS = 90
 LIMIT_TOKENS = 24_000
+
+_attempt_log = ContextVar("formal_attempt_log", default=None)
+
+
+@contextmanager
+def track_attempts(out):
+    """One solve can use several roles. Persist only request hashes across interruptions."""
+    with (out / "attempts.txt").open("x", encoding="ascii", buffering=1) as stream:
+        token = _attempt_log.set(stream)
+        try:
+            yield
+        finally:
+            _attempt_log.reset(token)
 
 
 def digest(body):
@@ -76,16 +87,46 @@ class RecordingModel:
         self.calls.append(record)
         if leaked:
             raise ModelError("benchmark labels must not reach model input")
+        if (stream := _attempt_log.get()) is not None:
+            stream.write(record["sha256"] + "\n")
         try:
             step = await self.adapter.next_step(context, max_output_tokens=max_output_tokens)
         except ModelError as exc:
             record["retryable_error"] = exc.retryable
+            record["http_status"] = exc.status_code
+            if exc.status_code == 429 and any(code in str(exc) for code in (
+                    "insufficient_quota", "credit_balance_exhausted")):
+                record["provider_failure"] = "insufficient_quota"
             raise
         return step
 
 
+FORMAL_MODEL, FORMAL_EFFORT = solver_settings()
+
+
+def formal_config():
+    # Same explicit choice as the managed runner. Never switch accounts on failure.
+    key_env = os.environ.get("DARA_EVAL_FORMAL_KEY_ENV", "OPENAI_API_KEY")
+    if key_env not in {"OPENAI_API_KEY", "OPENAI_OFFICIAL_KEY"}:
+        raise ValueError("unsupported formal GPT credential selection")
+    relay = solver_relay()
+    return ModelConfig(provider="custom" if relay else "openai", base_url=relay,
+                       api_key_env=key_env, model=FORMAL_MODEL, timeout_sec=60,
+                       max_output_tokens=4096, max_retries=0, reasoning_effort=FORMAL_EFFORT).resolved()
+
+
 @asynccontextmanager
-async def model_for(url, name, limit, fixture):
+async def model_for(url, name, limit, fixture, *, formal_gpt=False):
+    if formal_gpt:
+        if fixture or url is not None or name != FORMAL_MODEL:
+            raise ValueError("formal GPT requires a non-fixture case and the preset endpoint")
+        # The Responses adapter instruments transport only when it owns the SDK.
+        adapter = create_adapter(formal_config())
+        try:
+            yield RecordingModel(adapter, limit, ())
+        finally:
+            await adapter._client.close()
+        return
     if url is None:
         yield RecordingModel(ScriptedModelAdapter(), limit, demo.CANARIES if fixture else ())
         return
@@ -97,10 +138,63 @@ async def model_for(url, name, limit, fixture):
         yield RecordingModel(OpenAIChatAdapter(config, client=sdk), limit, ())
 
 
+def _check_receipt(check):
+    """Keep diagnostic positions, never raw checker messages, data or column names."""
+    row = {"id": check.id, "status": check.status.value, "evidence_refs": check.evidence_refs}
+    if check.status.value != "failed" or check.id not in {"report_numbers", "result_schema", "query_evidence"}:
+        return row
+    text = check.detail or ""
+    if check.id == "query_evidence":
+        row["reason"] = "no_query_reference" if text == "the result cites no query evidence" else "invalid_query_evidence"
+        return row
+    if check.id == "result_schema":
+        field = re.match(r"result does not match the pack schema at "
+                         r"(evidence_refs|artifact_refs|summary|time_intent|memory_refs)(?=[:/])", text)
+        row["reason"] = field[1] if field else "unclassified"
+        return row
+    problem = re.sub(r"^evidence\[\d{1,5}\]: ", "", text)
+    for prefix, reason in (
+        ("CSV output requires exactly one final result query", "csv_query_count"),
+        ("CSV output columns must be ", "csv_columns"),
+        ("CSV output is capped", "csv_truncated"),
+        ("CSV output column ", "csv_blank"),
+        ("CSV stack could not be verified", "csv_stack"),
+        ("CSV append is unverified", "csv_append"),
+    ):
+        if problem.startswith(prefix):
+            row["reason"] = reason
+            return row
+    code = re.search(
+        r"\[(uncited_(?:number|percentage|derived_statistic):(?:ambiguous_cell|no_same_period_cell|no_matching_value)"
+        r"|(?:number|percentage|derived_statistic)_value_mismatch|period_mismatch|invalid_reference"
+        r"|percentage_scale|rounding_difference)\]", text)
+    subcode = re.search(
+        r"\[(misplaced_reference|spelled_out_quantity|answer_section|placeholder_binding|query_evidence_unavailable"
+        r"|reference_column|reference_row|reference_period_column|non_numeric_cell)\]", text)
+    if subcode:
+        row["cause"] = subcode[1]
+    location = re.match(r"(analysis Answer|summary|evidence\[\d{1,5}\]|report)(?=:| )", text)
+    position = re.search(r"\bline (\d{1,7})(?:, column (\d{1,7}))?:", text)
+    row["reason"] = code[1] if code else "unclassified"
+    if location:
+        row["location"] = location[1]
+    if position:
+        row["line"] = int(position[1])
+        if position[2]:
+            row["column"] = int(position[2])
+    return row
+
+
 async def record_task(api, system, report):
     trace = (await api.get(f"/tasks/{report.task_id}/trace")).raise_for_status().json()
     record = trace["task"]
     verifications = await system.repos.verifications.list_for_task(report.task_id)
+    # Public traces omit native usage. Copy counters only from this isolated task.
+    measurements = []
+    for event in await system.repos.events.list(SCOPE, task_id=report.task_id, limit=1000):
+        if event.type == EventType.MODEL_CALL:
+            metrics = event.payload.get("measurement") or {}
+            measurements.append({key: metrics.get(key) for key in ("native_usage", "native_usage_attribution")})
     relevant = {"model_call", "tool_action", "tool_refused", "verification_recorded"}
     steps = [{k: v for k, v in step.items() if k != "error"} for step in trace["steps"] if step["type"] in relevant]
     error = record["error"]
@@ -110,16 +204,28 @@ async def record_task(api, system, report):
         "requested_capability": record["capability_ref"],
         "effective_capability": system.policy.effective_capability(
             SCOPE, record["agent_role"], record["capability_ref"]),
+        "model_measurements": measurements,
         "attempts": trace["attempts"], "usage": trace["usage"], "steps": steps,
         "verification": [{"status": v.status.value, "result_ref": v.result_ref,
-                          "checks": [{"id": ck.id, "status": ck.status.value, "evidence_refs": ck.evidence_refs}
-                                     for ck in v.checks]} for v in verifications],
+                          "checks": [_check_receipt(ck) for ck in v.checks]} for v in verifications],
     }
 
 
 def is_verified(task):
     return any(v["status"] == "passed" and v["result_ref"] == task["result_ref"]
                for v in task["verification"])
+
+
+async def published_reply_text(api, messages_url, reply, result_ref, *, force_full=False):
+    if not force_full and not reply.get("preview_truncated"):
+        return reply.get("text")
+    path = f"{messages_url}/{reply['id']}/artifacts/{result_ref}/view"
+    if reply.get("full_text_url") != path:
+        raise RuntimeError("missing owner-authorized full reply")
+    response = (await api.get(path)).raise_for_status()
+    if response.headers.get("content-type", "").split(";", 1)[0] != "text/plain":
+        raise RuntimeError("expected a plain-text full reply")
+    return response.content.decode("utf-8")
 
 
 async def upload_sources(api, pid, files):
@@ -183,7 +289,7 @@ class ProductCase:
         return workflow
 
     async def turn(self, endpoint, sources, retries):
-        mode = "text" if self.case.suite == "longmemeval" else "analysis"
+        mode = "text" if self.case.suite in {"longmemeval", "trial-text"} else "analysis"
         post = await self.api.post(endpoint + "/messages", headers={"Idempotency-Key": "case-turn"},
                                    json={"mode": mode, "text": self.case.message(),
                                          "source_ids": [row["id"] for row in sources]})
@@ -193,6 +299,8 @@ class ProductCase:
                         else demo.analysis_steps(self.case, sources[0]["path"]))
         task = await self.perform(mode, published["task_id"])
         for attempt in range(retries):
+            if any(c.get("provider_failure") == "insufficient_quota" for c in self.model.calls):
+                break
             if not task["error"] or task["error"]["code"] != "model_error" or not task["error"]["retryable"]:
                 break
             retry_url = f"{endpoint}/messages/{published['reply_id']}/retry"
@@ -215,18 +323,11 @@ class ProductCase:
                      and is_verified(last) and (not self.case.transform or link["phase"] == "succeeded"))
         if not delivered:
             return receipt, None, None
-        text = reply.get("text")
-        if self.case.suite == "dacomp-da" or reply.get("preview_truncated"):
-            path = f"{endpoint}/messages/{reply['id']}/artifacts/{last['result_ref']}/view"
-            if reply.get("full_text_url") != path:
-                raise RuntimeError("missing owner-authorized full reply")
-            response = (await self.api.get(path)).raise_for_status()
-            if response.headers.get("content-type", "").split(";", 1)[0] != "text/plain":
-                raise RuntimeError("expected a plain-text full reply")
-            text = response.content.decode("utf-8")
+        text = await published_reply_text(self.api, endpoint + "/messages", reply, last["result_ref"],
+                                          force_full=self.case.suite == "dacomp-da")
         if not isinstance(text, str) or not text.strip():
             raise RuntimeError("missing published reply text")
-        if self.case.suite == "longmemeval":
+        if self.case.suite in {"longmemeval", "trial-text"}:
             return receipt, None, text
         visible = text.encode("utf-8")
         self.out.joinpath("answer.txt").write_bytes(visible)
@@ -238,6 +339,13 @@ class ProductCase:
         )
         result = (await self.api.get(f"/artifacts/{last['result_ref']}")).raise_for_status()
         self.out.joinpath("report.md").write_bytes(result.content)
+        if self.case.export_csv:
+            from .data_delivery import TableExportUnavailable, export_table
+
+            try:
+                receipt["export"] = await export_table(self.api, last, self.out)
+            except TableExportUnavailable as error:
+                receipt["export"] = {"status": "unavailable", "reason": str(error)}
         return receipt, {"ref": last["result_ref"], "file": "report.md",
                          "sha256": digest(result.content), "bytes": len(result.content)}, None
 
@@ -249,7 +357,8 @@ class ProductCase:
             conversation = {"project_id": project_id}
         else:
             project_id, sources = None, []
-            conversation = {"title": "Isolated timestamped history case"}
+            conversation = {"title": "Isolated benchmark" if self.case.suite == "trial-text"
+                            else "Isolated timestamped history case"}
         opened = (await self.api.post("/conversations", json=conversation)).raise_for_status().json()
         endpoint = f"/conversations/{opened['id']}"
         link = await self.workflow(endpoint, sources) if self.case.transform else await self.turn(endpoint, sources, retries)
@@ -258,33 +367,29 @@ class ProductCase:
                 "link": link, "report": report, "hypothesis": hypothesis}
 
 
-async def run_case(case, out, *, max_calls, retries, url, model_name):
+async def run_case(case, out, *, max_calls, retries, url, model_name, formal_gpt=False,
+                   token_budget=LIMIT_TOKENS, time_budget=LIMIT_SECONDS):
     started = time.monotonic()
     out.mkdir()
     input_hash, sources = case.fingerprint()
-    evidence = {"input_sha256": input_hash, "sources": sources, "cost_usd": None,
+    evidence = {"product_profile": isolated_profile().model_dump(mode="json"),
+                "input_sha256": input_hash, "sources": sources, "cost_usd": None,
                 "cost_status": "provider billing unavailable",
-                "track": "reference-text" if case.suite == "longmemeval" else "authorized-project-data"}
-    limits = Limits(max_model_calls=max_calls, max_total_tokens=LIMIT_TOKENS,
-                    max_tool_calls=LIMIT_TOOLS, timeout_sec=LIMIT_SECONDS)
+                "track": {"longmemeval": "reference-text", "trial-text": "benchmark-text"}.get(
+                    case.suite, "authorized-project-data")}
+    if formal_gpt:
+        evidence.update(model=FORMAL_MODEL, reasoning_effort=FORMAL_EFFORT,
+                        credential_env=formal_config().api_key_env)
+    limits = Limits(max_model_calls=max_calls, max_total_tokens=token_budget,
+                    max_tool_calls=LIMIT_TOOLS, timeout_sec=time_budget)
+    evidence["limits"] = limits.model_dump(mode="json")
     with TemporaryDirectory(prefix="runtime-", dir=out) as directory:
         root = Path(directory).resolve()
-        config = HarnessConfig(artifact_root=root / "artifacts", data_version_root=root / "versions",
-                               default_limits=limits, model_call_measurement=True, max_attempts=1,
-                               feishu_app_id_env="DARA_BENCH_UNUSED_FEISHU_ID",
-                               feishu_app_secret_env="DARA_BENCH_UNUSED_FEISHU_SECRET")
-        token = secrets.token_urlsafe(24)
-        auth = TokenAuth([{"scope_id": SCOPE, "actor_id": ACTOR, "sha256": token_digest(token)}])
-        async with model_for(url, model_name, max_calls, url is None) as model:
-            system = build_system(config, model, policy_spec={
-                "users": {SCOPE: {"main": {"paths": [str(root)]}}},
-                "disabled_tools": ["feishu.send_message"],
-            })
-            app = create_app(system, auth)
-            async with system.lifespan(), httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
-                base_url="http://product-benchmark.invalid", headers={"Authorization": f"Bearer {token}"},
-                trust_env=False) as api:
-                runner = ProductCase(case, api, system, model, out, fixture=url is None)
+        fixture = url is None and not formal_gpt
+        async with model_for(url, model_name, max_calls, fixture, formal_gpt=formal_gpt) as model:
+            async with product_session(root, model, limits=limits) as (system, api, routes):
+                evidence["product_routes"] = routes
+                runner = ProductCase(case, api, system, model, out, fixture=fixture)
                 try:
                     evidence.update(await runner.execute(retries))
                 except Exception as exc:
@@ -310,6 +415,15 @@ async def run_case(case, out, *, max_calls, retries, url, model_name):
 
 def result_status(evidence):
     if evidence.get("report") is not None or evidence.get("hypothesis") is not None:
+        routes = set(evidence.get("product_routes", ()))
+        submit = {"POST /conversations/{cid}/messages", "POST /conversations/{cid}/data-workflows"}
+        readback = {"POST /conversations", "GET /conversations/{cid}/messages", "GET /tasks/{task_id}/trace"}
+        tasks = evidence.get("tasks")
+        if (not routes.intersection(submit) or not readback <= routes or not tasks
+                or tasks[-1]["status"] != "succeeded" or not is_verified(tasks[-1])):
+            return "failed"
+        if ((evidence.get("receipt") or {}).get("export") or {}).get("status") == "unavailable":
+            return "failed"
         return "delivered"
     last = evidence["tasks"][-1] if evidence["tasks"] else None
     if last and last["status"] == "cancelled":

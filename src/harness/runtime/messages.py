@@ -67,15 +67,40 @@ class _Msg(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-ANALYSIS_SUBMIT_RESULT_SPEC = SUBMIT_RESULT_SPEC.model_copy(update={
+CURRENT_ANALYSIS_SUBMIT_RESULT_SPEC = SUBMIT_RESULT_SPEC.model_copy(update={
+    "description": "Submit the checked data analysis. Call it alone. Use a brief status without measured amounts.",
     "input_schema": SUBMIT_RESULT_SPEC.input_schema | {
         "properties": SUBMIT_RESULT_SPEC.input_schema["properties"] | {
+            "artifacts": {
+                "type": "object",
+                "properties": {
+                    "analysis": {"type": "string", "description": "Required Markdown artifact ID."},
+                    "chart": {"type": "string", "description": "Chart artifact ID when requested."},
+                    "report": {"type": "string", "description": "HTML brief artifact ID when requested."},
+                },
+                "required": ["analysis"], "additionalProperties": False,
+            },
+            "evidence": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1},
+                         "description": "Use successful data.query query_ref IDs."},
+        },
+        "required": ["summary", "artifacts", "evidence"],
+    },
+})
+
+
+ANALYSIS_SUBMIT_RESULT_SPEC = CURRENT_ANALYSIS_SUBMIT_RESULT_SPEC.model_copy(update={
+    "input_schema": CURRENT_ANALYSIS_SUBMIT_RESULT_SPEC.input_schema | {
+        "properties": CURRENT_ANALYSIS_SUBMIT_RESULT_SPEC.input_schema["properties"] | {
+            "evidence": CURRENT_ANALYSIS_SUBMIT_RESULT_SPEC.input_schema["properties"]["evidence"] | {
+                "minItems": 0,
+                "description": "Successful current data.query receipt IDs. Use an empty list for a historical-only answer.",
+            },
             "time_intent": {"type": "string", "enum": ["historical", "recompute", "compare"],
                             "description": "Whether the answer recalls a past result, computes a current result, or presents both."},
             "memory_refs": {"type": "array", "items": {"type": "string"}, "maxItems": 50,
                             "description": "Versioned memory references actually used for facts or historical evidence."},
         },
-        "required": ["summary", "time_intent"],
+        "required": ["summary", "artifacts", "evidence", "time_intent"],
     },
 })
 

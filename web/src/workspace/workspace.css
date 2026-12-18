@@ -7,12 +7,15 @@
   --dara-muted: #655e74;
   --dara-line: #e2ddea;
   --dara-hover: #ebe7f2;
-  --dara-tint: #eeebff;
-  --dara-accent: #5340ce;
+  --dara-brand-tint: #eeebff;
+  --dara-brand-accent: #5340ce;
+  --dara-tint: var(--dara-brand-tint);
+  --dara-accent: var(--dara-brand-accent);
   --dara-on-accent: #fff;
   --dara-error: #a52e46;
   --dara-shadow: 0 14px 42px -24px #30225154;
   --dara-rail: 738px;
+  --dara-compose-width: 900px;
   isolation: isolate;
   display: grid;
   grid-template-columns: 280px minmax(0, 1fr);
@@ -32,8 +35,10 @@
   --dara-muted: #bdb4ce;
   --dara-line: #40394e;
   --dara-hover: #312b3f;
-  --dara-tint: #362d51;
-  --dara-accent: #b2a1ff;
+  --dara-brand-tint: #362d51;
+  --dara-brand-accent: #b2a1ff;
+  --dara-tint: var(--dara-brand-tint);
+  --dara-accent: var(--dara-brand-accent);
   --dara-on-accent: #26194f;
   --dara-error: #ff9caa;
   --dara-shadow: 0 14px 42px -24px #000c;
@@ -187,15 +192,17 @@
   place-items: safe center;
   padding: 28px;
 }
-.dara-home-inner { width: min(100%, 1000px); min-width: 0; }
+.dara-home-inner { width: min(100%, var(--dara-compose-width)); min-width: 0; }
 .dara-home-inner, .dara-thread-composer { container: compose-area / inline-size; }
 .dara-home h1 {
   margin: 0 0 24px;
-  font-size: clamp(34px, 4.2vw, 48px);
+  font-size: clamp(30px, 4.2vw, 46px);
   line-height: 1.22;
   font-weight: 680;
   letter-spacing: -.045em;
   text-align: center;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
 }
 .dara-composer {
   position: relative;
@@ -207,6 +214,7 @@
   box-shadow: var(--dara-shadow);
 }
 .dara-composer:focus-within { border-color: var(--dara-accent); }
+.dara-composer:has(textarea:focus-visible) { outline: 2px solid var(--dara-accent); outline-offset: 2px; }
 .dara-composer[data-file-drag="true"] { outline: 2px dashed var(--dara-accent); outline-offset: 3px; background: var(--dara-tint); }
 .dara-composer textarea {
   display: block;
@@ -379,13 +387,15 @@
   justify-content: space-between;
   gap: 7px;
   margin: 0 14px 6px;
-  padding: 4px 8px;
+  padding: 6px 10px;
   border: 1px solid var(--dara-line);
   border-radius: 8px;
   background: var(--dara-card);
-  color: var(--dara-error);
+  color: var(--dara-muted);
+  overflow-wrap: anywhere;
   font-size: 13px;
 }
+.dara-save-warning[role="alert"] { border-inline-start: 2px solid var(--dara-error); color: var(--dara-error); }
 .dara-save-warning button { min-height: 28px; flex: none; padding: 0 4px; text-decoration: underline; }
 
 .dara-log { flex: 1; min-height: 0; overflow: auto; padding: 0 27px; scrollbar-width: thin; }
@@ -435,7 +445,7 @@
   margin: 0 auto;
   padding: 8px 0 max(22px, env(safe-area-inset-bottom));
 }
-.dara-workspace[data-route="chat"] .dara-thread-composer { width: min(calc(100% - 54px), 1000px); }
+.dara-workspace[data-route="chat"] .dara-thread-composer { width: min(calc(100% - 54px), var(--dara-compose-width)); }
 
 .dara-files { display: flex; flex-wrap: wrap; gap: 6px; margin: 1px 0 6px; padding: 0; list-style: none; }
 .dara-files li, .dara-user-file {

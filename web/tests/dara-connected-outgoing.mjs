@@ -31,6 +31,7 @@ async function fixture(t, path = "/chat/thread-one") {
     "thread-two": { id: "thread-two", kind: "project", title: "延迟项目对话", project_id: "lab", pinned: false },
     dara: { id: "dara", kind: "dara", title: "Dara", pinned: false },
   };
+  const heldReads = new Map();
   let nextPost, create, count = 0;
   await page.route("**/api/harness/**", async route => {
     const req = route.request();
@@ -63,6 +64,13 @@ async function fixture(t, path = "/chat/thread-one") {
           reply_id: "reply-" + id, task_id: "task-" + id } });
         return;
       }
+      const read = heldReads.get(cid);
+      if (read) {
+        heldReads.delete(cid);
+        read.capture();
+        await read.outcome;
+        if (req.failure()) return;
+      }
       await route.fulfill({ json: { items: messages.get(cid) ?? [], after: "fixture" } });
       return;
     }
@@ -84,9 +92,10 @@ async function fixture(t, path = "/chat/thread-one") {
     page, editor, send: page.getByRole("button", { name: "发送", exact: true }),
     holdPost() { nextPost = relay(); return nextPost; },
     holdCreation() { create = relay(); return create; },
+    holdRead(cid) { const gate = relay(); heldReads.set(cid, gate); return gate; },
     canonical(cid, body) {
       messages.set(cid, [...(messages.get(cid) ?? []), {
-        ...body, kind: "user", mode: "text", position: (messages.get(cid)?.length ?? 0) + 1, version: 1,
+        kind: "user", mode: "text", ...body, position: (messages.get(cid)?.length ?? 0) + 1, version: 1,
       }]);
     },
   };
@@ -124,26 +133,60 @@ for (const current of ["/", "/chat/thread-one", "/chat/dara", "/chat/thread-two"
   });
 }
 
-test("失败恢复原草稿，同请求重试；不会覆盖另一会话的新文字", async t => {
-  const f = await fixture(t);
-  const first = f.holdPost();
-  await f.editor.fill("第一次失败后重试");
-  await f.send.click();
-  const original = await first.received;
-  await f.page.getByText("第一次失败后重试", { exact: true }).waitFor();
-  first.reply({ status: 503 });
-  await f.page.getByRole("alert").filter({ hasText: /临时失败/ }).first().waitFor();
-  assert.equal(await f.editor.inputValue(), "第一次失败后重试");
-  const retry = f.holdPost();
-  await f.send.click();
-  assert.equal((await retry.received).key, original.key);
-  await f.page.getByText("延迟项目对话", { exact: true }).first().click();
-  await f.editor.fill("切换后尚未发送的文字");
-  retry.reply({ id: "retry-after-cutover" });
-  await f.page.waitForURL("**/chat/thread-two");
-  assert.equal(await f.editor.inputValue(), "切换后尚未发送的文字");
-  assert.equal(await f.page.getByText("第一次失败后重试", { exact: true }).count(), 0);
-});
+async function openRecent(page, title) {
+  const link = page.getByRole("link", { name: title, exact: true });
+  await link.click();
+  await link.and(page.locator('[aria-current="page"]')).waitFor();
+}
+
+for (const lateFailure of [false, true]) {
+  test("同请求重试的晚到" + (lateFailure ? "失败" : "成功") + "回执保留另一会话的新草稿", async t => {
+    const f = await fixture(t);
+    const first = f.holdPost();
+    const originalText = "第一次失败后重试";
+    const newText = "切换后尚未发送的文字";
+    const failureAlert = f.page.getByRole("alert").filter({ hasText: /临时失败/ });
+    await f.editor.fill(originalText);
+    await f.send.click();
+    const original = await first.received;
+    await f.page.getByText(originalText, { exact: true }).waitFor();
+    first.reply({ status: 503 });
+    await failureAlert.first().waitFor();
+    assert.equal(await f.editor.inputValue(), originalText);
+
+    const retry = f.holdPost();
+    await f.send.click();
+    assert.equal((await retry.received).key, original.key);
+    const projectRead = f.holdRead("thread-two");
+    f.canonical("thread-two", { id: "project-readback", text: "项目历史回读" });
+    await openRecent(f.page, "延迟项目对话");
+    assert.equal(new URL(f.page.url()).pathname, "/chat/thread-two");
+    await projectRead.received;
+    assert.equal(await f.page.getByText("项目历史回读", { exact: true }).count(), 0);
+    await f.editor.fill(newText);
+    retry.reply(lateFailure ? { status: 503 } : { id: "retry-after-cutover" });
+    await f.send.and(f.page.locator(":enabled")).waitFor();
+    assert.equal(await f.editor.inputValue(), newText);
+    assert.equal(await f.page.getByText(originalText, { exact: true }).count(), 0);
+    assert.equal(await failureAlert.count(), 0);
+
+    projectRead.reply();
+    await f.page.getByText("项目历史回读", { exact: true }).waitFor();
+    assert.equal(await f.editor.inputValue(), newText);
+    await openRecent(f.page, "延迟对话一");
+    if (lateFailure) {
+      assert.equal(await f.editor.inputValue(), originalText);
+      const third = f.holdPost();
+      await f.send.click();
+      assert.equal((await third.received).key, original.key);
+      third.reply({ id: "retry-after-second-failure" });
+    }
+    await f.page.getByText("已提交", { exact: true }).waitFor();
+    assert.equal(await f.editor.inputValue(), "");
+    await openRecent(f.page, "延迟项目对话");
+    assert.equal(await f.editor.inputValue(), newText);
+  });
+}
 
 test("失败和回执只改原输入，保留等待时已输入的新文字", async t => {
   const f = await fixture(t);
@@ -185,15 +228,44 @@ test("没有消息 ID 的响应不会被当成成功，可以重试同一次发�
 test("回到首页不会重新出现旧会话已受理的消息", async t => {
   const f = await fixture(t, "/");
   const post = f.holdPost();
+  const newConversationRead = f.holdRead("thread-created");
   await f.editor.fill("刚才首页提交的文字");
   await f.send.click();
   const row = await post.received;
   post.reply({ id: "accepted-on-home" });
   await f.page.waitForURL("**/chat/thread-created");
+  await newConversationRead.received;
+  await f.page.getByText("已提交", { exact: true }).waitFor();
   await f.page.getByText(row.text, { exact: true }).waitFor();
   await f.page.getByRole("button", { name: "新对话", exact: true }).click();
-  await f.page.waitForURL(origin + "/");
+  await f.page.getByRole("heading", { name: "今天想聊些什么？", exact: true }).waitFor();
+  assert.equal(f.page.url(), origin + "/");
   assert.equal(await f.page.getByText(row.text, { exact: true }).count(), 0);
+  newConversationRead.reply();
+  await f.editor.fill("新的首页草稿");
+  await openRecent(f.page, "新建延迟对话");
+  await f.page.getByText(row.text, { exact: true }).waitFor();
+  await f.page.getByRole("button", { name: "新对话", exact: true }).click();
+  await f.page.getByRole("heading", { name: "今天想聊些什么？", exact: true }).waitFor();
+  assert.equal(await f.editor.inputValue(), "新的首页草稿");
+  assert.equal(await f.page.getByText(row.text, { exact: true }).count(), 0);
+});
+
+test("输入法确认保留草稿，随后普通 Enter 只发送一次", async t => {
+  const f = await fixture(t);
+  const post = f.holdPost();
+  const text = "正在确认中文输入";
+  await f.editor.fill(text);
+  for (const composition of [{ isComposing: true }, { keyCode: 229 }]) {
+    await f.editor.dispatchEvent("keydown", { key: "Enter", ...composition });
+    assert.equal(await f.editor.inputValue(), text);
+    assert.equal(await f.page.getByText("正在发送…", { exact: true }).count(), 0);
+  }
+  await f.editor.press("Enter");
+  assert.equal((await post.received).text, text);
+  post.reply({ id: "ime-confirmed-message" });
+  await f.page.getByText("已提交", { exact: true }).waitFor();
+  assert.equal(await f.editor.inputValue(), "");
 });
 
 test("从历史回复时保留锚点和回复目标，受理后回到最新消息", async t => {
@@ -215,9 +287,16 @@ test("从历史回复时保留锚点和回复目标，受理后回到最新消�
 test("文本引用必须先确认，确认后才显示待发状态并提交原引用", async t => {
   const f = await fixture(t);
   const post = f.holdPost();
-  await f.page.getByLabel("选择引用文本文件").setInputFiles({
+  await f.page.getByRole("button", { name: "添加附件", exact: true }).click();
+  const attachmentMenu = f.page.getByRole("dialog", { name: "添加附件" });
+  const [chooser] = await Promise.all([
+    f.page.waitForEvent("filechooser"),
+    attachmentMenu.getByRole("button", { name: "引用文本文件", exact: true }).click(),
+  ]);
+  await chooser.setFiles({
     name: "引用.md", mimeType: "text/markdown", buffer: Buffer.from("合成的外部内容"),
   });
+  await f.page.getByRole("button", { name: "移除文本引用" }).waitFor();
   await f.editor.fill("这是我的引用问题");
   await f.send.click();
   const confirm = f.page.getByRole("dialog", { name: "确认发送文本引用" });
@@ -246,8 +325,10 @@ test("相同文字按回执保留两条，回读先于第二次回执时不会�
     assert.notEqual(accepted.key, lastKey);
     lastKey = accepted.key;
     f.canonical(accepted.cid, { id, text: body });
+    const marker = "历史回读 " + id;
+    f.canonical(accepted.cid, { id: id + "-marker", kind: "assistant", status: "succeeded", text: marker });
     const bubble = f.page.getByText(body, { exact: true });
-    await f.page.waitForTimeout(3800);
+    await f.page.getByText(marker, { exact: true }).waitFor();
     assert.equal(await bubble.count(), id === "first-message" ? 1 : 2);
     gate.reply({ id });
     await f.page.getByText("正在发送…", { exact: true }).waitFor({ state: "hidden" });

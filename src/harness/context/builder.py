@@ -14,6 +14,7 @@ a short artifact list.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timedelta
 from typing import Any, Protocol
@@ -36,6 +37,7 @@ from ..contracts import (
     utcnow,
 )
 from ..personal.dialogue_profile import DISPLAY_VALUES
+from ..personal.recommendations import no_memory
 from ..personal.memory import ALL_RECORDS, MemoryService
 from ..personal.observation import (
     OBSERVATION_HEADER, WATCH_CAPABILITIES, build_observation, observation_refs, saved_history_task_ids,
@@ -153,7 +155,7 @@ class SimpleContextBuilder:
         report = task.capability_ref.startswith(("data_analysis@", "document_draft@"))
         enabled = (report if from_dialogue else
                    self._features.get(task.scope_id, FeatureFlags()).main_preferences_in_context)
-        if (enabled and self._delivery and profile.role is AgentRole.MAIN
+        if (enabled and self._delivery and profile.role is AgentRole.MAIN and not no_memory(task.goal)
                 and task.capability_ref not in WATCH_CAPABILITIES):
             preferences = await self._display_preferences(task)
             if preferences:
@@ -288,6 +290,13 @@ def constraints_of(task: Task) -> list[str]:
     return out
 
 
+def _entity_review(goal: str) -> bool:
+    return bool(
+        re.search(r"\b(?:duplicates?|duplicated|alias(?:es)?|variants?|multiple sources)\b|别名|异名|多来源|重复|去重", goal, re.I)
+        and re.search(r"\b(?:totals?|sum|aggregate|rank(?:ing)?|highest|largest)\b|汇总|合计|总额|总数|排名|排行|最多", goal, re.I)
+    )
+
+
 def task_brief(task: Task, artifacts: Sequence[Artifact]) -> str:
     """Goal and constraints, then progress, then artifacts (spec 6.1 order)."""
     parts = [f"## Goal\n{task.goal}"]
@@ -296,6 +305,13 @@ def task_brief(task: Task, artifacts: Sequence[Artifact]) -> str:
         parts.append("## Acceptance\n" + "\n".join(f"- {c}" for c in constraints))
     if task.input_refs:
         parts.append("## Inputs\n" + "\n".join(f"- {r}" for r in task.input_refs))
+    if task.capability_ref.startswith("data_analysis@") and _entity_review(task.goal):
+        parts.append(
+            "## Entity checks\nFor entity totals compare raw and normalized groups, preferably in one query. "
+            "Check source IDs and join counts. Prefer lower, trim and literal replacements to path-like escapes. "
+            "Preserve non-Latin letters and digits. Never merge on empty keys. Keep ambiguous matches separate. "
+            "Count each transaction once and report the rule."
+        )
     if task.checkpoint_ref:
         parts.append(
             "## Progress\nAn earlier attempt saved a checkpoint "

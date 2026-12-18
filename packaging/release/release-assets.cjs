@@ -129,6 +129,7 @@ function webProxy(source, output) {
   const personalRoutes = [
     'GET:/api/harness/auth/feishu/(session|start|callback)',
     'POST:/api/harness/auth/feishu/logout',
+    '(GET|POST):/api/harness/auth/feishu/desktop',
     '(GET|POST):/api/harness/me/feishu/bots',
     'DELETE:/api/harness/me/feishu/bots/[a-zA-Z0-9_-]+',
     'POST:/api/harness/me/feishu/bots/[a-zA-Z0-9_-]+/(verify|select|check|resend|disconnect|inbound)',

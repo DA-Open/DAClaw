@@ -523,6 +523,10 @@ test("weather preferences require explicit consent and are revised or revoked us
   await pick(page, "记忆").click();
   await pick(page, "管理天气城市").click();
   const dialog = form(page, "常用天气城市");
+  await dialog.getByRole("checkbox", { name: "允许用这个城市名公开查询天气" }).waitFor();
+  const disclosure = await dialog.innerText();
+  for (const service of ["Open-Meteo", "FreeSerp", "Tavily"]) assert.ok(disclosure.includes(service), service);
+  assert.match(disclosure, /无需设备定位/);
   const input = dialog.getByLabel("城市", { exact: true });
   await input.fill("北京某某小区");
   assert.equal(await pick(dialog, "保存城市").isEnabled(), false);
@@ -613,6 +617,8 @@ test("a daily weather request in chat opens a draft using the weather-specific a
   await dialog.getByRole("region", { name: "每日天气预览" }).waitFor();
   await pick(dialog, "取消").click();
   await page.waitForURL(origin + "/scheduled");
+  // The router can replace the URL before React removes the editor.
+  await dialog.waitFor({ state: "detached" });
   assert.equal(await dialog.count(), 0);
   weatherAllowed = false;
   await page.goto(origin + "/chat/conv_ordinary");
