@@ -46,6 +46,8 @@ def _role_of(col: Dict[str, str], values: List[Any]) -> str:
     """Infer a charting role for a column: time | measure | category | id."""
     name = col["name"].lower()
     ctype = str(col.get("type", "")).lower()
+    if ctype in {"category", "measure"}:  # A typed SQL label can be numeric-looking text.
+        return ctype
     if any(h in ctype for h in _TIME_HINTS):
         return "time"
     if name.endswith("_id") or name == "id":
@@ -173,12 +175,16 @@ def build_chart_option(
     dim_idx = result.column_names.index(dim)
     dim_values = [row[dim_idx] for row in result.rows]
 
+    if ct in ("stacked_bar", "bar_line", "stacked_bar_line"):
+        return _combined_option(result, dim_values, measures, base, title_block, ct)
     if ct in ("line", "area"):
         return _line_option(result, dim, dim_values, measures, base, title_block, area=(ct == "area"))
     if ct in ("bar", "bar_horizontal"):
         return _bar_option(result, dim, dim_values, measures, base, title_block, horizontal=(ct == "bar_horizontal"))
     if ct == "pie":
         return _pie_option(result, dim, dim_values, measures[0], base, title_block)
+    if ct == "interval":
+        return _interval_option(result, dim_values, measures, base, title_block)
     if ct == "scatter":
         return _scatter_option(result, measures, base, title_block)
     if ct == "heatmap":
@@ -214,11 +220,13 @@ def _line_option(result, dim, dim_values, measures, base, title_block, area=Fals
         s = {
             "name": m,
             "type": "line",
-            "smooth": True,
+            "smooth": "source_columns" not in result.stats,
             "showSymbol": len(dim_values) <= 40,
             "data": _series_data(result, m),
             "lineStyle": {"width": 3},
         }
+        if "source_columns" in result.stats and len(measures) == 1 and len(dim_values) <= 8:
+            s["label"] = {"show": True, "position": "top", "color": theme.INK}
         if area:
             s["areaStyle"] = {"opacity": 0.15}
         series.append(s)
@@ -235,9 +243,22 @@ def _line_option(result, dim, dim_values, measures, base, title_block, area=Fals
     )
 
 
+def _category_axis(values, *, horizontal=False):
+    labels = [str(value) for value in values]
+    axis = _merge({"type": "category", "data": labels}, theme.axis_style())
+    # ECharts' automatic interval can hide nearly every composite category.
+    # Wrap only bounded short lists and leave original values intact for tooltips.
+    if 1 < len(labels) <= 12:
+        width = 300 if horizontal else min(180, 780 // len(labels))
+        longest = max(len(s) for s in labels)
+        if width < longest * 7 <= width * (3 if horizontal else 9):
+            axis["axisLabel"].update(interval=0, width=width, overflow="break", fontSize=11, lineHeight=13)
+    return axis
+
+
 def _bar_option(result, dim, dim_values, measures, base, title_block, horizontal=False):
     axis = theme.axis_style()
-    cat_axis = _merge({"type": "category", "data": [str(v) for v in dim_values]}, axis)
+    cat_axis = _category_axis(dim_values, horizontal=horizontal)
     val_axis = _merge({"type": "value"}, axis)
     series = [
         {
@@ -266,6 +287,66 @@ def _bar_option(result, dim, dim_values, measures, base, title_block, horizontal
             "series": series,
         },
     )
+
+
+def _combined_option(result, labels, measures, base, title_block, kind):
+    """Bind series to the ordered result columns. Only the final line uses the right axis."""
+    dual = kind.endswith("_line")
+    bars = measures[:-1] if dual else measures
+    if not bars or (kind.startswith("stacked") and len(bars) < 2):
+        raise ValueError("Insufficient series for a combined chart")
+    series = [{"type": "bar", "name": name, "data": _series_data(result, name),
+               "yAxisIndex": 0, "barMaxWidth": 64} for name in bars]
+    if kind.startswith("stacked"):
+        for item in series:
+            item["stack"] = "total"
+    axis = theme.axis_style()
+    axes = [_merge({"type": "value"}, axis)]
+    legends = [{"data": bars, "type": "scroll", "top": 4, "left": "3%",
+                "right": "30%" if dual else "3%"}]
+    if dual:
+        last = measures[-1]
+        axes.append({**axis, "type": "value", "position": "right", "splitLine": {"show": False}})
+        series.append({"name": last, "type": "line", "data": _series_data(result, last),
+                       "yAxisIndex": 1, "symbol": "circle", "symbolSize": 7, "z": 4})
+        legends.append({"data": [last], "right": "3%", "top": 4})
+    for item, color in zip(series, result.stats.get("series_colors", [])):
+        item["itemStyle"] = {"color": color}
+        if item["type"] == "line":
+            item["lineStyle"] = {"color": color}
+            if any(bar.get("itemStyle", {}).get("color", "").lower() == color.lower()
+                   for bar in series[:-1]):
+                item["lineStyle"].update(width=3, shadowColor="#ffffff", shadowBlur=4)
+                item["itemStyle"].update(borderColor="#ffffff", borderWidth=1.5)
+    option = {**base, **title_block, "legend": legends, "series": series,
+              "grid": {"containLabel": True, "top": 60, "bottom": 18, "left": 22, "right": 22},
+              "tooltip": {"trigger": "axis"}, "yAxis": axes, "xAxis": _category_axis(labels)}
+    if names := result.stats.get("axes"):
+        _label_combined(option, names, labels)
+    return option
+
+
+def _label_combined(option, names, labels):
+    """Keep the data order and the legend selection keys unchanged."""
+    style = {"fontSize": 14, "fontWeight": "bold"}
+    grid = option["grid"]
+    grid.update(left=68, right=68 if names["right"] else 24, bottom=48)
+    for axis, key in zip(option["yAxis"], ("left", "right")):
+        axis.update(name=names[key], nameLocation="middle", nameGap=48, nameTextStyle=style,
+                    nameRotate=90 if key == "left" else -90)
+    x = option["xAxis"]
+    rotation = names["rotation"]
+    gap = 38
+    if rotation:
+        longest = min(16, max(len(str(s)) for s in labels))
+        gap += longest * (7 if rotation == 90 else 5)
+        x["axisLabel"].update(rotate=rotation, width=130, overflow="truncate")
+    x.update(name=names["x"], nameGap=gap, nameLocation="middle", nameTextStyle=style)
+    if names["legend"]:
+        option["graphic"] = [{"type": "text", "left": "3%", "top": 3,
+                              "style": {"text": names["legend"], **style}}]
+        option["legend"][0]["top"] = 23
+        grid["top"] = 72
 
 
 def _pie_option(result, dim, dim_values, measure, base, title_block):
@@ -297,21 +378,60 @@ def _pie_option(result, dim, dim_values, measure, base, title_block):
     )
 
 
+def _interval_option(result, labels, measures, base, title_block):
+    estimate, lower, upper = [result.column_values(name) for name in measures]
+    points = {"type": "scatter", "symbolSize": 11, "z": 4, "itemStyle": {"color": theme.INK, "opacity": 1},
+              "data": [[v, i] for i, v in enumerate(estimate)]}
+    ranges = [{"type": "line", "showSymbol": False, "silent": True, "lineStyle": {"width": 4, "color": "#0d9488"},
+               "data": [[lo, i], [hi, i]]} for i, (lo, hi) in enumerate(zip(lower, upper))]
+    return {**base, **title_block, "legend": {"show": False}, "tooltip": {"show": False},
+            "yAxis": {**theme.axis_style(), "type": "category", "inverse": True, "data": labels,
+                      "axisLabel": {"interval": 0, "color": theme.INK}},
+            "xAxis": {**theme.axis_style(), "type": "value", "name": measures[0], "nameLocation": "middle",
+                      "nameGap": 32, "scale": True},
+            "series": [points, *ranges]}
+
+
 def _scatter_option(result, measures, base, title_block):
     axis = theme.axis_style()
     xcol, ycol = measures[0], measures[1]
     xs = _series_data(result, xcol)
     ys = _series_data(result, ycol)
     pts = [[xs[i], ys[i]] for i in range(len(xs)) if xs[i] is not None and ys[i] is not None]
+    series = {"type": "scatter", "symbolSize": 12, "data": pts, "itemStyle": {"opacity": 0.7}}
+    if label_column := result.stats.get("point_labels"):
+        labels = result.column_values(label_column)
+        # The checked projection requires complete pairs and keeps source order.
+        series["data"] = [{"name": label, "value": pt, "symbolSize": 15,
+                           "label": {"show": True, "formatter": "{b}", "position": "top", "color": theme.INK,
+                                     "backgroundColor": "#ffffffde", "padding": 3},
+                           "itemStyle": {"color": "#4338ca", "opacity": 1}} if label else pt
+                          for label, pt in zip(labels, pts, strict=True)]
+        if result.stats.get("spread_labels"):
+            # Split nearby callouts before ECharts' final pixel-level adjustment.
+            # Never jitter points, change their order or omit selected labels.
+            marked = [p for p in series["data"] if isinstance(p, dict)]
+            dx = (max(xs) - min(xs)) * .20
+            dy = (max(ys) - min(ys)) * .10
+            placed = []
+            for item in sorted(marked, key=lambda p: -p["value"][1]):
+                x, y = item["value"]
+                nearby = [pos for a, b, pos in placed if abs(a - x) <= dx and abs(b - y) <= dy]
+                sides = ("right", "left") if x < (min(xs) + max(xs)) / 2 else ("left", "right")
+                position = min(("top", "bottom", *sides), key=nearby.count)
+                item["label"]["position"] = position
+                placed.append((x, y, position))
+        series["labelLayout"] = {"moveOverlap": "shiftY"}
     return _merge(
         base,
         {
             **title_block,
             "tooltip": {"trigger": "item"},
             "legend": {"show": False},
-            "xAxis": _merge({"type": "value", "name": xcol, "scale": True}, axis),
+            "xAxis": _merge({"type": "value", "name": xcol, "nameLocation": "middle",
+                             "nameGap": 34, "scale": True}, axis),
             "yAxis": _merge({"type": "value", "name": ycol, "scale": True}, axis),
-            "series": [{"type": "scatter", "symbolSize": 12, "data": pts, "itemStyle": {"opacity": 0.7}}],
+            "series": [series],
         },
     )
 
@@ -328,9 +448,10 @@ def _heatmap_option(result, cats, measures, base, title_block):
     xindex = {v: i for i, v in enumerate(xvals)}
     yindex = {v: i for i, v in enumerate(yvals)}
     data = []
-    mmax = 0.0
+    mmin = mmax = 0.0
     for r in result.rows:
         val = _num(r[mi]) or 0
+        mmin = min(mmin, val)
         mmax = max(mmax, val)
         data.append([xindex[str(r[xi])], yindex[str(r[yi])], val])
     return _merge(
@@ -342,8 +463,8 @@ def _heatmap_option(result, cats, measures, base, title_block):
             "xAxis": _merge({"type": "category", "data": xvals, "splitArea": {"show": True}}, axis),
             "yAxis": _merge({"type": "category", "data": yvals, "splitArea": {"show": True}}, axis),
             "visualMap": {
-                "min": 0,
-                "max": mmax or 1,
+                "min": mmin,
+                "max": mmax if mmax > mmin else 1,
                 "calculable": True,
                 "orient": "horizontal",
                 "left": "center",
@@ -485,6 +606,22 @@ _PAGE_CSS = f"""
 """
 
 
+def source_attributes(result: ResultTable, chart_type=None, chart_ref=None) -> str:
+    """Link a visible projection to its receipt without copying hidden cells or source paths."""
+    if not result.query_ref:
+        return ""
+    fields = {"query-ref": result.query_ref, "rows": len(result.rows),
+              "source-columns": result.stats.get("source_columns"), "chart-type": chart_type,
+              "chart-ref": chart_ref}
+    return "".join(f' data-{key}="{_esc(value)}"' for key, value in fields.items() if value is not None)
+
+
+def density_image(result, ref=None):
+    source = source_attributes(result, "hexbin", ref)
+    return (f'<img class="density" style="max-width:100%" alt="Hexbin"{source} '
+            f'src="data:image/png;base64,{_esc(result.stats["density_png"])}">')
+
+
 def render_chart_html(
     result: ResultTable,
     *,
@@ -496,19 +633,23 @@ def render_chart_html(
     source_open: bool = True,
 ) -> str:
     """Render one chart as a full self-contained HTML document."""
-    option = build_chart_option(result, chart_type=chart_type, title="", subtitle="")
+    option = {} if chart_type == "hexbin" else build_chart_option(result, chart_type=chart_type, title="", subtitle="")
 
     prov_html = ""
     if provenance:
         prov_html = render_sql_block(provenance, initially_open=source_open)
 
-    if option.get("_table"):
+    if chart_type == "hexbin":
+        chart_block = f'<div class="card">{density_image(result)}{prov_html}</div>'
+        script = ""
+    elif option.get("_table"):
         inner = _table_html(option["columns"], option["rows"])
         chart_block = f'<div class="card">{inner}{prov_html}</div>'
         script = ""
     else:
         opt_json = json.dumps(option, ensure_ascii=False)
-        chart_block = f'<div class="card"><div id="c0" class="chart"></div>{prov_html}</div>'
+        source = source_attributes(result, chart_type)
+        chart_block = f'<div class="card"><div id="c0" class="chart"{source}></div>{prov_html}</div>'
         script = f"""<script>
     var ch = echarts.init(document.getElementById('c0'));
     ch.setOption({opt_json});

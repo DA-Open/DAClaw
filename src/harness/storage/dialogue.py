@@ -27,6 +27,9 @@ class DialogueRepository:
         async with self.engine.transaction() as tx:
             yield tx
 
+    def _read(self):
+        return getattr(self.engine, "read", self.transaction)()
+
     async def get(self, name, key, actor):
         async with self.transaction() as tx:
             return await tx.owned(name, key, actor)
@@ -51,7 +54,7 @@ class DialogueRepository:
             return await tx.insert(name, row)
 
     async def lookup(self, table, key):
-        async with self.transaction() as tx:
+        async with self._read() as tx:
             return await tx.get(table, key)
 
     async def profile(self, actor, changes=None):
@@ -425,7 +428,7 @@ class DialogueRepository:
             return await tx.get("entries", run["entry_id"]) if run else None
 
     async def owned_run(self, actor, task_id):
-        async with self.transaction() as tx:
+        async with self._read() as tx:
             entry, conversation = await tx.run_binding(task_id)
             # Retry keeps the old run link but replaces the task on the turn.
             if not entry or entry["task_id"] != task_id:
@@ -433,7 +436,7 @@ class DialogueRepository:
             return entry, tx.require_owner(conversation, actor)
 
     async def remember_context_refs(self, actor, task, refs, *, field="personal_refs"):
-        if field not in {"personal_refs", "memory_evidence"}:
+        if field not in {"personal_refs", "memory_evidence", "project_evidence"}:
             raise ValueError("bad dialogue evidence field")
         async with self.transaction() as tx:
             conv = await tx.owned("conversations", task.conversation_id, actor, lock=True)

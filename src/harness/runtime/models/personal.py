@@ -18,8 +18,8 @@ from openai.types.chat import ChatCompletion
 
 from ...contracts import InvalidRequest, InvalidTransition, NotFound, new_id
 from ..model_measurement import CallObservation, observe_personal
-from .base import ModelError, retryable_status
-from .config import ModelConfig
+from .base import ModelError, http_failure, reported_usage
+from .config import ModelConfig, WireProtocol
 from .openai_chat import OpenAIChatAdapter
 
 
@@ -143,6 +143,18 @@ async def _provider_error(
     response: httpx.Response, *, listing: bool = False, observation: CallObservation | None = None,
 ) -> ModelError:
     status = response.status_code
+    # A bill or quota code can accompany any error status. Never forward
+    # provider text to the user, and never reread the response stream.
+    try:
+        payload = await _response_json(response, limit=16384)
+    except json.JSONDecodeError as exc:
+        payload = {} if not exc.doc.strip() else None
+    except (ValueError, RecursionError, httpx.HTTPError, httpx.StreamError, TimeoutError) as exc:
+        payload = None
+        if observation is not None and isinstance(exc, (httpx.HTTPError, httpx.StreamError, TimeoutError)):
+            observation.personal_failure(
+                "timeout" if isinstance(exc, (httpx.TimeoutException, TimeoutError)) else "http_error"
+            )
     if status == 401:
         message = "服务商未接受 API 密钥（HTTP 401）。请检查密钥与服务地址。"
     elif status == 403:
@@ -154,14 +166,8 @@ async def _provider_error(
     elif status == 429:
         message = "服务商请求受限（HTTP 429）。请检查额度或稍后再试。"
     elif status in (400, 404, 422):
-        code = None
-        try:
-            payload = await _response_json(response, limit=16384)
-            if isinstance(payload, dict) and isinstance(payload.get("error"), dict):
-                code = payload["error"].get("code")
-        except (ValueError, httpx.HTTPError) as exc:
-            if observation is not None and isinstance(exc, httpx.HTTPError):
-                observation.personal_failure("timeout" if isinstance(exc, httpx.TimeoutException) else "http_error")
+        error = payload.get("error") if isinstance(payload, dict) else None
+        code = error.get("code") if isinstance(error, dict) else None
         if code in _MODEL_ID_ERRORS:
             message = "服务商未找到或未开放该模型。请核对 API 模型 ID，或读取可用模型后选择。"
         elif status == 404:
@@ -170,7 +176,11 @@ async def _provider_error(
             message = f"服务商拒绝对话请求（HTTP {status}）。请检查 API 模型 ID 和接口兼容性。"
     else:
         message = f"个人模型返回 HTTP {status}。"
-    return ModelError(message, status_code=status, retryable=retryable_status(status), responded=True)
+    failure = http_failure(WireProtocol.OPENAI_CHAT, status, message, payload)
+    if not isinstance(payload, dict):
+        # An unreadable or truncated bill cannot establish an unbilled refusal.
+        failure.details["usage_missing"] = True
+    return failure
 
 
 class PersonalModel(OpenAIChatAdapter):
@@ -184,6 +194,7 @@ class PersonalModel(OpenAIChatAdapter):
         self._test = str(base) == test_endpoint and base.scheme == "http"
 
     async def _complete(self, payload: dict, *, observation: CallObservation | None = None) -> ChatCompletion:
+        receipt = None
         try:
             transport = _ModelTransport(self.endpoint, self._test, observation=observation)
             headers = {"Authorization": "Bearer " + self._key}
@@ -194,26 +205,43 @@ class PersonalModel(OpenAIChatAdapter):
                         raise await _provider_error(response, observation=observation)
                     parsed = await _response_json(response, limit=1024 * 1024)
             if json.dumps(self._key)[1:-1] in json.dumps(parsed):
-                raise ModelError("个人模型返回了敏感内容，已拒绝保存该回复。", retryable=False, responded=True)
-            completion = ChatCompletion.model_validate(parsed)
+                raise ModelError("个人模型返回了敏感内容，已拒绝保存该回复。", retryable=False, responded=True, usage_missing=True)
+            # Validate the raw bill before ChatCompletion coerces numeric strings.
+            # Invalid usage must not suppress otherwise valid text or tool calls.
+            if not isinstance(parsed, dict):
+                raise ValueError("invalid completion")
+            receipt = parsed  # Keep the checked body intact if choices fail SDK validation.
+            raw_usage = parsed.get("usage")
             if observation is not None:
-                raw_usage = parsed.get("usage")
                 observation.personal_usage(raw_usage if isinstance(raw_usage, dict) else None, response)
+            bill = reported_usage(self.protocol, raw_usage)
+            if bill is None:
+                parsed = {**parsed, "usage": None}
+            try:
+                completion = ChatCompletion.model_validate(parsed)
+            except ValueError:
+                # The SDK also requires a total and validates optional detail objects.
+                # A malformed detail cannot invalidate the primary counters or answer.
+                if bill is None:
+                    raise
+                counters = dict(prompt_tokens=bill.input_tokens, completion_tokens=bill.output_tokens,
+                                total_tokens=bill.total_tokens)
+                completion = ChatCompletion.model_validate({**parsed, "usage": counters})
             return completion
         except ModelError:
             raise
         except InvalidRequest as exc:
             raise ModelError(exc.message, retryable=False) from None
         except _ResponseTooLarge:
-            raise ModelError("个人模型响应过大。", retryable=False, responded=True) from None
+            raise ModelError("个人模型响应过大。", retryable=False, responded=True, usage_missing=True) from None
         except (httpx.HTTPError, TimeoutError) as exc:
             if observation is not None:
                 observation.personal_failure(
                     "timeout" if isinstance(exc, (httpx.TimeoutException, TimeoutError)) else "http_error"
                 )
-            raise ModelError("无法连接个人模型服务。", retryable=True) from None
-        except (ValueError, TypeError):
-            raise ModelError("个人模型返回内容不符合 Chat Completions 格式。", retryable=False, responded=True) from None
+            raise ModelError("无法连接个人模型服务。", retryable=True, responded=False) from None
+        except (ValueError, TypeError, RecursionError):
+            raise http_failure(self.protocol, 200, "个人模型返回内容不符合 Chat Completions 格式。", receipt) from None
         finally:
             if observation is not None:
                 observation.personal_finished()
@@ -226,7 +254,7 @@ class PersonalModel(OpenAIChatAdapter):
         except ModelError:
             raise
         except Exception:  # Provider response data must not escape into retry, trace or log messages.
-            raise ModelError("个人模型无法生成有效的对话结果。", retryable=False, responded=True) from None
+            raise ModelError("个人模型无法生成有效的对话结果。", retryable=False, responded=True, usage_missing=True) from None
 
     async def complete_text(self, system: str, user: str, *, max_output_tokens: int = 640) -> str:
         if not 1 <= max_output_tokens <= 1024:

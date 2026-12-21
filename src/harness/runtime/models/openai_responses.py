@@ -23,14 +23,34 @@ from .base import (
     build_step,
     drop_none,
     history_tool_names,
-    model_usage,
+    sdk_failure,
     parse_args,
-    retryable_status,
+    request_output_cap,
+    reported_usage,
+    sdk_receipt,
     tool_schema,
 )
 from .config import ModelConfig, WireProtocol
 
 PROTOCOL = WireProtocol.OPENAI_RESPONSES
+
+
+def _incomplete_response(response: Any, *, item: bool = False) -> ModelError:
+    # The message reaches task records and the worker report. Never echo provider details.
+    reason = "item" if item else "other"
+    if not item and getattr(response, "status", None) == "incomplete":
+        code = getattr(getattr(response, "incomplete_details", None), "reason", None)
+        if type(code) is str:
+            reason = {"max_output_tokens": "max_output_tokens", "content_filter": "content_filter"}.get(code, "other")
+    usage = reported_usage(PROTOCOL, getattr(response, "usage", None))
+    # Without both counts, use the Runner's conservative reservation path.
+    # Retrying the same capped request could spend the budget twice.
+    return ModelError(
+        f"model response incomplete [{reason}]; entire output discarded",
+        retryable=False,
+        usage=usage,
+        responded=usage is not None,
+    )
 
 
 class OpenAIResponsesAdapter:
@@ -84,7 +104,7 @@ class OpenAIResponsesAdapter:
             inputs.insert(0, {"role": "developer", "content": fixed_policy.content})
             system_messages = [manifest]
         instructions = "\n\n".join(m.content for m in system_messages)
-        cap = cfg.max_output_tokens if max_output_tokens is None else max(16, min(cfg.max_output_tokens, max_output_tokens))
+        cap = request_output_cap(cfg, max_output_tokens, "max_output_tokens", minimum=16)
         request: dict[str, Any] = {
             "model": cfg.model,
             "input": inputs,
@@ -104,6 +124,8 @@ class OpenAIResponsesAdapter:
                 }
                 for spec in context.tool_specs
             ]
+            if choice := names.openai_choice(context, cfg):
+                request["tool_choice"] = {"type": "function", "name": choice}
         if cfg.reasoning_effort:
             request["reasoning"] = {"effort": cfg.reasoning_effort}
             request["include"] = ["reasoning.encrypted_content"]
@@ -155,24 +177,30 @@ class OpenAIResponsesAdapter:
         try:
             response = await self._client.responses.create(**request)
         except openai.APIStatusError as exc:
-            raise ModelError(
-                f"model request failed with HTTP {exc.status_code}: {str(exc)[:300]}",
-                retryable=retryable_status(exc.status_code),
-                status_code=exc.status_code,
-                responded=True,
-            ) from exc
+            raise sdk_failure(PROTOCOL, exc) from None
+        except openai.APITimeoutError as exc:
+            # A read timeout can leave a billable request running upstream.
+            raise ModelError("model request timed out without a response", responded=False,
+                             request_timeout=True) from exc
         except openai.APIConnectionError as exc:
             raise ModelError(f"model request got no response: {str(exc)[:300]}", retryable=True, responded=False) from exc
-        if observation is not None:
-            observation.sdk_usage(response)
+        response = sdk_receipt(response, observation)
         return self.parse_response(response, names=names)
 
     def parse_response(self, response: Any, *, names: ToolNames | None = None) -> AssistantStep:
         names = names or ToolNames([])
-        if getattr(response, "status", None) == "failed":
-            error = getattr(response, "error", None)
-            raise ModelError(f"model response failed: {error}", retryable=True, responded=True)
+        status = getattr(response, "status", None)
+        if status == "failed":
+            usage = reported_usage(PROTOCOL, getattr(response, "usage", None))
+            raise ModelError("model response failed", retryable=True, responded=True,
+                             usage=usage, usage_missing=usage is None)
+        if status not in (None, "completed"):
+            raise _incomplete_response(response)
         output = [drop_none(i.model_dump(mode="json")) for i in (response.output or [])]
+        # A later unfinished item invalidates even a syntactically complete first call.
+        if any(item.get("type") in ("function_call", "message") and item.get("status") not in (None, "completed")
+               for item in output):
+            raise _incomplete_response(response, item=True)
         text_parts: list[str] = []
         reasoning_parts: list[str] = []
         calls: list[ToolCallPart] = []
@@ -202,11 +230,8 @@ class OpenAIResponsesAdapter:
             protocol=PROTOCOL,
             text="".join(text_parts),
             calls=calls,
-            usage=model_usage(
-                getattr(usage, "input_tokens", 0) if usage else 0,
-                getattr(usage, "output_tokens", 0) if usage else 0,
-            ),
+            usage=reported_usage(PROTOCOL, usage),
             reasoning="\n".join(r for r in reasoning_parts if r) or None,
-            native={"protocol": str(PROTOCOL), "status": getattr(response, "status", None), "output": output},
+            native={"protocol": str(PROTOCOL), "status": status, "output": output},
             native_ref=getattr(response, "id", None),
         )

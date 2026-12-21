@@ -29,9 +29,11 @@ from .base import (
     build_step,
     estimate_tokens,
     history_tool_names,
-    model_usage,
+    sdk_failure,
     parse_args,
-    retryable_status,
+    request_output_cap,
+    reported_usage,
+    sdk_receipt,
     tool_schema,
 )
 from .config import ModelConfig, WireProtocol
@@ -87,10 +89,14 @@ class OpenAIChatAdapter:
         request: dict[str, Any] = {
             "model": cfg.model,
             "messages": self._messages(messages, names),
-            cfg.max_tokens_param or "max_tokens": _cap(cfg.max_output_tokens, max_output_tokens),
+            cfg.max_tokens_param or "max_tokens": request_output_cap(
+                cfg, max_output_tokens, "max_tokens", "max_completion_tokens"
+            ),
         }
         if context.tool_specs:
             request["tools"] = [_tool(spec, names) for spec in context.tool_specs]
+            if choice := names.openai_choice(context, cfg):
+                request["tool_choice"] = {"type": "function", "function": {"name": choice}}
         if cfg.temperature is not None:
             request["temperature"] = cfg.temperature
         if cfg.reasoning_effort:
@@ -152,17 +158,11 @@ class OpenAIChatAdapter:
         try:
             response = await self._client.chat.completions.create(**request)
         except openai.APIStatusError as exc:
-            raise ModelError(
-                f"model request failed with HTTP {exc.status_code}: {_short(exc)}",
-                retryable=retryable_status(exc.status_code),
-                status_code=exc.status_code,
-                responded=True,
-            ) from exc
+            raise sdk_failure(PROTOCOL, exc) from None
         except openai.APIConnectionError as exc:
             # Includes timeouts. The server may have run (and billed) the call.
             raise ModelError(f"model request got no response: {_short(exc)}", retryable=True, responded=False) from exc
-        if observation is not None:
-            observation.sdk_usage(response)
+        response = sdk_receipt(response, observation)
         return self.parse_response(response, request=request, names=names)
 
     def parse_response(
@@ -172,8 +172,10 @@ class OpenAIChatAdapter:
         request: dict[str, Any] | None = None,
         names: ToolNames | None = None,
     ) -> AssistantStep:
+        usage = reported_usage(PROTOCOL, getattr(response, "usage", None))
         if not getattr(response, "choices", None):
-            raise ModelError("model response has no choices", retryable=True, responded=True)
+            raise ModelError("model response has no choices", retryable=True, responded=True,
+                             usage=usage, usage_missing=usage is None)
         choice = response.choices[0]
         raw = choice.message.model_dump(mode="json", exclude_none=True)
         names = names or ToolNames([])
@@ -211,21 +213,18 @@ class OpenAIChatAdapter:
             protocol=PROTOCOL,
             text=text,
             calls=calls,
-            usage=self._usage(response, request, text, calls),
+            usage=usage,
+            estimate=self._estimate(request, text, calls) if usage is None else None,
             reasoning=reasoning if isinstance(reasoning, str) else None,
             native=native,
             native_ref=getattr(response, "id", None),
         )
 
     @staticmethod
-    def _usage(response: Any, request: dict[str, Any] | None, text: str, calls: list[ToolCallPart]) -> Usage:
-        usage = getattr(response, "usage", None)
-        if usage is not None and (usage.prompt_tokens or usage.completion_tokens):
-            return model_usage(usage.prompt_tokens, usage.completion_tokens)
-        # No usage block: estimate both sides so the token budget still moves.
+    def _estimate(request: dict[str, Any] | None, text: str, calls: list[ToolCallPart]) -> Usage:
         input_tokens = estimate_tokens(request["messages"]) if request else 0
         output_chars = len(text) + sum(len(json.dumps(c.args, ensure_ascii=False)) for c in calls)
-        return model_usage(input_tokens, output_chars // 3 + 1)
+        return Usage(model_calls=1, input_tokens=input_tokens, output_tokens=output_chars // 3 + 1)
 
 
 def _tool(spec: ToolSpec, names: ToolNames) -> dict[str, Any]:
@@ -237,10 +236,6 @@ def _tool(spec: ToolSpec, names: ToolNames) -> dict[str, Any]:
             "parameters": tool_schema(spec),
         },
     }
-
-
-def _cap(configured: int, cap: int | None) -> int:
-    return configured if cap is None else max(1, min(configured, cap))
 
 
 def _short(exc: Exception, limit: int = 300) -> str:

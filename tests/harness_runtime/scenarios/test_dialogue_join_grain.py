@@ -6,6 +6,7 @@ import pytest
 from harness.personal.analysis_types import BaselineBody
 from harness.personal.recompute import frozen_sources
 from harness.runtime.models import ScriptedModelAdapter, tool_step
+from harness.tools.connectors import data, data_sql
 from harness.tools.connectors.data import query_readonly
 
 from ..fakes import ACTOR
@@ -99,6 +100,7 @@ async def test_grain_warning_and_correction_from_the_original_project(repos, tmp
             reply = next(item for item in timeline["items"] if item["id"] == admitted["reply_id"])
             assert f"合计 {total}" in reply["text"]
             assert ("口径待核" in reply["text"]) is suspect_delivery
+            assert "汇总口径未核实" not in reply["text"]
             full = await api.get(reply["full_text_url"])
             assert full.status_code == 200 and full.text == reply["text"]
             assert (await peer.get(reply["full_text_url"])).status_code == 404
@@ -130,3 +132,62 @@ async def test_grain_warning_and_correction_from_the_original_project(repos, tmp
         await run("unresolved")
         await run("corrected", corrected=True)
         await run("same-receipt-safe-column", safe_projection=True)
+
+
+async def test_expired_grain_review_follows_the_delivered_column_only(repos, tmp_path, monkeypatch):
+    """Keep the real query, receipt and verifier. Control elapsed time in the SQL executor."""
+    original = data._sql_process
+
+    async def expire_join(request, authority=None):
+        if not any("JOIN" in sql for sql in request.get("statements", [])):
+            return await original(request, authority)
+        with monkeypatch.context() as patches:
+            ticks = iter([0.0, 2.01])
+            patches.setattr(data_sql, "monotonic", lambda: next(ticks))
+            return data_sql.execute(request)
+
+    monkeypatch.setattr(data, "_sql_process", expire_join)
+    model = ScriptedModelAdapter()
+    system = setup(tmp_path, repos, model, paths=pilot_paths(tmp_path))
+    async with system.lifespan(), clients(system) as (api, peer, _):
+        project = (await response_json(api.post("/projects", json={"name": "口径核对"})))["id"]
+        cid = (await response_json(api.post("/conversations", json={"project_id": project})))["id"]
+        connects, sources = [], []
+        for alias, content in (("orders", ORDERS), ("delivery_checks", CHECKS)):
+            upload = await response_json(api.post(f"/foreground/projects/{project}/uploads",
+                params={"filename": f"{alias}.csv"}, headers={"Idempotency-Key": alias}, content=content))
+            sources.append(upload["source_id"])
+            items = (await response_json(api.get(f"/projects/{project}/sources")))["items"]
+            path = next(item["path"] for item in items if item["id"] == sources[-1])
+            connects.append(tool_step(("data.connect", {"path": path, "name": alias})))
+
+        sql = MIXED.replace("SUM(c.check_units)", "MAX(c.check_units)")
+        for key, column, value in (("late", "gross", "303.90"), ("maximum", "units", "7"),
+                                   ("corrected", "gross", "215.65")):
+            def cite(ctx):
+                assert "unknown (time_budget)" in "\n".join(tool_texts(ctx))
+                ref = query_refs(ctx)[-1]
+                assert query_rows(ctx, ref)[0][1 if column == "gross" else 2] == value
+                return write("合计 " + annotated(value, outlet(column, ref, column, 0, PERIOD)))
+
+            follow = [query(CORRECTED)] if key == "corrected" else []
+            model._script.extend([*connects, query(sql), *follow, cite, lambda ctx: result(ctx, "recompute")])
+            turn = await response_json(send(api, cid, "核对汇总", key, mode="analysis", source_ids=sources))
+            task = await system.worker().run_once()
+            assert task.task_id == turn["task_id"] and task.status == "succeeded", task.error
+            verdict = (await repos.verifications.list_for_task(task.task_id))[-1]
+            assert verdict.status == "passed"
+            assert not any(c.id == "join_grain_review" for c in verdict.checks)
+            notices = [c for c in verdict.checks if c.id == "join_grain_unverified_notice"]
+            assert bool(notices) == (key == "late")
+            if notices:
+                ref, = notices[0].evidence_refs
+                record = await response_json(api.get(f"/artifacts/{ref}"))
+                assert record["join_grain"] == {"status": "unknown", "reason": "time_budget",
+                                                "unchecked_columns": ["gross"]}
+            timeline = await response_json(api.get(f"/conversations/{cid}/messages"))
+            reply = next(item for item in timeline["items"] if item["id"] == turn["reply_id"])
+            assert f"合计 {value}" in reply["text"] and "口径待核" not in reply["text"]
+            assert ("汇总口径未核实" in reply["text"]) == (key == "late")
+            assert (await api.get(reply["full_text_url"])).text == reply["text"]
+            assert (await peer.get(reply["full_text_url"])).status_code == 404

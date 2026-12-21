@@ -175,6 +175,7 @@ def routes(system):
         sources = ({"csv": next(iter(manifest["lineage"]["input_versions"]))}
                    if recipe else manifest["pipeline"]["sources"])
         worksheets = manifest.get("pipeline", {}).get("worksheets", {})
+        database_tables = manifest.get("pipeline", {}).get("database_tables", {})
         for alias, path in sources.items():
             version = manifest["lineage"]["input_versions"][path]
             source = {"id": "source:" + alias, "kind": "source", "name": Path(path).name,
@@ -182,6 +183,8 @@ def routes(system):
                       "sample": manifest["output"].get("source_samples", {}).get(alias)}
             if worksheet := worksheets.get(alias):
                 source.update(name=f"{source['name']} / {worksheet}", worksheet=worksheet)
+            elif table := database_tables.get(alias):
+                source.update(name=f"{source['name']} / {table}", database_table=table)
             elif path in known_inputs:
                 latest = await dialogue.source_version(actor, path, foreground=True)
                 if latest.seq == version["revision"]:

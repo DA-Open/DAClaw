@@ -7,6 +7,7 @@ tools:
   - data.list
   - data.connect
   - data.profile
+  - data.workflow_plan
   - data.query
   - artifacts.read
   - artifacts.write

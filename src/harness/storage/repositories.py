@@ -361,7 +361,7 @@ class UsageRepository(Protocol):
         now: datetime,
         *, model_limits=None,
     ) -> ReservationResult:
-        """Idempotent per ``call_id``: a repeat returns the first result."""
+        """Idempotent per ``call_id``. Model reservations require the current attempt."""
 
     async def settle(self, call_id: str, actual: Usage, now: datetime) -> UsageReservation:
         """Replace the reservation with real usage and add it to ``Task.usage``.
@@ -373,6 +373,9 @@ class UsageRepository(Protocol):
     async def release(self, call_id: str, now: datetime) -> UsageReservation:
         """Drop an unsettled reservation, only when the call surely did not
         happen. Unknown outcomes keep their reservation (spec 6.2 step 4)."""
+
+    async def model_call_ids(self, scope_id: str, task_id: str) -> list[str]:
+        """All model reservation keys for this task, including refusals and closed rows."""
 
     async def open_reservations(self, task_id: str) -> list[UsageReservation]: ...
 

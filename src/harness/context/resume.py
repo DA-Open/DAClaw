@@ -1,5 +1,6 @@
 """Restore durable tool progress while rebuilding current permissions."""
 
+from hashlib import sha256
 import json
 import re
 from collections.abc import Awaitable, Callable, Sequence, Set
@@ -9,10 +10,11 @@ from pydantic import BaseModel, ValidationError
 
 from ..contracts import (
     Action, ActionStatus, Actor, AgentProfile, AttemptLease, Checkpoint, ContextBundle, HarnessError, NotFound, Task,
-    ToolCall,
+    ToolCall, canonical_json,
 )
 from ..interfaces import ArtifactStore, ContextBuilder
-from ..personal.memory_lookup import ANALYSIS_V5, MAIN_MEMORY_TOOLS, MainMemoryLookup
+from ..capabilities.analysis import ANALYSIS_V5, MAIN_MEMORY_TOOLS, is_dialogue_analysis
+from ..personal.memory_lookup import MainMemoryLookup
 from ..personal.transform_types import TRANSFORM_CAPABILITY
 from ..runtime import messages as msg
 from ..storage.repositories import ActionRepository
@@ -20,6 +22,11 @@ from ..storage.repositories import ActionRepository
 
 DISPLAY_PREFERENCES_BRIEF = "main_display_preferences"
 DISPLAY_PREFERENCES_HEADER = "\n\n## 展示偏好（只影响呈现，不影响口径和计算；用户当次明确要求优先）\n"
+
+
+def selected_input_stamp(task: Task) -> str:
+    """Identify the exact ordered inputs represented by a compact dialogue brief."""
+    return "selected_inputs_" + sha256(canonical_json([task.id, task.input_refs]).encode()).hexdigest()
 
 
 class CheckpointUnreadable(HarnessError):
@@ -115,13 +122,24 @@ class ResumingContextBuilder:
             if had_preferences or has_preferences:
                 content = replayed["content"]
                 if had_preferences:
-                    content = content.rsplit(DISPLAY_PREFERENCES_HEADER, 1)[0]
-                messages[1] = msg.user(content)
+                    prefix, header, section = content.rpartition(DISPLAY_PREFERENCES_HEADER)
+                    if is_dialogue_analysis(task):
+                        # Older dialogue briefs put the single generated paragraph
+                        # before the quoted JSON, frozen selection and review notes.
+                        # A heading inside the user's goal is never a boundary.
+                        if header and prefix.startswith(f"## Goal\n{task.goal}"):
+                            _, separator, extra = section.partition("\n\n")
+                            content = prefix + separator + extra
+                    elif header:
+                        content = prefix
+                messages[1] = msg.user(content, kind=replayed.get("kind"))
                 if has_preferences:
                     _, header, section = fresh["content"].rpartition(DISPLAY_PREFERENCES_HEADER)
                     messages[1]["content"] += header + section
                     messages[1]["name"] = DISPLAY_PREFERENCES_BRIEF
-        if not saved.checkpoint.pending_calls and task.input_refs:
+        represented = (is_dialogue_analysis(task)
+                       and len(messages) > 1 and messages[1].get("kind") == selected_input_stamp(task))
+        if not saved.checkpoint.pending_calls and task.input_refs and not represented:
             # Match complete references in briefs and user prose. Prefer the full
             # name when two paths share a prefix, including a prefix ending in a space.
             refs = sorted(set(task.input_refs), key=len, reverse=True)

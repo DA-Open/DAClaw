@@ -7,10 +7,11 @@ from dataclasses import dataclass, field
 from pydantic import BaseModel, Field
 
 from ...contracts import CheckResult, CheckSpec, MemoryKind, MemoryRecord, VerificationStatus
-from ...personal.analysis_types import BaselineBody
-from ...personal.memory_lookup import ANALYSIS_V5, MEMORY_REF_PATTERN, MainMemoryLookup
+from ...personal.analysis_types import ANSWER_CHARS, BaselineBody
+from ...capabilities.analysis import ANALYSIS_V5, VERSIONED_ANALYSIS
+from ...personal.memory_lookup import MEMORY_REF_PATTERN, MainMemoryLookup
 from . import query_evidence, successful_tool_results
-from .analysis_artifacts import RENDER_ERRORS, _failed, _reader, report_numbers
+from .analysis_artifacts import RENDER_ERRORS, _failed, _reader, markdown_answer, report_numbers
 from .analysis_evidence import (
     ARCHIVE_QUERY_ERRORS, AnalysisEvidence, AnalysisEvidenceError, NumberReference, QueryTable, decimal,
 )
@@ -30,6 +31,15 @@ _PAST = re.compile(
     r"|上(?:一)?(?:次|回|轮)|前一次|旧(?:值|数据|版本)|当时|那份(?:报告|分析)"
     r"|\b(?:historical|archived|previous|last report|as of)(?: (?:report|analysis|result|value|data))?\b",
     re.I,
+)
+# A dated series in the selected data is different from a past *answer*.
+# Strip only the time adjective in an analytical object. Retain explicit
+# archive, prior-report and prior-version requests elsewhere in the sentence.
+_SERIES_HISTORY = re.compile(
+    r"\bhistorical\b(?=[ \t]+(?:(?!(?:reports?|results?|analys[ie]s|answers?|archives?|versions?|values?)\b)"
+    r"[a-z-]+[ \t]+){0,4}(?:time[ -]series|series|trends?|trajector(?:y|ies)|patterns?|"
+    r"transactions?|observations?|fluctuations?)\b)"
+    r"|历史(?=数据(?:中|里的?|内|的(?:走势|趋势|变化|波动|分布|序列)))", re.I,
 )
 _TIME_RULE = re.compile(
     rf"(?:{_PAST.pattern}|{_CURRENT_TIME})(?:[里内中]|(?:所)?记录的|采用的|的|计算|['’]s|\s+){{0,5}}"
@@ -106,7 +116,7 @@ def _asks_for_both(goal: str) -> bool:
 def allowed_time_intents(goal: str) -> set[str]:
     """Infer requested output sides. Each allowed submission still needs their evidence."""
     # A prior method or report can provide context for a new result.
-    requested = _TIME_RULE.sub(" ", goal)
+    requested = _TIME_RULE.sub(" ", _SERIES_HISTORY.sub(" ", goal))
     limits = set()
     for match in _SIDE_LIMIT.finditer(requested):
         side = "historical" if match["past"] else "recompute"
@@ -171,6 +181,7 @@ class HistoricalNumbers:
     allowed_refs: frozenset[str]
     archives: dict[str, tuple[MemoryRecord, BaselineBody]] = field(default_factory=dict)
     archived_evidence: dict[str, AnalysisEvidence] = field(default_factory=dict)
+    answer_cells: dict[str, set[tuple[str, str, int, str]]] = field(default_factory=dict)
 
     @classmethod
     async def for_task(cls, lookup, evidence, command_refs=()):
@@ -202,18 +213,10 @@ class HistoricalNumbers:
 
     async def _cell(self, citation: HistoricalReference, displayed: str) -> tuple[MemoryRecord, QueryTable]:
         record, archive = await self.archive(citation.memory_ref)
-        queries = [query for query in archive.queries if query.query_ref == citation.query_ref]
+        queries = [query for query in archive.archived_queries if query.query_ref == citation.query_ref]
         if len(queries) != 1:
             raise AnalysisEvidenceError("historical query reference does not identify an archived query")
         query = queries[0]
-        archived_citations = [NumberReference.model_validate_json(match["ref"])
-                              for match in _CITATION.finditer(archive.answer)]
-        if archived_citations and not any(
-            (old.query_ref, old.column, old.row, old.period)
-            == (citation.query_ref, citation.column, citation.row, citation.period)
-            for old in archived_citations
-        ):
-            raise AnalysisEvidenceError("the cited metric and period are not the archived answer's cited cell")
         if (citation.row >= len(query.values) or query.columns.count("period") != 1
                 or query.columns.count(citation.column) != 1 or citation.column == "period"):
             raise AnalysisEvidenceError("historical citation needs a stored period and a unique numeric cell")
@@ -227,6 +230,24 @@ class HistoricalNumbers:
                     self.lookup.delivery.repos, self.evidence.artifacts, record,
                 )
             archive_evidence = self.archived_evidence[archive.task_id]
+            if archive.task_id not in self.answer_cells:
+                # A preview cut before (or inside) a citation must neither authorize
+                # another metric with the same value nor conceal a later valid cell.
+                answer = archive.answer
+                task = archive_evidence.task
+                if len(answer) >= ANSWER_CHARS and task.capability_ref in VERSIONED_ANALYSIS:
+                    if not task.result_ref or task.actor_id != archive.actor_id:
+                        raise AnalysisEvidenceError("missing published analysis")
+                    raw = await archive_evidence.artifacts.read(task.result_ref, archive_evidence.actor)
+                    whole = markdown_answer(raw.content.decode("utf-8")).strip()
+                    if not whole.startswith(answer):
+                        raise AnalysisEvidenceError("historical preview differs from the published analysis")
+                    answer = whole
+                cited = set()
+                for match in _CITATION.finditer(answer):
+                    ref = NumberReference.model_validate_json(match["ref"])
+                    cited.add((ref.query_ref, ref.column, ref.row, ref.period))
+                self.answer_cells[archive.task_id] = cited
             table = await archive_evidence.table(citation.query_ref)
         except ARCHIVE_QUERY_ERRORS as error:
             raise AnalysisEvidenceError(
@@ -234,6 +255,9 @@ class HistoricalNumbers:
                 "or say the archived value is unavailable."
             ) from error
 
+        cells = self.answer_cells[archive.task_id]
+        if cells and (citation.query_ref, citation.column, citation.row, citation.period) not in cells:
+            raise AnalysisEvidenceError("the cited metric and period are not the archived answer's cited cell")
         archive_evidence.use_columns(table.ref, [citation.column])
         if archive_evidence.take_grain_review_refs():
             raise AnalysisEvidenceError("the archived measure requires join grain review; recompute it from its sources")

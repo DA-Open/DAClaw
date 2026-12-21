@@ -22,6 +22,8 @@ class CreateMemory(BaseModel):
     expires_at: datetime | None = None
     pinned: bool = False
     source_refs: list[str] = Field(default_factory=list, max_length=32)
+    project_id: str | None = Field(None, min_length=1, max_length=128)
+    project_source_ids: list[str] = Field(default_factory=list, max_length=32)
 
 
 def routes(system):
@@ -59,6 +61,20 @@ def routes(system):
             tags.append("pinned")
         await check_pin(actor, tags, [])
         project = None
+        if payload.project_id or payload.project_source_ids:
+            from ..personal.memory_lookup import rule_scope
+            ids = payload.project_source_ids
+            if (not dialogue or not payload.project_id or not ids or len(set(ids)) != len(ids)
+                    or payload.source_refs or payload.kind != MemoryKind.FACT
+                    or payload.status != MemoryStatus.CONFIRMED):
+                raise ApiError(400, ErrorCode.INVALID_REQUEST, "select project sources for a confirmed fact")
+            await dialogue.store.get("projects", payload.project_id, actor)
+            sources = {r["id"]: r for r in await dialogue.store.sources(actor, payload.project_id)}
+            for key in ids:
+                if key not in sources or not sources[key]["active"]:
+                    raise NotFound("project source is unavailable")
+                await dialogue.source_version(actor, sources[key]["path"], foreground=True)
+            project = rule_scope(payload.project_id, ids)
         if payload.source_refs:
             if payload.kind != MemoryKind.FACT or any(not ref.startswith("file:") for ref in payload.source_refs):
                 raise ApiError(400, ErrorCode.INVALID_REQUEST, "fact source_refs must be registered file references")

@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..contracts import AgentProfile, AgentRole, ExecutionContext, FeatureFlags, Task, ToolSpec
-from ..personal.memory_lookup import ANALYSIS_V5, MAIN_MEMORY_TOOLS, analysis_pack
+from ..capabilities.analysis import ANALYSIS_V5, MAIN_MEMORY_TOOLS, VERSIONED_ANALYSIS, analysis_pack
 
 
 @dataclass(frozen=True)
@@ -100,6 +100,9 @@ class WhitelistPolicy:
 
     def _capability_role_tools(self, tool_policy_ref: str, role: str, capability_ref: str | None) -> frozenset[str]:
         tools = self.role_tools(tool_policy_ref)
+        if (tool_policy_ref == "main_tools@1" and role == AgentRole.MAIN
+                and capability_ref in VERSIONED_ANALYSIS and "data.query" in tools):
+            tools |= {"data.workflow_plan"}
         if tool_policy_ref == "main_tools@1" and role == AgentRole.MAIN and capability_ref == ANALYSIS_V5:
             tools |= MAIN_MEMORY_TOOLS
         if tool_policy_ref == "main_tools@1" and role == AgentRole.MAIN and capability_ref == "dialogue_text@1":
@@ -206,6 +209,26 @@ class PolicyToolCatalog:
             tool_policy_ref=profile.tool_policy_ref,
             capability_ref=task.capability_ref,
         )
-        if self._policy.effective_capability(task.scope_id, task.agent_role, task.capability_ref) == ANALYSIS_V5:
-            return [self._main_specs.get(spec.name, spec) for spec in self._specs if spec.name in allowed]
-        return [spec for spec in self._specs if spec.name in allowed]
+        main = self._policy.effective_capability(task.scope_id, task.agent_role, task.capability_ref) == ANALYSIS_V5
+        if main:
+            specs = [self._main_specs.get(spec.name, spec) for spec in self._specs if spec.name in allowed]
+        else:
+            specs = [spec for spec in self._specs if spec.name in allowed]
+        for index, spec in enumerate(specs):
+            if spec.name == "charts.render":
+                from .connectors.charts import chart_spec_for_goal
+                specs[index] = chart_spec_for_goal(spec, task.goal)
+        if main:
+            return specs
+        if task.capability_ref not in VERSIONED_ANALYSIS:
+            from .connectors.files import ARTIFACTS_WRITE
+
+            for index, spec in enumerate(specs):
+                if spec.name == "artifacts.write":
+                    specs[index] = ARTIFACTS_WRITE
+                elif spec.name == "data.query" and "science" in spec.input_schema.get("properties", {}):
+                    schema = spec.input_schema.copy()
+                    schema["properties"] = dict(schema["properties"])
+                    del schema["properties"]["science"]
+                    specs[index] = spec.model_copy(update={"input_schema": schema})
+        return specs

@@ -78,6 +78,7 @@ class MessageIn(_Input):
     reply_to: str | None = Field(default=None, max_length=80)
     mode: Literal["text", "analysis", "transform"] = "text"
     skills: list[Skill] | None = Field(default=None, max_length=4)
+    analysis_output: Literal["markdown"] | None = None
     attachment_ids: list[str] = Field(default_factory=list, max_length=12)
     source_ids: list[str] = Field(default_factory=list, max_length=12)
     expected_revisions: TableRevisions | None = None
@@ -101,6 +102,8 @@ class MessageIn(_Input):
 
     @model_validator(mode="after")
     def evidence_turn(self):
+        if self.analysis_output and (self.mode != "analysis" or "charts" in (self.skills or ())):
+            raise ValueError("Markdown output requires analysis mode without chart rendering")
         workspace_inputs = (self.workspace_evidence_id, self.workspace_binding_id, self.workspace_snapshot_id)
         if any(workspace_inputs) and (
             self.mode != "text" or self.reply_to or self.source_ids or self.attachment_ids or self.skills is not None
@@ -601,8 +604,14 @@ def routes(system):
             if intent == "report" and target is None:
                 target = await dialogue.workflows.report_reference(actor, cid, key)
                 auto_report = target is not None
-        entry = await dialogue.submit(actor, cid, key, payload.text, payload.mode,
+        # Explicit text/skill choices retain their contract. An unqualified
+        # message may use only tables the caller actually attached or selected.
+        mode = payload.mode
+        if "mode" not in payload.model_fields_set and payload.skills is None and (payload.source_ids or payload.attachment_ids):
+            mode = None
+        entry = await dialogue.submit(actor, cid, key, payload.text, mode,
                                       payload.source_ids, target, skills=payload.skills,
+                                      analysis_output=payload.analysis_output,
                                       attachment_ids=payload.attachment_ids, auto_report=auto_report,
                                       expected_revisions=payload.expected_revisions)
         response = _submission(entry)

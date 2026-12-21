@@ -25,6 +25,7 @@ from ..fixed_job_recipe import FixedJobPlan
 from ..config import HarnessConfig
 from ..contracts import Actor, ActionStatus, AgentRole, HarnessError, RunLane, TaskStatus, utcnow
 from ..personal.analysis_types import BaselineBody
+from ..capabilities.analysis import VERSIONED_ANALYSIS
 from ..personal.dataset_versions import DatasetVersions
 from ..personal.transform import TransformService
 from ..personal.transform_types import FIXED_JOB_CAPABILITY, TransformArguments
@@ -67,6 +68,7 @@ class Connect(_Input):
     name: str
     catalog: list[dict] = Field(max_length=128)
     registration: dict | None
+    prepare: bool = Field(default=False, strict=True)
     isolate_network: bool
 
 
@@ -80,6 +82,7 @@ class Query(_Input):
     full_csv: bool = Field(default=False, strict=True)
     quality_review: bool = Field(default=False, strict=True)
     stack_schema: CsvOutputSchema | None = None
+    science: dict | None = None
     isolate_network: bool
 
 
@@ -434,12 +437,23 @@ class Parser:
                     previous = await self._json(task, action.result_ref) if replay else {}
                     known = {target: previous.get("data", {}).get("source_sha256")}
                 else:
-                    if request.payload["registration"] is None and request.payload["path"] != target:
-                        raise ValueError("parser source differs from the registered action")
+                    if request.payload["registration"] is None:
+                        if request.payload["path"] != target:
+                            raise ValueError("parser source differs from the registered action")
+                        grid = request.payload["kind"] == "xlsx_grid"
+                        if grid != (args.get("xlsx_grid") is True) or (grid and Path(target).suffix.lower() != ".xlsx"):
+                            raise ValueError("parser worksheet layout differs from the registered action")
+                        kind = request.payload["kind"]
+                        if args.get("delimited_text") is True or kind in ("csv_text", "tsv_text"):
+                            expected = {".csv": "csv_text", ".tsv": "tsv_text"}.get(Path(target).suffix.lower())
+                            if args.get("delimited_text") is not True or kind != expected:
+                                raise ValueError("parser delimited mode differs from the registered action")
                     known.setdefault(target, None)
             elif action.tool == direct and request.operation == "query":
                 if request.payload["statements"] != [args["sql"].strip()]:
                     raise ValueError("parser statement differs from the registered action")
+                if request.payload.get("science") != args.get("science"):
+                    raise ValueError("parser science differs from the registered action")
                 if request.payload["full_csv"] != (args.get("full_csv") is True):
                     raise ValueError("parser complete CSV mode differs from the registered action")
             elif not (action.tool == "data.query" and request.operation == "connect"):
@@ -447,8 +461,11 @@ class Parser:
         else:
             known = await self._watch_sources(task, request, policy)
 
+        science = request.operation == "query" and request.payload.get("science") is not None
+        if science and task.capability_ref not in VERSIONED_ANALYSIS:
+            raise ValueError("science requires versioned analysis authority")
         requested = _paths(request.operation, request.payload)
-        if request.operation == "query" and (request.payload["full_csv"] or request.payload["quality_review"]
+        if request.operation == "query" and (science or request.payload["full_csv"] or request.payload["quality_review"]
                                              or request.payload["stack_schema"] is not None):
             if (not request.action_id or request.payload["preview"] is None
                     or set(request.payload["digests"]) != set(requested)
