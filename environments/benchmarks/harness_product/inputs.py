@@ -25,9 +25,13 @@ class Case:
     data: tuple[tuple[str, bytes], ...] = ()
     transform: str = ""
     export_csv: bool = False
+    csv_files: tuple[str, ...] = ()
+    delivery_rules: str = ""
 
     def message(self):
         if self.suite in {"dacomp-da", "trial-text"}:
+            if self.delivery_rules:
+                return self.question + "\n\n## Deliverable rules\n" + self.delivery_rules.strip()
             return self.question
         transcript = [{"date": date, "turns": [{"role": role, "content": body} for role, body in turns]}
                       for date, turns in self.history]
@@ -46,6 +50,8 @@ class Case:
                   "transform": self.transform, "data": data}
         if self.export_csv:
             public["export_csv"] = True
+        if self.csv_files:
+            public["csv_files"] = self.csv_files
         return sha256(json.dumps(public, ensure_ascii=False, sort_keys=True).encode()).hexdigest(), data
 
 

@@ -1,6 +1,7 @@
 """Send an unlabelled case through authenticated Harness API and Workers."""
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
+from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -14,7 +15,8 @@ from urllib.parse import urlsplit
 import httpx
 from openai import AsyncOpenAI
 
-from harness.contracts import EventType, Limits
+from harness.contracts import EventType, HarnessError, Limits
+from harness.results.verifier import capture_query_checks
 from harness.evaluation_profile import isolated_profile, solver_relay, solver_settings
 from harness.runtime.models import ScriptedModelAdapter, create_adapter
 from harness.runtime.models.base import ModelError
@@ -84,6 +86,12 @@ class RecordingModel:
             "sha256": digest(encoded.encode()), "roles": [message["role"] for message in context.messages],
             "tools": [spec.name for spec in context.tool_specs], "blocked_fixture_label": leaked,
         }
+        if any(m.get("name") == "data.workflow_plan" for m in context.messages):
+            record["window_check"] = any(
+                m.get("role") == "tool" and m.get("name") == "data.workflow_plan"
+                and '"window_check"' in m.get("content", "") for m in context.messages)
+        record["decision_review"] = any(m.get("kind") == "analysis_plan" and "Decision review:" in m.get("content", "")
+                                        for m in context.messages)
         self.calls.append(record)
         if leaked:
             raise ModelError("benchmark labels must not reach model input")
@@ -98,6 +106,8 @@ class RecordingModel:
                     "insufficient_quota", "credit_balance_exhausted")):
                 record["provider_failure"] = "insufficient_quota"
             raise
+        if record["decision_review"]:
+            record["queries_after_review"] = sum(call.tool == "data.query" for call in step.tool_calls)
         return step
 
 
@@ -116,12 +126,15 @@ def formal_config():
 
 
 @asynccontextmanager
-async def model_for(url, name, limit, fixture, *, formal_gpt=False):
+async def model_for(url, name, limit, fixture, *, formal_gpt=False, max_output_tokens=None, config=None):
     if formal_gpt:
         if fixture or url is not None or name != FORMAL_MODEL:
             raise ValueError("formal GPT requires a non-fixture case and the preset endpoint")
         # The Responses adapter instruments transport only when it owns the SDK.
-        adapter = create_adapter(formal_config())
+        config = config or formal_config()
+        if max_output_tokens is not None:
+            config = replace(config, max_output_tokens=max_output_tokens)
+        adapter = create_adapter(config)
         try:
             yield RecordingModel(adapter, limit, ())
         finally:
@@ -152,8 +165,14 @@ def _check_receipt(check):
                          r"(evidence_refs|artifact_refs|summary|time_intent|memory_refs)(?=[:/])", text)
         row["reason"] = field[1] if field else "unclassified"
         return row
+    return row | _report_problem(text)
+
+
+def _report_problem(text):
+    row = {}
     problem = re.sub(r"^evidence\[\d{1,5}\]: ", "", text)
     for prefix, reason in (
+        ("[full_csv_required]", "csv_export_required"),
         ("CSV output requires exactly one final result query", "csv_query_count"),
         ("CSV output columns must be ", "csv_columns"),
         ("CSV output is capped", "csv_truncated"),
@@ -167,10 +186,10 @@ def _check_receipt(check):
     code = re.search(
         r"\[(uncited_(?:number|percentage|derived_statistic):(?:ambiguous_cell|no_same_period_cell|no_matching_value)"
         r"|(?:number|percentage|derived_statistic)_value_mismatch|period_mismatch|invalid_reference"
-        r"|percentage_scale|rounding_difference)\]", text)
+        r"|percentage_scale|rounding_difference|table_(?:columns|label|size|text))\]", text)
     subcode = re.search(
         r"\[(misplaced_reference|spelled_out_quantity|answer_section|placeholder_binding|query_evidence_unavailable"
-        r"|reference_column|reference_row|reference_period_column|non_numeric_cell)\]", text)
+        r"|reference_column|reference_row|reference_period(?:_column)?|non_numeric_cell)\]", text)
     if subcode:
         row["cause"] = subcode[1]
     location = re.match(r"(analysis Answer|summary|evidence\[\d{1,5}\]|report)(?=:| )", text)
@@ -197,6 +216,15 @@ async def record_task(api, system, report):
             measurements.append({key: metrics.get(key) for key in ("native_usage", "native_usage_attribution")})
     relevant = {"model_call", "tool_action", "tool_refused", "verification_recorded"}
     steps = [{k: v for k, v in step.items() if k != "error"} for step in trace["steps"] if step["type"] in relevant]
+    # Failed drafts are not part of the final verifier result. Retain only
+    # allowlisted diagnostics before the isolated artifact store is removed.
+    for step in steps:
+        if (step.get("tool") == "artifacts.write" and step.get("status") == "failed"
+                and (ref := step.get("result_ref"))):
+            response = await api.get(f"/artifacts/{ref}")
+            if response.is_success:
+                error = response.json().get("error") or {}
+                step["write_diagnostic"] = _report_problem(error.get("message") or "")
     error = record["error"]
     return {
         "id": report.task_id, "status": record["status"], "result_ref": record["result_ref"],
@@ -226,6 +254,50 @@ async def published_reply_text(api, messages_url, reply, result_ref, *, force_fu
     if response.headers.get("content-type", "").split(";", 1)[0] != "text/plain":
         raise RuntimeError("expected a plain-text full reply")
     return response.content.decode("utf-8")
+
+
+async def archive_attachments(api, system, artifacts_url, task, out):
+    """Keep the same authorized HTML the user could open, outside the grading inputs."""
+    checks = {c["id"]: c["evidence_refs"] for v in task["verification"]
+              if v["status"] == "passed" and v["result_ref"] == task["result_ref"]
+              for c in v["checks"] if c["status"] == "passed"}
+    queries = set(checks.get("analysis_time_evidence") or checks.get("query_evidence", []))
+    selected = {"chart": checks.get("chart_provenance", []),
+                "report": [ref for ref in checks.get("report_numbers", [])
+                           if ref.startswith("art_") and ref not in queries]}
+    if not any(selected.values()):
+        return []
+    response = await api.get(artifacts_url)
+    listing = response.json()["items"] if response.status_code == 200 else []
+    attachments = []
+    for kind, refs in selected.items():
+        for ref in dict.fromkeys(refs):
+            item = next((row for row in listing if row["kind"] == kind and row["id"] == ref), None)
+            entry = {"kind": kind, "ref": ref, "status": "unavailable"}
+            attachments.append(entry)
+            if not item or not item.get("verified_html_hash") or not re.fullmatch(r"art_[a-f0-9]{32}", ref):
+                entry["reason"] = "not_published"
+                continue
+            response = await api.get(f"{artifacts_url}/{ref}/view")
+            checksum = digest(response.content)
+            if (response.status_code != 200 or response.headers.get("content-type", "").partition(";")[0].strip().lower() != "text/html"
+                    or item["verified_html_hash"] != response.headers.get("x-content-hash")
+                    or item["verified_html_hash"] != "sha256:" + checksum):
+                entry["reason"] = "view_unavailable" if response.status_code != 200 else "view_integrity"
+                continue
+            # SCOPE is the authenticated product_session tenant. Never accept a
+            # scope, file path or destination URL from the generated response.
+            try:
+                metadata = await system.repos.artifacts.get(SCOPE, ref)
+            except HarnessError:
+                continue
+            if metadata.task_id != task["id"] or metadata.content_hash != item["verified_html_hash"]:
+                continue
+            filename = f"{kind}-{ref}.html"
+            (out / filename).write_bytes(response.content)
+            entry.update(status="archived", file=filename, sha256=checksum,
+                         query_refs=[source for source in metadata.source_refs if source in queries])
+    return attachments
 
 
 async def upload_sources(api, pid, files):
@@ -339,13 +411,24 @@ class ProductCase:
         )
         result = (await self.api.get(f"/artifacts/{last['result_ref']}")).raise_for_status()
         self.out.joinpath("report.md").write_bytes(result.content)
+        attachments = await archive_attachments(
+            self.api, self.system, f"{endpoint}/messages/{reply['id']}/artifacts", last, self.out)
+        if attachments:
+            receipt["attachments"] = attachments
         if self.case.export_csv:
-            from .data_delivery import TableExportUnavailable, export_table
+            from .data_delivery import TableExportUnavailable, export_table, export_tables
 
             try:
-                receipt["export"] = await export_table(self.api, last, self.out)
+                if self.case.csv_files:
+                    receipt["export"] = await export_tables(self.api, last, self.out, self.case)
+                else:
+                    receipt["export"] = await export_table(self.api, last, self.out)
             except TableExportUnavailable as error:
                 receipt["export"] = {"status": "unavailable", "reason": str(error)}
+        from .analysis_archive import archive_queries
+
+        receipt["analysis_evidence"] = await archive_queries(
+            self.api, self.system, last, self.out, digest(result.content), receipt.get("export"))
         return receipt, {"ref": last["result_ref"], "file": "report.md",
                          "sha256": digest(result.content), "bytes": len(result.content)}, None
 
@@ -368,7 +451,11 @@ class ProductCase:
 
 
 async def run_case(case, out, *, max_calls, retries, url, model_name, formal_gpt=False,
-                   token_budget=LIMIT_TOKENS, time_budget=LIMIT_SECONDS):
+                   token_budget=LIMIT_TOKENS, time_budget=LIMIT_SECONDS,
+                   tool_budget=None, max_output_tokens=None, request_timeout_sec=None):
+    if request_timeout_sec is not None and (
+            not formal_gpt or type(request_timeout_sec) is not int or not 0 < request_timeout_sec <= time_budget):
+        raise ValueError("explicit formal request timeout must fit within the task budget")
     started = time.monotonic()
     out.mkdir()
     input_hash, sources = case.fingerprint()
@@ -377,21 +464,45 @@ async def run_case(case, out, *, max_calls, retries, url, model_name, formal_gpt
                 "cost_status": "provider billing unavailable",
                 "track": {"longmemeval": "reference-text", "trial-text": "benchmark-text"}.get(
                     case.suite, "authorized-project-data")}
-    if formal_gpt:
-        evidence.update(model=FORMAL_MODEL, reasoning_effort=FORMAL_EFFORT,
-                        credential_env=formal_config().api_key_env)
+    # Resolve at invocation, including limits configured by older host drivers.
+    if tool_budget is None:
+        tool_budget = LIMIT_TOOLS
     limits = Limits(max_model_calls=max_calls, max_total_tokens=token_budget,
-                    max_tool_calls=LIMIT_TOOLS, timeout_sec=time_budget)
+                    max_tool_calls=tool_budget, timeout_sec=time_budget)
     evidence["limits"] = limits.model_dump(mode="json")
     with TemporaryDirectory(prefix="runtime-", dir=out) as directory:
         root = Path(directory).resolve()
         fixture = url is None and not formal_gpt
-        async with model_for(url, model_name, max_calls, fixture, formal_gpt=formal_gpt) as model:
+        options = {} if max_output_tokens is None else {"max_output_tokens": max_output_tokens}
+        evidence.update(options)
+        if formal_gpt:
+            config = formal_config()
+            output = max_output_tokens if max_output_tokens is not None else config.max_output_tokens
+            timeout = min(time_budget, max(config.timeout_sec, 120) if output >= 16384 else config.timeout_sec)
+            # Preserve historical limits unless the experiment explicitly pins a different ceiling.
+            if request_timeout_sec is not None:
+                timeout = request_timeout_sec
+            options["config"] = replace(config, timeout_sec=timeout)
+            evidence.update(model=config.model, reasoning_effort=config.reasoning_effort,
+                            credential_env=config.api_key_env, max_output_tokens=output,
+                            request_timeout_sec=timeout)
+            declared = out.parent / "budget.json"
+            if declared.is_file():
+                budget = json.loads(declared.read_bytes())
+                if not isinstance(budget, dict):
+                    raise ValueError("invalid run budget before model call")
+                actual = dict(max_calls=max_calls, tools=limits.max_tool_calls, output=output, request_timeout_sec=timeout,
+                              token_budget=limits.max_total_tokens, time_budget=limits.timeout_sec)
+                if mismatches := [k for k in actual if k in budget and actual[k] != budget[k]]:
+                    raise ValueError("run budget mismatch before model call: " + ", ".join(mismatches))
+        async with model_for(url, model_name, max_calls, fixture, formal_gpt=formal_gpt, **options) as model:
             async with product_session(root, model, limits=limits) as (system, api, routes):
                 evidence["product_routes"] = routes
                 runner = ProductCase(case, api, system, model, out, fixture=fixture)
                 try:
-                    evidence.update(await runner.execute(retries))
+                    with capture_query_checks() as checks:
+                        evidence["query_checks"] = checks
+                        evidence.update(await runner.execute(retries))
                 except Exception as exc:
                     evidence["runner_error"] = type(exc).__name__
                     if isinstance(exc, httpx.HTTPStatusError):

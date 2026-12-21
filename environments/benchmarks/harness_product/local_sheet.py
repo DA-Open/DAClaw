@@ -161,17 +161,12 @@ def _task(root, task):
 async def solve(root: Path, out: Path, ask, task: str) -> Path:
     root, out = _root(root), _root(out)
     partition, task_id = _task(root, task)
-    reply = None
-
-    async def record(prompt):
-        nonlocal reply
-        reply = await ask(prompt)
-        return reply
-
     edit_record = out / _EDIT_RECORD
     if os.path.lexists(edit_record):
         raise FileExistsError("use a fresh submission directory")
-    result = await sheet_batch.solve(root, out, record, partition=partition, task_id=task_id, max_calls=_MAX_CALLS)
+    result, reply = await sheet_batch.solve(
+        root, out, ask, partition=partition, task_id=task_id, max_calls=_MAX_CALLS, return_edit=True,
+    )
     if result != _path(out, "submission.xlsx") or result.stat().st_size > _MAX_SUBMISSION:
         raise ValueError("invalid sheet trial artifact")
     with edit_record.open("x", encoding="utf-8", newline="\n") as stream:

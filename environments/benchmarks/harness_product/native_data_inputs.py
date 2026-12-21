@@ -32,6 +32,13 @@ DS_REVIEWED_INPUTS = {
     "00000034/question14": "ca8981a49f8991b286788097dc9e53706c93c260102308538f94292ca39db5cd",
     "00000034/question15": "5adccfd063c7f2a73d5f09e2584d36f3ba9e547d65d4b448fecae7ffc0f46c15",
     "00000034/question16": "acb81991310a65fccacc4493e30ef95c507b0b3b5c4b0c781e51e41ed12cde16",
+    "00000038/question1": "d5e755159ead5b569336f79e766a44c01039e903c57a56916cf444cb92f52694",
+    "00000038/question2": "090ad15a2b13a1ecc1c651f608cbaa9c305f4b3f4782480ac3e7ef596f313547",
+    "00000038/question3": "19c6ad6b56f1c63fc36204c54b9de535f911b7395b055037cae1d237c6634392",
+    "00000038/question4": "6c09c2dcd45c3f00b5b0d2448b012410ff78daeb92eb889f8571b0c618f7a734",
+    "00000038/question5": "b58d273e9091fc9b3f2aab7bcba414dfa78e2d2319f36c948f927a6cef6d32ca",
+    "00000043/question6": "9f2010b65771f323f4618f5e21badb038a6a8bfe67f7e327ba69efa8f4a27e36",
+    "00000029/question1": "850d50b0651af587b17109563c115d7e78f2154230ee47107b74dbefaee660ce",
 }
 LFS = b"version https://git-lfs.github.com/spec/v1"
 DS_GRADE = "dsbench_choice_or_exact_number"
@@ -144,7 +151,19 @@ class SourceFiles:
     def get(self, name, upload_name):
         key = name, upload_name
         if key not in self.cache:
-            self.cache[key] = self._get(*key)
+            item, reason = self._get(*key)
+            if item and upload_name.endswith(".pgdump") and item.size <= TABLE_LIMIT:
+                from harness.tools.postgres_snapshot import read_snapshot
+
+                try:
+                    if item.origin == "disk":
+                        with disk_path(self.root, item.path).open("rb") as source:
+                            read_snapshot(source.read(TABLE_LIMIT + 1))
+                    else:
+                        read_snapshot(self.archive.read(item.path))
+                except ValueError:
+                    item, reason = None, f"{name}: unsupported PostgreSQL text snapshot"
+            self.cache[key] = item, reason
         return self.cache[key]
 
     def _get(self, name, upload_name):
@@ -249,6 +268,17 @@ def _dataclawbench(root, archive):
         yield case
 
 
+def database_source(client):
+    kind = client["db_type"]
+    if kind == "postgres":
+        path, suffix = relpath(client["sql_file"]), ".pgdump"
+    elif kind in ("sqlite", "duckdb"):
+        path, suffix = relpath(client["db_path"]), "." + kind
+    else:
+        raise ValueError("unsupported database source")
+    return str(path), path.stem + suffix
+
+
 def _dataagentbench(root, archive):
     files = SourceFiles(root, archive)
     listed = {(row["dataset"].casefold(), row["queryId"]) for row in archive.json("docs/data/queries.json")}
@@ -272,12 +302,9 @@ def _dataagentbench(root, archive):
         clients = yaml.safe_load(archive.text(base + "/db_config.yaml"))["db_clients"]
         for client in clients.values():
             kind = client["db_type"]
-            if kind in {"sqlite", "duckdb"}:
-                path = base + "/" + client["db_path"]
-                suffix = ".sqlite" if kind == "sqlite" else ".duckdb"
-                _add(case, files.get(path, PurePosixPath(path).stem + suffix))
-            elif kind == "postgres":
-                _add(case, files.get(base + "/" + client["sql_file"], ""))
+            if kind in {"sqlite", "duckdb", "postgres"}:
+                path, upload_name = database_source(client)
+                _add(case, files.get(base + "/" + path, upload_name))
             elif kind == "mongo":
                 prefix = base + "/" + client["dump_folder"].rstrip("/") + "/"
                 members = [member for member in archive.entries if member.startswith(prefix) and member.endswith(".bson")]

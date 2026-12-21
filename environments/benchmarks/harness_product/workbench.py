@@ -10,7 +10,7 @@ import time
 
 from harness import cross_app
 from harness.evaluation_profile import ProductProfile, isolated_profile
-from harness.personal.memory_lookup import analysis_pack
+from harness.capabilities.analysis import analysis_pack
 from harness.contracts import AgentRole, FeatureFlags
 
 from . import demo, events, memory_check, replan, workbook

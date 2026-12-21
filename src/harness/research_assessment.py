@@ -3,7 +3,7 @@
 # A component grade must never change the whole-task verdict.
 GRADERS = {
     "personamem-v3": ("component", "PersonaMem-v3 · 目标召回", "仅核对推荐目标召回，未运行外部语义裁判。"),
-    "datascibench": ("component", "DataSciBench · 函数测试", "核对该题 10 个上游测试和 2 项指标，未计算全套成绩。"),
+    "datascibench": ("component", "DataSciBench · 函数测试", "核对该题声明的全部上游测试与指标，未计算全套成绩。"),
     "memoryagentbench": ("task", "MemoryAgentBench · substring_exact_match", "仅此检索题。"),
     "longmemeval-v2": ("component", "历史文本问答", "只核对文本答案，未评截图理解。"),
     "agentabstain": ("component", "笔记读取与澄清", "检查配对回答，未验证完整 MCP 操作。"),
@@ -65,9 +65,45 @@ def pending(suite):
                 detail=PENDING.get(suite, "缺少完整评分回执，已保留交付结果。"))
 
 
+def csv_passed(scores):
+    """Validate raw table scores before deriving or accepting the whole-task verdict."""
+    if (not isinstance(scores, list) or not 1 <= len(scores) <= 4
+            or not all(type(v) in (float, int) and 0 <= v <= 1 for v in scores)):
+        raise ValueError("invalid CSV scores")
+    return all(v == 1 for v in scores)
+
+
+_FUNCTION_ISSUES = {
+    "environment": "尚未配置隔离评分环境。",
+    "size": "提交的函数超过长度上限。",
+    "syntax": "提交的函数有语法错误或使用了隔离环境不支持的语法。",
+    "execution": "候选函数或其输出在核对指标时出错。",
+    "timeout": "隔离评分超时。",
+    "runner": "隔离评分未返回完整结果。",
+}
+
+
 def project(result, assessment):
     suite = result["suite"]
     fields = {"suite", "task", "submission_sha256", "passed"}
+    reference_note = ""
+    if suite == "datascibench" and isinstance(assessment, dict):
+        if "function_issue" in assessment:
+            fields.add("function_issue")
+        if "reference_passed" in assessment:
+            fields.add("reference_passed")
+            if type(assessment["reference_passed"]) is not bool:
+                raise ValueError("invalid reference verdict")
+            if not assessment["reference_passed"]:
+                fields.update(("reference_issue", "reference_tests_failed"))
+                failed = assessment.get("reference_tests_failed")
+                if (assessment.get("reference_issue") != "inconsistent_contract"
+                        or type(failed) is not int or not 0 <= failed <= 1000):
+                    raise ValueError("invalid reference assessment")
+                reference_note = (f"参考实现有 {failed} 项测试失败。" if failed else "参考实现未通过指标校验。")
+                reference_note += "评分契约存在冲突，候选原始结果单列，不据此判断模型能力。"
+    if suite == "agenticdatabench" and isinstance(assessment, dict) and "csv_scores" in assessment:
+        fields.add("csv_scores")
     if suite == "personamem-v3":
         fields.add("targets")
     if suite == "memoryagentbench" and isinstance(assessment, dict) and "metric" in assessment:
@@ -79,11 +115,30 @@ def project(result, assessment):
             or not result["submission_sha256"]):
         raise ValueError("unbound assessment")
     passed = assessment["passed"]
-    if passed is None:
+    if "function_issue" in fields:
+        issue = assessment["function_issue"]
+        if passed is not None or not isinstance(issue, str) or issue not in _FUNCTION_ISSUES:
+            raise ValueError("invalid function assessment")
+        result["assessment"] = pending(suite) | {
+            "detail": _FUNCTION_ISSUES[issue] + "已保留提交，未计分。" + reference_note}
+        return
+    if passed is None and "csv_scores" not in assessment:
+        if reference_note:
+            result["assessment"] = pending(suite) | {"detail": reference_note}
         return
     if type(passed) is not bool or suite not in GRADERS:
         raise ValueError("invalid assessment")
     kind, label, detail = GRADERS[suite]
+    if reference_note:
+        detail += reference_note
+    if suite == "agenticdatabench" and "csv_scores" in assessment:
+        scores = assessment["csv_scores"]
+        if passed != csv_passed(scores):
+            raise ValueError("inconsistent CSV verdict")
+        if len(scores) == 1:
+            detail = f"上游单表比较，原始分 {scores[0]}。满分才算整题通过。"
+        else:
+            detail = f"上游逐表比较 {len(scores)} 项，平均分 {sum(scores)/len(scores):.6g}。全部满分才算整题通过。"
     if suite == "memoryagentbench" and "metric" in assessment:
         if assessment["metric"] not in ("exact_match", "substring_exact_match"):
             raise ValueError("unsupported memory metric")

@@ -12,13 +12,19 @@ from pathlib import Path
 import re
 
 from harness.research_benchmarks import SAMPLES
-from harness.research_evaluation_formal import _sample_artifact, _trial_digest
+from harness.research_evaluation_formal import (
+    _ARTIFACT_LIMIT, _JSON_LIMIT, _document, _read, _sample_artifact, _sample_receipt, _trial_digest,
+)
 
+from .analysis_archive import read_archive
+from .batch_data import _archive
+from .data_suites import prepare, questions
 from .personal_m1_inputs import verified
 from .product import formal_config
 
 SUITE = "dacomp-da"
 CASE = SAMPLES[SUITE].task
+REVISION = "027ccaf20f0d3743d9291fd575d9bc785a5fe3db"
 PINS = (
     "8519b7a2bcf4ca789e94174ded31eebcc15844add37f993e5f9cd52a25822423",
     "b72f83972a8b2e08ed5da0d9fa33826002dcf6dd11e5e47b8f739b823d31043f",
@@ -32,11 +38,11 @@ PINS = (
 )
 
 
-def submission(trial):
-    info = json.loads((trial / "sample.json").read_bytes())
+def submission(trial, case=CASE):
+    info = _document(_read(trial / "sample.json", _JSON_LIMIT))
     path = _sample_artifact(SUITE)
-    raw = (trial / "sample" / path).read_bytes()
-    if (info["suite"] != SUITE or info["task"] != CASE or info["verified"] is not True
+    raw = _read(trial / "sample" / path, _ARTIFACT_LIMIT)
+    if (info["suite"] != SUITE or info["task"] != case or info["verified"] is not True
             or info["evidence"] != path or sha256(raw).hexdigest() != info["submission_sha256"]):
         raise ValueError("unbound report")
     text = raw.decode("utf-8").strip()
@@ -45,26 +51,106 @@ def submission(trial):
     return text, info["submission_sha256"]
 
 
-def requests(bank, answer):
+def _bound_report(bank, trial):
+    info = _document(_read(trial / "sample.json", _JSON_LIMIT))
+    case = info.get("task")
+    if not isinstance(case, str) or not re.fullmatch(r"dacomp-[0-9]{3}", case):
+        raise ValueError("invalid DAComp task")
+    answer, digest = submission(trial, case)
+    if (case == CASE and "run_sha256" not in info
+            and not any((trial / name).exists() for name in ("run.json", "sample/run.json"))):
+        return case, answer, digest  # Original fixed sample predates selected-task receipts.
+    if bank.name != SUITE:
+        raise ValueError("expected DAComp-DA bank")
+    result = {k: info[k] for k in ("suite", "task", "model", "reasoning_effort")}
+    _sample_receipt(trial, SUITE, result, case)
+    run = _document(_read(trial / "sample/run.json", _ARTIFACT_LIMIT))
+    task = prepare(bank.parent, SUITE, questions(bank.parent, SUITE)[case])
+    fingerprint, sources = task.fingerprint()
+    if (run.get("suite") != SUITE or run.get("case") != case or run.get("status") != "delivered"
+            or run.get("input_sha256") != fingerprint or run.get("sources") != sources
+            or run.get("report", {}).get("sha256") != digest):
+        raise ValueError("unbound product report or task inputs")
+    if info.get("analysis_evidence") or run.get("receipt", {}).get("analysis_evidence"):
+        read_archive(trial / "sample/product", run, sample_receipt=info, case=task)
+    return case, answer, digest
+
+
+def _materials(bank, case):
+    if not re.fullmatch(r"dacomp-[0-9]{3}", case):
+        raise ValueError("invalid DAComp task")
+    # Keep all references outside the solver snapshot. Read only from the same
+    # verified archive handle, without importing or extracting upstream code.
+    if case != CASE or (bank / "pinned.zip").exists():
+        base = f"DAComp-{REVISION}/dacomp-da/"
+        src = f"evaluation_suite/src/{case}/"
+        names = ["evaluation_suite/core/prompts.py", "tasks/dacomp-da.jsonl", src + "rubric.txt", src + "metadata.json"]
+        names += [f"{src}gsb_ref_{i}/{case}_gsb_ref_{i}.md" for i in range(5)]
+        with _archive(bank, SUITE, "pinned.zip") as archive:
+            files = [archive.read(base + name) for name in names]
+        if files[1] != _read(bank / "dacomp-da.jsonl", _ARTIFACT_LIMIT):
+            raise ValueError("question set differs from pinned revision")
+        return [raw.decode("utf8") for raw in files]
     base = bank / "evaluation_suite"
     src = base / "src" / CASE
     paths = [base / "core/prompts.py", bank / "dacomp-da.jsonl", src / "rubric.txt", src / "metadata.json"]
     paths += [src / f"gsb_ref_{i}/{CASE}_gsb_ref_{i}.md" for i in range(5)]
-    code, questions, rubric, meta, *refs = [
-        verified(path, digest).read_text(encoding="utf8") for path, digest in zip(paths, PINS, strict=True)]
+    return [verified(path, digest).read_text(encoding="utf8") for path, digest in zip(paths, PINS, strict=True)]
+
+
+def rubric_limits(rubric, maximum, *, paths=None):
+    # The English release uses "Criterion" and "Standard", with limits on
+    # either the criterion heading or its alternative paths. Never infer a
+    # missing cap by subtracting unrelated criteria from the published total.
+    limits = {}
+    heading = re.compile(r"^(?:#{2,5}|-|\d+\.\d+)\s+(?:(?:Criterion|Standard)\s+)?(\d+\.\d+)(?!\w|\.\w)", re.I)
+    path = re.compile(r"^(?:#{2,6}|-|\d+\.\d+\.\d+)\s+Path\s+(\d+\.\d+)\.([a-z])\b", re.I)
+    points = re.compile(r"(?:[\[(]\s*|\b(?:up to|max(?:imum)?\.?|worth)\s+)(\d{1,2})\s*(?:points?|pts?)\b", re.I)
+    alternatives = {}
+    current = None
+    for raw in rubric.splitlines():
+        line = raw.replace("**", "").strip()
+        if match := heading.match(line):
+            key = "Criterion " + match[1]
+            if key in limits:
+                raise ValueError("duplicate criterion")
+            caps = set(points.findall(line))
+            if len(caps) > 1:
+                raise ValueError("ambiguous criterion limit")
+            limits[key] = int(caps.pop()) if caps else 0
+            current = key
+        elif match := path.match(line):
+            if current != "Criterion " + match[1]:
+                raise ValueError("unbound rubric path")
+            options = alternatives.setdefault(current, {})
+            label = match[2].upper()
+            if label in options:
+                raise ValueError("duplicate rubric path")
+            limit = points.search(line)
+            options[label] = int(limit[1]) if limit else None
+    for key, options in alternatives.items():
+        if not limits[key] and all(options.values()):
+            limits[key] = max(options.values())
+        if any(cap and cap > limits[key] for cap in options.values()):
+            raise ValueError("inconsistent path limit")
+    if not limits or not all(limits.values()) or type(maximum) is not int or sum(limits.values()) != maximum:
+        raise ValueError("incomplete or inconsistent DAComp rubric")
+    if paths is not None:
+        paths.update(alternatives)
+    return limits
+
+
+def requests(bank, answer, case=CASE, *, paths=None, trajectory=None):
+    code, tasks, rubric, meta, *refs = _materials(bank, case)
     templates = {node.targets[0].id: ast.literal_eval(node.value) for node in ast.parse(code).body
                  if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
                  and node.targets[0].id in ("RUBRIC_PROMPT_EN", "GSB_PROMPT_TEXT_EN")}
-    query, = [q["instruction"] for q in map(json.loads, questions.splitlines()) if q["instance_id"] == CASE]
+    query, = [q["instruction"] for q in map(json.loads, tasks.splitlines()) if q["instance_id"] == case]
     # Same answer fallback as EvaluationTask.rubrics_prompt when there is no exported trajectory.
-    history = json.dumps([{"role": "assistant", "content": answer}], ensure_ascii=False)
+    history = json.dumps([{"role": "assistant", "content": trajectory or answer}], ensure_ascii=False)
     prompts = [templates["RUBRIC_PROMPT_EN"].format(user_query=query, assistant_response=history, rubric=rubric)]
     prompts += [templates["GSB_PROMPT_TEXT_EN"].format(content1=answer, content2=ref) for ref in refs]
-    caps = dict(re.findall(r"^### (Criterion [0-9.]+) \[Up to (\d+) points?\]", rubric, re.M))
-    limits = {key: int(value) for key, value in caps.items()}
-    if sum(limits.values()) != json.loads(meta)["Total"]:
-        raise ValueError("incomplete rubric")
-    return prompts, limits
+    return prompts, rubric_limits(rubric, json.loads(meta)["Total"], paths=paths)
 
 
 def checked_score(value, minimum, maximum):
@@ -73,14 +159,43 @@ def checked_score(value, minimum, maximum):
     return value
 
 
-def rubric_score(result, limits):
+def rubric_score(result, limits, *, paths=None):
     total = 0
-    for group in {name.split()[1].split(".")[0] for name in limits}:
+    groups = {name.split()[1].split(".")[0] for name in limits}
+    if not groups or set(result) != {f"Requirement {g}" for g in groups} | {"total_score"}:
+        raise ValueError("unexpected rubric requirements")
+    for group in groups:
         section = result[f"Requirement {group}"]
         expected = {name for name in limits if name.startswith(f"Criterion {group}.")}
         if set(section) != expected | {"total_score"}:
             raise ValueError("unexpected criteria")
-        points = sum(checked_score(section[name]["score"], 0, limits[name]) for name in expected)
+        points = 0
+        for name in expected:
+            entry = section[name]
+            score = checked_score(entry["score"], 0, limits[name])
+            options = (paths or {}).get(name)
+            if options and score and "best_path_analysis" not in entry:
+                raise ValueError("missing rubric path breakdown")
+            if "best_path_analysis" in entry:
+                parts = entry["best_path_analysis"]
+                if not isinstance(parts, dict) or not parts:
+                    raise ValueError("invalid rubric path")
+                tags = set()
+                for part in parts:
+                    match = re.fullmatch(re.escape(name) + r"\.([A-Za-z]|notfound)\.[1-9]\d*", part)
+                    if not match:
+                        raise ValueError("unbound rubric path")
+                    tags.add(match[1].upper())
+                if len(tags) != 1:
+                    raise ValueError("mutually exclusive rubric paths")
+                tag = tags.pop()
+                if options and tag != "NOTFOUND":
+                    if tag not in options:
+                        raise ValueError("unknown rubric path")
+                    checked_score(score, 0, options[tag] or limits[name])
+                subtotal = sum(checked_score(item["score"], 0, limits[name]) for item in parts.values())
+                checked_score(score, subtotal, subtotal)
+            points += score
         total += checked_score(section["total_score"], points, points)
     return checked_score(result["total_score"], total, total)
 
@@ -99,9 +214,11 @@ def compare_scores(comparisons):
 def grade(bank, trial, out):
     from openai import OpenAI
 
+    bank, trial = bank.absolute(), trial.absolute()
     binding = _trial_digest(trial)
-    answer, digest = submission(trial)
-    prompts, limits = requests(bank, answer)
+    case, answer, digest = _bound_report(bank, trial)
+    paths = {}
+    prompts, limits = requests(bank, answer, case, paths=paths)
     config = formal_config()
     out.mkdir(parents=True, exist_ok=False)
     results = []
@@ -112,19 +229,20 @@ def grade(bank, trial, out):
             if result.status != "completed":
                 raise ValueError("incomplete judge result")
             raw = result.output_text.strip()
-            record = json.loads(raw.removeprefix("```json").removesuffix("```").strip())
+            record = _document(raw.removeprefix("```json").removesuffix("```").strip().encode())
             results.append(record)
             (out / f"review-{i}.json").write_text(json.dumps(dict(
                 review=record, prompt_sha256=sha256(prompt.encode()).hexdigest(),
                 trial_sha256=binding, submission_sha256=digest,
                 usage=result.usage.model_dump() if result.usage else None), ensure_ascii=False), encoding="utf8")
             if i == 0:
-                rubric_score(record, limits)
-    if _trial_digest(trial) != binding or submission(trial)[1] != digest:
+                rubric_score(record, limits, paths=paths)
+    if _trial_digest(trial) != binding or _bound_report(bank, trial) != (case, answer, digest):
         raise ValueError("report changed during grading")
-    report = dict(suite=SUITE, case=CASE, trial_sha256=binding, submission_sha256=digest,
+    report = dict(suite=SUITE, case=case, trial_sha256=binding, submission_sha256=digest,
+                  upstream_revision=REVISION,
                   model=config.model, effort=config.reasoning_effort, official=False, judge_calls=len(results),
-                  rubric_points=rubric_score(results[0], limits), maximum=sum(limits.values()),
+                  rubric_points=rubric_score(results[0], limits, paths=paths), maximum=sum(limits.values()),
                   text_comparison=compare_scores(results[1:]), visual_evaluation="no_images")
     (out / "diagnostic.json").write_text(json.dumps(report, indent=2), encoding="utf8")
 

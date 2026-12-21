@@ -21,13 +21,16 @@ SUITES = (*personal_cli._MODULES, *extended_cli._ADAPTERS, *DATASETS, "spreadshe
 def _admission(official, suite):
     from . import data_suites
 
+    if suite == "agenticdatabench":
+        from .batch_data import agentic_checks
+
+        checks = agentic_checks(official / suite)
+        return {"questions": len(checks), "checks": dict(Counter(checks.values()))}
     rows = data_suites.questions(official, suite)
     counts = Counter()
     for row in rows.values():
         try:
             data_suites.prepare(official, suite, row)
-            if suite == "agenticdatabench":
-                data_suites.metric(row)
         except (Unsupported, ValueError, KeyError, SyntaxError, TypeError) as exc:
             counts[type(exc).__name__] += 1
         else:

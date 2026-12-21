@@ -190,6 +190,42 @@ def test_spreadsheet_qualifies_ids_by_partition_and_checks_packages(tmp_path, mo
     assert index.pins == {"verified.zip": trusted}
 
 
+@pytest.mark.parametrize("lfs", [True, False])
+def test_dataagent_only_admits_static_text_snapshots(tmp_path, monkeypatch, lfs):
+    from environments.benchmarks.harness_product.native_data import _solve_inputs
+    from environments.benchmarks.harness_product.native_data_inputs import inspect_cases
+    from tests.harness_runtime.unit.test_postgres_snapshot import snapshot
+
+    suite = "dataagentbench"
+    payload = snapshot("1\t0.5\t\\N\n2\t0.8\t\n")
+    source = tmp_path / "source.zip"
+    with ZipFile(source, "w") as archive:
+        archive.writestr("pkg/docs/data/queries.json", json.dumps(
+            [{"dataset": k, "queryId": "query1"} for k in ("plain", "extra")]))
+        for name, raw in (("plain", payload), ("extra", payload + b"SELECT 1;\n")):
+            prefix = f"pkg/query_{name}/"
+            archive.writestr(prefix + "db_config.yaml",
+                             "db_clients:\n  one:\n    db_type: postgres\n    sql_file: data/sales.sql\n")
+            archive.writestr(prefix + "query1/query.json", json.dumps("Read the table"))
+            archive.writestr(prefix + "query1/validate.py", "raise AssertionError('no grading before submission')")
+            archive.writestr(prefix + "query1/ground_truth.csv", "secret\n")
+            if lfs:
+                digest = put(tmp_path, f"lfs/query_{name}/data/sales.sql", raw)
+                raw = ("version https://git-lfs.github.com/spec/v1\n"
+                       f"oid sha256:{digest}\nsize {len(raw)}\n").encode()
+            archive.writestr(prefix + "data/sales.sql", raw)
+    monkeypatch.setitem(batch_data._PINS[suite], "source.zip", sha256(source.read_bytes()).hexdigest())
+    assert batch_data.discover(suite, tmp_path).ids == ("query_plain/query1",)
+    case, = (c for c in inspect_cases(suite, tmp_path) if c.ready)
+    data, visible = _solve_inputs(tmp_path, case)
+    assert data == [("sales.pgdump", payload)]
+    assert visible["question"] == "Read the table" and "secret" not in str(visible)
+    if lfs:
+        put(tmp_path, "lfs/query_plain/data/sales.sql", payload.replace(b"0.5", b"0.2"))
+        assert not batch_data.discover(suite, tmp_path).ids
+        assert not any(c.ready for c in inspect_cases(suite, tmp_path))
+
+
 def test_dataagent_chooses_website_queries_and_task_scoped_lfs(tmp_path, monkeypatch):
     from environments.benchmarks.harness_product.native_data_inputs import inspect_cases
 

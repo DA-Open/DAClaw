@@ -29,7 +29,7 @@ DV_COLUMNS = ("Type", "Low (0-10)", "Medium (10-50)", "High (50-100)", "Very Hig
 CLAWSOURCES = ("assets/database/enterprise/company_profile.csv",
                "assets/database/enterprise/company_operation_status.csv",
                "assets/database/bilingual_translation_english_chinese.json")
-_BOUND_COMPONENTS = {"dataclawbench", "dv-world"}
+_BOUND_COMPONENTS = {"dataclawbench", "dv-world", "spider2"}
 
 
 @dataclass
