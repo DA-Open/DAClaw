@@ -101,3 +101,103 @@ def test_isolated_spawn_retains_runtime_paths_and_omits_credentials(tmp_path, mo
     index = args.index(str(alias))
     assert args[index - 2:index] == ["--ro-bind", str(python_home)]
     assert args[-2] == str(venv / "bin" / "python")
+
+
+def test_private_judge_is_unavailable_until_turn_submission(monkeypatch):
+    from io import BytesIO
+
+    emitted = []
+    judge = worker._TurnJudge(emitted.append)
+    assert judge([])[0] is None and judge.failed and not emitted
+    judge = worker._TurnJudge(emitted.append)
+    judge.enabled = True
+    monkeypatch.setattr(worker.sys, "stdin", SimpleNamespace(buffer=BytesIO(
+        b'{"judge_reply":"[[False]]"}\n{"name":"finish"}\n')))
+    assert judge(["private"])[0] == "[[False]]"
+    assert not judge.failed and emitted == [{"judge_request": ["private"]}]
+    assert judge([])[0] is None and judge.failed
+
+
+@pytest.mark.asyncio
+async def test_gaia_judge_protocol_never_returns_criteria_to_agent(monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+    from environments.benchmarks.harness_product import gaia2_native_product as gaia
+
+    prompt = b'{"judge_request":[{"role":"user","content":"private"}]}\n'
+    response = b'{"final":{"passed":false}}\n'
+    stream = AsyncMock(side_effect=[prompt, prompt, response])
+    process = SimpleNamespace(stdout=SimpleNamespace(readline=stream),
+                              stdin=SimpleNamespace(write=Mock(), drain=AsyncMock()))
+    judge = AsyncMock(return_value="[[False]]")
+    monkeypatch.setattr(gaia, "_judge_reply", judge)
+    with pytest.raises(ConnectionError):
+        await gaia._receive(process)
+    judge.assert_not_awaited()
+    result = await gaia._receive(process, judge_summary={})
+    assert result == {"final": {"passed": False}}
+    judge.assert_awaited_once()
+    process.stdin.write.assert_called_once_with(b'{"judge_reply": "[[False]]"}\n')
+
+
+def test_contacts_offset_window_is_not_a_complete_collection():
+    rows = [{"contact_id": "c1"}, {"contact_id": "c2"}]
+    window = {"contacts": rows, "metadata": {"range": [2, 4], "total": 5}}
+    assert worker._contact_window("contacts.get-contacts", {"offset": 2}, window) == (
+        rows, {"range": [2, 4], "total": 5, "next_offset": 4})
+    assert worker._contact_window("contacts.get-contacts", {}, window) is None
+    assert worker._contact_window("other.get-contacts", {"offset": 2}, window) is None
+    window["metadata"]["total"] = 4
+    assert worker._contact_window("contacts.get-contacts", {"offset": 2}, window)[1]["next_offset"] is None
+    window["metadata"]["range"] = [2, 3]
+    assert worker._contact_window("contacts.get-contacts", {"offset": 2}, window) is None
+
+
+def test_multiturn_judge_returns_the_pipe_before_the_next_action(monkeypatch):
+    from io import BytesIO
+    import json
+    from threading import Thread
+    from queue import Queue
+
+    wire = BytesIO(b'{"judge_reply":"one"}\n{"name":"wait","arguments":{}}\n{"judge_reply":"two"}\n')
+    monkeypatch.setattr(worker.sys, "stdin", SimpleNamespace(buffer=wire))
+    requests = Queue()
+    private = []
+    judge = worker._TurnJudge(private.append)
+
+    def evaluate(index, events):
+        reply, _ = native_judge._llm_checkers([f"private-{index}"])
+        return SimpleNamespace(success=reply == events[0], inconclusive=False)
+
+    native_judge = SimpleNamespace(judge_turn=evaluate)
+    processor = SimpleNamespace(_judge=native_judge, nb_turns=2)
+    judge.attach(processor, SimpleNamespace(build_llm_checkers=lambda fn: fn))
+    channel = SimpleNamespace(send_response=requests.put)
+
+    def daemon():
+        for index in range(2):
+            native_judge.judge_turn(index, [requests.get(timeout=5)])
+
+    thread = Thread(target=daemon, daemon=True)
+    thread.start()
+    judge.submit(channel, thread, "one")
+    assert thread.is_alive() and not judge.enabled
+    assert judge.verdicts == [True] and not judge.failed
+    assert json.loads(wire.readline())["name"] == "wait"
+    judge.submit(channel, thread, "two")
+    assert not thread.is_alive() and not judge.enabled
+    assert judge.verdicts == [True, True] and judge.calls == 2 and not judge.failed
+    assert private == [{"judge_request": ["private-0"]}, {"judge_request": ["private-1"]}]
+
+
+def test_turn_judge_rejects_reordered_or_over_budget_checks():
+    native_judge = SimpleNamespace(judge_turn=lambda *_: pytest.fail("unexpected native call"))
+    judge = worker._TurnJudge(lambda *_: pytest.fail("unexpected private request"))
+    judge.attach(SimpleNamespace(_judge=native_judge, nb_turns=2),
+                 SimpleNamespace(build_llm_checkers=lambda fn: fn))
+    judge.enabled = True
+    with pytest.raises(worker._Unavailable, match="sequence"):
+        native_judge.judge_turn(1, [])
+    assert judge.failed and not judge.verdicts and judge.completed.is_set() and not judge.enabled
+    judge = worker._TurnJudge(lambda *_: pytest.fail("unexpected private request"))
+    judge.enabled, judge.calls = True, 8
+    assert judge([]) == (None, {}) and judge.failed and judge.calls == 8

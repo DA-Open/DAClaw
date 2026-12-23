@@ -177,3 +177,64 @@ def test_appworld_rejects_task_ids_with_path_segments(tmp_path):
     index = batch_action.discover("appworld", tmp_path)
     assert index.ids == () and index.inputs(()) == ()
     assert "elsewhere" not in index.reason
+
+
+def test_gaia2_desktop_partition_changes_invalidate_index_and_pin_only_selected_input(tmp_path, monkeypatch):
+    from harness.contracts import Actor
+    from harness.research_benchmarks import GAIA2_PARTITIONS, gaia2_case
+    from scripts.harness.desktop_evaluations import DesktopEvaluations
+
+    lab = DesktopEvaluations(Actor(scope_id="test", actor_id="demo"), tmp_path / "state", None, features=None)
+    folder = tmp_path / "dataset"
+    folder.mkdir()
+    ref = lab.grant("dataset", str(folder))["ref"]
+    monkeypatch.setattr(lab, "_dependencies", lambda suite: ({}, None))
+    assert set(GAIA2_PARTITIONS) == set(gaia2_native_data.PARTITIONS)
+    seen = set()
+    for part in GAIA2_PARTITIONS:
+        relative = f"hf/data/{part}-test-00000-of-00001.parquet"
+        file = folder / relative
+        parquet(file, {"scenario_id": ["same-id"], "scenario": [part]})
+        monkeypatch.setitem(gaia2_native_data.PARTITIONS, part, sha256(file.read_bytes()).hexdigest())
+        inspection = lab._inspect("gaia2-cli", ref, part)
+        assert inspection["split"] == part and inspection["available"] == 1
+        plan = lab._prepare("gaia2-cli", ref, None, 0, 1, "environment", "binding", part)
+        assert plan.public["split"] == part and set(plan.inputs.files) == {relative}
+        task, = plan.inputs.ids
+        assert gaia2_case(task) == (part, "same-id") and task not in seen
+        seen.add(task)
+    with pytest.raises(ValueError):
+        lab._inspect("gaia2-cli", ref, "../other")
+    with pytest.raises(ValueError):
+        batch_action.discover("gaia", folder, partition="search")
+    (folder / relative).write_bytes(b"tampered")
+    broken = batch_action.discover("gaia2-cli", folder, partition=part)
+    assert broken.split == part and not broken.ids
+
+
+@pytest.mark.asyncio
+async def test_gaia2_generation_binds_selected_partition_and_grade(tmp_path, monkeypatch):
+    from harness.research_benchmarks import selected_sample
+    from environments.benchmarks.harness_product import gaia2_native_product, sample_run, sample_grade
+
+    monkeypatch.setenv("DARA_EVAL_GAIA2_CLOCK", "clock")
+    monkeypatch.setenv("DARA_EVAL_GAIA2_PYTHON", "/native-python")
+    spec = selected_sample("gaia2-cli", "time/shared-id")
+    native = dict(status="graded", graded=True, passed=True, native_verdict=True, soft_checks_without_model=0)
+    report = dict(scenario_id="shared-id", partition="time", model_calls=1, status="submitted", native=native)
+
+    async def solve(bank, out, partition, scenario, *args, **kwargs):
+        assert (partition, scenario) == ("time", "shared-id")
+        (out / "run.json").write_text(json.dumps(report))
+
+    monkeypatch.setattr(gaia2_native_product, "solve", solve)
+    result = await sample_run.generate("gaia2-cli", tmp_path, tmp_path, spec)
+    assert result == (1, True, "run.json")
+    assert sample_grade._native("gaia2-cli", spec.task, report) is True
+    report["partition"] = "search"
+    assert (await sample_run.generate("gaia2-cli", tmp_path, tmp_path, spec))[1] is False
+    with pytest.raises(ValueError):
+        sample_grade._native("gaia2-cli", spec.task, report)
+    for malformed in ("unknown/id", "time/other/id", "time/../id", "/id", "time/"):
+        with pytest.raises(ValueError):
+            selected_sample("gaia2-cli", malformed)
