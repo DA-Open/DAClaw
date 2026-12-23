@@ -21,6 +21,9 @@ _CODE_ROOT = "mempabench-45dea874cc5cf9dad4bec5646cd2456eaab5bc3a"
 _NATIVE = Path(__file__).with_name("personal_m2_mempa_native.py")
 
 
+MAX_PILOT_CALLS = 16
+
+
 class RoleLimit(RuntimeError):
     """No remaining authorized request for this role."""
 
@@ -31,11 +34,18 @@ class CallBudget:
     solver: int
     simulator: int
     judge: int
+    diagnostic: bool = field(default=False, kw_only=True)
+    accumulation: bool = field(default=False, kw_only=True)
     _used: dict = field(default_factory=lambda: {"solver": 0, "simulator": 0, "judge": 0}, init=False)
 
     def __post_init__(self):
+        ceiling = MAX_PILOT_CALLS if self.diagnostic is True else 8
+        if self.accumulation is True:
+            if self.diagnostic is not True or self.judge != 0:
+                raise ValueError("accumulation sessions cannot run a probe judge")
+            ceiling = 32
         if (any(type(value) is not int or value < 0 for value in (self.total, self.solver, self.simulator, self.judge))
-                or self.total > 8 or self.solver + self.simulator + self.judge > self.total or not self.solver):
+                or self.total > ceiling or self.solver + self.simulator + self.judge > self.total or not self.solver):
             raise ValueError("role allocations must fit the existing model call limit")
 
     def remaining(self, role):
@@ -133,7 +143,7 @@ def _unpack_code(archive_path, work):
 
 def native_call(source, operation, payload, *, timeout=30, python=None):
     """Execute only pinned source and pass no solver credentials to the process."""
-    if operation not in ("project", "judge", "capabilities", "verify_evidence"):
+    if operation not in ("project", "judge", "capabilities", "verify_evidence", "ix_menu", "ix_commit"):
         return {"status": "blocked", "reason": "invalid_role_materials"}
     request_json = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
     if len(request_json) > 200_000:

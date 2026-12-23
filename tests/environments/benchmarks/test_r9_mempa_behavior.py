@@ -251,3 +251,334 @@ async def test_real_worker_and_upstream_text_face_in_separate_roles(upstream, tm
     assert result["status"] == "diagnostic_scored" and result["behavior_score"] == 4
     assert result["official_score"] is None and result["ix_selection"] is None
     assert "SECRET-PREFERENCE" not in str(result)
+
+
+@pytest.mark.asyncio
+async def test_scripted_pilot_seals_two_turns_without_charging_simulator(monkeypatch, tmp_path):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from environments.benchmarks.harness_product import mempa_pilot as pilot
+
+    case = "user_a/fin_01"
+    data = tmp_path / "data"
+    data.mkdir()
+    args = SimpleNamespace(data=data, out=tmp_path / "pilot", case=case, phase="after", source=tmp_path / "code",
+                           solver_calls=2, scripted=True, simulator_calls=2, allow_same_backbone=False,
+                           simulator_model=None, judge_model=None,
+                           judge_url=None, criteria=None)
+    probe = public_case() | {"persona_id": "user_a"}
+    monkeypatch.setattr(pilot, "discover", lambda *a: SimpleNamespace(ids=[case]))
+    monkeypatch.setattr(pilot, "mempa_dialogue", lambda *a: probe)
+    monkeypatch.setattr(pilot, "solver_relay", lambda: "http://127.0.0.1:1234/v1")
+    monkeypatch.setattr(pilot, "native_call", lambda *a: {"message": "Test"})
+    monkeypatch.setattr(mempa, "native_call", lambda *a: {"status": "public_turn", "message": "A shorter version?"})
+
+    @asynccontextmanager
+    async def offline(limit):
+        assert limit == 2
+        yield ScriptedModelAdapter([result_step("Use narrow lined pages."), result_step("Narrow pages.")])
+
+    monkeypatch.setattr(pilot, "formal_model", offline)
+    result = await pilot.run(args)
+    assert result["official_score"] is None and result["solver_calls"] == 2
+    assert result["status"] == "awaiting_behavior_judge" and result["history_writes"] == 1
+    run = json.loads((args.out / "run.json").read_text())
+    assert run["model_calls"] == 2 and run["scripted_turn_checks"] == 2
+    assert run["followup_observed"] and run["role_requests"]["judge"] == 0
+    with pytest.raises(ValueError, match="new output"):
+        await pilot.run(args)
+    args.out = data / "out"
+    with pytest.raises(ValueError, match="outside"):
+        await pilot.run(args)
+    args.out = tmp_path / "other"
+    args.judge_url = "http://127.0.0.1:1234/v1"
+    with pytest.raises(ValueError, match="cannot be scored"):
+        await pilot.run(args)
+
+
+def test_mempa_extended_budgets_are_explicit_and_never_borrow_from_judge():
+    from environments.benchmarks.harness_product.mempa_pilot import pilot_budget
+
+    budget = pilot_budget(10, 4, judge=True)
+    assert budget.total == 16 and budget.judge == 2
+    budget.use("solver", 10)
+    with pytest.raises(RoleLimit):
+        budget.use("solver")
+    assert budget.remaining("simulator") == 4 and budget.remaining("judge") == 2
+    assert pilot_budget(12, 4).total == 16
+    for solver, simulator in [(11, 4), (13, 2), (6, 7), (False, 3)]:
+        with pytest.raises(ValueError):
+            pilot_budget(solver, simulator, judge=True)
+    with pytest.raises(ValueError):
+        CallBudget(16, 10, 4, 2)
+
+
+@pytest.mark.asyncio
+async def test_native_user_owns_opening_and_only_visible_messages_are_sealed(upstream, tmp_path):
+    budget = CallBudget(8, 4, 4, 0)
+    seen = []
+
+    class User:
+        failure = None
+        tool_log = []
+        attachments = "\n\nRead-only file content"
+
+        async def advance(self):
+            budget.use("simulator")
+            return valid_xml("Can you read this file?")
+
+        async def __call__(self, transcript):
+            if len(transcript) == 4:
+                return None
+            budget.use("simulator")
+            return valid_xml("What about the second paragraph?")
+
+    def solver(context):
+        seen.append(context.goal)
+        return result_step("Yes, I can read it.")
+
+    probe = public_case()
+    report = await mempa.product_behavior(
+        probe, ScriptedModelAdapter([solver, solver]), User(), upstream, tmp_path, budget=budget,
+        solver_model="same", simulator_model="same", native_user=True, allow_same_backbone=True)
+    assert report["role_requests"] == {"solver": 2, "simulator": 2, "judge": 0}
+    assert all(text.endswith(User.attachments) for text in seen)
+    assert all(value not in str(seen) for value in (probe["opening"], "PRIVATE-RUBRIC-MARKER", "SECRET-PREFERENCE"))
+    sealed = (tmp_path / report["submission"]).read_text()
+    assert "Read-only file content" not in sealed and "SECRET-PREFERENCE" not in sealed
+    assert json.loads(sealed)["transcript"][0]["text"] == "Can you read this file?"
+
+
+@pytest.mark.asyncio
+async def test_actor_dispatch_reserves_each_provider_request_even_on_failure():
+    from unittest.mock import AsyncMock
+    from environments.benchmarks.harness_product.mempa_actor_bridge import Actor
+
+    budget = CallBudget(2, 1, 1, 0)
+    client = AsyncMock()
+    client.post.side_effect = TimeoutError
+    actor = Actor(None, client, budget)
+    request = {"messages": [], "temperature": 0, "max_tokens": 10}
+    with pytest.raises(TimeoutError):
+        await actor.generate(request)
+    with pytest.raises(RoleLimit):
+        await actor.generate(request)
+    assert client.post.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", [False, True])
+async def test_actor_only_accepts_receipts_for_the_selected_visible_document(invalid):
+    from unittest.mock import AsyncMock
+    from environments.benchmarks.harness_product.mempa_actor_bridge import Actor
+
+    name = "documents/example.md"
+    file = {"path": name, "type": "file", "content": "résumé", "bytes": 8}
+    log = {"tool": "document_read", "args": {"path": name}, "status": "ok",
+           "result_summary": {"bytes": 7 if invalid else 8, "path": name}}
+    process = AsyncMock()
+    process.stdout.readline.side_effect = [
+        json.dumps({"kind": "documents", "documents": [file], "log": [log]}),
+        json.dumps({"kind": "turn", "message": "Please review."}),
+    ]
+    actor = Actor(process, None, CallBudget(2, 1, 1, 0), paths=[name])
+    if invalid:
+        with pytest.raises(ValueError, match="receipt mismatch"):
+            await actor.advance()
+        assert actor.attachments == "" and actor.tool_log == []
+    else:
+        assert await actor.advance() == "<message>Please review.</message>"
+        assert "résumé" in actor.attachments and actor.tool_log == [log]
+
+
+@pytest.mark.parametrize("fault", ["wrong_user", "wrong_mode", "tampered", "gap", "reordered"])
+def test_mempa_journal_rejects_inconsistent_checkpoints(tmp_path, fault):
+    from environments.benchmarks.harness_product.mempa_history import Journal, Session
+
+    now = datetime(2026, 10, 4, tzinfo=UTC)
+    first = Session(1, "acc_001", now)
+    second = Session(2, "acc_002", now + timedelta(hours=1))
+    journal = Journal(tmp_path, "user_a", "sessions")
+    journal.step(first, ["Earlier user message"])
+    journal.step(second, ["Later user message"])
+    restored = Journal(tmp_path, "user_b" if fault == "wrong_user" else "user_a",
+                       "events" if fault == "wrong_mode" else "sessions")
+    if fault == "tampered":
+        file = tmp_path / "001.json"
+        file.write_text(file.read_text().replace("Earlier", "Foreign"))
+    if fault == "gap":
+        (tmp_path / "001.json").unlink()
+    with pytest.raises((ValueError, FileNotFoundError)):
+        restored.step(second if fault == "reordered" else first)
+
+
+def test_event_journal_strict_cut_and_probe_branch_isolation(tmp_path, monkeypatch):
+    from environments.benchmarks.harness_product import mempa_history as history
+
+    now = datetime(2026, 10, 4, tzinfo=UTC)
+    items = [history.Session(1, "acc_001", now - timedelta(hours=2)),
+             history.Session(2, "evolv_01", now - timedelta(hours=1), ("Earlier",)),
+             history.Session(3, "evolv_02", now, ("Future",))]
+    journal = history.Journal(tmp_path, "user_a", "events")
+    journal.step(items[1], items[1].messages)
+    base = journal.head
+    journal.step(items[2], items[2].messages)
+    monkeypatch.setattr(history, "timeline", lambda *_: items)
+    probe = public_case() | {"persona_id": "user_a", "timestamp": now}
+    branch = history.branch(tmp_path, probe, tmp_path, "events")
+    assert branch["checkpoint"]["head"] == base
+    assert branch["prior_events"] == ["evolv_01"] and "Future" not in str(branch)
+    branch["history"].clear()
+    other = history.branch(tmp_path, probe, tmp_path, "events")
+    assert other["history"][0][2] == ("Earlier",)
+    control = history.branch(tmp_path, probe, tmp_path, "events", without_memory=True)
+    assert not control["history"] and control["prior_events"] == other["prior_events"]
+    assert other["checkpoint"]["head"] == control["checkpoint"]["head"]
+    with pytest.raises(ValueError, match="public transcript"):
+        history.Journal(tmp_path, "user_a", "events").step(items[1], ["private label"])
+
+
+@pytest.mark.asyncio
+async def test_accumulation_pages_are_private_and_not_probe_submissions(tmp_path, monkeypatch):
+    seen = []
+
+    class User:
+        failure = None
+        tool_log = []
+        attachments = "FIRST" + "x" * 9000 + "LAST"
+
+        async def advance(self):
+            budget.use("simulator")
+            return valid_xml("Find the last page.")
+
+        async def __call__(self, transcript):
+            assert transcript == (("user", "Find the last page."), ("assistant", "Done."))
+            return None
+
+    def solver(context):
+        seen.append(context.goal)
+        return result_step('{"document_page":2}' if len(seen) == 1 else "Done.")
+
+    monkeypatch.setattr(mempa, "native_call", lambda *_: {"status": "public_turn", "message": "Find the last page."})
+    budget = CallBudget(8, 6, 2, 0)
+    probe = public_case() | {"probe_id": "acc_003", "kind": "accumulation", "checkpoint": {"sessions": 1}}
+    report = await mempa.product_behavior(
+        probe, ScriptedModelAdapter([solver, solver]), User(), None, tmp_path, budget=budget, solver_model="same",
+        simulator_model="same", native_user=True, allow_same_backbone=True, require_followup=False)
+    assert report["status"] == "accumulated" and report["history_writes"] == report["history_readbacks"] == 1
+    assert report["attachment_pages"] == [1, 2]
+    assert "FIRST" in seen[0] and "LAST" in seen[1] and max(map(len, seen)) <= 8000
+    sealed = (tmp_path / "behavior-transcript.json").read_text()
+    assert "document_page" not in sealed and "LAST" not in sealed
+    assert json.loads(sealed)["schema"] == "mempabench-accumulation-v1"
+
+
+@pytest.mark.asyncio
+async def test_restored_statement_is_retrievable_only_in_its_branch(tmp_path):
+    import re
+    from environments.benchmarks.harness_product.mempa_history import Journal, Session
+    from environments.benchmarks.harness_product.personal_common import new_conversation, product_turn
+    from environments.benchmarks.harness_product.session import product_session
+    from harness.runtime.models import tool_step
+
+    now = datetime(2026, 10, 4, tzinfo=UTC)
+    sentence = "The Springboard exhibition will take place on Saturday after lunch in hall number seven."
+    item = Session(1, "acc_001", now - timedelta(days=1))
+    root = tmp_path / "memory"
+    Journal(root, "user_a", "sessions").step(item, [sentence])
+    history = Journal(root, "user_a", "sessions").restore([item], now)
+    for branch in [history, []]:
+        def choose(context):
+            ref = re.search(r"memory:[a-zA-Z0-9_]+@\d+", str(context.messages))
+            assert bool(ref) == bool(branch)
+            return tool_step(("dialogue.read_fact", {"ref": ref[0]})) if ref else result_step("No record found.")
+
+        adapter = ScriptedModelAdapter([
+            tool_step(("dialogue.search_facts", {"query": "Springboard"})), choose, result_step("Saturday.")])
+        observer = mempa._HistoryObserver(adapter, branch)
+        work = tmp_path / ("restored" if branch else "empty")
+        work.mkdir()
+        async with product_session(work, observer, clock=lambda: now) as (system, api, _):
+            await mempa._ingest_history(api, {"timestamp": now, "history": branch}, readback=True)
+            cid = await new_conversation(api)
+            await product_turn(system, api, cid, "Check my saved fact about Springboard. When is it?", "case")
+        assert len(adapter.calls) == (3 if branch else 2)
+        assert any(sentence in str(c.messages) for c in adapter.calls) == bool(branch)
+        assert bool(observer.hits) == bool(branch)
+
+
+def test_native_ix_menu_and_selections_are_task_independent(upstream):
+    menu = native_call(upstream, "ix_menu", {})["settings"]
+    assert set(menu) == {"tone_formality", "verbosity", "emotional_engagement", "guidance_level",
+                         "task_expansion", "solution_breadth"}
+    choices = {attr: next(iter(values)) for attr, values in menu.items()}
+    result = native_call(upstream, "ix_commit", {"choices": choices})
+    assert {row["attribute"]: row["setting"] for row in result["calls"]} == choices
+    assert all(row["type"] == "ix" and row["payload_type"] == "ix_preference_selection" for row in result["calls"])
+    assert native_call(upstream, "ix_commit", {"choices": {"verbosity": "Terse"}})["status"] == "blocked"
+    assert native_call(upstream, "ix_commit", {"choices": choices | {"verbosity": "invented"}})["status"] == "blocked"
+
+
+def test_accumulation_budget_cannot_enable_additional_judging():
+    budget = CallBudget(32, 18, 14, 0, diagnostic=True, accumulation=True)
+    budget.use("solver", 18)
+    assert budget.remaining("simulator") == 14
+    with pytest.raises(RoleLimit):
+        budget.use("judge")
+    with pytest.raises(ValueError):
+        CallBudget(32, 18, 13, 1, diagnostic=True, accumulation=True)
+    with pytest.raises(ValueError):
+        CallBudget(32, 18, 14, 0, diagnostic=True)
+    with pytest.raises(ValueError):
+        CallBudget(33, 18, 15, 0, diagnostic=True, accumulation=True)
+
+
+def test_checkpoint_restores_only_previous_authorized_document_versions(tmp_path, monkeypatch):
+    from environments.benchmarks.harness_product import mempa_history as history
+
+    now = datetime(2026, 10, 4, tzinfo=UTC)
+    name = "documents/demo.md"
+    items = [history.Session(i, f"acc_{i:03}", now + timedelta(hours=i), documents=(name,)) for i in [1, 2]]
+    monkeypatch.setattr(history, "timeline", lambda *_: items)
+    journal = history.Journal(tmp_path, "user_a", "sessions")
+    with pytest.raises(ValueError, match="unexpected document"):
+        journal.step(items[0], ["change it"], updates={"../outside": "blocked"})
+    journal.step(items[0], ["change it"], updates={name: "first"})
+    journal.step(items[1], ["change again"], updates={name: "second"})
+    probe = {"persona_id": "user_a", "timestamp": items[1].time, "documents": [(name, tmp_path / name)]}
+    one = history.branch(tmp_path, probe, tmp_path, "sessions", without_memory=True)
+    assert one["document_overlay"] == {name: "first"} and one["history"] == []
+    probe["timestamp"] += timedelta(hours=1)
+    assert history.branch(tmp_path, probe, tmp_path, "sessions")["document_overlay"] == {name: "second"}
+    probe["documents"] = [(name, tmp_path / "fixture" / name)]
+    assert history.branch(tmp_path, probe, tmp_path, "sessions")["document_overlay"] == {}
+
+
+def test_native_edit_requires_unique_anchor_and_confirmed_readback(tmp_path):
+    from environments.benchmarks.harness_product.mempa_actor import update_document
+
+    name = "note.txt"
+    (tmp_path / name).write_text("Alpha 2019. Alpha.")
+    args = {"path": name, "anchor": "2019", "replacement": "2020"}
+    assert update_document(None, tmp_path, [name], args | {"path": "../note.txt"}) is None
+    assert update_document(None, tmp_path, [name], args | {"anchor": "Alpha"}) is None
+    assert update_document(None, tmp_path, [name], args | {"anchor": "absent"}) is None
+
+    class Store:
+        def update_document(self, path, anchor, replacement):
+            file = tmp_path / path
+            file.write_text(file.read_text().replace(anchor, replacement))
+            return {"status": "updated", "path": path}
+
+        def read_document(self, path):
+            records = [{"tool": tool, "status": "ok", "args": {"path": path}}
+                       for tool in ("document_update", "document_read")]
+            (tmp_path / "tool_log.jsonl").write_text("\n".join(map(json.dumps, records)))
+            return {"path": path, "content": (tmp_path / path).read_text()}
+
+    assert update_document(Store(), tmp_path, [name], args)["file"]["content"] == "Alpha 2020. Alpha."
+    assert update_document(Store(), tmp_path, [name], args) is None
+    store = Store()
+    store.read_document = lambda path: {"path": path, "content": "stale"}
+    with pytest.raises(ValueError, match="readback"):
+        update_document(store, tmp_path, [name], args | {"anchor": "2020", "replacement": "2021"})
