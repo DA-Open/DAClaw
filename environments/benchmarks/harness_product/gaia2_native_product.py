@@ -449,6 +449,18 @@ async def solve(root, out, partition, scenario, clock, assets, native_python, ma
                        if diagnostic_judge and not completion else INLINE_EVIDENCE_INSTRUCTIONS))
                 + ' Simulator receipt labels belong only inside the action JSON in summary. They are not '
                   'product artifacts. Never put simulator IDs in submit_result.evidence. Use [] for inline data.' + scope)
+        timed_dialogue = diagnostic_judge and not completion and partition in {"time", "adaptability"}
+        start_time = sim_time
+        intermediate_count = 0
+        if timed_dialogue:
+            goal += (
+                '\nWork in chronological order. Search directly by a known unique value (email, exact name, '
+                'or ID) before listing a whole collection. Use describe to check parameter names. '
+                'If asked to notify the user at a milestone, send finish immediately after that milestone '
+                'and BEFORE waiting for later events. A continued session means more work remains. '
+                'For monitoring distinguish existing items from new arrivals. Do not fast-forward the clock. '
+                'Send only the next JSON action in submit_result.summary, with evidence=[].'
+            )
         format_streak = 0
         async with formal_model(max_calls) as model, product_session(out / "runtime", model) as (system, api, _):
             conversation = await new_conversation(api)
@@ -460,6 +472,12 @@ async def solve(root, out, partition, scenario, clock, assets, native_python, ma
                 active = goal
                 if sim_time and partition in {"time", "adaptability"}:
                     active += "\nSimulator clock at last observation (UTC): " + sim_time
+                if timed_dialogue:
+                    if start_time:
+                        active += "\nInitial simulator clock (UTC): " + start_time
+                    active += f"\nUser-facing messages delivered so far: {intermediate_count}."
+                    if intermediate_count:
+                        active += " Continue the remaining work. Do not repeat completed actions or notifications."
                 if format_streak:
                     active += ('\nNo operation ran on the last invalid turn. Return exactly two keys: "name" and '
                                '"arguments". Omit all optional goal, plan and evidence fields for this recovery. '
@@ -729,6 +747,7 @@ async def solve(root, out, partition, scenario, clock, assets, native_python, ma
                                                        page=Page(**result["page"]) if result["page"] else None,
                                                        blocked=result["blocked"], data=payload, collection=ref)))
                 if action.name == "finish" and (payload or {}).get("user_response_delivered") is True:
+                    intermediate_count += 1
                     record["intermediate_response"] = True
                     ledger = GoalLedger(len(history))
                 if result["messages"]:

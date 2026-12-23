@@ -151,7 +151,10 @@ def behavior(request):
             data = response.json()
             if data.get("model") != model:
                 raise ValueError("unexpected judge model")
-            content = data["choices"][0]["message"]["content"]
+            choice = data["choices"][0]
+            if choice.get("finish_reason") != "stop":
+                raise ValueError("incomplete judge reply")
+            content = choice["message"]["content"]
             if not isinstance(content, str) or len(content) > 24_000:
                 raise ValueError("invalid judge reply")
             usage = data.get("usage") or {}

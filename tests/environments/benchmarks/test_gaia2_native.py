@@ -28,6 +28,28 @@ def test_only_complete_native_judgments_are_scored(status, native_result, execut
     assert receipt["soft_checks_without_model"] == fallbacks
 
 
+@pytest.mark.parametrize(("turns", "passed", "confirmed"), [
+    ([True, True], True, True),
+    ([False], False, True),
+    ([True, False], False, True),
+    ([True], True, False),
+    ([True], False, False),
+    ([True, True], False, False),
+    ([False, True], True, False),
+    ([False, False], False, False),
+    ([True, None], False, False),
+    ([True, True, False], False, False),
+    ([True, 1], True, False),
+    ([], False, False),
+])
+def test_diagnostic_result_must_agree_with_turns(turns, passed, confirmed):
+    judge = worker._TurnJudge(None)
+    judge.expected, judge.verdicts = 2, turns
+    assert judge.confirms(passed) is confirmed
+    judge.failed = True
+    assert not judge.confirms(passed)
+
+
 def test_fallback_observer_retains_original_decisions():
     verdicts = iter([(True, "", ""), (True, "no LLM, hard-only", ""), (None, "inconclusive", "")])
     comparer = SimpleNamespace(soft_compare=lambda: next(verdicts))
@@ -201,3 +223,52 @@ def test_turn_judge_rejects_reordered_or_over_budget_checks():
     judge = worker._TurnJudge(lambda *_: pytest.fail("unexpected private request"))
     judge.enabled, judge.calls = True, 8
     assert judge([]) == (None, {}) and judge.failed and judge.calls == 8
+
+
+@pytest.mark.asyncio
+async def test_timed_diagnostic_retains_start_and_counts_only_delivered_updates(monkeypatch, tmp_path):
+    from contextlib import asynccontextmanager
+    import json
+    from unittest.mock import AsyncMock
+
+    from environments.benchmarks.harness_product import gaia2_native_product as gaia
+    from environments.benchmarks.harness_product.product import RecordingModel
+    from harness.runtime.models import ScriptedModelAdapter, result_step
+
+    prompts = []
+
+    def answer(context):
+        prompts.append(context.goal)
+        return result_step(json.dumps({"name": "finish", "arguments": {"answer": f"Update {len(prompts)}"}}))
+
+    @asynccontextmanager
+    async def model(limit):
+        yield RecordingModel(ScriptedModelAdapter([answer] * 3), limit, ())
+
+    first = {"goal": "Notify me on each change.", "apps": ["calendar"],
+             "simulation_utc": "2024-01-02 10:00:00"}
+    observation = dict(truncated=False, messages=[], read_verified=False, verified_write=False,
+                       blocked=None, page=None, simulation_utc="2024-01-02 10:00:04")
+    send = AsyncMock(side_effect=[
+        dict(observation, observation=json.dumps({"user_response_delivered": True})),
+        dict(observation, observation=json.dumps({"duplicate_suppressed": True})),
+        {"final": {"native_daemon_status": "complete",
+                   "tool_counts": {"AgentUserInterface.send_message_to_user": 2}}},
+    ])
+    process = SimpleNamespace(stdin=SimpleNamespace(close=lambda: None), returncode=0)
+    monkeypatch.setattr(gaia, "solver_relay", lambda: "http://127.0.0.1:1234/v1")
+    monkeypatch.setattr(gaia, "formal_model", model)
+    monkeypatch.setattr(gaia, "native_launch", lambda *args: ([], {}))
+    monkeypatch.setattr(gaia.asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+    monkeypatch.setattr(gaia, "_receive", AsyncMock(return_value=first))
+    monkeypatch.setattr(gaia, "_send", send)
+    await gaia.solve(tmp_path, tmp_path / "out", "time", "fixture", None, None, "/python", 8,
+                     diagnostic_judge=True)
+    assert len(prompts) == 3
+    for prompt, count in zip(prompts, (0, 1, 1), strict=True):
+        assert "Initial simulator clock (UTC): 2024-01-02 10:00:00" in prompt
+        assert f"messages delivered so far: {count}." in prompt
+    assert "last observation (UTC): 2024-01-02 10:00:04" in prompts[-1]
+    result = json.loads((tmp_path / "out" / "run.json").read_text())
+    assert result["status"] == "submitted"
+    assert sum(bool(row.get("intermediate_response")) for row in result["steps"]) == 1

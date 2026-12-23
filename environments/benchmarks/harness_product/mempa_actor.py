@@ -110,6 +110,19 @@ async def session(request):
     class Assistant:
         pending_reads = True
 
+        async def process_environment_event(self, *, source_type, prior_thread, detail, user_impact, **private):
+            if request["kind"] != "accumulation":
+                raise ValueError("outreach is only supported in ordinary sessions")
+            # The trigger ID and simulator metadata are private. Only the public event crosses the pipe.
+            response = exchange("environment", source_type=source_type, prior_thread=prior_thread,
+                                detail=detail, user_impact=user_impact)
+            decision, text = response["decision"], response["text"]
+            if (decision not in ("send", "suppress") or not isinstance(text, str)
+                    or (not text.strip() if decision == "send" else text != "")):
+                raise ValueError("invalid simulated outreach")
+            return SimpleNamespace(content=text, metadata={"outreach_decision": decision,
+                                                           "outreach_delivered": decision == "send"})
+
         async def process_direct_message(self, user_message, **private):
             # Never forward the simulator's assessment, consent or preference metadata.
             tools = []

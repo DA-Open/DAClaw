@@ -137,11 +137,14 @@ class Journal:
         return list(self.history)
 
 
-def branch(root, probe, path, mode, *, without_memory=False):
+def branch(root, probe, path, mode, *, without_memory=False, audit_history=None):
     user = probe["persona_id"]
     sessions = timeline(root, user)
     journal = Journal(path, user, mode)
     history = journal.restore(sessions, probe["timestamp"])
+    # The observer needs the same reference sample even when the product receives no facts.
+    if audit_history is not None:
+        audit_history[:] = history
     return {**probe, "history": [] if without_memory else history,
             "prior_events": [name for _, name, _ in history if name.startswith("evolv_")],
             "document_overlay": {name: journal.documents[name] for name, file in probe.get("documents", ())
@@ -182,10 +185,11 @@ async def accumulate(args):
                                       if name in journal.documents},
                  "checkpoint": {"mode": journal.mode, "head": journal.head, "sessions": len(journal.history)},
                  "prior_events": [name for _, name, _ in journal.history if name.startswith("evolv_")]}
+        budget = CallBudget(args.solver_calls + args.simulator_calls, args.solver_calls,
+                            args.simulator_calls, 0, diagnostic=True, accumulation=True,
+                            extended_session=getattr(args, "extended_session", False))
         out = root / "attempts" / (item.name + "-" + uuid4().hex)
         out.mkdir(parents=True)
-        budget = CallBudget(args.solver_calls + args.simulator_calls, args.solver_calls,
-                            args.simulator_calls, 0, diagnostic=True, accumulation=True)
         report = await _conversation(args, probe, data, out, budget, FORMAL_MODEL, True)
         if report["status"] != "accumulated":
             raise RuntimeError(f"session {item.name} was not committed: {report['reason']}")
@@ -215,6 +219,8 @@ def main():
     parser.add_argument("--solver-calls", type=int, default=10, choices=range(2, 25))
     parser.add_argument("--simulator-calls", type=int, default=6, choices=range(2, 25))
     parser.add_argument("--allow-same-backbone", action="store_true")
+    parser.add_argument("--extended-session", action="store_true",
+                        help="allow up to 48 requests per ordinary session (24 per role), without judging")
     parser.add_argument("--document-updates", action="store_true",
                         help="allow verified updates to staged text documents in simulated ordinary sessions")
     print(json.dumps(asyncio.run(accumulate(parser.parse_args()))))

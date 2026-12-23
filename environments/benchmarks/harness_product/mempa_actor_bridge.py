@@ -112,6 +112,8 @@ class Actor:
                 continue
             if event == {"kind": "end"} and await asyncio.wait_for(self.process.wait(), 10) == 0:
                 return None
+            if event.get("kind") == "environment":
+                return event
             if set(event) == {"kind", "message"} and event["kind"] == "turn" and isinstance(event["message"], str):
                 if self.paths and not self.tool_log:
                     raise ValueError("missing document read")

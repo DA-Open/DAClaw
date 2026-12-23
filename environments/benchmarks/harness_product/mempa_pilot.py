@@ -28,7 +28,7 @@ def pilot_budget(solver, simulator, *, judge=False):
     return CallBudget(total, solver, simulator, reserved, diagnostic=True)
 
 
-async def _conversation(args, probe, data, out, budget, role, native, simulator=None):
+async def _conversation(args, probe, data, out, budget, role, native, simulator=None, *, audit_history=None):
     async with AsyncExitStack() as stack:
         solver = await stack.enter_async_context(formal_model(args.solver_calls))
         if native:
@@ -42,7 +42,7 @@ async def _conversation(args, probe, data, out, budget, role, native, simulator=
         report = await product_behavior(probe, solver, simulator, args.source, out, budget=budget,
                                         solver_model=FORMAL_MODEL, simulator_model=role,
                                         allow_same_backbone=args.allow_same_backbone,
-                                        require_followup=not native, native_user=native)
+                                        require_followup=not native, native_user=native, audit_history=audit_history)
     return report
 
 
@@ -54,14 +54,20 @@ async def run(args):
     if args.case not in discover("mempabench", data).ids:
         raise ValueError("no eligible public probe pair")
     probe = mempa_dialogue(data, args.case, args.phase)
+    audit_history = None
     if getattr(args, "history", None):
         from .mempa_history import branch
         if not args.native_user:
             raise ValueError("history replay requires the native simulator")
+        audit_history = []
         probe = branch(data, probe, args.history.resolve(strict=True), args.history_mode,
-                       without_memory=args.without_memory)
+                       without_memory=args.without_memory, audit_history=audit_history)
     elif getattr(args, "without_memory", False) or getattr(args, "history_mode", "events") != "events":
         raise ValueError("choose a history journal")
+    if getattr(args, "recall_guidance", False):
+        if not args.history or not args.interaction_choice:
+            raise ValueError("recall guidance requires a history journal and interaction choices")
+        probe["recall_guidance"] = True
     if getattr(args, "interaction_choice", False):
         if not args.native_user:
             raise ValueError("interaction choices require a native user")
@@ -104,7 +110,8 @@ async def run(args):
     if not solver_relay():
         raise ValueError("configure the explicit local solver relay")
     out.mkdir(parents=True, exist_ok=False)
-    report = await _conversation(args, probe, data, out, budget, role, native, simulator)
+    report = await _conversation(args, probe, data, out, budget, role, native, simulator,
+                                 audit_history=audit_history)
     result = {"case": args.case, "phase": args.phase, "probe_id": probe["probe_id"],
               "mode": "scripted_followup" if args.scripted else "loopback_simulator",
               "simulator_model_relation": report["simulator_model_relation"],
@@ -132,6 +139,8 @@ def main():
     for name in ("data", "source", "out"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--interaction-choice", action="store_true", help="commit native pass-through settings")
+    parser.add_argument("--recall-guidance", action="store_true",
+                        help="ask the solver to consult saved facts before interaction selection")
     parser.add_argument("--history", type=Path, help="published persona journal directory")
     parser.add_argument("--history-mode", choices=("events", "sessions"), default="events")
     parser.add_argument("--without-memory", action="store_true", help="control with the same simulator state")

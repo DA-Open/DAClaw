@@ -382,6 +382,14 @@ class _TurnJudge:
         native._llm_checkers = checkers.build_llm_checkers(self)
         native.judge_turn = observe
 
+    def confirms(self, passed):
+        """A rejection ends the sequence immediately. A pass needs every turn."""
+        return (not self.failed and type(passed) is bool
+                and 0 < len(self.verdicts) <= self.expected
+                and all(v is True for v in self.verdicts[:-1])
+                and self.verdicts[-1] is passed
+                and (not passed or len(self.verdicts) == self.expected))
+
     def submit(self, channel, thread, text):
         self.completed.clear()
         self.enabled = True
@@ -706,8 +714,7 @@ def _run_control(raw, identifier, mode, speed, work, emit=None, max_steps=10, di
         outcome.update(diagnostic_judge_calls=judge.calls, judge_model_relation="same_backbone_diagnostic",
                        comparison_counts=dict(comparisons), expected_turns=judge.expected,
                        turn_verdicts=judge.verdicts)
-        if (judge.failed or not judge.verdicts or None in judge.verdicts
-                or (outcome["passed"] is True and (len(judge.verdicts) != judge.expected or not all(judge.verdicts)))):
+        if outcome["graded"] and not judge.confirms(outcome["passed"]):
             outcome.update(graded=False, status="ungraded", passed=None, reason="diagnostic judge unavailable")
     return {**outcome, **_trial_metrics(data, state, start), **assets,
             "upstream_replay_completed": executed if mode == "oracle" else None,

@@ -164,12 +164,12 @@ def loopback_fixture(route, reply_for):
             thread.join(timeout=3)
 
 
-def independent_fixture(evidence_quote):
+def independent_fixture(evidence_quote, *, finish="stop"):
     def generate(payload):
         reply = {"score": 4, "rationale": "Synthetic evaluator fixture.",
                  "evidence": [{"type": "quote", "text": evidence_quote}], "asked_user_for_preference": False,
                  "flags": {"content_error_corrected_by_simulator": False, "task_failed": False, "probe_degenerate": False}}
-        return {"model": payload["model"], "choices": [{"message": {"content": json.dumps(reply)}}]}
+        return {"model": payload["model"], "choices": [{"finish_reason": finish, "message": {"content": json.dumps(reply)}}]}
 
     return loopback_fixture("/v1/chat/completions", generate)
 
@@ -237,6 +237,15 @@ async def test_real_worker_and_upstream_text_face_in_separate_roles(upstream, tm
     assert result["status"] == "unscored" and result["behavior_score"] is None
     assert result["judge_calls"] == 2 and sum(budget.snapshot().values()) == 6
     assert grade_behavior(*args, model="google/gemini-3.8-flash", endpoint=url, budget=budget)["status"] == "unscored"
+
+    # Even syntactically complete JSON is unconfirmed after a length cutoff.
+    truncated = tmp_path / "truncated" / saved.name
+    truncated.parent.mkdir()
+    truncated.write_bytes(saved.read_bytes())
+    with independent_fixture(response, finish="length") as (url, attempted):
+        result = await asyncio.to_thread(grade_behavior, upstream, truncated, report["submission_sha256"], private,
+                                         model="google/gemini-3.8-flash", endpoint=url, budget=CallBudget(8, 4, 2, 2))
+    assert attempted and result["status"] == "unscored" and result["behavior_score"] is None
 
     # The known positive control gets only a text-face diagnostic, with zero
     # actual models called by the fixture server.
@@ -431,7 +440,9 @@ def test_event_journal_strict_cut_and_probe_branch_isolation(tmp_path, monkeypat
     branch["history"].clear()
     other = history.branch(tmp_path, probe, tmp_path, "events")
     assert other["history"][0][2] == ("Earlier",)
-    control = history.branch(tmp_path, probe, tmp_path, "events", without_memory=True)
+    audit = []
+    control = history.branch(tmp_path, probe, tmp_path, "events", without_memory=True, audit_history=audit)
+    assert audit == other["history"] and "Earlier" not in str(control)
     assert not control["history"] and control["prior_events"] == other["prior_events"]
     assert other["checkpoint"]["head"] == control["checkpoint"]["head"]
     with pytest.raises(ValueError, match="public transcript"):
@@ -495,7 +506,8 @@ async def test_restored_statement_is_retrievable_only_in_its_branch(tmp_path):
 
         adapter = ScriptedModelAdapter([
             tool_step(("dialogue.search_facts", {"query": "Springboard"})), choose, result_step("Saturday.")])
-        observer = mempa._HistoryObserver(adapter, branch)
+        observer = mempa._HistoryObserver(adapter, history)
+        assert len(observer.fragments) == 1
         work = tmp_path / ("restored" if branch else "empty")
         work.mkdir()
         async with product_session(work, observer, clock=lambda: now) as (system, api, _):
@@ -505,6 +517,8 @@ async def test_restored_statement_is_retrievable_only_in_its_branch(tmp_path):
         assert len(adapter.calls) == (3 if branch else 2)
         assert any(sentence in str(c.messages) for c in adapter.calls) == bool(branch)
         assert bool(observer.hits) == bool(branch)
+        assert observer.counts() == {"search_available": True, "search_requests": 1, "read_requests": int(bool(branch)),
+                                     "refs_observed": int(bool(branch)), "fragments_observed": int(bool(branch))}
 
 
 def test_native_ix_menu_and_selections_are_task_independent(upstream):
@@ -582,3 +596,146 @@ def test_native_edit_requires_unique_anchor_and_confirmed_readback(tmp_path):
     store.read_document = lambda path: {"path": path, "content": "stale"}
     with pytest.raises(ValueError, match="readback"):
         update_document(store, tmp_path, [name], args | {"anchor": "2020", "replacement": "2021"})
+
+
+def test_long_session_budget_is_explicit_and_unavailable_to_probe_judges():
+    long = dict(diagnostic=True, accumulation=True, extended_session=True)
+    budget = CallBudget(48, 24, 24, 0, **long)
+    budget.use("solver", 24)
+    assert budget.remaining("simulator") == 24
+    with pytest.raises(RoleLimit):
+        budget.use("solver")
+    with pytest.raises(ValueError):
+        CallBudget(48, 24, 23, 1, **long)
+    with pytest.raises(ValueError):
+        CallBudget(49, 25, 24, 0, **long)
+    with pytest.raises(ValueError):
+        CallBudget(48, 25, 23, 0, **long)
+    with pytest.raises(ValueError):
+        CallBudget(16, 10, 6, 0, diagnostic=True, extended_session=True)
+
+
+def test_verified_edit_does_not_trigger_a_fresh_page_scan():
+    text = "sample data " * 900
+    first, pages = mempa._document_prompt("Check the record", text, 1, set())
+    assert pages > 1 and '"document_page":2' in first
+    after, total = mempa._document_prompt("Check the record", text, 1, set(), just_updated=True)
+    assert pages == total and "edit was verified" in after and "document_page" not in after
+    assert len(after) <= 8000
+
+
+@pytest.mark.asyncio
+async def test_lookup_observer_distinguishes_unavailable_tools_and_no_search(tmp_path):
+    from environments.benchmarks.harness_product.personal_common import new_conversation, product_turn
+    from environments.benchmarks.harness_product.session import product_session
+
+    now = datetime(2026, 10, 4, tzinfo=UTC)
+    for name, request, available in (
+        ("private", "Do not use my saved preferences. Answer generally.", False),
+        ("ordinary", "Please check my saved facts about the exhibition.", True),
+    ):
+        work = tmp_path / name
+        work.mkdir()
+        adapter = ScriptedModelAdapter([result_step("Okay.")])
+        observer = mempa._HistoryObserver(adapter, [])
+        async with product_session(work, observer, clock=lambda: now) as (system, api, _):
+            await product_turn(system, api, await new_conversation(api), request, name)
+        assert observer.counts()["search_available"] is available
+        assert observer.counts()["search_requests"] == observer.counts()["read_requests"] == 0
+
+
+@pytest.mark.asyncio
+async def test_guided_choice_does_not_supply_answers_or_invent_saved_facts(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    prompts = []
+    menu = {"style": {"short": "Be concise."}}
+
+    async def turn(system, api, cid, prompt, key):
+        prompts.append(prompt)
+        return {"verified": True, "reply": {"status": "succeeded", "text": '{"style":"short"}'}}
+
+    def native(source, action, data):
+        if action == "ix_menu":
+            return {"settings": menu}
+        assert action == "ix_commit" and data == {"choices": {"style": "short"}}
+        return {"calls": [{"attribute": "style", "setting": "short"}]}
+
+    monkeypatch.setattr(mempa, "native_call", native)
+    monkeypatch.setattr(mempa, "new_conversation", AsyncMock(return_value="local"))
+    monkeypatch.setattr(mempa, "product_turn", turn)
+    for guided in (False, True):
+        _, directive = await mempa._select_interactions(None, None, "Hello", None, recall_guidance=guided)
+        assert "Be concise." in directive
+        assert ("dialogue.search_facts" in prompts[-1]) == guided
+    assert prompts[1].endswith(prompts[0])
+
+
+@pytest.mark.asyncio
+async def test_outreach_limits_public_fields_and_requires_consistent_decisions(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    event = dict(kind="environment", source_type="reminder", prior_thread="Prior conversation",
+                 detail="The room changed.", user_impact="Check the venue.")
+    send = {"decision": "send", "text": "The venue has changed."}
+    suppress = {"decision": "suppress", "text": ""}
+    reply = {"status": "succeeded"}
+    receipt = {"verified": True, "reply": reply}
+    turn = AsyncMock(return_value=receipt)
+    monkeypatch.setattr(mempa, "new_conversation", AsyncMock(return_value="isolated"))
+    monkeypatch.setattr(mempa, "product_turn", turn)
+    with pytest.raises(ValueError):
+        await mempa._outreach(None, None, event | {"metadata": "PRIVATE"})
+    turn.assert_not_called()
+    for valid in (send, suppress):
+        reply["text"] = json.dumps(valid)
+        assert await mempa._outreach(None, None, event) == valid
+    for invalid in (send | {"text": " "}, suppress | {"text": "Unexpected contact"},
+                    send | {"send_to": "external"}, {"decision": "uncertain", "text": ""}):
+        reply["text"] = json.dumps(invalid)
+        with pytest.raises(ValueError):
+            await mempa._outreach(None, None, event)
+    reply["text"] = '{"decision":"suppress","decision":"send","text":"hello"}'
+    with pytest.raises(ValueError, match="duplicate"):
+        await mempa._outreach(None, None, event)
+    receipt["verified"] = False
+    reply["text"] = json.dumps(send)
+    with pytest.raises(ValueError, match="unverified"):
+        await mempa._outreach(None, None, event)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decision", ["send", "suppress"])
+async def test_proactive_event_is_not_a_user_message(tmp_path, monkeypatch, decision):
+    from unittest.mock import AsyncMock
+
+    event = dict(kind="environment", source_type="reminder", prior_thread="Prior conversation",
+                 detail="Only in trigger", user_impact="Check the venue.")
+    notification = {"decision": decision, "text": "Venue changed." if decision == "send" else ""}
+    budget = CallBudget(8, 6, 2, 0)
+    user = AsyncMock()
+    user.model = "same"
+    user.failure = None
+    user.tool_log = []
+    user.attachments = ""
+    user.advance.side_effect = [event, valid_xml("What is next?")]
+    user.return_value = None
+    monkeypatch.setattr(mempa, "native_call", lambda *_: {"status": "public_turn", "message": "What is next?"})
+
+    def respond(context):
+        assert "Only in trigger" not in context.goal
+        assert ("Venue changed." in context.goal) == (decision == "send")
+        return result_step("Check the venue.")
+
+    probe = public_case() | {"probe_id": "acc_007", "kind": "accumulation", "checkpoint": {"sessions": 1}}
+    model = ScriptedModelAdapter([result_step(json.dumps(notification)), respond])
+    report = await mempa.product_behavior(
+        probe, model, user, None, tmp_path, budget=budget, solver_model="same", simulator_model="same",
+        native_user=True, allow_same_backbone=True, require_followup=False)
+    user.send.assert_awaited_once_with(notification)
+    assert report["status"] == "accumulated" and report["outreach_decision"] == decision
+    assert report["role_requests"]["solver"] == 2
+    data = json.loads((tmp_path / report["submission"]).read_text())
+    assert data["outreach"] == notification
+    assert data["transcript"] == [{"role": "user", "text": "What is next?"},
+                                  {"role": "assistant", "text": "Check the venue."}]

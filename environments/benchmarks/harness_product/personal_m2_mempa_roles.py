@@ -36,15 +36,19 @@ class CallBudget:
     judge: int
     diagnostic: bool = field(default=False, kw_only=True)
     accumulation: bool = field(default=False, kw_only=True)
+    extended_session: bool = field(default=False, kw_only=True)
     _used: dict = field(default_factory=lambda: {"solver": 0, "simulator": 0, "judge": 0}, init=False)
 
     def __post_init__(self):
         ceiling = MAX_PILOT_CALLS if self.diagnostic is True else 8
+        if self.extended_session and self.accumulation is not True:
+            raise ValueError("extended sessions are only available for accumulation")
         if self.accumulation is True:
             if self.diagnostic is not True or self.judge != 0:
                 raise ValueError("accumulation sessions cannot run a probe judge")
-            ceiling = 32
+            ceiling = 48 if self.extended_session is True else 32
         if (any(type(value) is not int or value < 0 for value in (self.total, self.solver, self.simulator, self.judge))
+                or (self.extended_session and max(self.solver, self.simulator) > 24)
                 or self.total > ceiling or self.solver + self.simulator + self.judge > self.total or not self.solver):
             raise ValueError("role allocations must fit the existing model call limit")
 
@@ -171,7 +175,7 @@ def native_call(source, operation, payload, *, timeout=30, python=None):
 
 def grade_behavior(source, submission, expected_sha256, private_metadata, *, model=None, endpoint=None,
                    budget=None, dry_run=False, allow_same_backbone=False, native_python=None):
-    """Run the original BRS text face outside the solver, with no IX or official aggregate."""
+    """Run upstream text and optional IX checks outside the solver, without an official aggregate."""
     result = {"official_score": None, "ix_selection": None, "behavior_score": None,
               "status": "unscored", "reason": "independent_judge_required"}
     if not dry_run and (model is None or endpoint is None or budget is None or not budget.remaining("judge")):
