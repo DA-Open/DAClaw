@@ -351,7 +351,11 @@ class DesktopEvaluations:
         key = suite, ref, folder, partition
         if self._inspection and self._inspection[0] == key:
             return folder, self._inspection[1]
-        index = discover(suite, folder.checked(), partition=partition)
+        path = folder.checked()
+        if partition is None:
+            index = discover(suite, path)
+        else:
+            index = discover(suite, path, partition=partition)
         folder.checked()
         self._inspection = (key, index) if index.ids else None
         return folder, index

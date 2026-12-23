@@ -203,6 +203,8 @@ def test_gaia2_desktop_partition_changes_invalidate_index_and_pin_only_selected_
         task, = plan.inputs.ids
         assert gaia2_case(task) == (part, "same-id") and task not in seen
         seen.add(task)
+    default = lab._prepare("gaia2-cli", ref, None, 0, 1, "environment", "binding")
+    assert default.public["split"] == "ambiguity" and default.inputs.ids == ("same-id",)
     with pytest.raises(ValueError):
         lab._inspect("gaia2-cli", ref, "../other")
     with pytest.raises(ValueError):
