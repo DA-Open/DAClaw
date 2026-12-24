@@ -16,7 +16,9 @@ from .personal_m2_persona_score import CODE_SHA
 from .product import FORMAL_EFFORT, FORMAL_MODEL, digest, write_json
 
 # Per task: solve (includes the simulated user), independent grading.
-CAPS = {"gdpval": (12, 7), "personamem-v3": (8, 6), "miulife": (30, 15)}
+# Native conversation judgments can need seven groups of three votes.
+# Reserve room for those votes without increasing the solver/user allowance.
+CAPS = {"gdpval": (12, 7), "personamem-v3": (8, 6), "miulife": (30, 27)}
 ROLE_KEYS = {"gdpval": ("DARA_EVAL_JUDGE_KEY",), "personamem-v3": ("DARA_EVAL_JUDGE_KEY",),
              "miulife": ("DARA_EVAL_MIULIFE_USER_KEY", "DARA_EVAL_MIULIFE_JUDGE_KEY")}
 SOLVER = "OPENAI_OFFICIAL_KEY"

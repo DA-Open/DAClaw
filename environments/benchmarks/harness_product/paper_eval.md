@@ -2,6 +2,8 @@
 
 在仓库根运行。已有题库时直接做环境检查。该入口面向研究人员，和桌面端原有的单样本入口分开。每道题创建独立的 Dara 会话和内存仓库，不接生产数据库。无需启动桌面端、Docker、WSL、GPU 或旧版 Atropos 训练环境。
 
+[开发基线与复跑题号](paper_baseline.md)列出已判题、未交卷题、两次原件重判及各套复跑额度。仅用于人工核对，不要将成绩表、裁判记录或历史答复传入求解器。
+
 ## 准备环境
 
 本机验证使用 Windows、Python 3.13、Node.js 24 和 uv。Linux 把 Python 路径换成 `.venv/bin/python`，将 PYTHONPATH 设为 `src:.`。MiuLife 用 PATH 中的 Node，或将 `DARA_EVAL_NODE` 设为 Node 24 可执行文件的绝对路径。
@@ -71,9 +73,11 @@ Penguin 路线在 `check`、`list` 或 `run` 加 `--penguin`。它仅从环境�
 | --- | --- | --- |
 | [GDPval](https://huggingface.co/datasets/openai/gdpval) | 求解 12，裁判 7 | 本地文本评分。Dara 多轮读输入、写文档并提交，裁判读取交付物文本逐项判断。DeepSeek 裁判每批至多 20 个判项，单次输出上限 16,384 Token，记录在 `judge_max_tokens`。得分为命中项的带符号权重和除以全部正权重之和再乘 100，可为负。保留扣分条目，缺票不计分。没有做专家成对盲评。 |
 | [PersonaMem-v3](https://github.com/bowen-upenn/PersonaMem-v3) | 求解 8，裁判 6 | 仅三类文本题。按时间截断用户对话和允许的公开活动，经 Dara 事实记忆回答，再用上游回放器判分。个性化答复看 pr_query_score_0_10，新建议看 alignment_score（0–3），个人事实问答看 abstention_quality_0_10。各项分别汇报。没有覆盖完整应用操作和推荐列表。 |
-| [MiuLifeBench Lite](https://github.com/miulab-ai/miu-life-bench-lite) | 助手和模拟用户共享 30，另预留裁判 15 | 原生 Node 场景、用户投票、关闭状态及独立确认检查。输出原生 total 和 pass。裁判可用剩余总额度。一次模拟无法得到多次重复的 pass@3 或 pass^3。 |
+| [MiuLifeBench Lite](https://github.com/miulab-ai/miu-life-bench-lite) | 助手和模拟用户共享 30，另预留裁判 27 | 原生 Node 场景、用户投票、关闭状态及独立确认检查。输出原生 total 和 pass。裁判可用剩余总额度。一次模拟无法得到多次重复的 pass@3 或 pass^3。 |
 
 `--solve-cap` 和 `--judge-cap` 调整请求次数。MiuLife 的第二个值是预留，二者合计不得超过 100。上游三套题目不能用同一个平均分比较。
+
+MiuLife 原生对话判定每项投 3 票。开发样本中有一题需要 21 次裁判请求，原预留 15 次时未能出分。当前入口默认预留 27 次，单题总上限为 57 次。要复现旧上限，显式传入 `--solve-cap 30 --judge-cap 15`。
 
 2026-12-24 起，GDPval 的 DeepSeek 裁判单次输出上限从 6,000 调整为 16,384。其余两套的角色调用仍为 6,000。若比较历史答卷，先按统一配置完整重判，不拼接不同输出上限的判票。遇到不完整的模型回复，可在 `grade/judge-failures.jsonl` 查看停止原因和已回报的 Token 数。
 

@@ -233,6 +233,7 @@ def test_deepseek_judge_truncation_keeps_only_usage(monkeypatch, tmp_path, gdpva
 
 
 def test_no_implicit_model_requests_or_shared_keys(monkeypatch, tmp_path):
+    monkeypatch.delenv("DEEPSEEK_KEY", raising=False)
     for name in paper_eval.keys("miulife", False):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("OPENAI_OFFICIAL_KEY", "fixture")
@@ -245,6 +246,27 @@ def test_no_implicit_model_requests_or_shared_keys(monkeypatch, tmp_path):
         with pytest.raises(SystemExit, match="2"):
             paper_eval.main()
     assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("flags,reserve", [([], 27), (["--judge-cap", "15"], 15)])
+def test_miulife_grading_reserve_preserves_solve_budget(tmp_path, monkeypatch, flags, reserve):
+    out = tmp_path / "batch"
+    monkeypatch.setenv("DEEPSEEK_KEY", "fixture-only")
+    for name in ("OPENAI_BASE_URL", "DARA_EVAL_DESKTOP_RELAY", "DARA_EVAL_DESKTOP_MODEL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(paper_eval, "inspect", lambda root, suite: ({}, ["1", "2"]))
+    observed = []
+
+    async def execute(root, suite, case, directory, shared, solve_cap, grade_cap, judge, **options):
+        observed.append((case, solve_cap, grade_cap))
+        return {"status": "graded"}
+
+    monkeypatch.setattr(paper_eval, "execute", execute)
+    monkeypatch.setattr(sys, "argv", ["paper_eval", "run", "--live", "--bank", str(tmp_path / "bank"),
+                                     "--suite", "miulife", "--case", "1", "--case", "2", "--out", str(out), *flags])
+    assert paper_eval.main() == 0
+    assert observed == [("1", 30, reserve), ("2", 30, reserve)]
+    assert json.loads((out / "plan.json").read_bytes())["request_cap"] == 2 * (30 + reserve)
 
 
 @pytest.fixture
