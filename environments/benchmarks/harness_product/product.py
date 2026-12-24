@@ -99,6 +99,8 @@ class RecordingModel:
             stream.write(record["sha256"] + "\n")
         try:
             step = await self.adapter.next_step(context, max_output_tokens=max_output_tokens)
+            if record["decision_review"]:
+                record["queries_after_review"] = sum(call.tool == "data.query" for call in step.tool_calls)
         except ModelError as exc:
             record["retryable_error"] = exc.retryable
             record["http_status"] = exc.status_code
@@ -106,8 +108,6 @@ class RecordingModel:
                     "insufficient_quota", "credit_balance_exhausted")):
                 record["provider_failure"] = "insufficient_quota"
             raise
-        if record["decision_review"]:
-            record["queries_after_review"] = sum(call.tool == "data.query" for call in step.tool_calls)
         return step
 
 
@@ -143,8 +143,11 @@ async def model_for(url, name, limit, fixture, *, formal_gpt=False, max_output_t
     if url is None:
         yield RecordingModel(ScriptedModelAdapter(), limit, demo.CANARIES if fixture else ())
         return
+    output = 1024 if max_output_tokens is None else max_output_tokens
+    if type(output) is not int or output <= 0:
+        raise ValueError("loopback max_output_tokens must be a positive integer")
     config = ModelConfig(provider="custom", model=name, base_url=loopback_url(url),
-                         timeout_sec=20, max_output_tokens=1024, max_retries=0)
+                         timeout_sec=20, max_output_tokens=output, max_retries=0)
     http = httpx.AsyncClient(trust_env=False, follow_redirects=False)
     async with AsyncOpenAI(api_key="loopback-only", base_url=config.base_url, max_retries=0,
                            timeout=config.timeout_sec, http_client=http) as sdk:
@@ -496,6 +499,8 @@ async def run_case(case, out, *, max_calls, retries, url, model_name, formal_gpt
                 if mismatches := [k for k in actual if k in budget and actual[k] != budget[k]]:
                     raise ValueError("run budget mismatch before model call: " + ", ".join(mismatches))
         async with model_for(url, model_name, max_calls, fixture, formal_gpt=formal_gpt, **options) as model:
+            if url is not None:
+                evidence["max_output_tokens"] = model.adapter.max_output_tokens
             async with product_session(root, model, limits=limits) as (system, api, routes):
                 evidence["product_routes"] = routes
                 runner = ProductCase(case, api, system, model, out, fixture=fixture)

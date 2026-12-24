@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from harness.contracts import canonical_hash
 from harness.results.checkers.analysis_artifacts import bind_markdown, markdown_answer
 from harness.results.checkers.analysis_evidence import AnalysisEvidenceError, NumberReference, QueryTable
 from harness.results.checkers.analysis_numbers import verify_numbers
@@ -137,6 +138,32 @@ async def test_shared_unit_still_applies_to_mass_when_its_local_unit_is_redundan
     header = "mass | unit | change | change_unit"
     await check(reader, grid(header, "{{m}} | kg | {{d}} | pp"), refs)
     await check(reader, grid(header, "{{m}} | g | {{d}} | pp"), refs, "unit_mismatch")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["code", "region"])
+async def test_prediction_identity_follows_the_verified_key_or_its_alias(key):
+    reader = evidence([key, "period", "estimate"], [["Hill", "2026-08", "11"], ["Dale", "2026-08", "9"]],
+                      ("estimate",))
+    table = await reader.table("q")
+    table.record.science = {
+        "spec": dict(method="linear_regression", target="y", key="code", keep=[key, "period"], output="estimate"),
+        "scored_key_hash": canonical_hash(["Hill", "Dale"]),
+    }
+    report = grid(f"{key} | period | estimate", "Dale | 2026-08 | {{n}}")
+    ref = NumberReference(label="n", row=0, column="estimate", query_ref="q", period="2026-08")
+    await check(reader, report, [ref], "identifier_mismatch")
+    await check(reader, report, [ref.model_copy(update={"row": 1})])
+
+
+@pytest.mark.asyncio
+async def test_hidden_measure_cannot_replace_the_visible_column():
+    reader = evidence(["period", "gross", "net", "unit"], [["2026-08", "800", "650", "kg"]], ("gross", "net"))
+    ref = NumberReference(label="n", row=0, column="gross", query_ref="q", period="2026-08")
+    report = grid("period | net", "2026-08 | {{n}}")
+    await check(reader, report, [ref], "column_mismatch")
+    await check(reader, report, [ref.model_copy(update={"column": "net"})])
+    await check(reader, grid("period | custom", "2026-08 | {{n}}"), [ref])
 
 
 @pytest.mark.asyncio

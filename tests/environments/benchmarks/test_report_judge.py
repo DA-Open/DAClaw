@@ -71,6 +71,43 @@ def test_no_score_for_inconsistent_path_or_unexpected_group():
         judge.rubric_score(result, caps)
 
 
+@pytest.mark.parametrize(("part", "points", "valid"), [
+    ("A.1", 1, True), ("A.3", 2, True), ("A.1", 4, False), ("A.999", 4, False),
+    ("B.1", 2, False), ("notfound.1", 3, True),
+])
+def test_subcriterion_must_belong_to_the_selected_path_and_fit_its_cap(part, points, valid):
+    rubric = """### Criterion 1.1 [Up to 4 points]
+#### Path 1.1.A [4 points]
+- Sub-criterion 1.1.A.1 [1 point | Completeness]
+- Sub-standard 1.1.A.2 [Precision | 1 point]
+- 1.1.A.3（2 points｜Accuracy）
+#### Path 1.1.B [2 points]
+- Criterion 1.1.B.1 [1 point]
+- Criterion 1.1.B.2 [1 point]"""
+    paths = {}
+    caps = judge.rubric_limits(rubric, 4, paths=paths)
+    entry = {"score": points, "best_path_analysis": {f"Criterion 1.1.{part}": {"score": points}}}
+    result = {"Requirement 1": {"Criterion 1.1": entry, "total_score": points}, "total_score": points}
+    if valid:
+        assert judge.rubric_score(result, caps, paths=paths) == points
+    else:
+        with pytest.raises(ValueError):
+            judge.rubric_score(result, caps, paths=paths)
+
+
+def test_direct_subcriteria_and_zero_point_paths():
+    paths = {}
+    caps = judge.rubric_limits("""### Criterion 1.1 [2 points]
+- Sub-standard 1.1.A.1 [1 point]
+- Sub-standard 1.1.A.2 [1 point]
+#### Pathway 1.1.B [0 points]""", 2, paths=paths)
+    for tag in ("A", "B"):
+        entry = {"score": 2, "best_path_analysis": {f"Criterion 1.1.{tag}.1": {"score": 2}}}
+        with pytest.raises(ValueError):
+            judge.rubric_score({"Requirement 1": {"Criterion 1.1": entry, "total_score": 2},
+                                "total_score": 2}, caps, paths=paths)
+
+
 def test_only_one_declared_path_can_contribute_to_a_score():
     options = {}
     rubric = """### Criterion 1.1: 2 points of view (up to 4 points)

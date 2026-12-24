@@ -6,6 +6,7 @@ This produces diagnostic metrics only and never updates a workbench verdict.
 """
 import argparse
 import ast
+from dataclasses import dataclass, field
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -98,19 +99,38 @@ def _materials(bank, case):
     return [verified(path, digest).read_text(encoding="utf8") for path, digest in zip(paths, PINS, strict=True)]
 
 
+@dataclass
+class _PathLimit:
+    maximum: int | None
+    items: dict[str, int | None] = field(default_factory=dict)
+
+
 def rubric_limits(rubric, maximum, *, paths=None):
     # The English release uses "Criterion" and "Standard", with limits on
     # either the criterion heading or its alternative paths. Never infer a
     # missing cap by subtracting unrelated criteria from the published total.
     limits = {}
     heading = re.compile(r"^(?:#{2,5}|-|\d+\.\d+)\s+(?:(?:Criterion|Standard)\s+)?(\d+\.\d+)(?!\w|\.\w)", re.I)
-    path = re.compile(r"^(?:#{2,6}|-|\d+\.\d+\.\d+)\s+Path\s+(\d+\.\d+)\.([a-z])\b", re.I)
+    path = re.compile(r"^(?:#{2,6}|-|\d+\.\d+\.\d+)\s+(?:Path(?:way)?\s+)?(\d+\.\d+)\.([a-z])\b(?!\.\d)", re.I)
+    item = re.compile(r"^(?:[-#*\d.]+\s*)?\*?(?:(?:sub[- ]?)?(?:criterion|standard)\s*)?"
+                      r"(\d+\.\d+)\.([a-z])\.([1-9]\d*)\b", re.I)
+    item_points = re.compile(r"(?<![\d.])(\d{1,2})\s*(?:points?|pts?)\b", re.I)
     points = re.compile(r"(?:[\[(]\s*|\b(?:up to|max(?:imum)?\.?|worth)\s+)(\d{1,2})\s*(?:points?|pts?)\b", re.I)
     alternatives = {}
     current = None
     for raw in rubric.splitlines():
         line = raw.replace("**", "").strip()
-        if match := heading.match(line):
+        if match := item.match(line):
+            key = "Criterion " + match[1]
+            # Some criteria declare subcriteria directly without a Path heading.
+            option = alternatives.setdefault(key, {}).setdefault(match[2].upper(), _PathLimit(None))
+            if key != current or match[3] in option.items:
+                raise ValueError("unbound or duplicate rubric subcriterion")
+            # Some paths give only a joint maximum. Do not invent equal weights.
+            label = re.split(r"[\]）】):：]", line[match.end():], maxsplit=1)[0]
+            limit = item_points.search(label)
+            option.items[match[3]] = int(limit[1]) if limit else None
+        elif match := heading.match(line):
             key = "Criterion " + match[1]
             if key in limits:
                 raise ValueError("duplicate criterion")
@@ -127,11 +147,12 @@ def rubric_limits(rubric, maximum, *, paths=None):
             if label in options:
                 raise ValueError("duplicate rubric path")
             limit = points.search(line)
-            options[label] = int(limit[1]) if limit else None
+            options[label] = _PathLimit(int(limit[1]) if limit else None)
     for key, options in alternatives.items():
-        if not limits[key] and all(options.values()):
-            limits[key] = max(options.values())
-        if any(cap and cap > limits[key] for cap in options.values()):
+        caps = [option.maximum for option in options.values()]
+        if not limits[key] and all(caps):
+            limits[key] = max(caps)
+        if any(cap and cap > limits[key] for cap in caps):
             raise ValueError("inconsistent path limit")
     if not limits or not all(limits.values()) or type(maximum) is not int or sum(limits.values()) != maximum:
         raise ValueError("incomplete or inconsistent DAComp rubric")
@@ -180,20 +201,30 @@ def rubric_score(result, limits, *, paths=None):
                 parts = entry["best_path_analysis"]
                 if not isinstance(parts, dict) or not parts:
                     raise ValueError("invalid rubric path")
-                tags = set()
-                for part in parts:
-                    match = re.fullmatch(re.escape(name) + r"\.([A-Za-z]|notfound)\.[1-9]\d*", part)
+                tags, scores = set(), {}
+                for part, detail in parts.items():
+                    match = re.fullmatch(re.escape(name) + r"\.([A-Za-z]|notfound)\.([1-9]\d*)", part)
                     if not match:
                         raise ValueError("unbound rubric path")
                     tags.add(match[1].upper())
+                    if match[2] in scores:
+                        raise ValueError("duplicate rubric subcriterion")
+                    scores[match[2]] = detail["score"]
                 if len(tags) != 1:
                     raise ValueError("mutually exclusive rubric paths")
                 tag = tags.pop()
+                item_caps = {}
+                # Upstream permits independent reasoning when no declared path fits.
                 if options and tag != "NOTFOUND":
                     if tag not in options:
                         raise ValueError("unknown rubric path")
-                    checked_score(score, 0, options[tag] or limits[name])
-                subtotal = sum(checked_score(item["score"], 0, limits[name]) for item in parts.values())
+                    option = options[tag]
+                    checked_score(score, 0, option.maximum if option.maximum is not None else limits[name])
+                    item_caps = option.items
+                    if item_caps and scores.keys() - item_caps.keys():
+                        raise ValueError("unknown rubric subcriterion")
+                subtotal = sum(checked_score(value, 0, item_caps[i] if item_caps.get(i) is not None else limits[name])
+                               for i, value in scores.items())
                 checked_score(score, subtotal, subtotal)
             points += score
         total += checked_score(section["total_score"], points, points)

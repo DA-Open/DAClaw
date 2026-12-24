@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 from datetime import date
+from decimal import Decimal, InvalidOperation
 import hashlib
 import math
 import sys
@@ -166,10 +167,17 @@ def validate_science(raw):
 
 def _matrix(frame, np):
     try:
-        if any(isinstance(v, bool) or (isinstance(v, int) and abs(v) > 2**53) for v in frame.to_numpy().flat):
-            raise ValueError
+        # DuckDB can return the same exact value as an integer, DECIMAL or numeric text.
+        # Check before conversion so adjacent large values cannot silently collapse.
+        for value in frame.to_numpy().flat:
+            if isinstance(value, bool) or (isinstance(value, int) and abs(value) > 2**53):
+                raise ValueError
+            if isinstance(value, (Decimal, str)):
+                number = Decimal(value)
+                if number.is_finite() and number.copy_abs() > 2**53:
+                    raise ValueError
         values = frame.to_numpy(dtype=float)
-    except (ValueError, TypeError, OverflowError):
+    except (InvalidOperation, ValueError, TypeError, OverflowError):
         raise ValueError("use numeric columns within float precision; explicitly cast flags to integers") from None
     finite = np.isfinite(values)
     if not finite.all():

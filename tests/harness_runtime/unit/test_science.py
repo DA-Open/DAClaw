@@ -50,6 +50,18 @@ def test_science_errors_identify_projection_and_class_column_contract():
         science.compute(MODEL | {"features": ["missing_feature"]}, table())
 
 
+@pytest.mark.parametrize("sql_type", ["BIGINT", "DECIMAL(20,0)", "VARCHAR"])
+def test_exact_inputs_do_not_collapse_to_constant_values(sql_type):
+    import duckdb
+
+    pytest.importorskip("pandas")
+    with duckdb.connect() as con:
+        sql = f"SELECT CAST(x AS {sql_type}) AS x FROM (VALUES (9007199254740992), (9007199254740993)) t(x)"
+        source = data.run_readonly(con, sql, full_csv=True, science=True)
+    with pytest.raises(ValueError, match="precision"):
+        science.compute({"method": "describe", "features": ["x"]}, source)
+
+
 def test_gaussian_posterior_and_row_alignment():
     pytest.importorskip("sklearn")
     spec = MODEL | {"weights": [0.75, 0.25], "components": ["extra"]}

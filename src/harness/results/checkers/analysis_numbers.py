@@ -521,7 +521,7 @@ def _check_projection(layout, line, citation, table, row, column, *, cited=True)
                 prefix = ""
             if prefix or (suffix and not _known_unit(suffix)):
                 continue
-            if (cited and measure != column and measure in measures and column in measures
+            if (cited and measure != column and measure in measures
                     and table.columns.count(measure) == headers.count(name) == 1):
                 raise AnalysisEvidenceError(
                     "[column_mismatch] Match the Markdown header to the cited query column. "
@@ -530,8 +530,9 @@ def _check_projection(layout, line, citation, table, row, column, *, cited=True)
             if measure == column and headers.count(name) == 1:
                 units = [header_unit, suffix]
                 units.extend(_row_units(layout, headers, measures, line, table, row, column))
-        elif cited and _id_field(name) in {"sku", "device_id", "asset_id", "product_code", "serial_number", "part_number"}:
-            code = line[left:right].strip()
+        elif cited and (name == table.prediction_key or _id_field(name) in {
+                "sku", "device_id", "asset_id", "product_code", "serial_number", "part_number"}):
+            code = _table_label(line[left:right].strip())
             if (table.columns.count(name) == headers.count(name) == 1
                     and name not in table.record.series_numeric_columns
                     and re.fullmatch(r"[A-Za-z\u4e00-\u9fff][A-Za-z\u4e00-\u9fff0-9_.-]*", code)

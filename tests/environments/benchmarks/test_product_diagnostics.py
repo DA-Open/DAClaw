@@ -1,11 +1,14 @@
 """Diagnostic evidence is separate from the task verdict and raw notes."""
 from hashlib import sha256
+from types import SimpleNamespace
 
 import pytest
 
 from environments.benchmarks.harness_product import personal_probes as notes
 from environments.benchmarks.harness_product.native_data import _query_diagnostic
-from environments.benchmarks.harness_product.product import RecordingModel, _check_receipt, _report_problem, track_attempts
+from environments.benchmarks.harness_product.product import (
+    RecordingModel, _check_receipt, _report_problem, model_for, track_attempts,
+)
 from harness.contracts import CheckResult
 from harness.runtime.models.base import ModelError
 
@@ -103,8 +106,15 @@ def test_missing_evidence_and_schema_diagnostics_do_not_expose_content(name, det
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("cap", "expected"), [(None, 1024), (256, 256), (512, 512)])
+async def test_loopback_request_respects_output_cap(cap, expected):
+    async with model_for("http://127.0.0.1:8/v1", "fixture", 1, False, max_output_tokens=cap) as model:
+        request = model.adapter.build_request(SimpleNamespace(messages=[], tool_specs=[]))
+        assert request["max_tokens"] == model.adapter.max_output_tokens == expected
+
+
+@pytest.mark.asyncio
 async def test_decision_observation_uses_only_plan_and_tool_messages():
-    from types import SimpleNamespace
 
     class Adapter:
         tool_specs = []
@@ -114,7 +124,7 @@ async def test_decision_observation_uses_only_plan_and_tool_messages():
             return "fixture"
 
         async def next_step(self, *args, **kwargs):
-            return SimpleNamespace(tool_calls=[SimpleNamespace(tool="data.query")])
+            return SimpleNamespace(message=None, candidate=None, tool_calls=[SimpleNamespace(tool="data.query")])
 
     ctx = Adapter()
     model = RecordingModel(ctx, 2, ())
