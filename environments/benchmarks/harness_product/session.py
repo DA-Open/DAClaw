@@ -36,6 +36,13 @@ async def product_session(root: Path, model, *, limits=None, clock=None):
         "features": {SCOPE: profile.flags},
         "tokens": [account],
     }
+    if getattr(model, "workspace_actions", False):
+        # External workspace actions are dispatched from verified replies. Keep
+        # submit_result available, but do not offer unrelated personal lookups.
+        policy["disabled_tools"].extend([
+            "dialogue.search_history", "dialogue.read_history", "dialogue.search_facts",
+            "dialogue.read_fact", "dialogue.read_preference",
+        ])
     system = build_system(config, model, policy_spec=policy, **({"clock": clock} if clock else {}))
     system.scheduler.research_evaluations = None  # Never launch another benchmark inside a case.
     app = create_app(system, TokenAuth([account]))

@@ -12,11 +12,13 @@ import httpx
 
 from harness.contracts import ModelNativeUsage
 from harness.evaluation_profile import solver_relay
+from . import paper_deepseek, paper_penguin
 from .product import FORMAL_EFFORT, FORMAL_MODEL
 
 UPSTREAM_ROLE_MODEL = "gpt-6.2-sol"
 UPSTREAM_URL = "https://api.openai.com/v1"
-ROLE_MODELS = {"upstream_default": UPSTREAM_ROLE_MODEL, "same_model_low": FORMAL_MODEL}
+ROLE_MODELS = {"upstream_default": UPSTREAM_ROLE_MODEL, "same_model_low": FORMAL_MODEL,
+               paper_deepseek.VARIANT: paper_deepseek.MODEL}
 MAX_BODY = 2 * 1024 * 1024
 
 
@@ -26,6 +28,12 @@ class RoleEndpoint:
     api_key: str = field(default="", repr=False)
 
     def validate(self, variant):
+        if variant == paper_deepseek.VARIANT:
+            if self.api_key and self.base_url == paper_deepseek.BASE and FORMAL_EFFORT == "low":
+                return
+            raise ValueError("DeepSeek requires the fixed role endpoint")
+        if variant == "upstream_default" and self.api_key and self.base_url == paper_penguin.BASE:
+            return
         if variant == "same_model_low" and self.api_key and self.base_url and self.base_url == solver_relay():
             return
         if variant in ROLE_MODELS and self.base_url == UPSTREAM_URL and self.api_key:
@@ -125,36 +133,48 @@ def native_role(endpoint, variant, role, budget):
             self.wfile.write(body)
 
         def do_POST(self):
-            if (self.path != "/v1/chat/completions"
-                    or self.headers.get("Authorization") != f"Bearer {token}"):
-                return self.respond(403, {"error": {"message": "role route refused"}})
+            allowed = (self.path == "/v1/chat/completions"
+                       and self.headers.get("Authorization") == f"Bearer {token}")
+            # On Windows, closing with an unread POST body can reset the connection
+            # before the client receives the refusal. Never decode or forward it.
+            raw = None
             try:
                 size = int(self.headers["Content-Length"])
-                if not 0 < size <= MAX_BODY:
-                    raise ValueError
-                self.connection.settimeout(5)
-                request = json.loads(self.rfile.read(size))
+                if 0 < size <= MAX_BODY:
+                    self.connection.settimeout(5)
+                    raw = self.rfile.read(size)
+            except (TypeError, ValueError, OSError):
+                raw = None
+            if not allowed:
+                return self.respond(403, {"error": {"message": "role route refused"}})
+            try:
+                request = json.loads(raw)
                 if (not isinstance(request, dict) or request.get("model") != model
                         or request.get("reasoning_effort") != FORMAL_EFFORT):
                     raise ValueError
-            except (TypeError, ValueError, OSError):
+            except (TypeError, ValueError):
                 return self.respond(400, {"error": {"message": "invalid native role request"}})
             if not budget.take(role):
                 return self.respond(429, {"error": {"message": "shared MiuLife model budget exhausted"}})
             value = None
             try:
                 headers = {"Authorization": f"Bearer {endpoint.api_key}"} if endpoint.api_key else {}
-                response = client.post(endpoint.base_url.rstrip("/") + "/chat/completions",
-                                       json=request, headers=headers)
-                response.raise_for_status()
-                value = response.json()
-            except (ValueError, httpx.HTTPError):
+                if endpoint.base_url == paper_deepseek.BASE:
+                    value = paper_deepseek.role_reply(client, endpoint.api_key, model, request["messages"], FORMAL_EFFORT)
+                elif endpoint.base_url == paper_penguin.BASE:
+                    value = paper_penguin.role_reply(client, endpoint.api_key, model, request["messages"], FORMAL_EFFORT)
+                else:
+                    response = client.post(endpoint.base_url.rstrip("/") + "/chat/completions",
+                                           json=request, headers=headers)
+                    response.raise_for_status()
+                    value = response.json()
+            except (ValueError, KeyError, IndexError, TypeError, httpx.HTTPError):
                 return self.respond(502, {"error": {"message": "configured native role service failed"}})
             finally:
                 budget.measure(role, value)
             self.respond(200, value)
 
-    with httpx.Client(timeout=55, trust_env=False, follow_redirects=False) as client:
+    with httpx.Client(timeout=55, trust_env=endpoint.base_url == paper_penguin.BASE, follow_redirects=False) as client:
         with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
             thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
             thread.start()

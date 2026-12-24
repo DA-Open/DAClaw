@@ -1,4 +1,4 @@
-"""Offline entry to the unchanged PersonaMem-v3 replay and task score code."""
+"""Pinned PersonaMem-v3 replay. The standalone entry point always runs offline."""
 import csv
 from hashlib import sha256
 from pathlib import Path
@@ -16,10 +16,11 @@ def no_network(*_, **__):
     raise RuntimeError("the offline PersonaMem score process cannot reach the network")
 
 
-def _replay(upstream, backend, replay, result, user_id):
-    socket.socket.connect = no_network
-    socket.socket.connect_ex = no_network
-    socket.create_connection = no_network
+def _replay(upstream, backend, replay, result, user_id, judge=None):
+    if judge is None:
+        socket.socket.connect = no_network
+        socket.socket.connect_ex = no_network
+        socket.create_connection = no_network
     sys.path.insert(0, upstream)
     from evaluation import inference_utils, run_eval
 
@@ -35,18 +36,19 @@ def _replay(upstream, backend, replay, result, user_id):
 
     # The original replay loop requires a client object to stage a saved
     # response. Supply an inert carrier, so it cannot create or call a model.
-    run_eval._build_llm_clients = lambda args: (SimpleNamespace(), None)
+    run_eval._build_llm_clients = lambda args: (SimpleNamespace(), judge)
     run_eval._load_queries = exact_rows
     # Tokenizer data is immaterial for replayed outputs and may be uncached.
     inference_utils._TIKTOKEN_ENC = False
     sys.argv = ["run_eval", "--user_id", user_id, "--backend_dir", backend, "--run_dir", result,
                 "--replay_from", replay, "--mode", "llm_longctx", "--workers", "1",
-                "--no-enable_llm_judge"]
+                "--enable_llm_judge" if judge else "--no-enable_llm_judge"]
+    if judge:
+        sys.argv += ["--judge_model", judge.model]
     return run_eval.main()
 
 
-def main():
-    upstream, backend, replay, result, user_id = sys.argv[1:]
+def replay_pinned(upstream, backend, replay, result, user_id, judge=None):
     if not user_id.isdecimal():
         raise ValueError("invalid PersonaMem-v3 user ID")
     archive = Path(upstream).parent / "official-code.zip"
@@ -66,7 +68,12 @@ def main():
                     raise ValueError("unexpected out-of-root upstream module path")
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 destination.write_bytes(bundle.read(name))
-        return _replay(str(root), backend, replay, result, user_id)
+        return _replay(str(root), backend, replay, result, user_id, judge)
+
+
+def main():
+    upstream, backend, replay, result, user_id = sys.argv[1:]
+    return replay_pinned(upstream, backend, replay, result, user_id)
 
 
 if __name__ == "__main__":

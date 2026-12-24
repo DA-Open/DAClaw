@@ -110,7 +110,8 @@ log = logging.getLogger(__name__)
 # Longest tool summary passed back to the model. Gateways should keep
 # summaries short and put full output in ArtifactStore; this is a backstop.
 MAX_TOOL_TEXT = 8000
-_REFERENCED_READ_TOOLS = frozenset({"files.read", "data.query", "data.profile"})
+_MEMORY_READ_TOOLS = frozenset({"dialogue.read_fact", "dialogue.read_preference"})
+_REFERENCED_READ_TOOLS = frozenset({"files.read", "data.query", "data.profile"}) | _MEMORY_READ_TOOLS
 _TRIM_NOTICE_TEXT = "Earlier checkpoint history was shortened to fit the task budget."
 _TRIM_NOTICE_KIND = "checkpoint_trim_notice"
 _PUBLIC_WEB_CALL_ID = "call_dara_public_verification"
@@ -1220,6 +1221,11 @@ def _tool_text(outcome: ToolOutcome, *, spec: ToolSpec | None = None) -> str:
     error = f"error ({outcome.error.code}): {outcome.error.message}" if outcome.error is not None else ""
     artifacts = "artifacts: " + ", ".join(outcome.artifact_refs) if outcome.artifact_refs else ""
     action = f"action: {outcome.action_id}" if outcome.action_id else ""
+    if (spec is not None and spec.name in _MEMORY_READ_TOOLS and outcome.status is ToolStatus.SUCCEEDED
+            and outcome.action_id and spec.read_only and not spec.side_effects):
+        # A memory lookup key selects a record. Only the completed read provides
+        # the task-local action ID accepted by the evidence verifier.
+        action += f"\nsubmit_result.evidence ID for this read, if used: {outcome.action_id}"
     result_csv = ""
     if (spec is not None and spec.name == "data.query" and outcome.status is ToolStatus.SUCCEEDED
             and len(outcome.artifact_refs) == 2

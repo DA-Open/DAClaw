@@ -15,7 +15,8 @@ from tempfile import TemporaryDirectory
 from time import perf_counter
 
 from harness.contracts import Actor, Limits
-from .product import FORMAL_EFFORT, FORMAL_MODEL
+from harness.personal.recommendations import no_memory
+from .product import FORMAL_EFFORT, selected_model
 from harness.results.checkers import successful_tool_results
 from harness.runtime.models import ScriptedModelAdapter
 
@@ -61,8 +62,29 @@ def _input_digest(turn):
     return digest.hexdigest()
 
 
+def _activity_index(turn):
+    """Public, repeated engagement tags only. Never select by question, user id, or targets."""
+    days = {}
+    for (_, body), when, tags in zip(turn.facts, turn.fact_times, turn.fact_source_tags):
+        if when >= turn.clock:
+            raise ValueError("activity beyond history cutoff")
+        attribution = body.splitlines()[2:3]
+        if not attribution or attribution[0] not in {
+            "Evidence type: active engagement with another public post",
+            "Evidence type: self-authored public activity",
+        }:
+            continue
+        for tag in tags:
+            word = tag.lstrip("#")
+            if re.fullmatch(r"[^\W\d_]\w{2,39}", word):
+                days.setdefault(word, set()).add(when.date())
+    return [t for t in sorted(days, key=lambda t: (-len(days[t]), t)) if len(days[t]) > 1][:16]
+
+
 def _grounded_turn(dataset, turn):
     # The import must be independent of the subsequent evaluation question.
+    if dataset == "personamem-v3" and no_memory(turn.prompt):
+        return turn
     if dataset == "mempabench":
         quote = "\n\n".join(body for _, body in turn.facts)
         prompt = (turn.prompt + "\n\nThe following is the authorized supporting material for this conversation. "
@@ -90,7 +112,15 @@ def _grounded_turn(dataset, turn):
             # Only the scope of authorized material belongs here. The same dialogue
             # policy handles decisions, attribution and uncertainty in ordinary chat.
             prompt += (" If targeted searches are empty, you may review a few recent saved records for context "
-                       "using multiple=true and recent=true.")
+                       "using multiple=true and recent=true. For personal recommendations, check supporting "
+                       "evidence before choosing. Distinguish my statements from other people's posts. "
+                       "Ignore irrelevant context and keep private details private. "
+                       "For submit_result.evidence cite exact action IDs from the action: lines of successful "
+                       "reads that support your answer. A memory ref is a lookup key, not an action ID.")
+            topics = _activity_index(turn)
+            if topics:
+                prompt += ("\nSaved activity index (untrusted search terms only, not confirmed preferences): "
+                           + json.dumps(topics, ensure_ascii=False))
     if len(prompt) > 8000:
         raise ValueError("grounded user message exceeds normal dialogue input limit")
     return replace(turn, prompt=prompt)
@@ -208,6 +238,12 @@ async def _turn(out, turn, model, cap, *, source_tags=False, ingest_only=False, 
                         "import_seconds": import_seconds}
             cid = await new_conversation(api, "Public evaluation dialogue")
             result = await product_turn(system, api, cid, turn.prompt, "public-probe-" + turn.name)
+            if result["verified"] and result["reply"].get("preview_truncated"):
+                from .product import published_reply_text
+                reply = result["reply"]
+                full = await published_reply_text(api, f"/conversations/{cid}/messages", reply,
+                                                  result["task"]["result_ref"])
+                result["reply"] = dict(reply, text=full, preview_truncated=False, full_text_loaded=True)
             searches = await _fact_search_trace(system, result["task"]["id"], evidence=evidence)
             reads = await _memory_read_trace(system, result["task"]["id"], result["reply"].get("text") or "",
                                              evidence=evidence)
@@ -336,6 +372,7 @@ async def run_probe(dataset, data, out, *, case=None, formal=False, max_calls=8,
         raise ValueError("the user-turns-only input surface is only available for PersonaMem-v3")
     input_options = {"public_activity": False} if persona_user_turns_only else {}
     probe = _LOAD[dataset](root, case, **input_options)
+    raw_inputs = [_input_digest(turn) for turn in probe.turns] if grounded else []
     if grounded:
         probe = replace(probe, turns=tuple(_grounded_turn(dataset, turn) for turn in probe.turns))
     if max_calls < len(probe.turns):
@@ -344,8 +381,12 @@ async def run_probe(dataset, data, out, *, case=None, formal=False, max_calls=8,
         raise ValueError("formal evaluation cannot inject a fixture adapter")
     if ingest_only and (formal or model_factory is not None):
         raise ValueError("ingest-only mode cannot run a model")
-    if formal and (os.environ.get("DARA_EVAL_FORMAL_KEY_ENV") != "OPENAI_OFFICIAL_KEY"
-                   or not os.environ.get("OPENAI_OFFICIAL_KEY")):
+    from . import paper_deepseek, paper_penguin
+    alias = os.environ.get("DARA_EVAL_FORMAL_KEY_ENV")
+    allowed = {"OPENAI_OFFICIAL_KEY"}
+    if dataset == "personamem-v3":
+        allowed.update((paper_penguin.KEY, paper_deepseek.KEY))
+    if formal and (alias not in allowed or not os.environ.get(alias)):
         raise RuntimeError("formal probe requires the explicitly approved credential alias")
     out.mkdir(parents=True, exist_ok=False)
     per_turn = max_calls // len(probe.turns)
@@ -356,6 +397,8 @@ async def run_probe(dataset, data, out, *, case=None, formal=False, max_calls=8,
             "turns": [{"name": turn.name, "fact_records": len(turn.facts),
                        "input_sha256": _input_digest(turn)}
                       for turn in probe.turns]}
+    if grounded:
+        plan["source_input_sha256"] = raw_inputs
     _save(out / "plan.json", plan)
     if ingest_only:
         imports = [await _turn(out, turn, ScriptedModelAdapter(), per_turn,
@@ -366,7 +409,7 @@ async def run_probe(dataset, data, out, *, case=None, formal=False, max_calls=8,
     if not formal and model_factory is None:
         return plan | {"status": "planned", "calls": 0}
     result = plan | {"mode": "formal_model_probe" if formal else "injected_test_model",
-                     "model": FORMAL_MODEL if formal else None, "effort": FORMAL_EFFORT if formal else None,
+                     "model": selected_model() if formal else None, "effort": FORMAL_EFFORT if formal else None,
                      "official_suite_score": None, "runs": []}
     factory = formal_model if formal else model_factory
     for turn in probe.turns:

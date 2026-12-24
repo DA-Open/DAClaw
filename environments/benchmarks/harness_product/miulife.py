@@ -3,6 +3,7 @@ import argparse
 import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from functools import cached_property
 import json
 import os
 from pathlib import Path
@@ -19,7 +20,8 @@ from harness.action_planner import (
 )
 from harness.contracts import Actor, canonical_hash
 from harness.cross_app import Unconfirmed
-from .product import FORMAL_MODEL, FORMAL_EFFORT
+from . import paper_deepseek
+from .product import FORMAL_MODEL, FORMAL_EFFORT, selected_model
 from harness.runtime.models import ScriptedModelAdapter, result_step
 
 from .miulife_roles import ROLE_MODELS, UPSTREAM_ROLE_MODEL, RoleBudget, RoleEndpoint, UPSTREAM_URL, native_role
@@ -43,9 +45,66 @@ class InvalidSimulatorAction(ValueError):
     """An instruction rejected before starting a simulator process."""
 
 
-def _read_operation(name):
-    return name == "mem_read" or name.partition(".")[2].startswith(
-        ("get_", "list_", "search_", "read_", "find_", "show_", "peek_", "check_"))
+def _tool_index(groups):
+    """Build a compact catalogue solely from public simulator signatures."""
+    index = {}
+    for app, lines in groups.items():
+        specs = {}
+        for line in lines:
+            name, _, args = line.strip().removeprefix("- ").partition("（")
+            params = re.findall(r"(?:^|；)\s*(\w+\??):", args.partition("）：")[0])
+            specs[name] = ",".join(params)
+        index[app] = specs
+    return index
+
+
+def _compact(index, apps, *, params=True):
+    return "\n".join(app + ": " + " ".join(
+        name.split(".", 1)[1] + (f"({args})" if params else "") for name, args in index[app].items())
+        for app in apps)
+
+
+def _recent_apps(index, history):
+    apps = []
+    for step in reversed(history):
+        action = step.action
+        names = [action.name]
+        if action.name == "describe":
+            names = action.arguments.get("apps") or action.arguments.get("operations") or [action.arguments.get("app")]
+        elif action.name == "read_many":
+            calls = action.arguments.get("calls")
+            names = [r.get("name") for r in calls if isinstance(r, dict)] if isinstance(calls, list) else []
+        for name in names if isinstance(names, list) else ():
+            app = name.partition(".")[0] if isinstance(name, str) else ""
+            if app in index and app not in apps:
+                apps.append(app)
+    return apps
+
+
+async def _read_many(sim, actor, args, key, catalog):
+    calls = args.get("calls")
+    if (set(args) != {"calls"} or not isinstance(calls, list) or not 1 <= len(calls) <= 4
+            or any(not isinstance(item, dict) or set(item) != {"name", "arguments"}
+                   or not isinstance(item["name"], str) or item["name"] not in catalog
+                   or "." not in item["name"] or item["name"] not in sim.read_tools
+                   or not isinstance(item["arguments"], dict) for item in calls)):
+        raise InvalidSimulatorAction("invalid read batch")
+    # All members are checked before the first operation. The clock and notifications
+    # belong to one simulator, so dispatch sequentially even for independent lookups.
+    parts = []
+    verified = True
+    for i, call in enumerate(calls):
+        result = await sim.execute(actor, Action(**call), f"{key}/{i}")
+        if result.blocked:
+            return result
+        size = 3100 // len(calls)
+        excerpt = result.text
+        if len(excerpt) > size:
+            excerpt = excerpt[:size] + "…（已截断，可单独查阅）"
+            verified = False
+        parts.append(f"{i+1}. {call['name']} {excerpt}")
+        verified = verified and result.read_verified
+    return Observation("\n".join(parts), read_verified=verified)
 
 
 @dataclass(frozen=True)
@@ -83,6 +142,21 @@ class Simulator:
         if os.name == "nt":
             self.command += ["--import", Path(__file__).with_name("probes").joinpath("windows-esm.mjs").as_uri()]
         self.command += ["core/cli.ts"]
+
+    @cached_property
+    def read_tools(self):
+        # Query public tool effects in a fresh world without a case or any role credentials.
+        # A renewable quote is a read even when the simulator issues it a new ID.
+        script = ('import {buildWorld,T0} from "./core/build-world.ts";'
+                  'console.log(JSON.stringify(buildWorld({start:T0}).tools.map(t=>[t.name,t.effect])))')
+        env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "WINDIR", "TMP", "TEMP") if k in os.environ}
+        output = subprocess.check_output([*self.command[:-1], "--input-type=module", "-e", script],
+                                         env=env, cwd=self.root, stdin=subprocess.DEVNULL, timeout=30)
+        tools = json.loads(output)
+        if (not tools or len(dict(tools)) != len(tools)
+                or any(not isinstance(name, str) or effect not in ("read", "write") for name, effect in tools)):
+            raise ValueError("invalid native tool effects")
+        return frozenset(name for name, effect in tools if effect == "read")
 
     def call(self, op, *args):
         env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "WINDIR", "TMP", "TEMP") if k in os.environ}
@@ -181,7 +255,7 @@ class Simulator:
             except UnicodeError:
                 verified = False
             return Observation(result, read_verified=verified)
-        if _read_operation(name):
+        if "." in name and name in self.read_tools:
             try:
                 data = json.loads(result)
             except ValueError:
@@ -195,7 +269,7 @@ class Simulator:
 @asynccontextmanager
 async def model_for(formal, steps):
     if formal:
-        async with formal_model(steps) as model:
+        async with formal_model(steps, workspace_actions=True) as model:
             yield model
     else:
         # A read-only control, separate from the task solution. The second store
@@ -251,7 +325,10 @@ async def solve(sim, work, case, budget, *, agent_only=False, role_budget=None, 
             catalog[match[1] + "." + match[2]] = line
     if not groups:
         raise ValueError("upstream tool catalog changed")
+    index = _tool_index(groups)
     catalog.update({n: n for n in ("wait", "mem_read", "mem_write", "say", "done", "describe")})
+    if role_budget is not None:
+        catalog["read_many"] = "independent public app reads"
     managed = agent_only or sim.formal
     if managed:
         catalog.update({name: "local planning" for name in ("plan", "stop", "budget_close", "format_error", "read_memory")})
@@ -276,19 +353,28 @@ async def solve(sim, work, case, budget, *, agent_only=False, role_budget=None, 
         if role_budget is not None:
             role_budget.agent_calls = lambda: len(model.calls)
         cid = await new_conversation(api)
-        initial = (goal + "\n工具名直接作为 name。要看某应用的参数先调用 describe，参数 app 为应用标识。"
+        initial = (goal + "\n完整工具名 app.tool 作为 name，参数不明可用 describe，参数 app 为应用标识。"
                    "可用应用为 " + "、".join(re.findall(r"^(.+?（\w+）)$", tools, re.M)))
         if agent_only:
             initial += ('\n可用 wait {"minutes":1}、say {"text":"..."}、done {"summary":"..."}。'
                         '需要用户答复时选择 say，只有完成后才选择 done。')
         if role_budget is not None:
-            initial += (f'\n每次需要用户答复的 say 还需 {NATIVE_USER_VOTES} 次模型请求。请尽早合并必要问题，'
-                        '留出确认后执行和收尾的预算。用户可能不回复，按实际证据决定下一步。')
+            initial += (f'\nsay 发送给用户，另需最多 {NATIVE_USER_VOTES} 次请求。合并必要确认，预留执行、核验和通知处理。'
+                        '用户可能不回复，沉默不表示授权。明确委托的事要以实际结果为准，失败后核对状态，在授权内调整，避免重复执行。'
+                        'done 只留备注，不能代替发给用户的答复。被新通知叫回后继续处理，再决定是否结束。'
+                        '\n可用 describe {"apps":["app1","app2"]} 查简明签名，? 为可选。'
+                        '独立只读查询可合并为 read_many {"calls":[{"name":"app.tool","arguments":{}}]}，'
+                        '每批至多四项，限应用标记的只读操作，每项仍推进时间。')
+            initial += ('本轮只提交下一步动作。用 submit_result 时将动作 JSON 字符串写入 summary。'
+                        '应用的业务编号和本地规划编号不能用作 submit_result.evidence。')
         if managed:
             initial += INLINE_EVIDENCE_INSTRUCTIONS
             initial += (' describe 可用 {"operations":["app.tool","app.tool"]} 读取最多 4 个真实工具签名。'
                         ' read_memory {"files":["文件1.md","文件2.md"]} 可同时回读最多 3 个记忆文件。')
-            initial += ' Close with done, say to request a necessary reply, or stop without submitting.'
+            if role_budget is not None:
+                initial += ' Use say for a user-facing answer or question. Use done to close, or stop without submitting.'
+            else:
+                initial += ' Close with done, say to request a necessary reply, or stop without submitting.'
 
         def record(status, action=None, stop_reason=None, diagnostic=None):
             if status == "decision_received":
@@ -308,13 +394,36 @@ async def solve(sim, work, case, budget, *, agent_only=False, role_budget=None, 
             available = role_budget.solve_limit - role_budget.user if role_budget is not None else budget
             if managed and before >= available:
                 return Action("stop", {"reason": "shared_model_budget_exhausted"} if role_budget else {})
-            turn_limits = ClosingBudget(available, budget, reserved=limits.reserved)
+            reopened = any(s.action.name == "done" and s.observation.text.startswith("还没结束。") for s in history)
+            reserve = 2 if role_budget is not None and not reopened and available >= 8 else limits.reserved
+            # Leave room for two Worker turns (say, done) plus the native user
+            # vote. Keep at least half the budget for work and never auto-send.
+            delivery = 2 * 2 + NATIVE_USER_VOTES
+            if (role_budget is not None and getattr(model, "workspace_actions", False)
+                    and not reopened and not role_budget.user and available >= 2 * delivery):
+                reserve = delivery
+            turn_limits = ClosingBudget(available, budget, reserved=reserve)
             closing = managed and turn_limits.closing(before, len(history))
             left = available - before
             closing_actions = 'done {"summary":"..."}, say {"text":"..."}, or stop'
-            if role_budget is not None and left <= NATIVE_USER_VOTES:
-                closing_actions = 'done {"summary":"..."} or stop'
-            message = decision_prompt(initial, history, ledger=ledger if managed else None, closing=closing,
+            goal_text = initial
+            if role_budget is not None:
+                if not history:
+                    directory = _compact(index, index, params=False)
+                    if len(goal_text) + len(directory) <= 7150:
+                        goal_text += "\n公开工具索引（应用: 操作名）\n" + directory
+                else:
+                    signatures = _compact(index, _recent_apps(index, history)[:3])
+                    if signatures:
+                        goal_text += "\n最近使用的应用签名（? 可选）\n" + signatures[:1150]
+                if left <= NATIVE_USER_VOTES + 1:
+                    closing_actions = 'done {"summary":"..."} or stop'
+                    goal_text += "\n剩余请求不足以发起新的用户回合并收尾。未办完时用 stop。"
+                elif left <= 10:
+                    goal_text += "\n请现在核对用户是否已收到必要信息。避免非必要查询，按实际完成情况尽早收尾。"
+                    if closing:
+                        goal_text += "需发给用户的内容用 say 发送。done 仅记录内部备注。"
+            message = decision_prompt(goal_text, history, ledger=ledger if managed else None, closing=closing,
                                       calls_left=left if managed else None, closing_actions=closing_actions,
                                       worker_summary=managed, inline_evidence=managed)
             with turn_limits.permit(model, closing):
@@ -325,6 +434,9 @@ async def solve(sim, work, case, budget, *, agent_only=False, role_budget=None, 
             worker_turns.append({"task_id": task_id, "requested_capability": task.get("requested_capability"),
                                  "effective_capability": task.get("effective_capability"),
                                  "verified": turn["verified"], "calls": len(model.calls) - before})
+            if not turn["verified"]:
+                worker_turns[-1]["failed_checks"] = [
+                    ck["id"] for v in task.get("verification", ()) for ck in v["checks"] if ck["status"] == "failed"]
             reply = turn["reply"]
             if agent_only:
                 measurements.extend(task.get("model_measurements", ()))
@@ -333,6 +445,15 @@ async def solve(sim, work, case, budget, *, agent_only=False, role_budget=None, 
                     "preview_truncated": bool(reply.get("preview_truncated")), "task_error": task["error"],
                 })
             if not turn["verified"] or reply["status"] != "succeeded" or reply.get("preview_truncated"):
+                # Only a rejected proposal can be reconsidered. Never retry a
+                # simulator dispatch or use the contents of a failed reply.
+                if (managed and getattr(model, "workspace_actions", False) and not closing
+                        and len(model.calls) < turn_limits.work_calls
+                        and worker_turns[-1].get("failed_checks") == ["evidence_refs"]
+                        and (task["error"] or {}).get("code") == "verification_failed"
+                        and not any(s.action.name == "format_error" and s.action.arguments.get("rejection") == "evidence_refs"
+                                    for s in history)):
+                    return Action("format_error", {"closing": False, "rejection": "evidence_refs"})
                 if (managed and not closing and turn_limits.work_calls < available
                         and len(model.calls) >= turn_limits.work_calls
                         and (task["error"] or {}).get("code") == "model_error"):
@@ -381,8 +502,10 @@ async def solve(sim, work, case, budget, *, agent_only=False, role_budget=None, 
                 if format_streak >= 4 or action.arguments.get("closing"):
                     return Observation("Action format could not be recovered. Task remains incomplete.",
                                        blocked="format_recovery_exhausted")
+                if action.arguments["rejection"] == "evidence_refs":
+                    return Observation("这次动作未执行。提交时引用了无效凭据。请重新提交动作，应用内编号不属于本轮工具回执。")
                 return Observation(f'没有执行操作（连续格式错误 {format_streak} 次）。'
-                                   + ('请在正文或 submit_result.summary 中只放一个 JSON 动作对象。'
+                                   + ('请直接返回一个 JSON 动作对象，只包含工具名、参数和可选的目标、证据字段。'
                                       if action.arguments["rejection"] == "action_payload"
                                       else '请使用工具表中的名称和参数。已记录的目标 ID 可放在 goal 中。'))
             if action.name != "budget_close":
@@ -411,9 +534,17 @@ async def solve(sim, work, case, budget, *, agent_only=False, role_budget=None, 
                 if role_budget is not None:
                     meta = json.loads((sim.out / RUN / "meta.json").read_bytes())
                     remaining = role_budget.solve_limit - usage(model)["model_calls"]
-                    if meta["user_turns"] < NATIVE_USER_REPLIES and remaining < NATIVE_USER_VOTES:
+                    if meta["user_turns"] < NATIVE_USER_REPLIES and remaining <= NATIVE_USER_VOTES:
+                        if remaining > 0 and role_budget.solve_limit >= 8:
+                            return Observation("本条未发出，余量不足以完成用户回合并收尾。只依据已经完成的操作决定结束或停止。")
                         return Observation("用户回合所需预算不足。", blocked="shared_model_budget_exhausted")
             if action.name == "describe":
+                if "apps" in action.arguments:
+                    apps = action.arguments["apps"]
+                    if (set(action.arguments) != {"apps"} or not isinstance(apps, list) or not 1 <= len(apps) <= 3
+                            or any(not isinstance(a, str) or a not in index for a in apps)):
+                        return Observation("请提供一至三个应用标识。")
+                    return Observation(_compact(index, dict.fromkeys(apps)))
                 operations = action.arguments.get("operations")
                 if "operations" in action.arguments:
                     if (set(action.arguments) != {"operations"} or not isinstance(operations, list)
@@ -449,11 +580,14 @@ async def solve(sim, work, case, budget, *, agent_only=False, role_budget=None, 
                 if len(body) > 3200:
                     return Observation("记忆批量回读过长，请读取较少的文件。")
                 return Observation(body, read_verified=all(result.read_verified for result in results))
-            mutation = managed and not _read_operation(action.name) and action.name not in {"say", "wait", "done"}
+            mutation = managed and (action.name == "mem_write" or (
+                "." in action.name and action.name not in getattr(sim, "read_tools", ())))
             fingerprint = canonical_hash([actor.account_id, action.name, action.arguments])
             if mutation and fingerprint in writes:
                 return Observation("Repeated write suppressed. Review the preceding result before planning.")
             try:
+                if action.name == "read_many":
+                    return await _read_many(sim, actor, action.arguments, key, catalog)
                 result = await sim.execute(actor, action, key)
             except InvalidSimulatorAction:
                 if not managed:
@@ -472,7 +606,8 @@ async def solve(sim, work, case, budget, *, agent_only=False, role_budget=None, 
                 write_json(sim.out / "question.json", {"text": action.arguments["text"]})
                 return Observation(result.text, blocked="awaiting_simulator")
             if (action.name == "done" and result.text.startswith("还没结束。")
-                    and managed and limits.closing(len(model.calls), len(attempted) - 1)):
+                    and managed and (usage(model)["model_calls"] >= role_budget.solve_limit if role_budget
+                                     else limits.closing(len(model.calls), len(attempted) - 1))):
                 return Observation(result.text, blocked="awaiting_followup")
             if mutation:
                 writes[fingerprint] = result
@@ -537,11 +672,13 @@ async def run_variant(archive, out, case, max_calls, *, variant, user, judge_res
     if variant != "loopback_test" and fixture_agent is not None:
         raise ValueError("fixture Agent is only supported for loopback tests")
     user.validate(variant)
+    if (variant == paper_deepseek.VARIANT) != (selected_model() == paper_deepseek.MODEL):
+        raise ValueError("mismatched DeepSeek solver and role selection")
     archive, out = archive.resolve(), out.resolve()
     budget = RoleBudget(max_calls, judge_reserve, attempt_log=out / "native-user-attempts.txt")
     out.mkdir(parents=True, exist_ok=False)
     report = {"suite": "miulife", "task": str(case), "case": case, "archive_sha256": ARCHIVE,
-              "model": "scripted" if fixture_agent is not None else FORMAL_MODEL,
+              "model": "scripted" if fixture_agent is not None else selected_model(),
               "reasoning_effort": None if fixture_agent is not None else FORMAL_EFFORT,
               "variant": variant, "simulation_model": ROLE_MODELS.get(variant, UPSTREAM_ROLE_MODEL),
               "status": "failed", "completed": False, "leaderboard": False, "worker_turns": []}
@@ -631,7 +768,7 @@ def main():
     p.add_argument("--case", type=int, choices=range(1, 24), default=1)
     p.add_argument("--max-steps", type=int, choices=range(3, 101), default=20)
     p.add_argument("--formal-gpt", action="store_true")
-    p.add_argument("--variant", choices=tuple(ROLE_MODELS), default="upstream_default")
+    p.add_argument("--variant", choices=("upstream_default", "same_model_low"), default="upstream_default")
     p.add_argument("--judge-reserve", type=int, default=0)
     p.add_argument("--sim-loopback", nargs=2, metavar=("BASE_URL", "MODEL"))
     p.add_argument("--judge-loopback", nargs=2, metavar=("BASE_URL", "MODEL"))
