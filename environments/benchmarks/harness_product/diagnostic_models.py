@@ -1,0 +1,30 @@
+"""Model identifiers for the local diagnostic judge and simulated user."""
+
+import re
+
+
+# Require a versioned response for these relay aliases. They identify separate
+# deployments. No equivalence between the two reported builds is assumed.
+_PINNED = {
+    "deepseek-v4.1-flash": "deepseek-v4-1-flash-261214",
+    "deepseek-flash": "deepseek-4.1-flash-1214",
+}
+
+
+def _identifier(value):
+    if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_./-]{1,200}", value):
+        return value
+    return None
+
+
+def model_receipt(requested, response):
+    """Match the declared model exactly, or require its registered build."""
+    expected = _PINNED.get(requested, requested)
+    data = response if isinstance(response, dict) else {}
+    reported = _identifier(data.get("model"))
+    receipt = {"requested": requested, "expected": expected, "reported": reported,
+               "matched": reported is not None and reported == expected}
+    if "resolved_model" in data:
+        resolved = _identifier(data["resolved_model"])
+        receipt.update(resolved=resolved, matched=reported in (requested, expected) and resolved == expected)
+    return receipt

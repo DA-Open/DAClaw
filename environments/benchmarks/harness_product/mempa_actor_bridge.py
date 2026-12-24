@@ -11,6 +11,7 @@ import httpx
 
 from harness.evaluation_profile import solver_relay
 
+from .diagnostic_models import model_receipt
 from .personal_m2_mempa_roles import _unpack_code
 from .product import FORMAL_MODEL, formal_config
 
@@ -21,6 +22,7 @@ class Actor:
         self.process, self.client, self.budget = process, client, budget
         self.model = FORMAL_MODEL
         self.failure = None
+        self.model_receipts = []
         self.attachments = ""
         self.tool_log = []
         self.files = {}
@@ -60,12 +62,19 @@ class Actor:
 
     async def generate(self, event):
         self.budget.use("simulator")
+        receipt = model_receipt(self.model, None)
+        self.model_receipts.append(receipt)
         body = {"messages": event["messages"], "model": self.model, "temperature": event["temperature"],
                 "max_tokens": min(8192, int(event["max_tokens"]))}
         try:
             response = await self.client.post("chat/completions", json=body)
             response.raise_for_status()
-            choice = response.json()["choices"][0]
+            data = response.json()
+            receipt.update(model_receipt(self.model, data))
+            if not receipt["matched"]:
+                self.failure = "simulator_model_mismatch"
+                raise ValueError("unexpected simulator model")
+            choice = data["choices"][0]
             text = choice["message"]["content"]
         except (httpx.HTTPError, KeyError, TypeError, IndexError) as exc:
             self.failure = "provider_unavailable"

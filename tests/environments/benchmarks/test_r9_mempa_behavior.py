@@ -522,7 +522,9 @@ async def test_restored_statement_is_retrievable_only_in_its_branch(tmp_path):
 
 
 def test_native_ix_menu_and_selections_are_task_independent(upstream):
-    menu = native_call(upstream, "ix_menu", {})["settings"]
+    checked = native_call(upstream, "ix_menu", {})
+    assert "settings" in checked, checked
+    menu = checked["settings"]
     assert set(menu) == {"tone_formality", "verbosity", "emotional_engagement", "guidance_level",
                          "task_expansion", "solution_breadth"}
     choices = {attr: next(iter(values)) for attr, values in menu.items()}
@@ -739,3 +741,84 @@ async def test_proactive_event_is_not_a_user_message(tmp_path, monkeypatch, deci
     assert data["outreach"] == notification
     assert data["transcript"] == [{"role": "user", "text": "What is next?"},
                                   {"role": "assistant", "text": "Check the venue."}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("returned", ["other-model", None, "deepseek-v4.1-flash", "deepseek-v4-1-flash-261214"])
+async def test_actor_checks_pinned_model_before_sending_a_user_turn(returned):
+    import httpx
+    from unittest.mock import AsyncMock
+    from environments.benchmarks.harness_product.mempa_actor_bridge import Actor
+
+    data = {"model": returned, "choices": [{"finish_reason": "stop", "message": {"content": "Hello"}}]}
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, json=data))
+    budget = CallBudget(2, 1, 1, 0)
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:1/v1/") as client:
+        actor = Actor(None, client, budget)
+        actor.model = "deepseek-v4.1-flash"
+        actor.send = AsyncMock()
+        request = {"messages": [], "temperature": 0, "max_tokens": 10}
+        if returned == "deepseek-v4-1-flash-261214":
+            await actor.generate(request)
+            actor.send.assert_awaited_once_with({"content": "Hello"})
+        else:
+            with pytest.raises(ValueError, match="model"):
+                await actor.generate(request)
+            actor.send.assert_not_awaited()
+            assert actor.failure == "simulator_model_mismatch"
+        assert budget.remaining("simulator") == 0
+        assert actor.model_receipts[0]["reported"] == returned
+
+
+def test_offline_preflight_reports_both_import_and_menu_failures(monkeypatch, tmp_path):
+    from environments.benchmarks.harness_product import mempa_preflight as check
+
+    replies = {"capabilities": {"status": "inspected", "imports": {
+        "simulator_session": {"available": False, "missing_module": "loguru"},
+        "judge_text": {"available": False, "missing_module": "tiktoken"}}},
+        "ix_menu": {"status": "blocked", "reason": "upstream_dependencies_missing", "missing_module": "json_repair"}}
+    monkeypatch.setattr(check, "native_call", lambda source, op, payload: replies[op])
+    report = check.inspect_roles(tmp_path)
+    assert not report["ready"]
+    assert report["problems"] == {"simulator_session": "loguru", "judge_text": "tiktoken", "ix_menu": "json_repair"}
+    replies["capabilities"] = {"status": "inspected", "imports": {"judge_text": {"available": True}}}
+    assert not check.inspect_roles(tmp_path)["ready"]
+    replies["ix_menu"] = {"settings": {str(i): {"option": "description"} for i in range(6)}}
+    assert check.inspect_roles(tmp_path)["ready"]
+
+
+@pytest.mark.asyncio
+async def test_mismatched_actor_cannot_seal_history(tmp_path):
+    import httpx
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from environments.benchmarks.harness_product.mempa_actor_bridge import Actor
+
+    event = {"kind": "generate", "messages": [], "temperature": 0, "max_tokens": 10}
+    process = SimpleNamespace(stdout=SimpleNamespace(readline=AsyncMock(return_value=json.dumps(event).encode())))
+    data = {"model": "other", "choices": [{"finish_reason": "stop", "message": {"content": "Hello"}}]}
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, json=data))
+    budget = CallBudget(2, 1, 1, 0)
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:1/v1/") as client:
+        actor = Actor(process, client, budget)
+        actor.send = AsyncMock()
+        probe = public_case() | {"probe_id": "acc_001", "kind": "accumulation", "history": []}
+        report = await mempa.product_behavior(
+            probe, ScriptedModelAdapter(), actor, None, tmp_path, budget=budget, solver_model=actor.model,
+            simulator_model=actor.model, native_user=True, allow_same_backbone=True, require_followup=False)
+        actor.send.assert_not_awaited()
+    assert report["status"] == "incomplete" and report["reason"] == "simulator_model_mismatch"
+    assert report["role_requests"] == {"solver": 0, "simulator": 1, "judge": 0}
+    assert report["simulator_model_receipts"][0]["reported"] == "other"
+    assert not (tmp_path / "behavior-transcript.json").exists()
+
+
+def test_model_alias_is_not_a_license_to_substitute_another_build():
+    from environments.benchmarks.harness_product.diagnostic_models import model_receipt
+
+    request = "deepseek-flash"
+    response = {"model": request, "resolved_model": "deepseek-4.1-flash-1214"}
+    assert model_receipt(request, response)["matched"]
+    assert not model_receipt(request, response | {"resolved_model": "deepseek-v4-1-flash-261214"})["matched"]
+    assert not model_receipt(request, {"model": "other", "resolved_model": response["resolved_model"]})["matched"]
+    assert not model_receipt(request, {"model": request})["matched"]

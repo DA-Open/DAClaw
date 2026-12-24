@@ -492,8 +492,12 @@ async def product_behavior(probe, model, simulator, source, out, *, budget, solv
         report["reason"] = "product_or_native_failure"
         return report
     finally:
+        if native_user and isinstance(getattr(simulator, "model_receipts", None), list):
+            report["simulator_model_receipts"] = simulator.model_receipts
         if native_user and simulator.failure:
             report["actor_error"] = simulator.failure
+            if simulator.failure == "simulator_model_mismatch":
+                report["reason"] = simulator.failure
             if simulator.failure == "SessionInvalidError" and report["reason"] == "simulator_unconfirmed":
                 report["reason"] = "invalid_simulator_session"
         report["role_requests"] = {role: count - initial[role] for role, count in budget.snapshot().items()}

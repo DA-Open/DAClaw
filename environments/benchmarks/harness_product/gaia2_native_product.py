@@ -17,6 +17,7 @@ from harness.action_planner import (
 )
 from harness.cross_app import CollectionLookup, ComparisonRequest
 
+from .diagnostic_models import model_receipt
 from .gaia2_native_data import DATA_REVISION, MAX_DIAGNOSTIC_CALLS, PARTITIONS, SOURCE_COMMIT
 from .personal_common import formal_model, new_conversation, product_turn
 from .product import FORMAL_EFFORT, FORMAL_MODEL, digest, failed_checks, formal_config, write_json
@@ -55,6 +56,8 @@ async def _judge_reply(messages, summary):
                    for m in messages)):
         return None
     summary["judge_calls"] += 1
+    receipt = model_receipt(FORMAL_MODEL, None)
+    summary.setdefault("judge_model_receipts", []).append(receipt)
     try:
         key = os.environ[formal_config().api_key_env]
         async with httpx.AsyncClient(timeout=60, trust_env=False, follow_redirects=False) as client:
@@ -63,7 +66,11 @@ async def _judge_reply(messages, summary):
                                          json={"model": FORMAL_MODEL, "messages": messages,
                                                "temperature": 0, "max_tokens": 4096})
             response.raise_for_status()
-            choice = response.json()["choices"][0]
+            data = response.json()
+            receipt.update(model_receipt(FORMAL_MODEL, data))
+            if not receipt["matched"]:
+                return None
+            choice = data["choices"][0]
             text = choice["message"]["content"]
             if choice.get("finish_reason") == "stop" and isinstance(text, str) and len(text) <= 12000:
                 return text
@@ -416,6 +423,8 @@ async def solve(root, out, partition, scenario, clock, assets, native_python, ma
         summary["binding"] = ("partial_public_request" if auto_bound and protected_writes else
                               "public_request" if auto_bound else "caller_policy" if completion
                               else "unresolved_comparison" if protected_writes else "unbound")
+        render_bound = bool(completion and not diagnostic_judge)
+        summary["answer_policy"] = "bound_first_reply" if render_bound else "original"
         if protected_writes:
             summary["unbound_requirements"] = ["eligible_collection", "dependent_selection"]
         summary["request_versions"] = [{"sha256": digest(public["goal"].encode()), "reason": "initial_request"}]
@@ -626,14 +635,13 @@ async def solve(root, out, partition, scenario, clock, assets, native_python, ma
                 if action.name == "finish":
                     proposed = action.arguments["answer"]
                     summary["submission_kind"] = outcome if completion else "answer_without_completion_contract"
-                    verified = verified_progress(tuple(history))
-                    if completion and (outcome in {"clarification", "no_match"} or verified):
+                    # Diagnostic verdicts must reflect the current solver reply. Verified
+                    # operations remain on their own steps, never as a replacement answer.
+                    if (render_bound and not intermediate_count and not request_changed
+                            and (outcome in {"clarification", "no_match"} or verified_progress(tuple(history)))):
                         answer = _closing_text(completion, tuple(history), outcome)
                         action = Action("finish", {"answer": answer}, action.goal)
                         record["closing_length"] = len(answer)
-                    elif verified:
-                        action = Action("finish", {"answer": verified + " Other requested conditions were not independently checked."},
-                                        action.goal)
                     dispatched = action.arguments["answer"]
                     record.update(proposed_answer_sha256=digest(proposed.encode()),
                                   submitted_answer_sha256=digest(dispatched.encode()),

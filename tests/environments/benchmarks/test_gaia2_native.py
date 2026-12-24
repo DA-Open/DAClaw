@@ -272,3 +272,71 @@ async def test_timed_diagnostic_retains_start_and_counts_only_delivered_updates(
     result = json.loads((tmp_path / "out" / "run.json").read_text())
     assert result["status"] == "submitted"
     assert sum(bool(row.get("intermediate_response")) for row in result["steps"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_verified_write_cannot_replace_either_native_answer(monkeypatch, tmp_path):
+    from contextlib import asynccontextmanager
+    import json
+    from unittest.mock import AsyncMock
+
+    from environments.benchmarks.harness_product import gaia2_native_product as gaia
+    from environments.benchmarks.harness_product.product import RecordingModel
+    from harness.runtime.models import ScriptedModelAdapter, result_step
+
+    answers = ["Removed the apartment.", "The rent is $900."]
+    actions = [("rent-a-flat.remove-saved-apartment", {"apartment_id": "old"}),
+               ("finish", {"answer": answers[0]}), ("finish", {"answer": answers[1]})]
+
+    @asynccontextmanager
+    async def model(limit):
+        outputs = [result_step(json.dumps({"name": name, "arguments": args})) for name, args in actions]
+        yield RecordingModel(ScriptedModelAdapter(outputs), limit, ())
+
+    first = {"goal": "Remove the saved apartment.", "apps": ["rent-a-flat"]}
+    packet = dict(truncated=False, read_verified=False, blocked=None, page=None)
+    send = AsyncMock(side_effect=[
+        dict(packet, observation='{"status":"success"}', verified_write=True, messages=[]),
+        dict(packet, observation='{"user_response_delivered":true}', verified_write=False,
+             messages=["What was its rent?"]),
+        {"final": {"native_daemon_status": "complete",
+                   "tool_counts": {"AgentUserInterface.send_message_to_user": 2}}},
+    ])
+    process = SimpleNamespace(stdin=SimpleNamespace(close=lambda: None), returncode=0)
+    monkeypatch.setattr(gaia, "solver_relay", lambda: "http://127.0.0.1:1234/v1")
+    monkeypatch.setattr(gaia, "formal_model", model)
+    monkeypatch.setattr(gaia, "native_launch", lambda *args: ([], {}))
+    monkeypatch.setattr(gaia.asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+    monkeypatch.setattr(gaia, "_receive", AsyncMock(return_value=first))
+    monkeypatch.setattr(gaia, "_send", send)
+    await gaia.solve(tmp_path, tmp_path / "out", "adaptability", "fixture", None, None, "/python", 8,
+                     diagnostic_judge=True)
+    assert [call.args[1].arguments["answer"] for call in send.await_args_list[1:]] == answers
+    report = json.loads((tmp_path / "out" / "run.json").read_bytes())
+    assert report["binding"] == "unbound" and report["steps"][0]["verified_write"]
+    assert [r["answer_rewritten"] for r in report["steps"][1:]] == [False, False]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("returned", ["other-model", None, "deepseek-4.1-flash-1214"])
+async def test_semantic_judge_checks_response_model_before_accepting_text(monkeypatch, returned):
+    import httpx
+    from environments.benchmarks.harness_product import gaia2_native_product as gaia
+
+    requested = "deepseek-4.1-flash-1214"
+    monkeypatch.setattr(gaia, "FORMAL_MODEL", requested)
+    monkeypatch.setattr(gaia, "formal_config", lambda: SimpleNamespace(api_key_env="TEST_KEY"))
+    monkeypatch.setenv("TEST_KEY", "fixture")
+    monkeypatch.setattr(gaia, "solver_relay", lambda: "http://127.0.0.1:1/v1")
+    data = {"choices": [{"finish_reason": "stop", "message": {"content": "[[True]]"}}]}
+    if returned:
+        data["model"] = returned
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, json=data))
+    client = httpx.AsyncClient
+    monkeypatch.setattr(gaia.httpx, "AsyncClient", lambda **kw: client(transport=transport, **kw))
+    report = {"judge_calls": 0}
+    result = await gaia._judge_reply([{"role": "user", "content": "fixture"}], report)
+    assert result == ("[[True]]" if returned == requested else None)
+    assert report["judge_calls"] == 1
+    assert report["judge_model_receipts"] == [{"requested": requested, "reported": returned,
+                                                "expected": requested, "matched": returned == requested}]

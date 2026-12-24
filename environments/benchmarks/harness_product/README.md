@@ -174,6 +174,30 @@ python -m "$mod.extended_cli" smoke tau2 --data "$bank/tau2" --out retail-check 
 
 桌面工作台选择 Gaia2-CLI 后，可按 ambiguity、execution、search、adaptability 或 time 检查并运行。每次计划只绑定一个分区。目录需有 `hf/data/<分区>-test-00000-of-00001.parquet`。未指定分区的旧任务 ID 仍属于 ambiguity。切换分区会重新检查文件并重置选题范围。场景文件素材、时钟、固定源码和隔离环境需另行配置。原生裁判缺少语义检查时，结果保留为未评分。开发命令 `gaia2_native_product --max-calls` 支持 1 到 48 次，默认为 10。模拟器的动作步数上限与请求上限同步。一次动作决策可能消耗多次请求。工作台单题上限仍为 10。
 
+#### 基线环境预检
+
+[开发样本清单](gaia2_mempa_samples.md)列出历史版本、抽样顺序、时钟、分支和逐题结果。诊断样本与官方全量评测分开记录。Gaia2 需要已安装上游 CLI 的 Linux Python、固定源码和题库、bubblewrap 及固定 libfaketime。用 `gaia2_native --root <题库根目录> list` 检查分区，再使用下方的独立场景命令。文件类场景需要单独准备素材。
+
+在装好仓库依赖的 Python 3.12 环境，从仓库根目录运行以下命令。MemPABench 使用固定归档中的上游模块，下面列出本地诊断需要的补充依赖和上游兼容提供方的 `json-repair`，无需安装完整的第三方记忆后端。模型中继和密钥只在真实运行时使用。
+
+```powershell
+$env:PYTHONPATH = "src;."
+$mod = "environments.benchmarks.harness_product"
+$data = Join-Path $env:DARA_EVAL_ROOT "official/mempabench"
+$code = Join-Path $data "official-code.zip"
+python -m pip install "loguru>=0.7" "tiktoken>=0.5" "json-repair>=0.30" "pydantic>=2" "httpx>=0.25" "PyYAML>=6" "python-dotenv>=1" "openai>=1" lxml
+python -m "$mod.mempa_preflight" --source $code
+if ($LASTEXITCODE -ne 0) { throw "MemPABench 预检未通过，请检查源码包与缺失模块。" }
+```
+
+Linux 使用 `export PYTHONPATH=src:.`，然后运行 `python -m environments.benchmarks.harness_product.mempa_preflight --source "$DARA_EVAL_ROOT/official/mempabench/official-code.zip"`。预检不发起模型请求。它核验源码包摘要，在隔离子进程中执行 `capabilities` 和 `ix_menu`，检查模拟器、文档存储、裁判及六项菜单。仅当 `ready=true` 时退出码为 0。出现 `problems` 时在同一解释器补齐列出的模块后重试，环境问题单列。
+
+#### 诊断角色与模型版本
+
+Gaia2 语义裁判与原生 MemPABench 模拟用户按 `diagnostic_models.py` 中的固定映射核验模型。请求 `deepseek-v4.1-flash` 需要回报 `deepseek-v4-1-flash-261214`，请求 `deepseek-flash` 需要回报 `deepseek-4.1-flash-1214`。其他请求名按声明值精确匹配。若中继另给 `resolved_model`，它必须与预期版本一致，`model` 也须为请求名或预期版本。不能仅凭别名认定两种部署相同。
+
+在 `run.json` 查看 `judge_model_receipts` 或 `simulator_model_receipts` 中逐次记录的请求名、预期版本、回报名和匹配状态。缺失或不匹配的响应仍计入请求，裁判不出分，模拟用户停止会话并禁止写入检查点。记录不包含提示或模型回复内容。
+
 MemPABench 的两个阶段共用前测目录的 `fixture/`，找不到指定文档时再读用户基础状态。独立诊断入口把公开事件存入后测记忆，当前任务只附带题目指定的文本材料。它不会解除 formal 阻塞。下列 PowerShell 命令需要已配置的本机求解模型中继 `DARA_EVAL_DESKTOP_RELAY`、模型名 `DARA_EVAL_DESKTOP_MODEL` 和中继凭据。两条命令各自最多发起 3 次求解模型调用，固定追问无需模拟用户 API。
 
 ```powershell
@@ -253,7 +277,7 @@ python -m "$mod.mempa_history" --data $data --source $code --user user_a --mode 
 
 Gaia2-CLI 的开发命令 `gaia2_native_product` 可显式传入 `--diagnostic-judge`。每次 `finish` 提交当前回复，原生守护进程按上游场景判定该轮。中间轮通过后可继续读取后续消息与模拟事件。管道在判分期间由裁判独占，整题最多另发 8 次同模型请求。原生结果中的 `expected_turns` 和 `turn_verdicts` 分别记录总轮数和已判定轮次。任一轮判负可以提前结束。终判须与逐轮记录一致，缺轮的通过结果、判负后仍有后续判定或终判冲突时均不计分。工作进程保持网络隔离。裁判提示和输出不写入求解轨迹。查看 `run.json` 中的 `model_calls`、`judge_calls`、`native.graded` 和 `native.passed`，其中 `submitted` 仅表示已提交。禁用裁判且使用了上游硬检查回退的结果仍为 `ungraded`。不影响桌面验收与默认计费计划。
 
-启用 `--bind-public-comparisons` 后，支持的先移除再新增房源请求按移除回读后的查询结果核验。房型参数属于源查询，`where={"saved":false}` 属于快照分页。需要覆盖所有符合条件的页并核验 ID、价格、卧室数和收藏状态。任一行的收藏状态缺失或类型错误都会阻止该过滤。换用新快照后要重新验证。若用户要求遇到并列时询问，适配器使用已核验结果整理选项。每次尝试提交时，步骤中的 `proposed_answer_sha256`、`submitted_answer_sha256` 和 `answer_rewritten` 可用于核对改写情况。交付情况另看原生事件回执。
+启用 `--bind-public-comparisons` 后，支持的先移除再新增房源请求按移除回读后的查询结果核验。房型参数属于源查询，`where={"saved":false}` 属于快照分页。需要覆盖所有符合条件的页并核验 ID、价格、卧室数和收藏状态。任一行的收藏状态缺失或类型错误都会阻止该过滤。换用新快照后要重新验证。启用 `--diagnostic-judge` 时，`answer_policy=original`，每轮原样提交模型答复，已核验操作独立留在步骤中。未绑定任务也始终使用原答。仅在未启用诊断裁判且显式绑定完成条件时，`bound_first_reply` 允许首轮按核验结果整理回执或并列选项。每次尝试提交时，步骤中的 `proposed_answer_sha256`、`submitted_answer_sha256` 和 `answer_rewritten` 可用于核对改写情况。交付情况另看原生事件回执。
 
 `time` 和 `adaptability` 的模型提示包含最近一次观测时的模拟器 UTC 时间。应用说明保留 JSON 列表与日期格式，查询单个操作能获得更详细的参数说明。需要语义检查又缺少裁判时按未评分处理。
 

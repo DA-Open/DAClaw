@@ -188,7 +188,10 @@ def verify_evidence(request):
 
 def capabilities(_request):
     modules = {"simulator_output": "simulator.output", "simulator_session": "simulator.loop",
-               "judge_text": "judge.evaluator"}
+               "simulator_backend": "simulator.backends.nanobot_runner",
+               "orchestrator": "harness.orchestrator", "documents": "state_server.store",
+               "judge_text": "judge.evaluator", "judge_pack": "harness.judge_pack",
+               "ix_tools": "pa.agent.ix.tools"}
     result = {}
     for role, module in modules.items():
         try:
@@ -207,8 +210,8 @@ def main():
     try:
         handlers = {"ix_menu": ix_menu, "ix_commit": ix_commit, "project": project, "judge": behavior, "capabilities": capabilities, "verify_evidence": verify_evidence}
         result = handlers[operation](request)
-    except ModuleNotFoundError:
-        result = {"status": "blocked", "reason": "upstream_dependencies_missing"}
+    except ModuleNotFoundError as error:
+        result = {"status": "blocked", "reason": "upstream_dependencies_missing", "missing_module": error.name}
     except (OSError, KeyError, ValueError, TypeError, IndexError):
         result = {"status": "blocked", "reason": "invalid_role_materials"}
     print(json.dumps(result, ensure_ascii=True))
