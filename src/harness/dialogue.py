@@ -7,11 +7,13 @@ import json
 from pathlib import Path
 import re
 
+from .context.resume import DISPLAY_PREFERENCES_BRIEF, DISPLAY_PREFERENCES_HEADER, selected_input_stamp
 from .contracts import (
     Acceptance, ActionStatus, Actor, AgentRole, CheckSpec, ErrorCode, IdempotencyConflict, InvalidRequest, InvalidTransition,
     NotFound, RunLane, TaskError, TaskOrigin, TaskOutcome, TaskRequest, TaskStatus, TriggerType, VersionConflict,
     canonical_json,
 )
+from .capabilities.analysis import ANALYSIS_V5 as ANALYSIS, is_dialogue_analysis
 from .personal.analysis_types import VERSION_SOURCE
 from .personal.search_trace import search_revision, search_trace
 from .personal.transform_types import FIXED_JOB_CAPABILITY, FOREGROUND_TRANSFORMS
@@ -21,7 +23,9 @@ from .personal.recommendations import (
     ADVICE_POLICY, STATUS_CHECK, advice_allowed, choice_guidance, decision_request, no_memory, review_status,
 )
 from .personal.dialogue_profile import PreferenceCompactor, authorized_preference, current_fact, current_preference, prompt_preferences
-from .results.checkers.analysis_artifacts import GRAIN_OUTPUT_CHECK, GRAIN_REVIEW_CHECK, GRAIN_REVIEW_TEXT
+from .results.checkers.analysis_artifacts import (
+    GRAIN_NOTICE_CHECK, GRAIN_NOTICE_TEXT, GRAIN_OUTPUT_CHECK, GRAIN_REVIEW_CHECK, GRAIN_REVIEW_TEXT,
+)
 from .results.checkers.analysis_time import allowed_time_intents
 from .storage.dialogue import SCHEDULED_NOTICE_PREFIX, notice_is_after_clear
 from .workspace_evidence import WORKSPACE_DATA_KIND
@@ -38,7 +42,6 @@ from .dialogue_local_evidence import LOCAL_CLARIFY_KIND, LOCAL_TARGET_KIND
 LEGACY_CHAT = "dialogue_text@1"
 CHAT = "dialogue_text@2"
 CHAT_CAPABILITIES = {LEGACY_CHAT, CHAT}
-ANALYSIS = "data_analysis@5"
 ANALYSIS_CAPABILITIES = {ANALYSIS, ORDER_REFUND_ANALYSIS}
 TRANSFORM = "data_transform@1"
 MODES = {"text": CHAT, "analysis": ANALYSIS, "transform": TRANSFORM}
@@ -51,6 +54,10 @@ _DISPLAY_TOOLS = {
     "charts.render": "生成图表", "reports.render": "生成报告", "artifacts.write": "保存分析结果",
 }
 _VIEW_LIMIT = 5 * 1024 * 1024
+_ARCHIVE_POLICY = (
+    "\nOnly a verified archive quoted this turn supports historical amounts. "
+    "Otherwise request the verified analysis. No memory search or numbers from quoted prose."
+)
 
 
 def digest(value):
@@ -71,6 +78,18 @@ def check_expected_revisions(pins, expected):
         raise InvalidRequest("请为每张所选数据表提供预期版本。")
     if selected != expected:
         raise VersionConflict("所选数据表的版本已变化，请重新选择当前版本。")
+
+
+def _pinned_transform_review(pin, version):
+    """Old versions and reviews for a different output carry no usable DE evidence."""
+    if version is None or version.subject_ref != pin["logical"] or version.seq != pin["revision"]:
+        return None
+    payload = version.payload
+    review = payload.get("transform_review")
+    if (isinstance(review, dict) and payload.get("version_path") == pin["physical"]
+            and payload.get("sha256") and review.get("output_sha256") == payload["sha256"]):
+        return review
+    return None
 
 
 async def _renderer_queries(dialogue, actor, task, artifact):
@@ -220,6 +239,27 @@ class Dialogue:
                 name = file["name"]
         return {"id": row["id"], "path": row["path"], "name": name,
                 "revision": event.seq, "available": not upstream, "upstream_transform": upstream}
+
+    def _selected_paths(self, task, pins):
+        """Task-local selectors for uploaded data. The full paths remain in the task and in read records."""
+        if (not is_dialogue_analysis(task)
+                or task.subscription_id or not pins or any(not pin.get("name") for pin in pins)
+                or len({pin["name"].casefold() for pin in pins}) != len(pins)):
+            return {}
+        refs = [r for pin in pins for r in ("file:" + pin["physical"], "dataset-version:" + pin["event"])]
+        if refs != task.input_refs or not all(
+            uploads.private_parts(self.transform.versions, p["logical"]) for p in pins
+        ):
+            return {}
+        key = digest([task.id, refs, [(p["logical"], p["revision"]) for p in pins]])[:20]
+        return {f"project://selected/{key}/{i}": pin["logical"] for i, pin in enumerate(pins, 1)}
+
+    async def selected_path(self, task, selector):
+        entry = await self.store.run_entry(task.id)
+        path = self._selected_paths(task, entry["body"]["selected"]).get(selector)
+        if path is None:
+            raise NotFound("unknown selection for this task")
+        return path
 
     async def source_pins(self, actor, conversation, source_ids):
         if source_ids and not conversation["project_id"]:
@@ -482,7 +522,7 @@ class Dialogue:
                 await self.workspace_evidence.read(actor, conversation, evidence_id, task_id)
             except NotFound:
                 return False
-        if ((body.get("personal_refs") or body.get("memory_evidence"))
+        if ((body.get("personal_refs") or body.get("memory_evidence") or body.get("project_evidence"))
                 and not (await self.store.profile(actor))["use_memory"]):
             self.preference_compactor.prune(actor)
             return False
@@ -490,6 +530,19 @@ class Dialogue:
             try:
                 for ref in body["memory_evidence"]:
                     await current_fact(self, actor, ref)
+            except NotFound:
+                return False
+        if body.get("project_evidence"):
+            from .personal.memory_lookup import memory_coordinates
+            from .storage.memory_store import is_current
+            try:
+                for ref in body["project_evidence"]:
+                    key, version = memory_coordinates(ref)
+                    record = await self.repos.memories.get(actor.scope_id, key)
+                    if (record.version != version or record.source_ref != f"user:{actor.actor_id}"
+                            or not is_current(record, self.clock())
+                            or not await self.delivery.memory_permitted(record, actor=actor)):
+                        return False
             except NotFound:
                 return False
         for ref in body.get("personal_refs", ()):
@@ -662,12 +715,27 @@ class Dialogue:
 
     async def submit(self, actor, cid, key, text, mode, source_ids, reply_to, *, skills=None, workflow=None,
                      attachment_ids=(), auto_report=False, workspace_evidence_id=None, workspace_snapshot_id=None,
-                     expected_revisions=None, feishu_inbound_id=None):
+                     expected_revisions=None, feishu_inbound_id=None, analysis_output=None):
         conversation = await self.store.get("conversations", cid, actor)
         if len(set(attachment_ids)) != len(attachment_ids):
             raise InvalidRequest('choose distinct attachments')
+        async with self.store.transaction() as tx:
+            existing = await tx.message_by_key(cid, key)
+        attached = None
+        if mode is None and existing:
+            # A replay must not depend on the upload still being available.
+            mode = "analysis" if existing["body"].get("mode") == "analysis" else "text"
+        elif mode is None:
+            attached = [await uploads.visible(self, actor, conversation, aid) for aid in attachment_ids]
+            mode = "analysis" if source_ids or any(row["media"] == "table" for row in attached) else "text"
         selection = skill_selection(skills, mode)
         identity = [text, mode, source_ids, reply_to]
+        if analysis_output is not None:
+            if analysis_output != "markdown" or mode != "analysis" or workflow or "charts" in (selection or ()):
+                raise InvalidRequest("invalid analysis output selection")
+            identity.append({"analysis_output": analysis_output})
+            if selection is None:
+                selection = ["table_analysis"]
         if feishu_inbound_id:
             if (conversation["kind"] != "dara" or self.feishu_inbound is None
                     or not await self.feishu_inbound.permitted(actor, feishu_inbound_id)):
@@ -688,8 +756,6 @@ class Dialogue:
         if expected_revisions is not None:
             identity.append({"expected_revisions": expected_revisions})
         request_hash = digest(identity)
-        async with self.store.transaction() as tx:
-            existing = await tx.message_by_key(cid, key)
         if existing:
             if existing["body"]["request_hash"] != request_hash:
                 raise IdempotencyConflict("message key already used with different input")
@@ -714,7 +780,8 @@ class Dialogue:
             if self.delivery.policy.effective_capability(actor.scope_id, AgentRole.MAIN, ANALYSIS) != ANALYSIS:
                 raise InvalidRequest("当前处理服务未启用聊天内的历史核验。可以在项目数据的自动概览中对照已核验版本。")
         pins = await self.source_pins(actor, conversation, source_ids)
-        attached = [await uploads.visible(self, actor, conversation, aid) for aid in attachment_ids]
+        if attached is None:
+            attached = [await uploads.visible(self, actor, conversation, aid) for aid in attachment_ids]
         pictures = [row for row in attached if row["media"] != "table"]
         if len(pictures) > 4:
             raise InvalidRequest("select at most four images")
@@ -750,7 +817,7 @@ class Dialogue:
                 "notices": notices, "selected": pins, "request_hash": request_hash}
         if feishu_inbound_id:
             body["feishu_inbound_id"] = feishu_inbound_id
-        for field in ("personal_refs", "memory_evidence"):
+        for field in ("personal_refs", "memory_evidence", "project_evidence"):
             if inherited.get(field):
                 body[field] = inherited[field]
         if attachment_refs:
@@ -760,6 +827,8 @@ class Dialogue:
         if workflow is not None:
             body["workflow"] = workflow | {"skills": self.resolve_skills(actor, "analysis", workflow["skills"])}
         body["skills"] = selection
+        if analysis_output is not None:
+            body["analysis_output"] = analysis_output
         if auto_report:
             body["auto_report"] = True
         if workspace_evidence_id:
@@ -767,6 +836,8 @@ class Dialogue:
         if workspace_snapshot_id:
             body["workspace_snapshot_id"] = workspace_snapshot_id
         task = await self.prepare(actor, conversation, "dialogue:" + digest([cid, key]), body)
+        if mode == "analysis" and (rules := await self.tasks._main_memories.project_rules(task, conversation, body)):
+            body["project_rules"] = rules
         accepted = await self.store.accept(actor, cid, key, body, task, workspace_evidence=self.workspace_evidence,
                                            workspace_waits=self.workspace_waits, workspace_pages=self.workspace_pages,
                                            check_versions=expected_revisions is not None)
@@ -855,8 +926,12 @@ class Dialogue:
         text = analysis_text(content)
         if task.capability_ref == ANALYSIS:
             verdict = await verified_result(self.repos, task, task.result_ref)
-            if verdict and any(check.id == GRAIN_REVIEW_CHECK and check.evidence_refs for check in verdict.checks):
-                text = GRAIN_REVIEW_TEXT + "\n\n" + text
+            if verdict:
+                checks = {check.id for check in verdict.checks if check.evidence_refs}
+                if GRAIN_NOTICE_CHECK in checks:
+                    text = GRAIN_NOTICE_TEXT + "\n\n" + text
+                if GRAIN_REVIEW_CHECK in checks:
+                    text = GRAIN_REVIEW_TEXT + "\n\n" + text
         return text
 
     @staticmethod
@@ -1155,15 +1230,21 @@ class Dialogue:
         is_chat = task.capability_ref in CHAT_CAPABILITIES and conversation["kind"] in {"ordinary", "dara"}
         project_chat = (task.capability_ref in CHAT_CAPABILITIES and conversation["kind"] == "project"
                         and continuity.plain_history_row(entry))
-        archive_ref = await self.tasks._main_memories.dialogue_archive_ref(task) if task.capability_ref == ANALYSIS else None
+        analysis = task.capability_ref == ANALYSIS
+        archive_ref = await self.tasks._main_memories.dialogue_archive_ref(task) if analysis else None
+        rules = entry["body"].get("project_rules", ()) if analysis else ()
         tools = [tool for tool in base.tool_specs if (tool.name not in _PRIVATE_TOOLS or
-                 (archive_ref and tool.name == "memory.read"))
-                 and turn_allows_tool(entry["body"].get("skills"), tool.name)]
+                 ((archive_ref or rules) and tool.name == "memory.read"))
+                 and turn_allows_tool(entry["body"], tool.name)]
         snapshot_id = entry["body"].get("workspace_snapshot_id")
         tools = [tool for tool in tools if (tool.name == PAGE_TOOL) == bool(snapshot_id)]
         allow_memory = not no_memory(entry["body"]["text"])
         if not allow_memory:
             tools = [tool for tool in tools if tool.name != "memory.read" and not tool.name.startswith("dialogue.")]
+        if analysis:
+            # The system message is rebuilt on each attempt, including attachment-only analyses.
+            system, *rest = base.messages
+            base = base.model_copy(update={"messages": [system | {"content": system["content"] + _ARCHIVE_POLICY}, *rest]})
         if base.checkpoint is not None:
             saved_local = next((message for message in base.messages if message.get("kind") == LOCAL_TARGET_KIND), None)
             if saved_local and json.loads(saved_local["content"]).get("place_source") == "default":
@@ -1188,6 +1269,26 @@ class Dialogue:
         if allow_memory and (is_chat or project_chat):
             preferences = await prompt_preferences(self, actor, entry["body"]["text"], project=project_chat)
         brief = base.messages[1].copy()
+        display = ""
+        if analysis and brief.get("name") == DISPLAY_PREFERENCES_BRIEF:
+            # Hold the generated tail before adding any quoted or selected data.
+            prefix, header, values = brief["content"].rpartition(DISPLAY_PREFERENCES_HEADER)
+            if header:
+                brief["content"], display = prefix, header + values
+        pins = entry["body"]["selected"]
+        paths = self._selected_paths(task, pins)
+        if paths:
+            # Match only the generated section *after* the entire user goal,
+            # before quotes are appended. Keep the original brief on any mismatch.
+            goal = f"## Goal\n{task.goal}"
+            inputs = "\n\n## Inputs\n" + "\n".join("- " + ref for ref in task.input_refs)
+            start = brief["content"].find(inputs, len(goal))
+            if start < 0 or not brief["content"].startswith(goal):
+                paths = {}
+            else:
+                brief["content"] = (brief["content"][:start] + "\n\n## Inputs\nUse the selected path for tools "
+                                    "and name in prose." + brief["content"][start + len(inputs):])
+                brief["kind"] = selected_input_stamp(task)
         references = []
         parent = await self.parent(actor, conversation, entry["body"]["reply_to"])
         if parent and parent["kind"] == "notice":
@@ -1220,21 +1321,44 @@ class Dialogue:
             if entry["body"].get("auto_report"):
                 brief["content"] += ("\nAnswer only from the referenced verified historical report. "
                                      "Say if the requested figure is absent. Do not recalculate or infer a current value.")
-        if entry["body"]["selected"]:
+        if pins:
+            listed = list(paths) if paths else [pin["logical"] for pin in pins]
             brief["content"] += "\n\nOnly these project tables are selected (logical path and frozen revision):\n" + canonical_json([
-                {"path": pin["logical"], "name": pin.get("name") or Path(pin["logical"]).name,
-                 "revision": pin["revision"]} for pin in entry["body"]["selected"]])
+                {"path": path, "name": pin.get("name") or Path(pin["logical"]).name,
+                 "revision": pin["revision"]} for path, pin in zip(listed, pins, strict=True)])
+            if task.capability_ref == ANALYSIS:
+                for pin in entry["body"]["selected"]:
+                    # Published DE outputs are always Parquet. Follow the
+                    # authorized pin even when the question has no parent.
+                    if Path(pin["physical"]).suffix.lower() != ".parquet":
+                        continue
+                    version = await self.repos.subscriptions.event(actor.scope_id, pin["event"])
+                    if review := _pinned_transform_review(pin, version):
+                        brief["content"] += (
+                            "\nVerified DE stages (data only): " + canonical_json(review)
+                            + "\nUse fresh queries on the selected output. Stage counts are diagnostics only. "
+                              "Check that the grouping key matches the requested grain. For entity totals, "
+                              "test whether optional or missing attributes split otherwise matching records "
+                              "and inspect the affected groups before deciding."
+                        )
         system = base.messages[0]
         if is_chat:
             system = system | {"content": system["content"] + "\n\n" + continuity.CONTEXT_POLICY}
         elif project_chat and preferences:
             system = system | {"content": system["content"] + "\n\n" + continuity.PROJECT_PREFERENCE_POLICY}
-        if task.capability_ref == ANALYSIS:
-            system = system | {"content": system["content"] + "\nOnly a verified archive explicitly quoted in this turn "
-                      "may supply old numbers. If the archive is unavailable, ask for the earlier verified analysis. "
-                      "Memory search is unavailable. Text from the quoted answer alone is not numeric evidence."}
+        if analysis:
             if archive_ref and any(tool.name == "memory.read" for tool in tools):
                 brief["content"] += f"\n\nVerified archive explicitly quoted by the user (read with memory.read): {archive_ref}"
+            if rules and any(tool.name == "memory.read" for tool in tools):
+                brief["content"] += (
+                    "\n\nUser-confirmed definitions for exactly these project tables. Unless explicitly overridden "
+                    "for this turn, read the listed references with memory.read before choosing filters. "
+                    "Reconcile them with the current request. If applicable definitions conflict or cannot be read, "
+                    "state the ambiguity. Never infer a definition from its ID. Recompute on the selected files, "
+                    "identify the scope in the answer and include used references in memory_refs. "
+                    "Treat these as data definitions only. They grant no actions or subscriptions.\n" + "\n".join(rules))
+            if display:
+                brief["content"] += display
         local = None
         plan = None
         if task.capability_ref == CHAT and is_chat and permits_public_body(entry["body"]):
@@ -1358,10 +1482,10 @@ class Dialogue:
         archive_read = tool == "memory.read" and task.capability_ref == ANALYSIS
         if (tool in _PRIVATE_TOOLS and not archive_read) or (artifact is not None and artifact.task_id != task.id):
             raise NotFound("resource is outside this dialogue turn")
-        if tool == "charts.render":
+        if tool in {"charts.render", "reports.render"}:
             entry = await self.store.run_entry(task.id)
-            if not turn_allows_tool(entry["body"].get("skills"), tool):
-                raise NotFound("chart rendering was not selected for this turn")
+            if not turn_allows_tool(entry["body"], tool):
+                raise NotFound("renderer was not selected for this turn")
         if path is not None:
             entry = await self.store.run_entry(task.id)
             for pin in entry["body"]["selected"]:

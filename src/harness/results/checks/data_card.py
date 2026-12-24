@@ -87,6 +87,7 @@ class DataCardChecks:
         call = AuthorizedCall(
             scope_id=ctx.task.scope_id, task_id=ctx.task.id, attempt_id=ctx.task.current_attempt_id,
             action_id=action.id, tool=action.tool, logical_key=action.logical_key, args=args,
+            expected_source_sha256=event.payload["sha256"] if versioned_card_event(event) else None,
         )
         try:
             replay = await self.profile.replay(call)

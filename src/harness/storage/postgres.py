@@ -324,6 +324,8 @@ class _Db:
         *, model_limits=None,
     ) -> ReservationResult:
         task = await self.lock_task(conn, task_id)
+        if kind == UsageKind.MODEL and task.current_attempt_id != attempt_id:
+            raise StaleLease("model reservation requires the current attempt", task_id=task_id)
         existing = (
             await conn.execute(select(s.usage_reservations).where(s.usage_reservations.c.call_id == call_id))
         ).mappings().first()
@@ -1510,6 +1512,17 @@ class PgUsageRepository:
                 )
             ).mappings().one()
             return _reservation(row)
+
+    async def model_call_ids(self, scope_id: str, task_id: str) -> list[str]:
+        ledger = s.usage_reservations
+        query = select(ledger.c.call_id).select_from(s.tasks.outerjoin(
+            ledger, (ledger.c.task_id == s.tasks.c.id) & (ledger.c.kind == UsageKind.MODEL.value),
+        )).where(s.tasks.c.id == task_id, s.tasks.c.scope_id == scope_id)
+        async with self._db.read() as conn:
+            keys = (await conn.execute(query)).scalars().all()
+        if not keys:
+            raise NotFound(f"task {task_id} not found")
+        return [key for key in keys if key is not None]
 
     async def open_reservations(self, task_id: str) -> list[UsageReservation]:
         async with self._db.engine.connect() as conn:

@@ -11,6 +11,9 @@ from harness.tools import parse_executor as parser
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("case", "error"), [
     ("valid", None),
+    ("science", None),
+    ("different_science", "science differs"),
+    ("wrong_capability", "versioned analysis authority"),
     ("unexpected_full_csv", "differs from the registered action"),
     ("no_locked_version", "registered locked input versions"),
     ("unregistered_path", "registered locked input versions"),
@@ -48,7 +51,14 @@ async def test_parser_daemon_checks_query_extensions_against_registered_authorit
         check_tool=lambda *args, **kwargs: decision, check_path=lambda *args, **kwargs: decision))
     monkeypatch.setattr(parser, "ProactiveController", lambda *args, **kwargs: SimpleNamespace(transform_status=None))
 
-    if case == "no_locked_version":
+    if case in {"science", "different_science", "wrong_capability"}:
+        validated["science"] = {"method": "describe", "features": ["quantity"]}
+        service._json.return_value["science"] = validated["science"]
+        if case == "different_science":
+            validated["science"] = {"method": "describe", "features": ["station"]}
+        if case == "wrong_capability":
+            task.capability_ref = "data_analysis@2"
+    elif case == "no_locked_version":
         validated["digests"] = {}
     elif case == "unregistered_path":
         service._catalog.return_value = {paths[0]: known[paths[0]]}

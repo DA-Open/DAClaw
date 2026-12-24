@@ -56,13 +56,17 @@ def _environment() -> dict[str, str]:
     env["OMP_NUM_THREADS"] = "1"
     env["MKL_NUM_THREADS"] = "1"
     env["MALLOC_ARENA_MAX"] = "2"
+    if sys.platform == "linux":
+        # Avoid large Arrow arena reservations under the worker's RLIMIT_AS.
+        env["ARROW_DEFAULT_MEMORY_POOL"] = "system"
     return env
 
 
 async def run_local_module(module: str, request: dict, *, timeout: float, prefix: str):
     with TemporaryDirectory(prefix=prefix) as scratch:
         start = asyncio.create_task(asyncio.create_subprocess_exec(
-            sys.executable, "-B", "-s", "-m", module, cwd=scratch, env=_environment(),
+            # Reap private parser scratch (including transcoded CSVs) even on a child timeout.
+            sys.executable, "-B", "-s", "-m", module, cwd=scratch, env=_environment() | {"TMPDIR": scratch},
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         ))
         completion = None

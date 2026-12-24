@@ -226,7 +226,9 @@ def _grade(output: Path, suite: str, result: dict, *, case_id=None, run_sha256=N
     return projection
 
 
-def _sample_artifact(suite, case_id=None):
+def _sample_artifact(suite, case_id=None, *, declared=None):
+    if suite == "agenticdatabench" and declared == "product/tables.json":
+        return "product/tables.json"
     return {
         "longmemeval": "hypotheses.jsonl", "memoryagentbench": "hypotheses.jsonl",
         "agenticdatabench": "product/output.csv", "dacomp-da": "product/report.md",
@@ -345,7 +347,7 @@ def _sample_receipt(output, suite, result, case_id=None):
         reason = info.get("failure_code")
         return "failed", FAILURES.get(reason if isinstance(reason, str) else "", "此题未通过执行核验，未计分。"), result
     name = info.get("evidence")
-    if name != _sample_artifact(suite, spec.task) or result["task"] != spec.task:
+    if name != _sample_artifact(suite, spec.task, declared=name) or result["task"] != spec.task:
         raise ValueError("invalid sample evidence")
     evidence = _read(output / "sample" / name, _ARTIFACT_LIMIT)
     fingerprint = sha256(evidence).hexdigest()
@@ -657,8 +659,12 @@ class FormalEvaluationRunner:
             env = self._child_environment(home, dependencies)
             args = ("--suite", suite) + ((f"--case-id={case_id}",) if case_id else ())
             code = await self._invoke(root, output, "grade", args, env)
-        artifact = output / "sample" / _sample_artifact(suite, result["task"])
-        if sha256(_read(artifact, _ARTIFACT_LIMIT)).hexdigest() != result["submission_sha256"]:
+        declared = None
+        if suite == "agenticdatabench":
+            declared = _document(_read(output / "sample.json", _JSON_LIMIT)).get("evidence")
+        artifact = output / "sample" / _sample_artifact(suite, result["task"], declared=declared)
+        payload = _read(artifact, _ARTIFACT_LIMIT)
+        if sha256(payload).hexdigest() != result["submission_sha256"]:
             raise ValueError("sample changed during grade")
         if code:
             result["assessment"]["detail"] = "独立评分环境未完成核验，已保留交付结果。"
@@ -668,6 +674,16 @@ class FormalEvaluationRunner:
             raise ValueError("assessment does not match this run")
         if run_sha is not None and sha256(_read(output / "run.json", _JSON_LIMIT)).hexdigest() != run_sha:
             raise ValueError("sample run changed during grade")
+        if suite == "agenticdatabench":
+            scores = report.get("csv_scores")
+            if declared == "product/tables.json":
+                tables = _document(payload).get("tables")
+                if (not isinstance(tables, list) or not 2 <= len(tables) <= 4
+                        or not isinstance(scores, list) or len(scores) != len(tables)):
+                    raise ValueError("incomplete CSV assessment")
+            # Legacy output.csv receipts carry only a boolean verdict.
+            elif "csv_scores" in report and (not isinstance(scores, list) or len(scores) != 1):
+                raise ValueError("incomplete CSV assessment")
         project(result, report)
 
     async def run(self, suite: str, actor, *, features=None) -> tuple[str, str | None, dict]:

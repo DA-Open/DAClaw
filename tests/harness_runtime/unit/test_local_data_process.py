@@ -43,6 +43,7 @@ async def test_profile_child_receives_only_trusted_environment(monkeypatch, tmp_
     monkeypatch.setenv("DARAOS_HARNESS_DATABASE_DSN", "fixture-secret")
     monkeypatch.setenv("OPENAI_API_KEY", "fixture-secret")
     monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    monkeypatch.setenv("ARROW_DEFAULT_MEMORY_POOL", "untrusted")
     spawn = asyncio.create_subprocess_exec
 
     async def inspect(executable, *args, **kwargs):
@@ -64,6 +65,7 @@ print(json.dumps({"environment": dict(os.environ), "no_user_site": sys.flags.no_
     assert "DARAOS_HARNESS_DATABASE_DSN" not in inherited and "OPENAI_API_KEY" not in inherited
     assert str(tmp_path) not in inherited["PYTHONPATH"]
     assert inherited["PYTHONNOUSERSITE"] == "1"
+    assert inherited.get("ARROW_DEFAULT_MEMORY_POOL") == ("system" if sys.platform == "linux" else None)
     assert observed["no_user_site"] == 1
 
 

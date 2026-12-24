@@ -54,6 +54,54 @@ def test_replay_uses_archived_candidate_bytes_bound_by_receipt(tmp_path):
         replay._archived_answer(tmp_path)
 
 
+def test_spider_archived_query_cannot_cross_task_or_dataset(tmp_path):
+    (tmp_path / "sample").mkdir()
+    for identity in ({"task_id": "local222", "dataset": "spider2"},
+                     {"task_id": "local111", "dataset": "bird-interact"}, {"dataset": "spider2"}):
+        raw = json.dumps(identity | {"verified": True, "answer": "SELECT 1"}).encode()
+        (tmp_path / "sample/product-evidence.json").write_bytes(raw)
+        (tmp_path / "sample.json").write_text(json.dumps({
+            "task": "local111", "suite": "spider2", "verified": True, "evidence": "product-evidence.json",
+            "submission_sha256": sha256(raw).hexdigest(),
+        }))
+        with pytest.raises(ValueError, match="another task"):
+            replay._archived_answer(tmp_path)
+
+
+def test_staged_sqlite_replay_is_per_task_and_preserves_old_layout(tmp_path, monkeypatch):
+    from environments.benchmarks.harness_product import batch_data
+
+    def put(name, body):
+        path = tmp_path / name
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.write_bytes(body)
+        return sha256(body).hexdigest()
+
+    sources = {"local111": ("replay", "alpha"), "local222": ("replay/local222", "beta")}
+    manifest = b"\n".join(json.dumps({"instance_id": key, "db": db}).encode() for key, (_, db) in sources.items())
+    monkeypatch.setitem(batch_data._PINS, "spider2", {
+        "source.zip.part": put("source.zip.part", b"ddl"),
+        "spider2-lite.jsonl": put("spider2-lite.jsonl", manifest),
+    })
+    packages = {}
+    for task, (folder, db) in sources.items():
+        gold = {f"{task}.csv": put(f"{folder}/gold/exec_result/{task}.csv", b"test reference")}
+        manifest = put(f"{folder}/gold-sha256.json", json.dumps({"cases": {task: gold}}).encode())
+        database = put(f"{folder}/{db}.sqlite", b"fixture")
+        packages[task] = (folder, db + ".sqlite", database, manifest)
+        monkeypatch.setattr(replay, "SPIDER_EVALUATOR_SHA", put(f"{folder}/evaluate.py", b"do not load"))
+        monkeypatch.setattr(replay, "SPIDER_STANDARD_SHA", put(f"{folder}/gold/spider2lite_eval.jsonl", b"test"))
+    monkeypatch.setattr(replay, "SPIDER_REPLAYS", packages)
+    index = batch_data.discover("spider2", tmp_path)
+    assert set(index.ids) == set(sources)
+    chosen = index.inputs(("local222",))
+    assert "replay/local222/beta.sqlite" in chosen and "replay/alpha.sqlite" not in chosen
+    assert "replay/local222/gold/exec_result/local222.csv" in chosen
+    assert "replay/gold/exec_result/local111.csv" not in chosen
+    put("replay/local222/gold/exec_result/local222.csv", b"changed")
+    assert batch_data.discover("spider2", tmp_path).ids == ("local111",)
+
+
 def test_unpinned_spider_upstream_module_is_never_loaded(tmp_path):
     (tmp_path / "evaluate.py").write_text("raise AssertionError('unexpected execution')", encoding="utf-8")
     with pytest.raises(ValueError, match="pinned upstream revision"):

@@ -1,11 +1,14 @@
 """Diagnostic evidence is separate from the task verdict and raw notes."""
 from hashlib import sha256
+from types import SimpleNamespace
 
 import pytest
 
 from environments.benchmarks.harness_product import personal_probes as notes
 from environments.benchmarks.harness_product.native_data import _query_diagnostic
-from environments.benchmarks.harness_product.product import RecordingModel, _check_receipt, track_attempts
+from environments.benchmarks.harness_product.product import (
+    RecordingModel, _check_receipt, _report_problem, model_for, track_attempts,
+)
 from harness.contracts import CheckResult
 from harness.runtime.models.base import ModelError
 
@@ -73,6 +76,12 @@ def test_number_check_projects_subreason_without_rejected_text(cause):
     row = _check_receipt(check)
     assert row["cause"] == cause and "422" not in str(row)
 
+def test_failed_write_reason_is_allowlisted():
+    assert _report_problem("[period_mismatch] [reference_period] account 7732") == {
+        "reason": "period_mismatch", "cause": "reference_period"}
+    assert _report_problem("account 7732, [fake_tag]") == {"reason": "unclassified"}
+
+
 def test_unfunded_simulator_turn_is_not_a_failed_grade(tmp_path):
     from environments.benchmarks.harness_product.sample_run import _failure_code
     from harness.research_assessment import FAILURES
@@ -94,3 +103,35 @@ def test_unfunded_simulator_turn_is_not_a_failed_grade(tmp_path):
 def test_missing_evidence_and_schema_diagnostics_do_not_expose_content(name, detail, expected):
     check = CheckResult(id=name, status="failed", detail=detail)
     assert _check_receipt(check) == dict(id=name, status="failed", evidence_refs=[], reason=expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("cap", "expected"), [(None, 1024), (256, 256), (512, 512)])
+async def test_loopback_request_respects_output_cap(cap, expected):
+    async with model_for("http://127.0.0.1:8/v1", "fixture", 1, False, max_output_tokens=cap) as model:
+        request = model.adapter.build_request(SimpleNamespace(messages=[], tool_specs=[]))
+        assert request["max_tokens"] == model.adapter.max_output_tokens == expected
+
+
+@pytest.mark.asyncio
+async def test_decision_observation_uses_only_plan_and_tool_messages():
+
+    class Adapter:
+        tool_specs = []
+        messages = [{"role": "assistant", "content": 'Decision review: "window_check"'}]
+
+        def model_dump_json(self):
+            return "fixture"
+
+        async def next_step(self, *args, **kwargs):
+            return SimpleNamespace(message=None, candidate=None, tool_calls=[SimpleNamespace(tool="data.query")])
+
+    ctx = Adapter()
+    model = RecordingModel(ctx, 2, ())
+    await model.next_step(ctx)
+    assert not model.calls[-1]["decision_review"] and "window_check" not in model.calls[-1]
+    ctx.messages.extend([dict(role="user", kind="analysis_plan", content="Decision review: private"),
+                         dict(role="tool", name="data.workflow_plan", content='{"window_check":"private"}')])
+    await model.next_step(ctx)
+    assert model.calls[-1]["window_check"] and model.calls[-1]["queries_after_review"] == 1
+    assert "private" not in str(model.calls)

@@ -60,12 +60,13 @@ def test_formula_copy_preserves_styles_and_keeps_formula_cells_editable():
     assert load_workbook(BytesIO(source_bytes)).active["B2"].value is None
 
 
-async def run_analysis(tmp_path, source, script, *, goal, required, model_calls=10, total_tokens=100_000):
+async def run_analysis(tmp_path, source, script, *, goal, required, model_calls=10, total_tokens=100_000,
+                       capability="data_analysis@4"):
     repos = InMemoryRepositories()
     system = make_system(tmp_path, repos, ScriptedModelAdapter(script, max_output_tokens=12_000))
     async with system.lifespan(), api_client(system) as api:
         response = await api.post("/tasks", headers={"Idempotency-Key": "output-check"}, json={
-            "goal": goal, "capability_ref": "data_analysis@4", "prefer_background": True,
+            "goal": goal, "capability_ref": capability, "prefer_background": True,
             "limits": {"max_model_calls": model_calls, "max_total_tokens": total_tokens}, "input_refs": [f"file:{source}"],
             "acceptance": {"required_artifacts": required, "checks": [
                 {"id": "query_evidence"}, {"id": "chart_provenance"}, {"id": "report_numbers"},
@@ -167,6 +168,39 @@ async def test_csv_contract_checks_committed_query_columns_and_nonempty_cells(tm
     else:
         assert task.status is TaskStatus.FAILED
         assert ("columns must be" if case == "diagnostic" else "'score' is blank at data row 1") in detail
+
+
+@pytest.mark.asyncio
+async def test_csv_query_warns_before_submission_and_repair_uses_only_final_receipt(tmp_path):
+    source = tmp_path / "observations.csv"
+    source.write_text("station,reading\nA,0\nB,4\n", encoding="utf-8")
+    goal = ('Export readings by station.\nCSV output schema: '
+            '{"columns":["station","reading"],"nonempty":["reading"]}')
+
+    def query(sql):
+        return tool_step(("data.query", {"sql": sql, "full_csv": True, "limit": 1}))
+
+    def fix_order(ctx):
+        text = tool_texts(ctx)[-1]
+        assert "CSV output columns must be" in text and "Full CSV ready" not in text
+        return query("SELECT station, nullif(reading, 4) AS reading FROM observations ORDER BY station")
+
+    def fix_missing(ctx):
+        text = tool_texts(ctx)[-1]
+        assert "reading" in text and "required" in text and "Full CSV ready" not in text
+        return query("SELECT station, reading FROM observations ORDER BY station")
+
+    def write(ctx):
+        assert "sole submit_result.evidence" in tool_texts(ctx)[-1]
+        return tool_step(analysis_artifact(ctx))
+
+    script = [tool_step(("data.connect", {"path": str(source), "name": "observations"})),
+              query("SELECT reading, station FROM observations"), fix_order, fix_missing, write,
+              lambda ctx: result_step("Table ready.", {"analysis": written_artifact(ctx)}, query_refs(ctx)[-1:])]
+    task, verdict, _ = await run_analysis(tmp_path, source, script, goal=goal, required=["analysis"], model_calls=6)
+    assert task.status is TaskStatus.SUCCEEDED, task.error
+    assert task.usage.model_calls == 6
+    assert len(next(c for c in verdict.checks if c.id == "query_evidence").evidence_refs) == 1
 
 
 @pytest.mark.asyncio

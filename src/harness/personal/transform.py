@@ -23,7 +23,7 @@ from ..tools.parse_client import ParserContainerOOM, parser_image, run_parser
 from .analysis_types import VERSION_SOURCE
 from .transform_types import (
     ENGINE, FIXED_JOB_CAPABILITY, FOREGROUND_TRANSFORMS, ORDER_REFUND_CAPABILITY, PREPARE_SOURCE, RERUN_CAPABILITY,
-    TRANSFORM_CAPABILITIES, TRANSFORM_TOOL,
+    TRANSFORM_CAPABILITIES, TRANSFORM_CAPABILITY, TRANSFORM_TOOL,
     TransformArguments, TransformCommit, chain_identity, event_for, failed_event, key, lineage_for,
     normalized_path, version_matches, version_vector,
 )
@@ -35,6 +35,8 @@ TOOL = ToolSpec(
         "sources maps aliases to files, models gives name, layer (stg/int/fct), SQL and optional named parameters. "
         "For XLSX, worksheets optionally maps source aliases to the exact visible titles listed by data.profile. "
         "Use different aliases for different worksheets from the same authorized file. "
+        "For SQLite and DuckDB, database_tables maps aliases to exact original names from data.connect. "
+        "Use a separate alias for each table, repeating the file path in sources. "
         "Use source('alias') and ref('model') in SQL. Submit the returned transform_manifest artifact."
     ),
     input_schema=TransformArguments.model_json_schema(),
@@ -221,21 +223,14 @@ class TransformService:
             pins = version_vector(known)
         aliases = {}
         binding = {}
-        sheets_by_source = {}
         for alias, supplied in spec.sources.items():
             path = normalized_path(supplied)
             logical = path if path in pins else next((name for name, pin in pins.items() if pin["path"] == path), None)
             if logical is None:
                 raise PermissionError("pipeline sources must match the task's registered inputs")
-            worksheet = spec.worksheets.get(alias)
-            if worksheet is not None and Path(pins[logical]["path"]).suffix.lower() != ".xlsx":
-                raise ValueError("worksheet selection requires a registered XLSX input")
-            seen = sheets_by_source.setdefault(logical, set())
-            if seen and (worksheet is None or None in seen or worksheet in seen):
-                raise ValueError("a repeated workbook input must name a different explicit worksheet for each alias")
-            seen.add(worksheet)
             aliases[alias] = logical
             binding[alias] = pins[logical]
+        spec.check_bindings(binding)
         if set(aliases.values()) != set(pins):
             raise ValueError("the pipeline must name every task input")
         spec = spec.model_copy(update={"sources": aliases})
@@ -334,7 +329,7 @@ class TransformService:
             scope_id=scope, task_id=task_id, attempt_id=attempt_id, source=PREPARE_SOURCE, type=EventType.EXTERNAL,
             subject_ref=logical, source_event_id=action_id, occurred_at=now, received_at=now,
             payload={"logical_path": logical, "lineage": lineage, "output": {"path": str(path), **result},
-                     "action_id": action_id},
+                     "action_id": action_id, "output_model": request["pipeline"]["output_model"]},
         ))
         if receipt.payload["output"]["sha256"] != result["sha256"]:
             raise ValueError("the same action prepared different bytes")
@@ -481,8 +476,21 @@ class TransformService:
                           "path": data["logical_path"], "active": True}
                 entry = await self.repos.dialogue.run_entry(task.id)
                 expires_at = datetime.fromisoformat(entry["body"]["fixed_job"]["expires_at"])
-            return TransformCommit(event_for(task.scope_id, data["logical_path"], data["output"],
-                                             data["lineage"], task.id, self.runtime_clock()), allowed, source, expires_at)
+            event = event_for(task.scope_id, data["logical_path"], data["output"],
+                              data["lineage"], task.id, self.runtime_clock())
+            if allowed and task.capability_ref in (TRANSFORM_CAPABILITY, RERUN_CAPABILITY) and data.get("output_model"):
+                # Same immutable receipt as the Parquet. Only identifiers and
+                # metrics, never source paths, source values or model prose.
+                output = data["output"]
+                event.payload["transform_review"] = {
+                    "output_sha256": output["sha256"], "published_model": data["output_model"],
+                    "input_version_count": len(data["lineage"]["input_versions"]),
+                    "input_rows": {alias: sample.get("row_count")
+                                   for alias, sample in (output.get("source_samples") or {}).items()},
+                    "stages": [{"model": m["name"], "rows": m["row_count"],
+                                "zero_columns": len(m.get("warnings") or [])} for m in output["models"]],
+                }
+            return TransformCommit(event, allowed, source, expires_at)
         if outcome.status is TaskStatus.FAILED and task.capability_ref == RERUN_CAPABILITY:
             try:
                 chain, snapshot = await self.rerun_snapshot(task)

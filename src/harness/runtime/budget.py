@@ -28,16 +28,27 @@ from ..storage.repositories import UsageRepository
 
 REMINDER_PREFIX = "[budget]"
 ANALYSIS_DELIVERY = "analysis_delivery"
+TOKEN_CUTOFF = "token_last_tool_turn"
 ANALYSIS_DELIVERY_TEXT = (
-    "With query or verified archive evidence, write Markdown (Question, Answer, Evidence). "
-    "For each exact amount, cite row and period. Put its da-ref or da-history comment immediately after it. "
-    "Batch independent chart and file calls. HTML: use query tables or charts, number_refs for current amounts "
-    "in prose. Submit promptly with brief status and actual artifact and evidence refs. Reserve time for fixes."
+    "Markdown: Question, Answer, Evidence (query or verified archive). "
+    "Answer/HTML amounts: {{label}} + number_refs. Manual? "
+    "Put its da-ref or da-history comment right after it. Batch independent outputs. "
+    "Submit status, artifacts and all their query refs."
 )
 
 # Output tokens a call needs at least to be worth making when the token
 # budget is nearly used up.
 MIN_OUTPUT_TOKENS = 256
+
+
+def analysis_work_cap(slack: int) -> int:
+    """Size a work turn after both inputs and a minimum submission are set aside."""
+    # Pay for the response and its replay first. Split any surplus among
+    # generation, replay and a tool receipt, up to the usual receipt allowance.
+    # Even below the minimum, never fall back to an uncapped work call.
+    extra = max(0, slack - 2 * MIN_OUTPUT_TOKENS)
+    receipt = min(1536, extra // 3)
+    return MIN_OUTPUT_TOKENS + (extra - receipt) // 2
 
 
 @dataclass(frozen=True)
@@ -134,7 +145,9 @@ class BudgetReminders:
         self.config = config
 
     def tier_names(self) -> list[str]:
-        return [f"{round(t * 100)}%" for t in self.config.thresholds] + [ANALYSIS_DELIVERY, "last_tool_turn", "wrap_up"]
+        return [f"{round(t * 100)}%" for t in self.config.thresholds] + [
+            ANALYSIS_DELIVERY, TOKEN_CUTOFF, "last_tool_turn", "wrap_up",
+        ]
 
     def is_wrap_up(self, remaining: RemainingBudget) -> bool:
         """True when the next call gets no tools and must return the result.
@@ -160,20 +173,22 @@ class BudgetReminders:
                 crossed.append(ANALYSIS_DELIVERY)
         if token_wrap_up or self.is_wrap_up(remaining):
             crossed.append("wrap_up")
-        elif self.config.final_turn and (self._is_last_tool_turn(remaining) or token_last_tool_turn):
+        elif self.config.final_turn and self._is_last_tool_turn(remaining):
             crossed.append("last_tool_turn")
+        elif self.config.final_turn and token_last_tool_turn:
+            crossed.append(TOKEN_CUTOFF)
         new = [t for t in crossed if t not in state.sent]
         if not new:
             return None
         order = self.tier_names()
         tightest = max(new, key=order.index)
-        provisional_last_tool_turn = (tightest == "last_tool_turn" and token_last_tool_turn
-                                      and not self._is_last_tool_turn(remaining))
-        if provisional_last_tool_turn:
-            text = (f"{REMINDER_PREFIX} {describe(remaining, limits)}. This may be the last affordable work-tool turn. "
-                    "If the evidence is sufficient, write the analysis artifact now and finish requested renders. "
-                    "Keep the next model call for submission. Use a single consolidated query only if an essential "
-                    "check is still missing.")
+        if tightest == TOKEN_CUTOFF:
+            text = (f"{REMINDER_PREFIX} {describe(remaining, limits)}. Likely last affordable work-tool turn. "
+                    "Write/render now. State gaps. Essential queries only. Submit next.")
+        elif tightest == "last_tool_turn" and analysis_delivery_due:
+            # The optional plan can be omitted for token space.
+            text = (f"{REMINDER_PREFIX} {describe(remaining, limits)}. Last turn with tools. "
+                    "Write supported results and state gaps now. Next turn submits only.")
         else:
             text = self.text(tightest, remaining, limits)
         if ANALYSIS_DELIVERY in new and tightest != "wrap_up":
@@ -183,7 +198,7 @@ class BudgetReminders:
         state.sent.update(order[: order.index(tightest) + 1])
         # If both analysis notices are first due together, record the delivery
         # reminder with its estimated cutoff. A fixed last-tool turn remains distinct.
-        tier = ANALYSIS_DELIVERY if provisional_last_tool_turn and ANALYSIS_DELIVERY in new else tightest
+        tier = ANALYSIS_DELIVERY if tightest == TOKEN_CUTOFF and ANALYSIS_DELIVERY in new else tightest
         return Reminder(tier, text)
 
     def _is_last_tool_turn(self, remaining: RemainingBudget) -> bool:

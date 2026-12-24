@@ -6,9 +6,10 @@ from pydantic import BaseModel, ConfigDict, Field
 from ...contracts import Actor, AgentRole, ErrorCode, MemoryKind, NotFound, ToolResult, ToolSpec, ToolStatus, canonical_json
 from ...personal.analysis_types import BaselineBody
 from ...personal.memory import ALL_RECORDS
-from ...personal.memory_lookup import ANALYSIS_V5, MAIN_MEMORY_KINDS, MainMemoryLookup
-from ...results.checkers.analysis_evidence import ARCHIVE_QUERY_ERRORS, AnalysisEvidence
 from ...storage.memory_store import is_current
+from ...capabilities.analysis import ANALYSIS_V5
+from ...personal.memory_lookup import MAIN_MEMORY_KINDS, PROJECT_RULE, MainMemoryLookup
+from ...results.checkers.analysis_evidence import ARCHIVE_QUERY_ERRORS, AnalysisEvidence
 from .files import _Base, _failed
 
 
@@ -72,7 +73,7 @@ class MemorySearchConnector(_Base):
             return _failed(ErrorCode.INVALID_REQUEST, str(exc))
         items = []
         for record in records:
-            if record.observations:
+            if record.observations or (record.subject_ref or "").startswith(PROJECT_RULE):
                 continue
             if await self.delivery.memory_permitted(record, actor=Actor(scope_id=call.scope_id, actor_id=call.actor_id) if call.actor_id else None):
                 items.append({**_view(record), "updated_at": record.updated_at.isoformat()})
@@ -121,7 +122,8 @@ class MemoryReadConnector(_Base):
             args = ReadArgs.model_validate(call.args)
             memory_id, version = args.ref.removeprefix("memory:").split("@")
             record = await self.memory.memories.get(call.scope_id, memory_id)
-            if (record.observations or not is_current(record, self.memory.clock()) or record.version != int(version)
+            if (record.observations or (record.subject_ref or "").startswith(PROJECT_RULE)
+                    or not is_current(record, self.memory.clock()) or record.version != int(version)
                     or not await self.delivery.memory_permitted(record, actor=Actor(scope_id=call.scope_id, actor_id=call.actor_id) if call.actor_id else None)):
                 raise NotFound("memory is not current or visible")
             _, text = await self.memory.read(call.scope_id, "harness", memory_id,
@@ -139,6 +141,10 @@ class MemoryReadConnector(_Base):
             data["text"] = text[:8000]
         elif record.kind is not MemoryKind.ANALYSIS:
             return _failed(ErrorCode.INVALID_REQUEST, "query_ref requires an analysis archive")
+        if record.kind == MemoryKind.FACT and task.request_key.startswith("dialogue:"):
+            actor = Actor(scope_id=task.scope_id, actor_id=task.actor_id)
+            await self.delivery.dialogue.store.remember_context_refs(
+                actor, task, [args.ref], field="project_evidence")
         if record.kind is MemoryKind.ANALYSIS:
             try:
                 data["query_source_versions"] = await self._query_versions(record, text, args.query_ref)
@@ -148,7 +154,7 @@ class MemoryReadConnector(_Base):
 
     async def _query_versions(self, record, text, query_ref):
         archive = BaselineBody.model_validate_json(text)
-        refs = [query.query_ref for query in archive.queries if query_ref is None or query.query_ref == query_ref]
+        refs = [query.query_ref for query in archive.archived_queries if query_ref is None or query.query_ref == query_ref]
         if query_ref is not None and not refs:
             raise ValueError("query_ref is not recorded in the analysis archive")
         versions: dict[str, list[str] | None] = dict.fromkeys(refs)

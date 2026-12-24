@@ -173,7 +173,7 @@ async def build_observation(repos, memory, task, sub, record, recomputer, now, *
         specific = {
             "trigger": {"ref": f"event:{task.trigger_ref}", "path": snapshot["path"],
                         "old_sha256": snapshot["old_sha256"], "new_sha256": snapshot["new_sha256"]},
-            "baseline": {**body.model_dump(mode="json"), "ref": snapshot["baseline_ref"]},
+            "baseline": {**body.watch_context(), "ref": snapshot["baseline_ref"]},
             "recompute": json.loads(result.content),
             "threshold": snapshot.get("watch", sub.watch),
         }

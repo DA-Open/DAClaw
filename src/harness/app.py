@@ -57,9 +57,10 @@ from .tasks import TaskService, Worker
 from .tools import PolicyToolCatalog, ToolGateway, UserGrant, WhitelistPolicy
 from .tools.connectors import DataConnector, FeishuSendConnector, data_connectors, p0_connectors
 from .tools.connectors.background_results import BackgroundResultsConnector, BackgroundResultsMentionConnector
+from .tools.connectors.analysis_workflow import AnalysisWorkflowConnector
 from .tools.connectors.charts import ChartsRenderConnector
 from .tools.connectors.data_profile import DataProfileConnector
-from .tools.connectors.reports import ReportsRenderConnector
+from .tools.connectors.reports import AnalysisWriteConnector, ReportsRenderConnector
 from .tools.gateway import READ_TOOLS
 from .results.checks.data_card import DataCardChecks
 from .results.checks.feishu import FeishuReceiptCheck
@@ -331,11 +332,13 @@ def build_system(
     profile = DataProfileConnector(artifacts)
     from .tools.connectors.dialogue_evidence import dialogue_connectors
     connectors = [
-        *(connector for connector in p0_connectors(artifacts) if connector.spec.name != "artifacts.read"),
+        *(connector for connector in p0_connectors(artifacts) if connector.spec.name not in {"artifacts.read", "artifacts.write"}),
+        AnalysisWriteConnector(artifacts, repos, main_memories),
         AuthorizedArtifactReadConnector(artifacts, delivery),
         feishu,
         connect,
         *other_data,
+        AnalysisWorkflowConnector(repos.tasks),
         profile,
         transform,
         ChartsRenderConnector(artifacts, repos),

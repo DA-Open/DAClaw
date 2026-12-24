@@ -773,7 +773,7 @@ class Event(_Model):
 
 
 ModelUsageProtocol = Literal["openai_chat", "openai_responses", "anthropic_messages"]
-ModelBudgetSource = Literal["adapter_usage", "reserved_on_no_response", "released", "unknown"]
+ModelBudgetSource = Literal["adapter_usage", "reserved_on_no_response", "reserved_on_missing_usage", "released", "unknown"]
 ModelCallErrorClass = Literal["model_error", "adapter_error"]
 
 _NATIVE_USAGE_FIELDS: dict[ModelUsageProtocol, tuple[str, ...]] = {
@@ -934,6 +934,8 @@ class ModelCallRecord(_Model):
     input_ref: str
     output_ref: str
     usage: Usage
+    # Mark conservative charges even if optional call telemetry is disabled.
+    usage_source: Literal["reserved_on_missing_usage"] | None = Field(default=None, exclude_if=lambda v: v is None)
     step_kind: StepKind | None = None
     latency_ms: int | None = None
     measurement: ModelCallMeasurement | ModelCallMeasurementGap | None = Field(
@@ -968,6 +970,7 @@ class FeatureFlags(_Model):
     pattern_in_observation: StrictBool = False
     main_preferences_in_context: StrictBool = False
     main_memory_lookup: StrictBool = False
+    analysis_method_reuse: StrictBool = Field(default=False, exclude_if=lambda value: not value)
     local_devices: StrictBool = Field(default=False, exclude_if=lambda value: not value)
     workspace_evidence: StrictBool = Field(default=False, exclude_if=lambda value: not value)
     workspace_wait: StrictBool = Field(default=False, exclude_if=lambda value: not value)
@@ -1105,6 +1108,8 @@ class AuthorizedCall(_Model):
     # Directories the policy allows this call to touch. Filled by ToolGateway
     # for tools that list them (P0: data.list), never by the model.
     allowed_paths: list[str] = Field(default_factory=list)
+    # Runtime-only binding for reads of a previously accepted snapshot.
+    expected_source_sha256: str | None = Field(default=None, exclude=True)
 
 
 _CONNECTOR_STATUSES = frozenset({ToolStatus.SUCCEEDED, ToolStatus.FAILED, ToolStatus.UNKNOWN})
@@ -1287,6 +1292,7 @@ class AssistantStep(_Model):
     tool_calls: list[ToolCall] = Field(default_factory=list)
     candidate: CandidateResult | None = None
     usage: Usage = Field(default_factory=Usage)
+    usage_unavailable: bool = Field(default=False, exclude_if=lambda v: not v)
     model: str
     native_ref: str | None = None
     # Provider message as returned, kept for tool-call pairing.
@@ -1390,6 +1396,8 @@ class ContextBundle(_Model):
     constraints: list[str] = Field(default_factory=list)
     messages: list[dict[str, Any]] = Field(default_factory=list)
     tool_specs: list[ToolSpec] = Field(default_factory=list)
+    # Per-request selection, never an addition to the authorized catalog.
+    tool_choice: str | None = Field(default=None, exclude_if=lambda choice: choice is None)
     artifact_refs: list[str] = Field(default_factory=list)
     memory_refs: list[str] = Field(default_factory=list)
     checkpoint: Checkpoint | None = None

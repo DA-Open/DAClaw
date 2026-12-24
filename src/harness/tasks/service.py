@@ -52,7 +52,8 @@ from ..contracts import (
 )
 from ..interfaces import ArtifactStore
 from ..personal.dialogue_memory import propose_after_dialogue
-from ..personal.memory_lookup import ANALYSIS_V5, MainMemoryLookup, analysis_pack, effective_acceptance, verified_memory_refs
+from ..capabilities.analysis import ANALYSIS_V5, analysis_contract
+from ..personal.memory_lookup import MainMemoryLookup, verified_memory_refs
 from ..storage.repositories import TaskRepository
 from ..personal.transform_types import (
     FIXED_JOB_CAPABILITY, ORDER_REFUND_CAPABILITY, RERUN_CAPABILITY, TRANSFORM_CAPABILITIES, TRANSFORM_CAPABILITY,
@@ -147,10 +148,11 @@ class TaskService:
     def _check_capability(self, request: TaskRequest, actor: Actor, origin: TaskOrigin) -> None:
         if self._capabilities is None:
             return
-        ref = analysis_pack(request.capability_ref, origin.agent_role, self._features.get(actor.scope_id, FeatureFlags()))
+        ref, acceptance = analysis_contract(
+            request, origin.agent_role, self._features.get(actor.scope_id, FeatureFlags())
+        )
         pack = self._capabilities.resolve(ref)  # NotFound if unknown
         offered = set(pack.verifiers)
-        acceptance = effective_acceptance(request.acceptance, request.capability_ref, ref)
         unknown = [c.id for c in acceptance.checks if c.id not in offered]
         if unknown:
             raise UnknownCheck(

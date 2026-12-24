@@ -20,12 +20,15 @@ SQL = "SELECT period, SUM(units) AS units FROM sales GROUP BY 1 ORDER BY 1"
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["schema", "missing_evidence", "markdown", "still_wrong", "compact"])
+@pytest.mark.parametrize("case", ["schema", "missing_evidence", "internal_keys", "markdown", "still_wrong", "compact"])
 async def test_analysis_submission_preflight(tmp_path, case, monkeypatch):
     data = tmp_path / "sales.csv"
     data.write_text("period,units\nNorth quarter,2\nNorth quarter,3\n", encoding="utf-8")
     compact = case == "compact"
-    query = (f"SELECT period, units, repeat('x', 150) AS note FROM ({SQL}) AS q CROSS JOIN range(50) ORDER BY range"
+    # Pad the transcript without duplicating chart labels. The period used
+    # for the numeric reference remains unchanged across all copies.
+    query = (f"SELECT period, units, 'copy ' || range AS label, repeat('x', 150) AS note "
+             f"FROM ({SQL}) AS q CROSS JOIN range(50) ORDER BY range"
              if compact else SQL)
     limits = Limits(max_model_calls=9, max_total_tokens=29_000 if compact else 90_000)
 
@@ -35,7 +38,7 @@ async def test_analysis_submission_preflight(tmp_path, case, monkeypatch):
     def write(ctx, *, correct=False):
         ref = query_refs(ctx)[-1]
         reference = json.dumps({"label": "north", "query_ref": ref, "column": "units", "row": 0, "period": "North quarter"})
-        value = 5 if correct or case in {"schema", "missing_evidence", "compact"} else 9
+        value = 5 if correct or case in {"schema", "missing_evidence", "internal_keys", "compact"} else 9
         body = f"## Question\nUnits sold?\n## Answer\n{value}<!-- da-ref: {reference} --> units.\n## Evidence\n{ref}"
         artifact = ("artifacts.write", {"name": "analysis", "media_type": "text/markdown", "content": body})
         if compact:
@@ -64,9 +67,11 @@ async def test_analysis_submission_preflight(tmp_path, case, monkeypatch):
             artifacts["table"] = artifacts["analysis"]
         if first and case == "missing_evidence":
             evidence = []
+        args = ({"artifact_refs": artifacts, "evidence_refs": evidence} if first and case == "internal_keys"
+                else {"artifacts": artifacts, "evidence": evidence})
         return build_step(model="scripted", protocol="scripted", text="", usage=Usage(), calls=[messages.ToolCallPart(
             id="first_submission" if first else "final_submission", name="submit_result",
-            args={"summary": "Analysis ready.", "artifacts": artifacts, "evidence": evidence},
+            args={"summary": "Analysis ready.", **args},
         )])
 
     def repair(ctx):
@@ -81,6 +86,9 @@ async def test_analysis_submission_preflight(tmp_path, case, monkeypatch):
         feedback, = [m for m in ctx.messages if m.get("kind") == "analysis_preflight"]
         assert feedback["role"] == "tool" and feedback["tool_call_id"] == "first_submission"
         assert "result_schema" in feedback["content"]
+        assert "artifact_refs" not in feedback["content"] and "evidence_refs" not in feedback["content"]
+        if case == "internal_keys":
+            assert "artifacts.analysis" in feedback["content"] and written_artifact(ctx) in feedback["content"]
         if case == "schema":
             assert "table" in feedback["content"] and "CSV is selected through evidence" in feedback["content"]
         else:
@@ -93,7 +101,7 @@ async def test_analysis_submission_preflight(tmp_path, case, monkeypatch):
     if compact:
         script.append(chart)
     script.extend([write, lambda ctx: submit(ctx, first=True)])
-    if case in {"schema", "missing_evidence"}:
+    if case in {"schema", "missing_evidence", "internal_keys"}:
         script.append(repair_schema)
     elif not compact:
         script.append(repair)

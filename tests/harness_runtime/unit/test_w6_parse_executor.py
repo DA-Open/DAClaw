@@ -173,6 +173,23 @@ async def test_profile_keeps_parser_failure_codes(tmp_path, monkeypatch, reply, 
 
 
 @pytest.mark.asyncio
+async def test_profile_checks_the_staged_revision_on_first_read_and_replay(tmp_path, monkeypatch):
+    monkeypatch.setenv(parse_client.IMAGE_VARIABLE, "fixed-parser")
+    reply = {"result": {"tables": []}, "source_sha256": "a" * 64}
+    monkeypatch.setattr(parse_client, "_exchange", AsyncMock(return_value=reply))
+    call = AuthorizedCall(scope_id="one", task_id="task", attempt_id="attempt", action_id="action",
+                          tool="data.profile", logical_key="action", args={"path": str(tmp_path / "test.csv")},
+                          expected_source_sha256="a" * 64)
+    connector = DataProfileConnector(None)
+    assert (await connector.execute(call)).data["profile"] == await connector.replay(call) == reply["result"]
+    reply["source_sha256"] = "b" * 64
+    denied = await connector.execute(call)
+    assert denied.error.code == "forbidden" and not denied.data
+    with pytest.raises(PermissionError):
+        await connector.replay(call)
+
+
+@pytest.mark.asyncio
 async def test_startup_requires_expected_image(monkeypatch):
     monkeypatch.setenv(parse_client.IMAGE_VARIABLE, "fixed-parser")
     monkeypatch.setattr(parse_client, "_exchange", AsyncMock(return_value={"image": "previous"}))
