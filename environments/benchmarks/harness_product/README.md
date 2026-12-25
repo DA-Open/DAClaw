@@ -1,5 +1,9 @@
 # Harness 产品评测适配
 
+## GDPval、PersonaMem-v3 和 MiuLifeBench Lite
+
+三套独立的命令行入口见 [从环境检查到逐题判分](paper_eval.md)。它复用 Dara 的 API、Worker 和会话校验，支持离线清点和显式选题。桌面工作台仍按原有清单运行。
+
 ## 离线检查 24 套输入
 
 在仓库根配置 `PYTHONPATH=src;.`（Windows）后运行
