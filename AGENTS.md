@@ -12,6 +12,13 @@ Automated checks enforce profile path safety, tool discovery/schemas, platform w
 6. Run model, tool and network calls outside database transactions.
 7. Keep types local unless shared or persisted. Keep changes to contracts.py, interfaces.py and storage/repositories.py backward compatible.
 
+## DaraOS Harness changes
+
+- **Locate the first divergence** by comparing entry points, effective capabilities and actual tool calls in working and failing traces. Fix shared Main and Proactive behavior in the [component that owns it](src/harness/README.md#who-does-what). Keep evaluation case IDs, expected answers and scoring rules out of product decisions.
+- **Replay a rejected report** and recompute disputed figures from the same data version. Check the metric, population, period and unit. Test that a valid reference passes and an equal value from the wrong group or period fails. Help the author repair the affected passage, then verify the whole report before delivery.
+- **Trace the effect of memory** from the retrieved evidence or correction to the query or decision it changed. When a result changes, isolate changes in data from changes in definition.
+- **Verify proactive actions** against current authorization, the actor, the receipt and the resulting state. Permission to read history grants no subscription or write access. Test refusal and revocation as well as approval.
+
 ## Verification Entrypoints
 
 - Static invariants: `python scripts/lint_repo_invariants.py --scope all`
