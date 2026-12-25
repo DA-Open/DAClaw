@@ -3,11 +3,12 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 import json
 
+import httpx
 import pytest
 from openpyxl import load_workbook
 
 from environments.benchmarks.harness_product import (
-    document_judge, gdpval, gdpval_files, miulife, paper_deepseek, personal_probes, product,
+    document_judge, gdpval, gdpval_files, miulife, miulife_roles, paper_deepseek, personal_probes, product,
 )
 from environments.benchmarks.harness_product.personal_probes_inputs import Turn
 
@@ -25,6 +26,90 @@ def test_fixed_route_and_incompatible_overrides(monkeypatch):
     monkeypatch.setenv("DARA_EVAL_DESKTOP_RELAY", "http://127.0.0.1:1234/v1")
     with pytest.raises(ValueError):
         product.formal_config()
+
+
+@pytest.mark.parametrize("payload", [{}, {"model": "other"}, {"model": "deepseek-flash", "resolved_model": "other"}])
+@pytest.mark.parametrize("provider", ["deepseek", "penguin", "openai"])
+def test_mismatched_document_judge_is_charged_but_cannot_grade(tmp_path, monkeypatch, provider, payload):
+    model = "deepseek-flash" if provider == "deepseek" else "gpt-6.2-sol"
+    if "resolved_model" in payload:
+        payload = {**payload, "model": model}
+    data = {**payload, "choices": [{"message": {"content": "{}"}, "finish_reason": "stop"}],
+            "status": "completed", "output": [{"type": "message", "content": [{"type": "output_text", "text": "{}"}]}]}
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", lambda self, req: httpx.Response(200, json=data))
+    judge = document_judge.Judge("fixture", tmp_path, 2, model, deepseek=provider == "deepseek",
+                                 penguin=provider == "penguin")
+    with pytest.raises(RuntimeError):
+        judge("private prompt")
+    with pytest.raises(RuntimeError, match="stopped"):
+        judge("second")
+    assert judge.calls == 1 and judge.failed and not (tmp_path / "judge-usage.jsonl").exists()
+    receipt = json.loads((tmp_path / "judge-failures.jsonl").read_bytes())["model_receipt"]
+    assert receipt["requested"] == model and not receipt["matched"]
+
+
+@pytest.mark.parametrize(("payload", "verified"), [
+    ({"model": paper_deepseek.MODEL}, False), ({"model": paper_deepseek.RELEASE}, True),
+    ({"model": paper_deepseek.MODEL, "resolved_model": paper_deepseek.RELEASE}, True),
+])
+def test_alias_only_does_not_prove_a_release(tmp_path, monkeypatch, payload, verified):
+    data = {**payload, "choices": [{"message": {"content": "{}"}, "finish_reason": "stop"}]}
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", lambda self, req: httpx.Response(200, json=data))
+    judge = document_judge.Judge("fixture", tmp_path, 1, paper_deepseek.MODEL, deepseek=True)
+    assert judge("fixture") == "{}"
+    receipt = json.loads((tmp_path / "judge-usage.jsonl").read_bytes())["model_receipt"]
+    assert receipt["matched"] and receipt["version_verified"] is verified
+
+
+@pytest.mark.parametrize("role", ["user", "judge"])
+@pytest.mark.parametrize("payload", [{}, {"model": "other"}])
+def test_native_role_stops_before_forwarding_wrong_model(monkeypatch, role, payload):
+    original = httpx.HTTPTransport.handle_request
+
+    def respond(self, request):
+        if request.url.host == "127.0.0.1":
+            return original(self, request)
+        assert request.url.host == "api.deepseek.com"
+        return httpx.Response(200, json={**payload, "choices": [{"message": {"content": "{}"}, "finish_reason": "stop"}]})
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", respond)
+    budget = miulife_roles.RoleBudget(4, 2)
+    endpoint = miulife_roles.RoleEndpoint(paper_deepseek.BASE, "fixture")
+    with miulife_roles.native_role(endpoint, paper_deepseek.VARIANT, role, budget) as bridge:
+        with httpx.Client(trust_env=False) as client:
+            body = dict(model=bridge.model, messages=[], reasoning_effort="low")
+            headers = {"Authorization": "Bearer " + bridge.token}
+            response = client.post(bridge.url + "/chat/completions", headers=headers, json=body)
+    assert response.status_code == 502 and "choices" not in response.json()
+    assert budget.model_mismatch and not budget.take(role)
+    assert budget.evidence()["model_calls"] == 1
+    assert not budget.measurements[0]["model_receipt"]["matched"]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_regrade_rejects_changed_reference_before_judge(tmp_path, monkeypatch, legacy):
+    root = tmp_path.resolve()
+    src = root / "reference_files/source.xlsx"
+    src.parent.mkdir()
+    src.write_bytes(gdpval_files.render(src.name, {"Sheet": [["value"], [10]]}))
+    task = dict(prompt="Report.", reference_files=["reference_files/source.xlsx"])
+    tasks = {"fixture": task}
+    monkeypatch.setattr(gdpval, "rows", lambda *args, **kwargs: tasks)
+    hashes = gdpval.source_hashes(root, task["reference_files"])
+    monkeypatch.setattr(gdpval, "INPUT_PIN", gdpval.digest(json.dumps(hashes, separators=(",", ":")).encode()))
+    out = root / "run"
+    dest = out / "files"
+    dest.mkdir(parents=True)
+    (dest / "answer.xlsx").write_bytes(src.read_bytes())
+    run = dict(task="fixture", status="submitted", files=gdpval.submission(dest), grading_evidence="workbook-v1")
+    if not legacy:
+        run["source_sha256"] = hashes
+    (out / "run.json").write_text(json.dumps(run), encoding="utf8")
+    monkeypatch.setattr(gdpval, "score", lambda task, bundle, judge, **kw: judge())
+    assert gdpval.grade(root, "fixture", out, lambda: "accepted") == "accepted"
+    src.write_bytes(gdpval_files.render(src.name, {"Sheet": [["value"], [20]]}))
+    with pytest.raises(ValueError, match="reference files changed"):
+        gdpval.grade(root, "fixture", out, lambda: pytest.fail("reached the judge"))
 
 
 def test_structured_delivery_independent_readback(tmp_path):

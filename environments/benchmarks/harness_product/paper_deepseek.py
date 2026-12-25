@@ -1,6 +1,11 @@
 """Single-account DeepSeek profile for solver, native simulator and judges."""
 import json
 
+if __package__:
+    from .paper_models import checked_model
+else:  # Isolated PersonaMem judge.
+    from paper_models import checked_model
+
 KEY = "DEEPSEEK_KEY"
 BASE = "https://api.deepseek.com/v1"
 MODEL = "deepseek-flash"
@@ -40,5 +45,6 @@ def role_reply(client, key, model, messages, effort, *, max_tokens=ROLE_MAX_TOKE
     if not valid:
         raise InvalidRoleResponse(choice, answer.get("usage"))
     # Keep provider reasoning outside the simulator and grading artifacts.
-    return {"model": answer.get("model"), "usage": answer.get("usage"),
+    return {"model_receipt": checked_model(model, answer, release=RELEASE),
+            "model": answer.get("model"), "usage": answer.get("usage"),
             "choices": [{"finish_reason": "stop", "message": {"content": raw}}]}

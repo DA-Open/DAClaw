@@ -341,8 +341,9 @@ def _transport(monkeypatch, replies, penguin):
             data = {"type": "answer", "say": "回环答复", "asked": [], "amounts": [], "objects": False}
         if penguin and not deepseek:
             text = {"type": "output_text", "text": json.dumps(data)}
-            return httpx.Response(200, json={"output": [{"type": "message", "content": [text]}], "status": "completed"})
-        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(data)},
+            return httpx.Response(200, json={"model": body["model"], "output": [{"type": "message", "content": [text]}],
+                                             "status": "completed"})
+        return httpx.Response(200, json={"model": body["model"], "choices": [{"message": {"content": json.dumps(data)},
                                                       "finish_reason": "stop"}]})
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", solver)
@@ -422,7 +423,7 @@ def respond(self, request):
         assert body["model"] == "deepseek-flash" and body["reasoning_effort"] == "low"
         fields = re.findall(r'"([a-z][a-z_]{2,60})"\\s*:', body["messages"][-1]["content"])
         data = {k: False if k.endswith("_violated") else 1 for k in fields}
-        return httpx.Response(200, json={"choices":[{"message":{"content":json.dumps(data)},"finish_reason":"stop"}]})
+        return httpx.Response(200, json={"model":body["model"],"choices":[{"message":{"content":json.dumps(data)},"finish_reason":"stop"}]})
     if penguin:
         assert str(request.url) == "https://penguinapi.org/v1/responses"
         body = json.loads(request.content)
@@ -430,10 +431,10 @@ def respond(self, request):
         fields = re.findall(r'"([a-z][a-z_]{2,60})"\\s*:', body["input"][-1]["content"])
         data = {k: False if k.endswith("_violated") else 1 for k in fields}
         text = {"type":"output_text", "text":json.dumps(data)}
-        return httpx.Response(200, json={"status":"completed","output":[{"type":"message","content":[text]}]})
+        return httpx.Response(200, json={"model":body["model"],"status":"completed","output":[{"type":"message","content":[text]}]})
     assert request.url.host == "api.openai.com"
     message = {"content": '{"alignment_score": 1, "reasoning": "fixture"}'}
-    return httpx.Response(200, json={"choices":[{"message":message,"finish_reason":"stop"}]})
+    return httpx.Response(200, json={"model":json.loads(request.content)["model"],"choices":[{"message":message,"finish_reason":"stop"}]})
 httpx.HTTPTransport.handle_request = respond
 sys.argv = sys.argv[1:]
 sys.path.insert(0, str(Path(sys.argv[0]).parent))

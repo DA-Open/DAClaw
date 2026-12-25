@@ -27,7 +27,8 @@ def responses(reply, usage=None):
         def do_POST(self):
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             seen.append((request, self.headers.get("Authorization")))
-            body = json.dumps({"choices": [{"message": {"content": json.dumps(reply(request))}}], "usage": usage}).encode()
+            body = json.dumps({"model": request["model"], "choices": [{"message": {"content": json.dumps(reply(request))}}],
+                               "usage": usage}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))

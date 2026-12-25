@@ -1,6 +1,11 @@
 """Fixed Penguin Responses transport for the three evaluation roles."""
 import json
 
+if __package__:
+    from .paper_models import checked_model
+else:  # Isolated PersonaMem judge.
+    from paper_models import checked_model
+
 KEY = "CODEX_PENGUINE_KEY"
 BASE = "https://penguinapi.org/v1"
 MODEL = "gpt-6.2-sol"
@@ -25,7 +30,8 @@ def role_reply(client, key, model, messages, effort):
     if not isinstance(json.loads(raw), dict):
         raise ValueError("expected a JSON object")
     usage = answer.get("usage") or {}
-    return {"model": answer.get("model"), "choices": [{"finish_reason": "stop", "message": {"content": raw}}],
+    return {"model_receipt": checked_model(model, answer), "model": answer.get("model"),
+            "choices": [{"finish_reason": "stop", "message": {"content": raw}}],
             "usage": {"prompt_tokens": usage.get("input_tokens"), "completion_tokens": usage.get("output_tokens"),
                       "total_tokens": usage.get("total_tokens"), "prompt_tokens_details": usage.get("input_tokens_details"),
                       "completion_tokens_details": usage.get("output_tokens_details")}}

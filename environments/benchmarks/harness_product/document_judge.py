@@ -11,8 +11,10 @@ import httpx
 
 if __package__:
     from . import paper_deepseek, paper_penguin
+    from .paper_models import ModelMismatch, checked_model
 else:  # Isolated PersonaMem scorer, launched by filename.
     import paper_deepseek, paper_penguin
+    from paper_models import ModelMismatch, checked_model
 
 
 class Judge:
@@ -51,11 +53,15 @@ class Judge:
                                                      reasoning_effort="low", response_format={"type": "json_object"}))
                     response.raise_for_status()
                     payload = response.json()
+                    payload["model_receipt"] = checked_model(self.model, payload)
                 choice = payload["choices"][0]
                 raw = choice["message"]["content"]
                 if choice["finish_reason"] != "stop" or not isinstance(json.loads(raw), dict):
                     raise ValueError("invalid judge verdict")
         except (httpx.HTTPError, TypeError, ValueError, KeyError, IndexError) as exc:
+            if isinstance(exc, ModelMismatch):
+                with (self.out / "judge-failures.jsonl").open("a", encoding="utf-8") as f:
+                    f.write(json.dumps({"attempt": self.calls, "model_receipt": exc.receipt}) + "\n")
             if isinstance(exc, paper_deepseek.InvalidRoleResponse):
                 with (self.out / "judge-failures.jsonl").open("a", encoding="utf-8") as f:
                     f.write(json.dumps({"attempt": self.calls, "max_tokens": self.deepseek_max_tokens,
@@ -63,6 +69,7 @@ class Judge:
             raise RuntimeError("judge request or response failed") from exc
         with (self.out / "judge-usage.jsonl").open("a", encoding="utf-8") as f:
             f.write(json.dumps({"model": self.model, "reported_model": payload.get("model"),
+                                "model_receipt": payload["model_receipt"],
                                 "usage": payload.get("usage"), "response": raw}) + "\n")
         self.failed = False
         return raw

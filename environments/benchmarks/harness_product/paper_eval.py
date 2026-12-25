@@ -117,6 +117,8 @@ async def execute(root, suite, case, out, shared, solve_cap, grade_cap, judge_mo
                   status="incomplete", leaderboard=False, score=None)
     if deepseek:
         report["requested_release"] = paper_deepseek.RELEASE
+        # The solver sends a rolling alias. Never infer a pinned build from the requested name.
+        report["release_verified"] = False
         report["solver_response"] = "dialogue_tools" if suite == "personamem-v3" else "workspace_submit"
         if suite == "gdpval":
             report["judge_max_tokens"] = paper_deepseek.GDPVAL_JUDGE_MAX_TOKENS

@@ -13,6 +13,7 @@ import httpx
 from harness.contracts import ModelNativeUsage
 from harness.evaluation_profile import solver_relay
 from . import paper_deepseek, paper_penguin
+from .paper_models import ModelMismatch, checked_model
 from .product import FORMAL_EFFORT, FORMAL_MODEL
 
 UPSTREAM_ROLE_MODEL = "gpt-6.2-sol"
@@ -65,6 +66,7 @@ class RoleBudget:
         self.denied = False
         self.attempt_log = attempt_log
         self.measurements = []
+        self.model_mismatch = False
         self._lock = Lock()
 
     def evidence(self):
@@ -74,11 +76,12 @@ class RoleBudget:
                     "native_measurements": list(self.measurements),
                     "max_model_calls": self.maximum, "judge_reserve": self.judge_reserve}
 
-    def measure(self, role, response):
+    def measure(self, role, response, receipt):
         raw = response.get("usage") if isinstance(response, dict) else None
         usage = ModelNativeUsage.from_report("openai_chat", raw if isinstance(raw, dict) else None)
         with self._lock:
-            self.measurements.append({"role": role, "native_usage": usage.model_dump(mode="json")})
+            self.measurements.append({"role": role, "native_usage": usage.model_dump(mode="json"),
+                                      "model_receipt": receipt})
 
     @property
     def solve_limit(self):
@@ -86,6 +89,8 @@ class RoleBudget:
 
     def take(self, role):
         with self._lock:
+            if self.model_mismatch:
+                return False
             total = self.agent_calls() + self.user + self.judge
             if total >= (self.solve_limit if role == "user" else self.maximum):
                 self.denied = True
@@ -156,7 +161,7 @@ def native_role(endpoint, variant, role, budget):
                 return self.respond(400, {"error": {"message": "invalid native role request"}})
             if not budget.take(role):
                 return self.respond(429, {"error": {"message": "shared MiuLife model budget exhausted"}})
-            value = None
+            value = receipt = None
             try:
                 headers = {"Authorization": f"Bearer {endpoint.api_key}"} if endpoint.api_key else {}
                 if endpoint.base_url == paper_deepseek.BASE:
@@ -168,10 +173,16 @@ def native_role(endpoint, variant, role, budget):
                                            json=request, headers=headers)
                     response.raise_for_status()
                     value = response.json()
+                    value["model_receipt"] = checked_model(model, value)
+                receipt = value.pop("model_receipt")
+            except ModelMismatch as exc:
+                receipt = exc.receipt
+                budget.model_mismatch = True
+                return self.respond(502, {"error": {"message": "unconfirmed role model"}})
             except (ValueError, KeyError, IndexError, TypeError, httpx.HTTPError):
                 return self.respond(502, {"error": {"message": "configured native role service failed"}})
             finally:
-                budget.measure(role, value)
+                budget.measure(role, value, receipt)
             self.respond(200, value)
 
     with httpx.Client(timeout=55, trust_env=endpoint.base_url == paper_penguin.BASE, follow_redirects=False) as client:

@@ -39,14 +39,19 @@ def rows(root, *, grading=False):
     return {row["task_id"]: row for row in parquet.read_table(path, columns=fields).to_pylist()}
 
 
-def verify_sources(root, tasks):
+def source_hashes(root, names):
     hashes = {}
-    for name in sorted({n for row in tasks.values() for n in row["reference_files"]}):
+    for name in sorted(set(names)):
         path = root / name
         if path.resolve() != path or not path.is_relative_to(root / "reference_files"):
             raise ValueError("invalid reference path")
         with path.open("rb") as stream:
             hashes[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+    return hashes
+
+
+def verify_sources(root, tasks):
+    hashes = source_hashes(root, (name for row in tasks.values() for name in row["reference_files"]))
     if digest(json.dumps(hashes, sort_keys=True, separators=(",", ":")).encode()) != INPUT_PIN:
         raise ValueError("GDPval reference files changed")
     return len(hashes)
@@ -260,11 +265,12 @@ async def solve(task, root, out, model):
     tables = gdpval_tables.Tables()
     aliases = (paper_deepseek.KEY, paper_penguin.KEY, "OPENAI_OFFICIAL_KEY", "DARA_EVAL_JUDGE_KEY")
     redactor = TraceRedactor(os.getenv(k, "") for k in aliases)
+    sources = source_hashes(root, task["reference_files"])
     files = inputs(root, task, tables=tables)
     dest = out / "files"
     dest.mkdir(parents=True, exist_ok=False)
     original = prompt = public_task(task, files)
-    result = dict(task=task["task_id"], input_sha256=digest(prompt.encode()), status="incomplete",
+    result = dict(task=task["task_id"], input_sha256=digest(prompt.encode()), source_sha256=sources, status="incomplete",
                   worker_turns=[], calls=model.calls, grading_evidence="workbook-v1")
     try:
         with TemporaryDirectory() as folder:
@@ -369,6 +375,13 @@ def grade(root, case, out, judge):
     if (run["task"] != case or run["status"] != "submitted" or not run.get("files")
             or dest.resolve() != dest or submission(dest) != run["files"]):
         raise ValueError("unbound GDPval submission")
+    tasks = rows(root)
+    task = tasks[case]
+    if "source_sha256" not in run:
+        # Archived submissions predate per-case hashes. Recheck the pinned manifest.
+        verify_sources(root, tasks)
+    elif run["source_sha256"] != source_hashes(root, task["reference_files"]):
+        raise ValueError("GDPval reference files changed since submission")
     evidence = {}
     bundle = deliverables(dest, run["files"])
     if run.get("grading_evidence") == "workbook-v1":
@@ -377,7 +390,7 @@ def grade(root, case, out, judge):
                 evidence.setdefault("submitted_workbooks", {})[name] = formats.workbook_evidence(dest / name)
         if evidence:
             # Include complete small input workbooks, never a partial sample presented as the source.
-            for name, text in inputs(root, rows(root)[case]):
+            for name, text in inputs(root, task):
                 if name.lower().endswith(".xlsx") and len(json.dumps(evidence, ensure_ascii=False)) + len(text) <= 24000:
                     evidence.setdefault("public_inputs", []).append(dict(file=name, content=text))
             write_json(out.parent / "workbook-evidence.json", evidence)

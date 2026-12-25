@@ -434,8 +434,9 @@ async def solve(sim, work, case, budget, *, agent_only=False, role_budget=None, 
             worker_turns.append({"task_id": task_id, "requested_capability": task.get("requested_capability"),
                                  "effective_capability": task.get("effective_capability"),
                                  "verified": turn["verified"], "calls": len(model.calls) - before})
+            failed_ids = []
             if not turn["verified"]:
-                worker_turns[-1]["failed_checks"] = [
+                failed_ids = [
                     ck["id"] for v in task.get("verification", ()) for ck in v["checks"] if ck["status"] == "failed"]
             reply = turn["reply"]
             if agent_only:
@@ -449,7 +450,7 @@ async def solve(sim, work, case, budget, *, agent_only=False, role_budget=None, 
                 # simulator dispatch or use the contents of a failed reply.
                 if (managed and getattr(model, "workspace_actions", False) and not closing
                         and len(model.calls) < turn_limits.work_calls
-                        and worker_turns[-1].get("failed_checks") == ["evidence_refs"]
+                        and failed_ids == ["evidence_refs"]
                         and (task["error"] or {}).get("code") == "verification_failed"
                         and not any(s.action.name == "format_error" and s.action.arguments.get("rejection") == "evidence_refs"
                                     for s in history)):
@@ -688,7 +689,9 @@ async def run_variant(archive, out, case, max_calls, *, variant, user, judge_res
             sim = Simulator(archive, work, out, False, user_role=user_role)
             report.update(await solve(sim, work, case, max_calls, agent_only=True,
                                       role_budget=budget, fixture_agent=fixture_agent, worker_turns=report["worker_turns"]))
-            if report["status"] == "agent_finished":
+            if budget.model_mismatch:
+                report.update(status="incomplete", completed=False, stop_reason="user_model_mismatch")
+            elif report["status"] == "agent_finished":
                 try:
                     _, report["submission_sha256"] = _closed_state(out, case)
                 except (OSError, ValueError):
@@ -740,6 +743,9 @@ async def grade_submission(archive, out, case, *, judge, variant):
                 report.update(stop_reason="shared_model_budget_exhausted" if budget.denied else "native_score_unconfirmed",
                               diagnostic=error.diagnostic)
             else:
+                if budget.model_mismatch:
+                    report.update(stop_reason="judge_model_mismatch")
+                    return report
                 score_path = isolated / RUN / "score.json"
                 score = json.loads(score_path.read_bytes())
                 if (not isinstance(score, dict) or score.get("case") != str(case) or type(score.get("pass")) is not bool
@@ -755,6 +761,8 @@ async def grade_submission(archive, out, case, *, judge, variant):
                 report.update(graded=True, passed=score["pass"], native_score=score["total"],
                               score_sha256=digest(score_path.read_bytes()), native_evidence=evidence)
     finally:
+        if budget.model_mismatch:
+            report.update(graded=False, stop_reason="judge_model_mismatch")
         report.update(budget.evidence())
         write_json(out / "grade.json", report)
     return report

@@ -4,6 +4,14 @@
 
 [开发基线与复跑题号](paper_baseline.md)列出已判题、未交卷题、两次原件重判及各套复跑额度。仅用于人工核对，不要将成绩表、裁判记录或历史答复传入求解器。
 
+## 判分前的核验
+
+文档裁判、MiuLife 模拟用户和裁判会在转发前核对请求名和回报名。回报名缺失、错误，或 `resolved_model` 与预期冲突时，已发出的请求仍计入预算，停止该角色的后续请求，保留未判或未完成状态。文档裁判的回执保存在 `judge-usage.jsonl` 或 `judge-failures.jsonl`，MiuLife 的回执保存在 `native_measurements`。核对每条 `model_receipt` 的 requested、expected、reported、resolved 和 matched。
+
+DeepSeek 若仅回显 `deepseek-flash`，允许完成开发诊断，`version_verified` 为 false。只有带版本的模型名或匹配的解析版本才能证明该次角色调用的版本。求解端仍使用滚动别名，故整次运行的 `release_verified` 为 false。团队冻结对照前还需留存求解、模拟用户和裁判的实际部署证据。
+
+GDPval 在提交记录中保存本题每个参考文件的 SHA-256，单独调用 `grade` 也会在发起裁判请求前核对。重判老答卷时必须能验证完整固定来源清单，文件缺失或不一致时先恢复原版题库。
+
 ## 准备环境
 
 本机验证使用 Windows、Python 3.13、Node.js 24 和 uv。Linux 把 Python 路径换成 `.venv/bin/python`，将 PYTHONPATH 设为 `src:.`。MiuLife 用 PATH 中的 Node，或将 `DARA_EVAL_NODE` 设为 Node 24 可执行文件的绝对路径。
