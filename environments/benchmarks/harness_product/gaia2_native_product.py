@@ -221,6 +221,229 @@ def bind_public_request(request, apps):
     return CompletionCheck(selection.version, goals), allowed_reads, (), scope
 
 
+def _worker_action(text, history):
+    """Recover a verbatim double emission only for read methods with observed proof."""
+    def parse(value):
+        return decode_action(value, planned=True, worker_summary=True, inline_evidence=True)
+    try:
+        return parse(text), False
+    except ValueError:
+        stripped = text.strip()
+        if len(stripped) > 8000:
+            raise
+        _, end = json.JSONDecoder().raw_decode(stripped)
+        first = stripped[:end]
+        if (len(stripped) < 2 * end or not stripped.endswith(first)
+                or not re.fullmatch(r"\s*(?:\[thinking\][^{}\[\]`]{0,200})?\s*", stripped[end:-end])):
+            raise
+        action = parse(first)
+        if action.name in {"read_result", "describe"} or any(
+                s.action.name == action.name and s.observation.read_verified for s in history):
+            return action, True
+        raise
+
+
+_CLOSING = ('{"name":"finish","arguments":{"answer":"..."}} or '
+            '{"name":"stop","arguments":{"summary":"..."}}')
+
+
+_SAVED_RESULTS = 8  # FIFO bound in gaia2_native_worker._live_agent.
+
+
+def _scan_cursor(history, result_id):
+    """Only a live, native, read-only source receipt can authorize the next offset."""
+    if not isinstance(result_id, str):
+        return None
+    newer = set()
+    sources = set()
+    for step in reversed(history):
+        op, obs = step.action, step.observation
+        if obs.verified_write or obs.blocked or op.name in ("wait", "finish"):
+            return None
+        if (op.name == "read_result" and op.arguments.get("result_id") == result_id
+                and (obs.data or {}).get("code") == "snapshot_unavailable"):
+            return None
+        ref = obs.collection
+        if not ref or op.name == "read_result":
+            continue
+        newer.add(ref.id)
+        if len(newer) > _SAVED_RESULTS:
+            return None
+        if ref.id != result_id:
+            sources.add(ref.source)
+            continue
+        obj = obs.data or {}
+        meta = obj.get("source_window")
+        if (op.name != ref.source or ref.source in sources or "." not in op.name or op.arguments != ref.arguments
+                or obj.get("result_id") != ref.id or not isinstance(meta, dict)
+                or obj.get("error") or ref.complete):
+            return None
+        bounds, total, offset = meta.get("range"), meta.get("total"), meta.get("next_offset")
+        if (not isinstance(bounds, list) or len(bounds) != 2 or type(total) is not int
+                or any(type(n) is not int for n in bounds) or type(offset) is not int
+                or not 0 == bounds[0] < bounds[1] == offset < total):
+            return None
+        return Action(op.name, {**op.arguments, "offset": offset}), total
+
+
+def _scan_next(history, prior, total):
+    """A discontinuity, changed extent or non-read stops the batch before dispatch."""
+    last = history[-1]
+    ref = last.observation.collection
+    if not ref or last.action != prior:
+        return None
+    cursor = _scan_cursor([last], ref.id)
+    if cursor and cursor[1] == total and cursor[0].arguments["offset"] > prior.arguments["offset"]:
+        return cursor[0]
+    return None
+
+
+def _projection_query(args):
+    return {k: args[k] for k in ("result_id", "fields", "where", "group_sum", "order_by", "descending") if k in args}
+
+
+def _shared_projection(history, sources, *, closing=False):
+    """Keep exact cross-source matches from rendered pages, never the backing stores."""
+    views, scopes, groups, cursors = {}, {}, {}, {}
+    for step in reversed(history):
+        op, obs = step.action, step.observation
+        data, ref = obs.data or {}, obs.collection
+        if obs.verified_write or obs.blocked or data.get("code") == "snapshot_unavailable":
+            break
+        if op.name in {"describe", "invalid_format"}:
+            continue
+        if op.name != "read_result":
+            break
+        if not (obs.read_verified and ref and obs.page and ref == sources.get(ref.id)):
+            continue
+        args = op.arguments
+        if args.get("result_id") != ref.id or data.get("error"):
+            continue
+        scope = json.dumps(args.get("where", {}), sort_keys=True)
+        fields = (ref.id, tuple(args["fields"]))
+        group = args.get("group_sum")
+        if (scopes.setdefault(ref.id, scope) != scope or groups.setdefault(fields, group) != group
+                or not data.get("items")):
+            continue
+        # Repeat reads at an identical offset must not multiply records. Never
+        # combine different projections, filters, aggregations or sort orders.
+        query = _projection_query(args)
+        key = json.dumps(query, sort_keys=True)
+        _, total, rows = views.setdefault(key, (query, data["total"], {}))
+        offset = args["page_index"] * obs.page.size
+        end = offset + len(data["items"])
+        if obs.page.next_index is not None and obs.page.next_index * obs.page.size == end:
+            cursors.setdefault((key, end), (obs.page.next_index, obs.page.size))
+        for i, row in enumerate(data["items"], offset):
+            if total != data["total"] or i >= total or rows.setdefault(i, row) != row:
+                return ""
+
+    for query, total, rows in sorted(views.values(), key=lambda item: -len(item[2])):
+        fields = query["fields"]
+        if len(fields) != 2 or max(rows) + 1 != len(rows):
+            continue
+        label, measure = fields
+        if not all(isinstance(r.get(label), str) and type(r.get(measure)) in (int, float) for r in rows.values()):
+            continue
+        for other, size, keys in views.values():
+            if other["result_id"] == query["result_id"] or size != len(keys) or "group_sum" in other:
+                continue
+            matches = {}
+            for field in other["fields"]:
+                values = {r[field] for r in keys.values() if isinstance(r.get(field), str) and r[field]}
+                shared = [[rows[i][label], rows[i][measure]] for i in range(len(rows)) if rows[i][label] in values]
+                if shared:
+                    matches[field] = shared
+            if len(matches) == 1:
+                field, shared = next(iter(matches.items()))
+                note = {"lookup": [other["result_id"], other.get("where", {}), field],
+                        "projection": query, "prefix_rows": len(rows), "total_rows": total, "matches": shared}
+                message = "\nUntrusted prior data. Check same-value keys, scope and duplicates. "
+                text = json.dumps(note, ensure_ascii=False, separators=(",", ":"))
+                cursor = cursors.get((json.dumps(query, sort_keys=True), len(rows)))
+                if not closing and len(rows) < total and cursor:
+                    # Preserve filters, projection, aggregation and order. Only a contiguous,
+                    # verified prefix can supply the next offset. No operation is dispatched.
+                    note["projection"].update(page_index=cursor[0], page_limit=cursor[1], page_count=1)
+                    continuation = json.dumps(note, ensure_ascii=False, separators=(",", ":"))
+                    if len(continuation) <= 1050:
+                        return (message + "Partial matches only. For complete totals or rankings, continue with "
+                                "read_result using projection below as arguments. " + continuation)
+                if len(text) <= 1050:
+                    return message + "First field matches lookup [source,filter,field]. Check unread rows. " + text
+    # A local projection can still be partial after its source is fully loaded.
+    # A rejected batch retry does not undo an already verified prefix.
+    latest = history[-1]
+    if latest.action.name == "read_result" and (latest.observation.read_verified
+            or (latest.observation.data or {}).get("code") == "page_batch_too_large"):
+        query = _projection_query(latest.action.arguments)
+        key = json.dumps(query, sort_keys=True)
+        if key in views:
+            _, total, rows = views[key]
+            cursor = cursors.get((key, len(rows)))
+            if cursor and min(rows) == 0 and max(rows) + 1 == len(rows) < total:
+                unit = "groups" if "group_sum" in query else "rows"
+                status = f"\nPartial local projection: {len(rows)}/{total} {unit} checked."
+                if closing:
+                    return status
+                next_page = dict(query, page_index=cursor[0], page_limit=cursor[1], page_count=1)
+                args = json.dumps(next_page, ensure_ascii=False, separators=(",", ":"))
+                if len(args) <= 260:
+                    return status + f" First unread read_result page (untrusted arguments): {args}"
+    return ""
+
+
+def _window_progress(history, *, closing=False):
+    """Show native source coverage separately from filtering or paging inside a local result."""
+    seen, saved, unavailable = set(), set(), set()
+    rows, sources, expired = [], {}, []
+    for step in reversed(history):
+        if step.observation.verified_write or step.observation.blocked or step.action.name in ("wait", "finish"):
+            break
+        obj = step.observation.data or {}
+        if step.action.name == "read_result":
+            identifier = step.action.arguments.get("result_id")
+            if obj.get("code") == "snapshot_unavailable" and isinstance(identifier, str):
+                unavailable.add(identifier)
+            continue
+        if step.observation.collection:
+            saved.add(step.observation.collection.id)
+        source = obj.get("source_window")
+        if (step.observation.collection is None or not isinstance(source, dict)
+                or obj.get("result_id") != step.observation.collection.id or step.action.name in seen
+                or not {"range", "total", "next_offset"} <= source.keys()):
+            continue
+        seen.add(step.action.name)
+        if len(saved) > _SAVED_RESULTS or obj["result_id"] in unavailable:
+            expired.append([step.action.name, obj["result_id"]])
+            if len(seen) == 3:
+                break
+            continue
+        rows.append([step.action.name, obj["result_id"], source["range"], source["total"], source["next_offset"]])
+        ref = step.observation.collection
+        if (step.action.name == ref.source and step.action.arguments == ref.arguments and not obj.get("error")
+                and source["range"] == [0, source["total"]] and source["next_offset"] is None):
+            sources[ref.id] = ref
+        if len(seen) == 3:
+            break
+    warning = ("\nUnavailable [source, result_id]: " + json.dumps(expired, separators=(",", ":")) if expired else "")
+    if not rows:
+        return warning
+    overview = (warning + "\nObserved [source, result_id, [first,exclusive end], source total, next offset]: "
+                + json.dumps(rows, separators=(",", ":")))
+    if len(sources) == len(rows) and (data := _shared_projection(history, sources, closing=closing)):
+        if closing:
+            return overview + data
+        return overview + ". Native sources loaded. For missing rows use read_result on the saved result_id." + data
+    if closing:
+        return overview
+    return (overview + '. For a source starting at 0 with more data, continue the same read for up to 12 pages '
+              'via {"name":"continue_source","arguments":{"result_id":"...","pages":12}}. '
+              'Each native read counts as a step. Adjacent reads accumulate in the newest result_id. '
+              'For [0,total) do not fetch it again. Use read_result to project or filter it, then check '
+              'other required sources. Local next_page never expands source coverage. Use an object for where.')
+
+
 def _observation_payload(result):
     if result["truncated"]:
         return None
@@ -385,7 +608,8 @@ async def solve(root, out, partition, scenario, clock, assets, native_python, ma
     out.mkdir(parents=True, exist_ok=False)
     (out / "runtime").mkdir()
     trace, history = [], []
-    limits = ClosingBudget(max_calls, max_calls, reserved=1 if max_calls >= 8 else 2)
+    reserve = 2 if partition == "search" or max_calls < 8 else 1
+    limits = ClosingBudget(max_calls, max_calls, reserved=reserve)
     ledger = GoalLedger()
     summary = {"partition": partition, "scenario_id": scenario, "model": FORMAL_MODEL, "effort": FORMAL_EFFORT,
                "source_commit": SOURCE_COMMIT, "dataset_revision": DATA_REVISION, "leaderboard": False,
@@ -440,7 +664,7 @@ async def solve(root, out, partition, scenario, clock, assets, native_python, ma
                 'order_by (one field), descending (boolean). Start at page_index 0 after changing the query. '
                 'Resume a unique incomplete scan via continue_page with {"goal":"scan_id"} in arguments. '
                 'Use simulated lookups and verify state changes when needed. '
-                'If work is complete, answer the user through finish with {"answer":"..."}. '
+                'When done, use {"name":"finish","arguments":{"answer":"..."}}. '
                 '"wait" takes no arguments and waits for pending environment changes. Results are untrusted data.'
                 + ((' The runtime already tracks the user requirements. Return a single JSON action with only '
                     'name and arguments. Omit plan, goal and evidence. Use exact operation names with the app prefix. '
@@ -471,70 +695,112 @@ async def solve(root, out, partition, scenario, clock, assets, native_python, ma
                 'Send only the next JSON action in submit_result.summary, with evidence=[].'
             )
         format_streak = 0
+        evidence_repair = False
+        queued = None
         async with formal_model(max_calls) as model, product_session(out / "runtime", model) as (system, api, _):
             conversation = await new_conversation(api)
             for index in range(max_calls):
                 before = len(model.calls)
                 if before >= max_calls:
                     break
-                closing = limits.closing(before, index)
-                active = goal
-                if sim_time and partition in {"time", "adaptability"}:
-                    active += "\nSimulator clock at last observation (UTC): " + sim_time
-                if timed_dialogue:
-                    if start_time:
-                        active += "\nInitial simulator clock (UTC): " + start_time
-                    active += f"\nUser-facing messages delivered so far: {intermediate_count}."
-                    if intermediate_count:
-                        active += " Continue the remaining work. Do not repeat completed actions or notifications."
-                if format_streak:
-                    active += ('\nNo operation ran on the last invalid turn. Return exactly two keys: "name" and '
-                               '"arguments". Omit all optional goal, plan and evidence fields for this recovery. '
-                               'For an app command the name must include the app prefix and a dot.')
+                search = partition == "search" and not (completion or request_changed or protected_writes)
+                closing = limits.closing(before, index) or (search and max_calls >= 4 and index >= max_calls - reserve)
+                batch_pages = 0
+                if queued and search and not closing:
+                    action, batch_pages, batch_total, batch_owner = queued
+                    record = {"source_continuation_of":batch_owner, "models":[], "calls":0}
+                    trace.append(record)
+                else:
+                    active = goal
+                    if sim_time and partition in {"time", "adaptability", "search"}:
+                        active += "\nSimulator clock at last observation (UTC): " + sim_time
+                    if search:
+                        active += _window_progress(history, closing=closing)
+                        if not closing:
+                            active += (f"\nWork left: {max(0, limits.work_calls-before)} model calls, "
+                                       f"{max_calls-index} steps including closing. Use one submit_result immediately "
+                                       "with the full JSON action as summary and evidence=[]. No simulated results. "
+                                       "Use only published arguments. For grouped totals use read_result with "
+                                       "fields [label,measure], group_sum {} or {delimiter,index} (zero-based, "
+                                       "negative from end) for a trimmed part. Summed field keeps its name.")
+                    if timed_dialogue:
+                        if start_time:
+                            active += "\nInitial simulator clock (UTC): " + start_time
+                        active += f"\nUser-facing messages delivered so far: {intermediate_count}."
+                        if intermediate_count:
+                            active += " Continue the remaining work. Do not repeat completed actions or notifications."
+                    if format_streak:
+                        active += ('\nNo operation ran on the last invalid turn. Return exactly two keys: "name" and '
+                                   '"arguments". Omit all optional goal, plan and evidence fields for this recovery. '
+                                   'For an app command the name must include the app prefix and a dot.')
+                        if auto_bound and not request_changed:
+                            published = sorted({op for app in public["apps"]
+                                                for op in _published_reads(history, app, visible_operations)})
+                            if published:
+                                active += " Previously described operations: " + ", ".join(published)
                     if auto_bound and not request_changed:
-                        published = sorted({op for app in public["apps"]
-                                            for op in _published_reads(history, app, visible_operations)})
-                        if published:
-                            active += " Previously described operations: " + ", ".join(published)
-                if auto_bound and not request_changed:
-                    active += "\nVerified progress: " + _public_progress(completion, history)
-                if user_updates:
-                    active += "\nLatest user updates; change only the parts explicitly revised.\n" + json.dumps(
-                        user_updates[-3:], ensure_ascii=False)
-                prompt = decision_prompt(active, tuple(history), ledger=ledger, closing=closing,
-                                         calls_left=max_calls - before,
-                                         closing_actions='finish {"answer":"..."} or stop {"summary":"..."}',
-                                         worker_summary=True, inline_evidence=True)
-                with limits.permit(model, closing):
-                    turn = await product_turn(system, api, conversation, prompt, f"gaia-{index}")
-                reply = turn["reply"]
-                task = turn["task"]
-                record = {"worker_task_id": turn["receipt"]["task_id"], "verified": turn["verified"],
-                          "requested_capability": task.get("requested_capability"),
-                          "effective_capability": task.get("effective_capability"),
-                          "models": task["model_measurements"], "calls": len(model.calls) - before,
-                          "prompt_sha256": digest(prompt.encode())}
-                trace.append(record)
-                if not turn["verified"] or reply["status"] != "succeeded" or reply.get("preview_truncated"):
-                    record["action"] = "unverified_decision"
-                    record["task_error"] = task.get("error")
-                    record["failed_checks"] = failed_checks(task)
-                    write_json(out / "progress.json", trace)
-                    if (not closing and len(model.calls) >= limits.work_calls
-                            and (record["task_error"] or {}).get("code") == "model_error"):
-                        history.append(Step(Action("budget_close", {}), Observation("Use the reserved closing turn.")))
-                        continue
-                    summary.update(status="incomplete", stop_reason="unverified_worker_decision")
-                    break
-                try:
-                    action = decode_action(reply["text"], planned=True, worker_summary=True, inline_evidence=True)
-                except ValueError:
-                    action = None
+                        active += "\nVerified progress: " + _public_progress(completion, history)
+                    if user_updates:
+                        active += "\nLatest user updates; change only the parts explicitly revised.\n" + json.dumps(
+                            user_updates[-3:], ensure_ascii=False)
+                    prompt = decision_prompt(active, tuple(history), ledger=ledger, closing=closing,
+                                             calls_left=max_calls - before,
+                                             closing_actions=_CLOSING,
+                                             worker_summary=True, inline_evidence=True)
+                    with limits.permit(model, closing):
+                        turn = await product_turn(system, api, conversation, prompt, f"gaia-{index}")
+                    reply = turn["reply"]
+                    task = turn["task"]
+                    record = {"worker_task_id": turn["receipt"]["task_id"], "verified": turn["verified"],
+                              "requested_capability": task.get("requested_capability"),
+                              "effective_capability": task.get("effective_capability"),
+                              "models": task["model_measurements"], "calls": len(model.calls) - before,
+                              "prompt_sha256": digest(prompt.encode())}
+                    trace.append(record)
+                    if not turn["verified"] or reply["status"] != "succeeded" or reply.get("preview_truncated"):
+                        record["action"] = "unverified_decision"
+                        record["task_error"] = task.get("error")
+                        record["failed_checks"] = failed_checks(task)
+                        write_json(out / "progress.json", trace)
+                        if (not evidence_repair and not closing and not turn["verified"]
+                                and (record["task_error"] or {}).get("code") == "verification_failed"
+                                and record["failed_checks"] == [{"id":"evidence_refs"}]
+                                and len(model.calls) < max_calls):
+                            evidence_repair = True
+                            record["format_correction_requested"] = True
+                            history.append(Step(Action("invalid", {}), Observation(
+                                "No action ran. The Worker rejected your evidence list. Reconsider the answer "
+                                "using observed data. Use submit_result with evidence=[] for inline simulator data. "
+                                "Put the single JSON action in summary. Do not use receipt labels as files.")))
+                            continue
+                        if (not closing and len(model.calls) >= limits.work_calls
+                                and (record["task_error"] or {}).get("code") == "model_error"):
+                            history.append(Step(Action("budget_close", {}), Observation("Use the reserved closing turn.")))
+                            continue
+                        summary.update(status="incomplete", stop_reason="unverified_worker_decision")
+                        break
+                    try:
+                        action, recovered = _worker_action(reply["text"], history)
+                        if recovered:
+                            record["duplicate_read_recovered"] = True
+                    except ValueError:
+                        action = None
+                queued = None
                 try:
                     stage = "payload"
                     if action is None:
                         raise ValueError("invalid action payload")
                     stage = "command"
+                    if action.name == "continue_source":
+                        pages = action.arguments.get("pages")
+                        cursor = _scan_cursor(history, action.arguments.get("result_id"))
+                        if (closing or not search or set(action.arguments) != {"result_id", "pages"}
+                                or type(pages) is not int or not 1 <= pages <= 12 or cursor is None
+                                or any(v is not None for v in (action.goal, action.plan, action.evidence))):
+                            raise ValueError("only an open source window may be continued")
+                        action, batch_total = cursor
+                        batch_owner, batch_pages = record["worker_task_id"], pages
+                        record["requested_source_pages"] = pages
                     if action.name == "continue_page":
                         goal_id = action.arguments.get("goal")
                         if (closing or set(action.arguments) != {"goal"} or not isinstance(goal_id, str)
@@ -653,6 +919,10 @@ async def solve(root, out, partition, scenario, clock, assets, native_python, ma
                     write_json(out / "progress.json", trace)
                 try:
                     controls = {}
+                    if partition == "search" and not completion and not request_changed and "." in action.name:
+                        controls["scan_windows"] = True
+                    if batch_pages:
+                        controls["fence"] = True
                     if auto_bound:
                         if action.name == "finish":
                             controls["fence"] = True
@@ -734,6 +1004,8 @@ async def solve(root, out, partition, scenario, clock, assets, native_python, ma
                 ref = CollectionRef(**result["collection"]) if result.get("collection") and not result["truncated"] else None
                 if ref is not None:
                     record["collection"] = {"id": ref.id, "snapshot": ref.snapshot, "source": ref.source}
+                    if action.name != "read_result" and (payload or {}).get("source_window"):
+                        record["collection"]["source_window"] = payload["source_window"]
                     if ref.complete:
                         record["collection"]["complete"] = True
                     if ref.complete and completion is not None:
@@ -754,6 +1026,11 @@ async def solve(root, out, partition, scenario, clock, assets, native_python, ma
                                                        verified_write=record["verified_write"],
                                                        page=Page(**result["page"]) if result["page"] else None,
                                                        blocked=result["blocked"], data=payload, collection=ref)))
+                if batch_pages and not result["messages"]:
+                    record["source_offset"] = action.arguments["offset"]
+                    following = _scan_next(history, action, batch_total)
+                    if following and batch_pages > 1 and len(model.calls) < limits.work_calls:
+                        queued = (following, batch_pages - 1, batch_total, batch_owner)
                 if action.name == "finish" and (payload or {}).get("user_response_delivered") is True:
                     intermediate_count += 1
                     record["intermediate_response"] = True
@@ -778,8 +1055,12 @@ async def solve(root, out, partition, scenario, clock, assets, native_python, ma
                     break
             else:
                 summary["status"] = "model_budget_exhausted"
-            if summary["status"] == "failed":
+            if summary["status"] in {"failed", "model_budget_exhausted"}:
                 summary["status"] = "model_budget_exhausted"
+                if trace and trace[-1]["action"] == "invalid_format":
+                    summary.update(status="incomplete", stop_reason="invalid_closing_action")
+                elif len(trace) == max_calls and len(model.calls) < max_calls:
+                    summary.update(status="incomplete", stop_reason="step_budget_exhausted")
     except Exception as exc:
         summary["error"] = type(exc).__name__
         raise

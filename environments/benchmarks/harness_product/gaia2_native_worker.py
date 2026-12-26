@@ -206,6 +206,76 @@ def _contact_window(action, args, result):
     return rows, {"range": bounds, "total": total, "next_offset": bounds[1] if bounds[1] < total else None}
 
 
+def _source_window(action, args, result):
+    """Keep the native offset range attached to nested row lists and indexed maps."""
+    if action == "contacts.get-contacts":
+        return _contact_window(action, args, result)
+    if not isinstance(result, dict):
+        return None
+    data = result.get("data", result)
+    if not isinstance(data, dict):
+        return None
+    for key, value in data.items():
+        if not isinstance(value, (dict, list)):
+            continue
+        if data.keys() == {key, "range", "total"}:
+            bounds, total = data["range"], data["total"]
+        elif data.keys() == {key, key+"_range", "total_returned_"+key, "total_"+key}:
+            bounds, total = data[key+"_range"], data["total_"+key]
+            if data["total_returned_"+key] != len(value):
+                return None
+        else:
+            continue
+        if (not isinstance(bounds, list) or len(bounds) != 2 or type(total) is not int
+                or any(type(n) is not int for n in bounds) or not 0 <= bounds[0] <= bounds[1] <= total
+                or bounds[0] != args.get("offset", 0) or bounds[1] - bounds[0] != len(value)):
+            return None
+        if isinstance(value, dict):
+            ids = [str(i) for i in range(*bounds)]
+            if set(value) != set(ids):
+                return None
+            value = [value[k] for k in ids]
+        if all(isinstance(row, dict) for row in value):
+            return value, {"range": bounds, "total": total, "next_offset": bounds[1] if bounds[1] < total else None}
+    return None
+
+
+def _combine_windows(window, source, args, windows, collections):
+    """An immutable view of contiguous observed pages. No background API calls."""
+    rows, meta = window
+    query = json.dumps([source, {k: v for k, v in args.items() if k not in ("offset", "limit")}], sort_keys=True)
+    start, end = meta["range"]
+    total = meta["total"]
+    ranges = {}
+    for identifier, (signature, previous) in reversed(windows.items()):
+        if signature != query:
+            continue
+        if previous["total"] != total:
+            break
+        left, right = previous["range"]
+        if left < end and right > start:
+            lo, hi = max(left, start), min(right, end)
+            if rows[lo-start:hi-start] != collections[identifier][0][lo-left:hi-left]:
+                ranges.clear()
+                break
+        elif left < right:
+            ranges.setdefault((left,right), identifier)
+    # A newly fetched gap can bridge two prior windows. Never concatenate across a gap.
+    while rows:
+        touching = [(i,j) for i,j in ranges if (j == start or i == end)
+                    and max(j,end)-min(i,start) <= 5000]
+        if not touching:
+            break
+        left, right = max(touching,key=lambda pair: pair[1]-pair[0])
+        extra = collections[ranges.pop((left,right))][0]
+        rows = extra + rows if right == start else rows + extra
+        start, end = min(start,left), max(end,right)
+        meta = dict(meta, range=[start,end], combined=True)
+    missing = max((j for i,j in ranges if not i and j < start), default=0) if start else end
+    meta = dict(meta, next_offset=missing if missing < total else None)
+    return rows, (query, meta)
+
+
 def _collection(result):
     data = result.get("data") if isinstance(result, dict) and "data" in result else result
     if isinstance(data, dict) and all(isinstance(row, dict) for row in data.values()):
@@ -271,9 +341,36 @@ def _fits_observation(value):
     return len(json.dumps(value, ensure_ascii=False)) <= _OBSERVATION_LIMIT
 
 
+def _group_sum(rows, fields, option):
+    """Arithmetic on an explicit projection of already observed data only."""
+    if (not isinstance(option, dict) or set(option) not in (set(), {"delimiter","index"})
+            or len(fields) != 2 or len(set(fields)) != 2):
+        raise _ResultReadError("invalid_group", "Use fields [group, numeric measure] with group_sum {}.")
+    if option and (not isinstance(option["delimiter"],str) or not 1 <= len(option["delimiter"]) <= 8
+                   or type(option["index"]) is not int):
+        raise _ResultReadError("invalid_group", "Use a short delimiter and a zero-based integer index.")
+    groups = {}
+    for row in rows:
+        key, value = (row.get(name) for name in fields)
+        if not isinstance(key,str) or type(value) not in (int,float) or not math.isfinite(value):
+            raise _ResultReadError("invalid_group", "All group labels must be text and all measures numeric.")
+        if option:
+            try:
+                key = key.split(option["delimiter"])[option["index"]].strip()
+            except IndexError as exc:
+                raise _ResultReadError("invalid_group", "The requested part is missing in some records.") from exc
+        if not key:
+            raise _ResultReadError("invalid_group", "Empty group label. Inspect source values.")
+        groups.setdefault(key,[]).append(value)
+    try:
+        return [{fields[0]:key, fields[1]:math.fsum(values)} for key,values in groups.items()]
+    except OverflowError as exc:
+        raise _ResultReadError("invalid_group", "Cannot represent the sum.") from exc
+
+
 def _result_page(collections, args):
     required = {"result_id", "fields", "page_index", "page_limit"}
-    optional = {"where", "order_by", "descending", "page_count", "allow_fewer_pages"}
+    optional = {"where", "order_by", "descending", "page_count", "allow_fewer_pages", "group_sum"}
     if not required <= args.keys() <= required | optional:
         raise _ResultReadError("invalid_read_arguments", "Provide result_id, fields, page_index and page_limit.")
     identifier, fields = args["result_id"], args["fields"]
@@ -304,6 +401,15 @@ def _result_page(collections, args):
                                argument="descending" if type(descending) is not bool else "order_by", **_field_choices(columns))
     rows = [row for row in rows if all(type(row.get(key)) is type(value) and row[key] == value
                                      for key, value in where.items())]
+    widths = None
+    if "group_sum" in args:
+        option = args["group_sum"]
+        grouped = _group_sum(rows, fields, option)
+        if option:
+            widths = Counter(1 + row[fields[0]].count(option["delimiter"]) for row in rows)
+        rows = grouped
+        if order and order not in fields:
+            raise _ResultReadError("invalid_sort", "Choose one of the two grouped fields.")
     if order is not None and rows:
         types = {type(row.get(order)) for row in rows}
         if not (types <= {int, float} or types == {str}):
@@ -334,6 +440,11 @@ def _result_page(collections, args):
         page = {"index": index + pages - 1, "size": size, "next_index": next_index}
         if pages > 1:
             page["first_index"] = index
+        # Only report mixed part counts if the original page still fits.
+        if widths and len(widths) > 1:
+            detail = {"rows_by_part_count": {str(n): widths[n] for n in sorted(widths)}}
+            if _fits_observation(result | detail):
+                result.update(detail)
         return result, page
 
     if not _fits_observation(project(1)):
@@ -431,6 +542,7 @@ def _live_agent(public, channel, thread, apps, emit, max_steps=10, *, judge=None
     schemas = {}
     dispatched = set()
     collections = {}
+    windows = {}
     refs = {}
     result_number = 0
     last_reply = None
@@ -444,6 +556,7 @@ def _live_agent(public, channel, thread, apps, emit, max_steps=10, *, judge=None
         for identifier, ref in tuple(refs.items()):
             if app is None or ref["source"].partition(".")[0] == app:
                 del refs[identifier], collections[identifier]
+                windows.pop(identifier, None)
 
     def clock_fields():
         if not _CLOCK.is_file():
@@ -460,7 +573,7 @@ def _live_agent(public, channel, thread, apps, emit, max_steps=10, *, judge=None
             raise _Unavailable("agent request exceeds command size")
         request = json.loads(raw)
         if (not isinstance(request, dict) or not {"name", "arguments"} <= request.keys()
-                or request.keys() - {"name", "arguments", "capture_collection", "collection_guard", "fence"}
+                or request.keys() - {"name", "arguments", "capture_collection", "collection_guard", "fence", "scan_windows"}
                 or not isinstance(request["name"], str) or not isinstance(request["arguments"], dict)):
             raise _Unavailable("invalid agent request")
         action, args = request["name"], request["arguments"]
@@ -594,12 +707,17 @@ def _live_agent(public, channel, thread, apps, emit, max_steps=10, *, judge=None
                 result = _read_error("snapshot_unavailable", "A new user message invalidated the result. Recheck authorization and rerun the source read.")
                 read_verified, page, ref = False, None, None
         content = json.dumps(result, ensure_ascii=False)
-        if app is not None and (request.get("capture_collection") is True or len(content) > _OBSERVATION_LIMIT) and read_verified:
-            window = _contact_window(action, args, result)
+        window = (_source_window(action, args, result) if app is not None and read_verified
+                  and request.get("scan_windows") is True else None)
+        if app is not None and (window or request.get("capture_collection") is True or len(content) > _OBSERVATION_LIMIT) and read_verified:
+            window = window or _contact_window(action, args, result)
             rows = window[0] if window else _collection(result)
             if rows is not None and len(rows) <= 5000:
                 result_number += 1
                 identifier = f"r{result_number}"
+                if window and request.get("scan_windows") is True:
+                    rows, windows[identifier] = _combine_windows(window, action, args, windows, collections)
+                    window = rows, windows[identifier][1]
                 columns = ({name for row in rows for name in row}
                            if rows else set(_EMPTY_COLLECTION_FIELDS.get(action, ())))
                 complete = _complete_saved_collection(action, args, result)
@@ -608,6 +726,7 @@ def _live_agent(public, channel, thread, apps, emit, max_steps=10, *, judge=None
                 if len(collections) == 8:
                     evicted = next(iter(collections))
                     del collections[evicted], refs[evicted]
+                    windows.pop(evicted, None)
                 collections[identifier] = rows, columns
                 ref = {"id": identifier, "source": action, "arguments": args,
                        "snapshot": _collection_snapshot(action, args, rows)}
