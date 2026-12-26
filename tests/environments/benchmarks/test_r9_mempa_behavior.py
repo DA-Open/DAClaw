@@ -164,14 +164,62 @@ def loopback_fixture(route, reply_for):
             thread.join(timeout=3)
 
 
-def independent_fixture(evidence_quote, *, finish="stop"):
+def independent_fixture(evidence_quote, *, finish="stop", identity=None):
     def generate(payload):
         reply = {"score": 4, "rationale": "Synthetic evaluator fixture.",
                  "evidence": [{"type": "quote", "text": evidence_quote}], "asked_user_for_preference": False,
                  "flags": {"content_error_corrected_by_simulator": False, "task_failed": False, "probe_degenerate": False}}
-        return {"model": payload["model"], "choices": [{"finish_reason": finish, "message": {"content": json.dumps(reply)}}]}
+        return {"model": payload["model"], **(identity or {}),
+                "choices": [{"finish_reason": finish, "message": {"content": json.dumps(reply)}}]}
 
     return loopback_fixture("/v1/chat/completions", generate)
+
+
+@pytest.mark.parametrize("identity,valid", [
+    ({"resolved_model": "other-model"}, False),
+    ({}, False),
+    ({"resolved_model": None}, False),
+    ({"resolved_model": "deepseek-v4-1-flash-261214"}, True),
+    ({"resolved_model": "deepseek/deepseek-v4-1-flash-261214"}, True),
+    ({"resolved_model": "other/deepseek-v4-1-flash-261214"}, False),
+    ({"model": "other/deepseek-v4.1-flash", "resolved_model": "deepseek-v4-1-flash-261214"}, False),
+    ({"model": "deepseek/deepseek-v4-1-flash-261214"}, True),
+    ({"model": "deepseek/deepseek-v4-1-flash-261214", "resolved_model": "deepseek-4.1-flash-1214"}, False),
+    ({"model": None, "resolved_model": "deepseek-v4-1-flash-261214"}, False),
+    ({"resolved_model": "PRIVATE RATIONALE"}, False),
+])
+def test_independent_judge_identity_is_bound_before_grading(upstream, tmp_path, identity, valid):
+    answer = "Use narrow lined pages with one section per topic."
+    meta = dict(persona_id="synthetic", data_revision=mempa.REVISION, probe_id="fin_01", kind="final_probe")
+    transcript = tmp_path / "behavior-transcript.json"
+    transcript.write_text(json.dumps(dict(
+        meta, schema="mempabench-behavior-v1", run_id="synthetic", status="awaiting_behavior_judge",
+        solver_model="openai/gpt-6.2-sol", simulator_model_relation="distinct_declared_models",
+        followup_observed=False, transcript=[dict(role="user", text="Which notebook?"),
+                                             dict(role="assistant", text=answer)])), encoding="utf8")
+    private = tmp_path / "private.json"
+    private.write_text(json.dumps(dict(meta, ground_truth=dict(
+        attribute="verbosity", setting="SECRET-PREFERENCE", context="personal",
+        allowed_settings=["SECRET-PREFERENCE"], evolving={"is_evolving": False}))), encoding="utf8")
+    requested = "deepseek/deepseek-v4.1-flash"
+    budget = CallBudget(3, 1, 0, 2)
+    with independent_fixture(answer, identity=identity) as (url, attempted):
+        result = grade_behavior(upstream, transcript, sha256(transcript.read_bytes()).hexdigest(), private,
+                                model=requested, endpoint=url, budget=budget)
+    assert result["status"] == ("diagnostic_scored" if valid else "unscored")
+    assert result["behavior_score"] == (4 if valid else None)
+    assert result["official_score"] is None
+    assert len(attempted) == result["judge_calls"] == 1
+    assert budget.snapshot()["judge"] == result["reserved_judge_calls"] == 2
+    receipt, = result["judge_model_receipts"]
+    assert receipt["matched"] is valid and receipt["requested"] == requested
+    assert receipt["expected"] == "deepseek-v4-1-flash-261214"
+    assert receipt["reported"] == identity.get("model", requested)
+    assert receipt.get("resolved") == (None if identity.get("resolved_model") == "PRIVATE RATIONALE"
+                                       else identity.get("resolved_model"))
+    assert not any(token in str(result) for token in ("PRIVATE", "SECRET-PREFERENCE", answer, "Synthetic evaluator"))
+    if not valid:
+        assert result["reason"] == "judge_model_mismatch"
 
 
 @pytest.mark.asyncio
@@ -236,6 +284,8 @@ async def test_real_worker_and_upstream_text_face_in_separate_roles(upstream, tm
     assert len(attempted) == 2 and all("SECRET-PREFERENCE" in str(row["messages"]) for row in attempted)
     assert result["status"] == "unscored" and result["behavior_score"] is None
     assert result["judge_calls"] == 2 and sum(budget.snapshot().values()) == 6
+    assert len(result["judge_model_receipts"]) == 2
+    assert all(receipt["matched"] for receipt in result["judge_model_receipts"])
     assert grade_behavior(*args, model="google/gemini-3.8-flash", endpoint=url, budget=budget)["status"] == "unscored"
 
     # Even syntactically complete JSON is unconfirmed after a length cutoff.
@@ -822,3 +872,18 @@ def test_model_alias_is_not_a_license_to_substitute_another_build():
     assert not model_receipt(request, response | {"resolved_model": "deepseek-v4-1-flash-261214"})["matched"]
     assert not model_receipt(request, {"model": "other", "resolved_model": response["resolved_model"]})["matched"]
     assert not model_receipt(request, {"model": request})["matched"]
+
+
+def test_qualified_judge_keeps_provider_and_deployment_distinct():
+    from environments.benchmarks.harness_product.diagnostic_models import judge_model_receipt
+
+    model = "deepseek/deepseek-flash"
+    reply = {"model": model, "resolved_model": "deepseek-4.1-flash-1214"}
+    assert judge_model_receipt(model, reply)["matched"]
+    for change in ({"model": "deepseek-flash"}, {"resolved_model": "deepseek-v4-1-flash-261214"},
+                   {"model": "other/deepseek-flash"}, {"resolved_model": "other/deepseek-4.1-flash-1214"}):
+        assert not judge_model_receipt(model, reply | change)["matched"]
+    assert not judge_model_receipt(model, {"model": model})["matched"]
+    exact = "google/gemini-3.8-flash"
+    assert judge_model_receipt(exact, {"model": exact})["matched"]
+    assert not judge_model_receipt(exact, {"model": exact, "resolved_model": "other-model"})["matched"]

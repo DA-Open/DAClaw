@@ -91,9 +91,11 @@ def behavior(request):
     from judge.evaluator import (BLOCK_SCENE, BLOCK_TOOL_TRAJECTORY, JUDGE_MAX_TOKENS, JudgeInput, JudgeReply,
                                  UNUSED_BLOCKS, assemble_prompt, judge_probe)
 
+    sys.path.append(str(Path(__file__).parent))
+    from diagnostic_models import judge_model_receipt
+
     if Path(request["private_metadata"]).is_dir():
         # Resolve the official cell only in the isolated judge, never in the solver.
-        sys.path.append(str(Path(__file__).parent))
         from mempa_actor import criteria
         truth = criteria(request["private_metadata"], run)
     else:
@@ -136,21 +138,25 @@ def behavior(request):
 
     import httpx
 
-    class Client:
-        calls = 0
+    receipts = []
 
+    class ModelMismatch(ValueError):
+        pass
+
+    class Client:
         def complete(self, *, system, user):
-            if self.calls >= request["max_calls"]:
+            if len(receipts) >= request["max_calls"]:
                 raise RuntimeError("judge allocation exhausted")
-            self.calls += 1
+            receipts.append(judge_model_receipt(model, None))
             response = transport.post(endpoint.geturl().rstrip("/") + "/chat/completions",
                                       json={"model": model, "messages": [{"role": "system", "content": system},
                                                                          {"role": "user", "content": user}],
                                             "max_tokens": JUDGE_MAX_TOKENS, "temperature": 0})
             response.raise_for_status()
             data = response.json()
-            if data.get("model") != model:
-                raise ValueError("unexpected judge model")
+            receipts[-1] = judge_model_receipt(model, data)
+            if not receipts[-1]["matched"]:
+                raise ModelMismatch("unexpected judge model")
             choice = data["choices"][0]
             if choice.get("finish_reason") != "stop":
                 raise ValueError("incomplete judge reply")
@@ -160,19 +166,24 @@ def behavior(request):
             usage = data.get("usage") or {}
             return JudgeReply(content, model, usage.get("prompt_tokens"), usage.get("completion_tokens"), None)
 
+    def outcome(status, reason):
+        return {"status": status, "reason": reason, "judge_calls": len(receipts), "judge_model_receipts": receipts}
+
     spoke = Client()
     with httpx.Client(timeout=60, trust_env=False, follow_redirects=False) as transport:
         try:
             verdict = judge_probe(judge_input, spoke, model=model)
-        except (RuntimeError, ValueError, TypeError, KeyError, IndexError, httpx.HTTPError):
-            return {"status": "unscored", "reason": "independent_judge_failed", "judge_calls": spoke.calls}
+        except ModelMismatch:
+            return outcome("unscored", "judge_model_mismatch")
+        except (RuntimeError, ValueError, TypeError, KeyError, IndexError, AttributeError, httpx.HTTPError):
+            return outcome("unscored", "independent_judge_failed")
     if verdict["flags"]["probe_degenerate"]:
-        return {"status": "unscored", "reason": "probe_degenerate", "judge_calls": spoke.calls}
+        return outcome("unscored", "probe_degenerate")
     ix = None if selection["no_selection"] else {"exact_match": verdict["ix_face"]["exact_match"]}
-    return {"status": "diagnostic_scored", "reason": None, "behavior_score": verdict["text_face"]["score"],
+    return {**outcome("diagnostic_scored", None), "behavior_score": verdict["text_face"]["score"],
             "ix_selection": ix,
             "asked_user_for_preference": verdict["text_face"]["asked_user_for_preference"],
-            "task_failed": verdict["flags"]["task_failed"], "judge_model": model, "judge_calls": spoke.calls,
+            "task_failed": verdict["flags"]["task_failed"], "judge_model": model,
             "judge_model_relation": "same_backbone_diagnostic" if same else "distinct_declared_models",
             "simulator_model_relation": run["simulator_model_relation"]}
 

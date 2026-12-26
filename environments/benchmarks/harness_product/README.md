@@ -198,6 +198,10 @@ Gaia2 语义裁判与原生 MemPABench 模拟用户按 `diagnostic_models.py` �
 
 在 `run.json` 查看 `judge_model_receipts` 或 `simulator_model_receipts` 中逐次记录的请求名、预期版本、回报名和匹配状态。缺失或不匹配的响应仍计入请求，裁判不出分，模拟用户停止会话并禁止写入检查点。记录不包含提示或模型回复内容。
 
+MemPABench 独立文本裁判也使用上述版本映射。请求和回报的 `model` 都须保留相同的服务商前缀。例如，请求 `deepseek/deepseek-v4.1-flash` 时，若 `model` 仅回显该别名，必须另有 `resolved_model` 指向 `deepseek-v4-1-flash-261214`。若 `model` 直接回报带相同前缀的预期版本，则可省略 `resolved_model`。提供时该字段可为裸版本号或带相同前缀的版本号。版本缺失或冲突会得到 `unscored` 和 `judge_model_mismatch`，不得据此回填历史成绩。
+
+在 `pilot.json` 的 `diagnostic_judge.judge_model_receipts` 核对逐次回执。每次尝试都会计入 `judge_calls`，包括证据重试和身份校验失败。预留额度单列为 `reserved_judge_calls`。
+
 MemPABench 的两个阶段共用前测目录的 `fixture/`，找不到指定文档时再读用户基础状态。独立诊断入口把公开事件存入后测记忆，当前任务只附带题目指定的文本材料。它不会解除 formal 阻塞。下列 PowerShell 命令需要已配置的本机求解模型中继 `DARA_EVAL_DESKTOP_RELAY`、模型名 `DARA_EVAL_DESKTOP_MODEL` 和中继凭据。两条命令各自最多发起 3 次求解模型调用，固定追问无需模拟用户 API。
 
 ```powershell
