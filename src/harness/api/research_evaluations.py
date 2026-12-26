@@ -6,7 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 
 from .dialogue import _idempotency
 from ..contracts import InvalidRequest
-from ..research_benchmarks import SAMPLES
+from ..research_benchmarks import GAIA2_PARTITIONS, SAMPLES
 from ..research_evaluations import _FormalForbidden
 
 
@@ -39,6 +39,14 @@ class _Inspect(_Command):
     action: Literal["inspect"]
     suite: str = Field(max_length=48)
     dataset_ref: _Directory
+    partition: str | None = None
+
+    @field_validator("partition")
+    @classmethod
+    def registered_partition(cls, value, info):
+        if value is not None and (info.data.get("suite") != "gaia2-cli" or value not in GAIA2_PARTITIONS):
+            raise ValueError("unsupported benchmark partition")
+        return value
 
 
 class _Prepare(_Inspect):

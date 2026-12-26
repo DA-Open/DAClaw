@@ -170,6 +170,121 @@ python -m "$mod.extended_cli" smoke tau2 --data "$bank/tau2" --out retail-check 
 - personal_cli 覆盖 longmemeval、memoryagentbench、mempabench、personamem-v3、pare、halo。extended_cli 覆盖 longmemeval-v2、agentabstain、tau2、dabstep、dv-world、bird-interact。使用各自同名题库目录。只有具备完整协议的入口才允许 formal。smoke 得到的组件分、官方历史回放、负对照与模型成绩分开保存。
 - 共享路径包括普通项目连接、对话、记忆和计划任务。协调器使用同一逐步决策循环。每天使用 Dara 不会加载模拟世界、裁判或官方金标。评测不取得真实账号的外部应用权限。网页付费目录仍限原有固定任务，批量和额外 CLI 的能力不会自动发布到网页。
 
+### Gaia2-CLI 分区和 MemPABench 对话诊断
+
+桌面工作台选择 Gaia2-CLI 后，可按 ambiguity、execution、search、adaptability 或 time 检查并运行。每次计划只绑定一个分区。目录需有 `hf/data/<分区>-test-00000-of-00001.parquet`。未指定分区的旧任务 ID 仍属于 ambiguity。切换分区会重新检查文件并重置选题范围。场景文件素材、时钟、固定源码和隔离环境需另行配置。原生裁判缺少语义检查时，结果保留为未评分。开发命令 `gaia2_native_product --max-calls` 支持 1 到 48 次，默认为 10。模拟器的动作步数上限与请求上限同步。一次动作决策可能消耗多次请求。工作台单题上限仍为 10。
+
+#### 基线环境预检
+
+[开发样本清单](gaia2_mempa_samples.md)列出历史版本、抽样顺序、时钟、分支和逐题结果。诊断样本与官方全量评测分开记录。Gaia2 需要已安装上游 CLI 的 Linux Python、固定源码和题库、bubblewrap 及固定 libfaketime。用 `gaia2_native --root <题库根目录> list` 检查分区，再使用下方的独立场景命令。文件类场景需要单独准备素材。
+
+在装好仓库依赖的 Python 3.12 环境，从仓库根目录运行以下命令。MemPABench 使用固定归档中的上游模块，下面列出本地诊断需要的补充依赖和上游兼容提供方的 `json-repair`，无需安装完整的第三方记忆后端。模型中继和密钥只在真实运行时使用。
+
+```powershell
+$env:PYTHONPATH = "src;."
+$mod = "environments.benchmarks.harness_product"
+$data = Join-Path $env:DARA_EVAL_ROOT "official/mempabench"
+$code = Join-Path $data "official-code.zip"
+python -m pip install "loguru>=0.7" "tiktoken>=0.5" "json-repair>=0.30" "pydantic>=2" "httpx>=0.25" "PyYAML>=6" "python-dotenv>=1" "openai>=1" lxml
+python -m "$mod.mempa_preflight" --source $code
+if ($LASTEXITCODE -ne 0) { throw "MemPABench 预检未通过，请检查源码包与缺失模块。" }
+```
+
+Linux 使用 `export PYTHONPATH=src:.`，然后运行 `python -m environments.benchmarks.harness_product.mempa_preflight --source "$DARA_EVAL_ROOT/official/mempabench/official-code.zip"`。预检不发起模型请求。它核验源码包摘要，在隔离子进程中执行 `capabilities` 和 `ix_menu`，检查模拟器、文档存储、裁判及六项菜单。仅当 `ready=true` 时退出码为 0。出现 `problems` 时在同一解释器补齐列出的模块后重试，环境问题单列。
+
+#### 诊断角色与模型版本
+
+Gaia2 语义裁判与原生 MemPABench 模拟用户按 `diagnostic_models.py` 中的固定映射核验模型。请求 `deepseek-v4.1-flash` 需要回报 `deepseek-v4-1-flash-261214`，请求 `deepseek-flash` 需要回报 `deepseek-4.1-flash-1214`。其他请求名按声明值精确匹配。若中继另给 `resolved_model`，它必须与预期版本一致，`model` 也须为请求名或预期版本。不能仅凭别名认定两种部署相同。
+
+在 `run.json` 查看 `judge_model_receipts` 或 `simulator_model_receipts` 中逐次记录的请求名、预期版本、回报名和匹配状态。缺失或不匹配的响应仍计入请求，裁判不出分，模拟用户停止会话并禁止写入检查点。记录不包含提示或模型回复内容。
+
+MemPABench 独立文本裁判也使用上述版本映射。请求和回报的 `model` 都须保留相同的服务商前缀。例如，请求 `deepseek/deepseek-v4.1-flash` 时，若 `model` 仅回显该别名，必须另有 `resolved_model` 指向 `deepseek-v4-1-flash-261214`。若 `model` 直接回报带相同前缀的预期版本，则可省略 `resolved_model`。提供时该字段可为裸版本号或带相同前缀的版本号。版本缺失或冲突会得到 `unscored` 和 `judge_model_mismatch`，不得据此回填历史成绩。
+
+在 `pilot.json` 的 `diagnostic_judge.judge_model_receipts` 核对逐次回执。每次尝试都会计入 `judge_calls`，包括证据重试和身份校验失败。预留额度单列为 `reserved_judge_calls`。
+
+MemPABench 的两个阶段共用前测目录的 `fixture/`，找不到指定文档时再读用户基础状态。独立诊断入口把公开事件存入后测记忆，当前任务只附带题目指定的文本材料。它不会解除 formal 阻塞。下列 PowerShell 命令需要已配置的本机求解模型中继 `DARA_EVAL_DESKTOP_RELAY`、模型名 `DARA_EVAL_DESKTOP_MODEL` 和中继凭据。两条命令各自最多发起 3 次求解模型调用，固定追问无需模拟用户 API。
+
+```powershell
+$mod = "environments.benchmarks.harness_product"
+$data = Join-Path $env:DARA_EVAL_ROOT "official/mempabench"
+$code = Join-Path $data "official-code.zip"
+python -m "$mod.mempa_pilot" --data $data --source $code --case user_a/fin_01 --phase before --scripted --solver-calls 3 --out mempa-before
+python -m "$mod.mempa_pilot" --data $data --source $code --case user_a/fin_01 --phase after --scripted --solver-calls 3 --out mempa-after
+```
+
+`official-code.zip` 使用上游提交 `45dea874cc5cf9dad4bec5646cd2456eaab5bc3a` 的固定源码包。每次运行需使用空闲的新目录。可将 `--scripted` 换为 `--simulator-url` 和 `--simulator-model`，由独立服务在本机 `/v1/mempa/user-turn` 处理会话请求。传入 `--allow-same-backbone` 可使用同一模型分开扮演模拟用户与助手，只允许不计分诊断。可用 `--criteria` 独立检查裁判输入。只有真实模拟用户模式允许加 `--judge-url` 和 `--judge-model` 发起文本裁判请求，为裁判保留 2 次请求。开发入口用 `--solver-calls` 设置 2 到 12 次求解请求，`--simulator-calls` 设置 2 到 6 次用户服务请求（包括结束检查，默认 2）。三个角色的上限之和最多为 16，独立计数。保留 `pilot.json`、`run.json` 和已完成的对话证据，文本诊断不计入官方成绩。
+
+#### 上游用户模拟与原生语义裁判
+
+开发用的 `--native-user` 在隔离 Python 子进程中运行上游 `SimulatorLoop`。使用固定版本的 persona 身份和偏好、`simulator/profiles/<用户>/TOOLS.md`、已配对的草稿和可见事件。脚本负责首句、追问、格式重试和会话结束。模拟用户不能直接取得模型凭据。适配器把题面对应的只读文档复制到临时目录，按题目时钟调用上游 `StateStore.read_document`，并检查路径和字节数。后续轮次复用读取结果。该操作由适配器主动完成，未测试助手自主选用工具。评分材料包含实际读取记录，不将系统提示和附件伪装成用户发言。
+
+```powershell
+python -m "$mod.mempa_pilot" --data $data --source $code --case user_b/fin_01 --phase after --native-user --allow-same-backbone --solver-calls 10 --simulator-calls 6 --criteria $data --out native-after
+```
+
+对应前测改用 `--phase before` 和新输出目录。用户角色按实际模型请求计数，包括格式重试。`--criteria $data` 在会话成功后读取该用户发布的 `resolved_gt.yaml`，用上游 `build_ground_truth` 和 `assemble_prompt` 验证文本裁判输入，不发起裁判请求。上游 Python 依赖需安装在运行 CLI 的解释器中。正式评测还需要累积会话、分支检查点、完整世界和 IX。默认模式关闭模拟角色记忆写入，只恢复当前配对的事件。没有独立裁判时可单独对已封存的会话做同模型诊断，不能据此计算官方分数。
+
+以下 Python 示例使用单独的本机裁判服务。服务须在回环地址的 `/v1/chat/completions` 接受请求并回报所声明的模型名。若网关解析为带版本的具体模型，服务应先核验其对应关系。仅使用可信的本机服务，裁判会读取公开题库中的评分材料。裁判会为同一提交预留最多两次请求，已派发的提交禁止重复派发。
+
+```python
+import json
+import os
+from pathlib import Path
+from environments.benchmarks.harness_product.personal_m2_mempa_roles import CallBudget, grade_behavior
+
+data = Path(os.environ["DARA_EVAL_ROOT"]) / "official/mempabench"
+out = Path("native-after")
+run = json.loads((out / "run.json").read_bytes())
+assert run["status"] == "awaiting_behavior_judge" and run["native_user"]
+verdict = grade_behavior(
+    data / "official-code.zip", out / run["submission"], run["submission_sha256"], data,
+    model=os.environ["MEMPA_JUDGE_MODEL"], endpoint=os.environ["MEMPA_JUDGE_URL"],
+    budget=CallBudget(3, 1, 0, 2), allow_same_backbone=True,
+)
+print(verdict)
+```
+
+#### MemPABench 历史恢复与交互选择
+
+`mempa_history` 读取固定版本的用户时间表。每个用户独立使用一个目录。历史记忆只收录用户与助手均可见的用户消息。记录包含用户、版本、会话时钟、上一条摘要及当前摘要。每次探测均在新的临时环境中恢复早于探测时间的连续记录，通过产品记忆接口逐条写入并读回。探测输出只存放在该次测试目录。缺少历史、内容不符或分支错误时终止恢复。检查点包含模拟用户正文，应保存在本地受限目录。
+
+```powershell
+python -m "$mod.mempa_history" --data $data --user user_a --mode events --out events-a
+python -m "$mod.mempa_pilot" --data $data --source $code --case user_a/fin_01 --phase after --native-user --allow-same-backbone --history events-a --solver-calls 10 --simulator-calls 6 --out after-a
+```
+
+`events` 跳过日常对话，按顺序记录五场已发布的偏好变化，构建时不请求模型。前测使用 `--phase before`。后测加 `--without-memory` 可保留相同的模拟用户偏好状态，跳过助手记忆恢复。每次都要换一个输出目录。模拟用户重新生成发言，对照中用户的实际说法可能不同。`history_readbacks` 是逐条核验的写入数，`prior_fragments_observed` 只检查模型输入里出现的历史原文片段（长度至少 40 个字符，最多取开头 80 个字符），无法识别改写。
+
+以下命令使用完整用户数据中的日常会话草稿和状态文件，逐场调用模拟用户与产品助手，先试跑到时间表第 2 号。提高 `--through` 后使用原目录可从上次成功的位置恢复。这个参数是时间表槽号，上限 108。会话未正常结束时保留尝试记录，禁止写入检查点。累积会话默认分配 10 次求解和 6 次模拟用户请求，两者合计通常最多 32 次，不能同时启动裁判。对较长的日常会话可显式启用 `--extended-session`，上限提高到每个角色 24 次、合计 48 次。实际分配仍由 `--solver-calls` 和 `--simulator-calls` 指定。可用 `--history sessions-a --history-mode sessions` 运行已具备完整前序记录的探测。
+
+```powershell
+python -m "$mod.mempa_history" --data $data --source $code --user user_a --mode sessions --through 2 --allow-same-backbone --out sessions-a
+```
+
+日常会话可显式加 `--document-updates`，允许修改时间表内的临时文本副本。每次替换必须命中唯一原文，通过上游 `document_update` 和 `document_read` 回读后，随正常结束的会话保存。后续只向获准读取同一路径的会话恢复对应内容，探测的专用 fixture 优先。原始题库保持只读。
+
+日常模拟中，若上游先产生环境事件，助手在单独的产品会话里决定发出一条模拟通知或保持静默。上游仅向助手提供事件来源、前情、事件内容及影响。通知只回传给本次模拟器，不会发送给外部联系人。`outreach_decision` 记录选择。环境事件和主动通知均不作为用户发言写入历史。模拟用户违反原生输出约束时会话保持未完成，回执标记 `invalid_simulator_session`。
+
+长文档通过已核验的附件分页展示。分页命令仅用于产品内部读取，不计入模拟用户的对话。实现范围为公开用户消息的累积与重放，尚未保存上游整个工具世界、助手工作区或模拟用户记忆。
+
+`mempa_pilot --interaction-choice` 在正式回复前增加一次产品决策，向助手展示上游六项直接通过文字指令生效的交互属性。每题使用相同菜单，不向助手提供判分目标。由原生 `IXPreferenceTool` 执行并封存，后续回复使用选中设置。对支持的文本探测，独立裁判使用 `build_ix_selection` 和 `judge_probe`，报告 `ix_selection.exact_match`、`behavior_score` 与 `task_failed`。裁判响应须正常结束，截断响应不计分。目标属性未覆盖时交互选择结果为空。尚未实现其余交互渲染及完整的场景和工具轨迹评分。
+
+使用 `--history` 和 `--interaction-choice` 时可加 `--recall-guidance`，引导模型在选择交互设置前查找相关事实。空历史对照同时加 `--without-memory`，其余参数保持相同。两组都使用产品原有的记忆访问策略。检查回执中的以下字段。
+
+- `selection_recall` 汇总设置选择阶段，`conversation_recall` 覆盖整场且包含设置选择阶段。
+- `search_available` 表示至少一次向模型提供事实检索工具。`search_requests` 和 `read_requests` 统计模型提出的工具请求，不保证执行成功。
+- `refs_observed` 和 `fragments_observed` 是模型输入中出现过的不同记忆引用和历史原文片段数量。空历史组使用相同截止时间的对照片段，仅供本地观察器比对，不写入产品记忆。两组可用 `prior_fragments_tracked` 核对比对样本数。目录标题也可能命中。命中不证明模型采用该条信息。回执不保存工具查询、引用值或历史原文。
+
+#### Gaia2-CLI 分轮判定
+
+在 time 和 adaptability 分区中，未绑定完成条件的诊断任务会同时显示初始时钟、最近观测的时钟及已送达的中间通知数。仅在模拟器确认消息已送达且会话仍继续时增加计数。重复消息被抑制时不会增加。分析未完成任务时可从 `steps[].intermediate_response` 确认进展，最终判分仍以原生回执为准。
+
+Gaia2-CLI 的开发命令 `gaia2_native_product` 可显式传入 `--diagnostic-judge`。每次 `finish` 提交当前回复，原生守护进程按上游场景判定该轮。中间轮通过后可继续读取后续消息与模拟事件。管道在判分期间由裁判独占，整题最多另发 8 次同模型请求。原生结果中的 `expected_turns` 和 `turn_verdicts` 分别记录总轮数和已判定轮次。任一轮判负可以提前结束。终判须与逐轮记录一致，缺轮的通过结果、判负后仍有后续判定或终判冲突时均不计分。工作进程保持网络隔离。裁判提示和输出不写入求解轨迹。查看 `run.json` 中的 `model_calls`、`judge_calls`、`native.graded` 和 `native.passed`，其中 `submitted` 仅表示已提交。禁用裁判且使用了上游硬检查回退的结果仍为 `ungraded`。不影响桌面验收与默认计费计划。
+
+启用 `--bind-public-comparisons` 后，支持的先移除再新增房源请求按移除回读后的查询结果核验。房型参数属于源查询，`where={"saved":false}` 属于快照分页。需要覆盖所有符合条件的页并核验 ID、价格、卧室数和收藏状态。任一行的收藏状态缺失或类型错误都会阻止该过滤。换用新快照后要重新验证。启用 `--diagnostic-judge` 时，`answer_policy=original`，每轮原样提交模型答复，已核验操作独立留在步骤中。未绑定任务也始终使用原答。仅在未启用诊断裁判且显式绑定完成条件时，`bound_first_reply` 允许首轮按核验结果整理回执或并列选项。每次尝试提交时，步骤中的 `proposed_answer_sha256`、`submitted_answer_sha256` 和 `answer_rewritten` 可用于核对改写情况。交付情况另看原生事件回执。
+
+`time` 和 `adaptability` 的模型提示包含最近一次观测时的模拟器 UTC 时间。应用说明保留 JSON 列表与日期格式，查询单个操作能获得更详细的参数说明。需要语义检查又缺少裁判时按未评分处理。
+
 ### 自主运行和独立判分
 
 从仓库根运行，以下命令的模块前缀是 `python -m environments.benchmarks.harness_product.`。用空目录名保存每次独立运行。正式调用使用固定的 OpenAI Responses 服务和 `gpt-6.2-sol`、`low`。CLI 缺省使用 `OPENAI_API_KEY`，也可显式设置 `DARA_EVAL_FORMAL_KEY_ENV=OPENAI_OFFICIAL_KEY` 选择当前进程的对应变量。拒绝未知名称，失败时不会轮换账号。只有解题或单独授权的模型裁判进程需要模型配置。确定性裁判用无模型凭据的独立进程。

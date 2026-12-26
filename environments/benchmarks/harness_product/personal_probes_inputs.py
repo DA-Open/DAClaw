@@ -1,7 +1,7 @@
 """Pick observed public inputs without projecting answer or scoring fields."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import cached_property
 from hashlib import sha256
@@ -28,6 +28,7 @@ class Turn:
     clock: datetime
     fact_times: tuple[datetime, ...] = ()
     fact_source_tags: tuple[tuple[str, ...], ...] = ()
+    documents: tuple[tuple[str, Path], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -164,7 +165,19 @@ def _mempa_clock(row):
     return day.replace(hour=row["clock"]["hour"], tzinfo=UTC)
 
 
-def mempa_probe(root, case=None):
+def mempa_backing(root, uid, pre_id, name):
+    """Both phases use the pre-event draft's fixture overlay above the base state."""
+    overlay = f"{uid}/Authoring/probe/drafts/{uid}/{pre_id}/fixture/{name}"
+    try:
+        path = restricted_file(root, overlay)
+    except FileNotFoundError:
+        path = restricted_file(root, f"{uid}/data/state_fixtures/{uid}/{name}")
+    if path.suffix not in {".txt", ".md"}:
+        raise ValueError("the backing fixture is outside the authorized text surface")
+    return path
+
+
+def _mempa_materials(root, case):
     uid, probe_id = (case or "user_a/fin_01").split("/", 1)
     if not re.fullmatch(r"user_[a-d]", uid) or not re.fullmatch(r"fin_\d{2}", probe_id):
         raise ValueError("select MemPABench as user_x/fin_NN")
@@ -174,8 +187,8 @@ def mempa_probe(root, case=None):
     slots = {row["id"]: row for row in _yaml(index)["probes"]}
     final_file = probe_root / "drafts" / uid / probe_id / f"{probe_id}.yaml"
     final = _yaml(final_file)
-    pre_id = final["meta"]["pairs_with"]
-    if not re.fullmatch(r"pre_\d{2}", pre_id):
+    pre_id = final["meta"].get("pairs_with")
+    if not isinstance(pre_id, str) or not re.fullmatch(r"pre_\d{2}", pre_id):
         raise ValueError("probe does not have an official pre-event pair")
     pre_file = probe_root / "drafts" / uid / pre_id / f"{pre_id}.yaml"
     pre = _yaml(pre_file)
@@ -199,25 +212,51 @@ def mempa_probe(root, case=None):
         raise ValueError("no published user-visible statements for that event")
     variants = []
     for mode, current, case_id in (("before", pre, pre_id), ("after", final, probe_id)):
-        facts = []
+        facts, documents = [], []
         for record in current.get("world", []):
             if record.get("role") != "backing" or not isinstance(record.get("path"), str):
                 continue
-            path = restricted_file(root.absolute(), f"{uid}/data/state_fixtures/{uid}/{record['path']}")
-            if path.suffix not in {".txt", ".md"}:
-                raise ValueError("the backing fixture is outside the authorized text surface")
+            path = mempa_backing(root.absolute(), uid, pre_id, record["path"])
+            documents.append((record["path"], path))
             facts.extend(_chunks(record["path"], _read(path)))
             sources.append(path)
-        if mode == "after":
-            for i, text in enumerate(observed, 1):
-                facts.extend(_chunks(f"Prior project conversation, user statement {i}", text))
-        variants.append(Turn(mode, current["task"], tuple(facts), _mempa_clock(slots[case_id])))
-    return Probe(f"{uid}/{probe_id}", tuple(variants),
+        variants.append(Turn(mode, current["task"], tuple(facts), _mempa_clock(slots[case_id]),
+                             documents=tuple(documents)))
+    pair = Probe(f"{uid}/{probe_id}", tuple(variants),
                  {"paired_ids": [pre_id, probe_id], "event": event["event"]["event_id"],
                   "event_clock": event_clock.isoformat(),
                   "data_revision": MEMPA_REVISION, "code_revision": MEMPA_CODE,
                   "prior_user_statements_after_cut": len(observed), "sources": [_source(x) for x in dict.fromkeys(sources)],
                   "surface": "authoring request, backing text and user-visible event statements only"})
+    return pair, event_clock, observed
+
+
+def mempa_probe(root, case=None):
+    pair, _, observed = _mempa_materials(root, case)
+    before, after = pair.turns
+    event_facts = tuple(chunk for i, text in enumerate(observed, 1)
+                        for chunk in _chunks(f"Prior project conversation, user statement {i}", text))
+    return replace(pair, turns=(before, replace(after, facts=after.facts + event_facts)))
+
+
+def mempa_dialogue(root, case, phase):
+    """Keep earlier user statements in memory, separate from the current task and document."""
+    if phase not in ("before", "after"):
+        raise ValueError("choose before or after")
+    pair, stamp, statements = _mempa_materials(root, case)
+    index = 0 if phase == "before" else 1
+    turn = pair.turns[index]
+    opening = turn.prompt
+    if turn.facts:
+        opening += "\n\nSupporting documents (read only):\n" + "\n\n".join(body for _, body in turn.facts)
+    history = []
+    if phase == "after":
+        if stamp >= turn.clock:
+            raise ValueError("a dialogue needs a strictly earlier preference event")
+        history.append((stamp, pair.coverage["event"], statements))
+    return {"persona_id": pair.case_id.split("/")[0], "probe_id": pair.coverage["paired_ids"][index],
+            "kind": "pre_event_probe" if index == 0 else "final_probe", "timestamp": turn.clock,
+            "opening": opening, "history": history, "documents": turn.documents}
 
 
 _WORD = re.compile(r"\b[a-zA-Z][a-zA-Z0-9_-]{3,}\b")

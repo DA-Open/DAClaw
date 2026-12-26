@@ -67,6 +67,19 @@ SAMPLES = {
 PERSONAL = frozenset(("longmemeval-v2", "mempabench", "personamem-v3", "agentabstain"))
 
 
+GAIA2_PARTITIONS = ("ambiguity", "execution", "search", "adaptability", "time")
+
+
+def gaia2_case(task: str) -> tuple[str, str]:
+    """Legacy unqualified sample IDs belong to ambiguity only."""
+    partition, sep, scenario = task.rpartition("/")
+    if not sep:
+        partition = "ambiguity"
+    if partition not in GAIA2_PARTITIONS or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}", scenario):
+        raise ValueError("invalid Gaia2-CLI task")
+    return partition, scenario
+
+
 def checked_case_id(suite: str, task: str) -> str:
     """Only accept opaque registry IDs. An ID is never a filesystem location."""
     if (not isinstance(task, str) or not 0 < len(task) <= 384 or not task.isprintable()
@@ -75,6 +88,8 @@ def checked_case_id(suite: str, task: str) -> str:
             or (suite in {"dabstep", "miulife", "tau2"} and not re.fullmatch(r"[0-9]{1,16}", task))
             or (suite == "pare" and not re.fullmatch(r"[\w-]+", task))):
         raise ValueError("invalid selected task")
+    if suite == "gaia2-cli":
+        gaia2_case(task)
     return task
 
 

@@ -211,6 +211,13 @@ async def record_task(api, system, report):
     }
 
 
+def failed_checks(task):
+    """Expose only diagnostic IDs and reason codes, never raw evidence."""
+    return [{key: check[key] for key in ("id", "reason", "cause") if key in check}
+            for verification in task.get("verification", ()) for check in verification["checks"]
+            if check["status"] == "failed"]
+
+
 def is_verified(task):
     return any(v["status"] == "passed" and v["result_ref"] == task["result_ref"]
                for v in task["verification"])

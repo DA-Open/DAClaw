@@ -141,7 +141,7 @@ def _decode_persona_questions(raw):
 
 
 def _mempa(folder):
-    from .personal_probes_inputs import _mempa_clock
+    from .personal_probes_inputs import _mempa_clock, mempa_backing
 
     by_task = {}
     total = 0
@@ -190,10 +190,8 @@ def _mempa(folder):
                     for entry in row.get("world", ()):
                         if entry.get("role") != "backing" or not isinstance(entry.get("path"), str):
                             continue
-                        target = f"{uid}/data/state_fixtures/{uid}/{entry['path']}"
-                        if m1.restricted_file(folder, target).suffix not in {".txt", ".md"}:
-                            raise ValueError("MemPABench backing source is not text")
-                        backed.append(target)
+                        target = mempa_backing(folder, uid, pre_id, entry["path"])
+                        backed.append(target.relative_to(folder).as_posix())
             except (OSError, ValueError):
                 continue
             by_task[f"{uid}/{probe_id}"] = tuple(dict.fromkeys(

@@ -72,6 +72,10 @@ def test_shared_lookup_equivalence_is_bounded(domain, contains, fault):
     assert check.permits_write(write, history) is (fault is None)
     if fault is None:
         assert check.comparison_guard(write, history) == ref
+        assert json.loads(gaia._public_progress(check, history))[0]["verified_id"] == "one"
+        assert gaia._write_rejection(check, Action(update, {"id": "two"}), history) == "id_mismatch"
+        assert gaia._write_rejection(check, Action(update, {"wrong": "two"}), history) == "argument_shape"
+        assert gaia._write_rejection(check, write, ()) == "missing_prerequisite"
         assert not check.permits_write(Action(update, {"id": "two"}), history)
         assert not check.permits_write(Action(update, {"id": "one", "folder": "archive"}), history)
         after = replace(ref, snapshot="v2", id="after")
@@ -82,6 +86,7 @@ def test_shared_lookup_equivalence_is_bounded(domain, contains, fault):
         after_wrong_write = (*history, wrong_write, opened(after), page(after, 0, [second], 1))
         assert not check.permits_write(write, after_wrong_write)
     elif fault == "duplicate":
+        assert "verified_id" not in gaia._public_progress(check, history)
         assert "one exact match" in check.write_hint(write, history)
 
 
@@ -185,7 +190,8 @@ async def test_alternate_path_runs_through_the_worker_within_ten_decisions(monke
                  action("read_result", result_id="r1", fields=["apartment_id", "name"], page_index=0, page_limit=3),
                  action(gaia._RENT_REMOVE, apartment_id="old"),
                  action(gaia._RENT_QUERY, **eligible.arguments),
-                 action("read_result", result_id="r2", fields=["apartment_id", "price", "bedrooms"], page_index=0, page_limit=2),
+                 action("read_result", result_id="r2", fields=["apartment_id", "price", "bedrooms", "saved"],
+                        where={"saved": False}, page_index=0, page_limit=2),
                  action(gaia._RENT_SAVE, apartment_id="new"), action("finish", answer="Done")]
     adapter = RecordingModel(ScriptedModelAdapter(decisions), 10, ())
 
@@ -214,8 +220,9 @@ async def test_alternate_path_runs_through_the_worker_within_ten_decisions(monke
         if name == "read_result":
             ref = listed if args["result_id"] == "r1" else eligible
             rows = ([{"apartment_id": "old", "name": "Cedar Court"}] if ref == listed else
-                    [{"apartment_id": "expensive", "price": 120, "bedrooms": 2},
-                     {"apartment_id": "new", "price": 100, "bedrooms": 2}])
+                    [{"apartment_id": "expensive", "price": 120, "bedrooms": 2, "saved": False},
+                     {"apartment_id": "existing", "price": 50, "bedrooms": 2, "saved": True},
+                     {"apartment_id": "new", "price": 100, "bedrooms": 2, "saved": False}])
             data, boundary = worker._result_page({ref.id: (rows, set(rows[0]))}, args)
             return wire(data, read=True, ref=ref, paging=boundary)
         if name == "finish":
@@ -244,3 +251,47 @@ async def test_alternate_path_runs_through_the_worker_within_ten_decisions(monke
     projection = report["steps"][1]["lookup_projection"]
     assert projection == {"unfiltered": True, "identity_fields": ["apartment_id", "name"]}
     assert saved == {"new"} and calls.count(gaia._RENT_LIST) == calls.count(gaia._RENT_QUERY) == 1
+
+
+def test_lookup_progress_tracks_only_complete_unfiltered_current_collections():
+    goal = RequiredGoal("named", "Locate property", "read", "rent.find", {"name": "Target"},
+                        identify=("id", "name", "Target"), lookup_from=CollectionLookup("rent.saved", {}))
+    check = CompletionCheck("lookup", (goal,))
+    ref = CollectionRef("old", "v1", "rent.saved", {}, True)
+    row = {"id": "first", "name": "Other"}
+    history = (opened(ref), page(ref, 0, [row], 2))
+    progress = json.loads(gaia._public_progress(check, history))[0]
+    assert progress["coverage_gap"] == {"result_id": "old", "fields": ["id", "name"],
+                                         "first_unread_page": 1, "page_limit": 1}
+    filtered = page(ref, 0, [row], 2, where={"saved": True})
+    assert "coverage_gap" not in gaia._public_progress(check, (opened(ref), filtered))
+    newer = opened(replace(ref, id="new", snapshot="v2"))
+    assert "coverage_gap" not in gaia._public_progress(check, (*history, newer))
+    incomplete = opened(replace(ref, complete=False))
+    assert "result_id" not in gaia._public_progress(check, (*history, incomplete))
+
+
+@pytest.mark.parametrize("case", ["cheaper_saved", "all_saved", "unfiltered", "missing_field", "wrong_source"])
+def test_rental_comparison_requires_a_verified_unsaved_selection(case):
+    bound, _, _, _ = gaia.bind_public_request(
+        "Remove the Harbor Court apartment from my saved list and then add the cheapest two-bedroom apartment.",
+        ["rent-a-flat"])
+    scan, save = bound.goals[2:]
+    check = CompletionCheck("request", (replace(scan, after=()), save))
+    source, expected = scan.collection_from
+    ref = CollectionRef("r1", "version", source, {} if case == "wrong_source" else expected)
+    rows = [{"apartment_id": "old", "price": 1, "saved": True, "bedrooms": 2},
+            {"apartment_id": "new", "price": 2, "saved": case == "all_saved", "bedrooms": 2}]
+    args = {"result_id": ref.id, "page_index": 0, "page_limit": 10, **scan.arguments}
+    if case == "unfiltered":
+        args.pop("where")
+    if case == "missing_field":
+        args["fields"] = ["price", "apartment_id", "bedrooms"]
+    payload, info = worker._result_page({ref.id: (rows, set(rows[0]))}, args)
+    history = (opened(ref), Step(Action("read_result", args), Observation(
+        "", collection=ref, page=Page(**info), read_verified=True, data=payload)))
+    assert not check.permits_write(Action(save.action, {"apartment_id": "old"}), history)
+    assert check.permits_write(Action(save.action, {"apartment_id": "new"}), history) == (case == "cheaper_saved")
+    assert check.verdict(history) == ("no_match" if case == "all_saved" else "incomplete")
+    if case == "wrong_source":
+        assert json.loads(gaia._public_progress(check, history))[0]["source_mismatch"]["required_arguments"] == expected

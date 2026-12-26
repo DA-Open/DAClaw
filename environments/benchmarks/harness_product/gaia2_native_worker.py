@@ -12,13 +12,13 @@ import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread
 import time
 
 if __package__:
-    from .gaia2_native_data import read_scenario
+    from .gaia2_native_data import MAX_DIAGNOSTIC_CALLS, read_scenario
 else:
-    from gaia2_native_data import read_scenario
+    from gaia2_native_data import MAX_DIAGNOSTIC_CALLS, read_scenario
 
 _CLOCK = Path("/tmp/faketime.rc")
 _BACKING = Path("/assets")
@@ -34,7 +34,7 @@ class _Unavailable(ValueError):
     pass
 
 
-def _observe_soft_fallback(checkers):
+def _observe_soft_fallback(checkers, counts=None):
     original = checkers.soft_compare
     fallbacks = []
 
@@ -42,6 +42,8 @@ def _observe_soft_fallback(checkers):
         result = original(*args, **kwargs)
         if result[1] == "no LLM, hard-only":
             fallbacks.append(True)
+        elif counts is not None:
+            counts[{True: "matched", False: "rejected", None: "inconclusive"}[result[0]]] += 1
         return result
 
     checkers.soft_compare = observe
@@ -133,6 +135,19 @@ _COMMAND = re.compile(r"[a-z][a-z0-9-]{0,50}")
 _EXCLUDED_COMMANDS = ("import", "export", "exec", "upload", "download", "login", "password", "admin", "reset")
 
 
+def _describe_command(spec, *, detailed):
+    """Preserve CLI encodings which a primitive type such as text cannot express."""
+    parameters = {}
+    for param in spec["parameters"]:
+        label = param["type"] + ("" if param["required"] else "?")
+        help_text = (param.get("description") or "").strip()
+        if help_text and (detailed or re.search(r"JSON|YYYY-MM-DD", help_text, re.I)):
+            label += " — " + help_text[:180]
+        parameters[param["name"]] = label
+    return {"about": str(spec["description"]).splitlines()[0] if spec["description"] else "",
+            "parameters": parameters}
+
+
 def command_line(app, command, params, args):
     if not (_COMMAND.fullmatch(app) and _COMMAND.fullmatch(command) and isinstance(args, dict)):
         raise ValueError("invalid CLI action")
@@ -174,6 +189,21 @@ def _write_readback(app, cmd, args):
     return (isinstance(snapshot, dict) and snapshot.get("status") == "success"
             and isinstance(snapshot.get("data"), dict)
             and (args["apartment_id"] in snapshot["data"]) == (cmd == "save-apartment"))
+
+
+def _contact_window(action, args, result):
+    """Distinguish a contacts offset window from the complete address book."""
+    if action != "contacts.get-contacts" or not isinstance(result, dict):
+        return None
+    rows, meta = result.get("contacts"), result.get("metadata")
+    if not isinstance(meta, dict) or not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        return None
+    bounds, total = meta.get("range"), meta.get("total")
+    if (not isinstance(bounds, list) or len(bounds) != 2 or type(total) is not int
+            or any(type(n) is not int for n in bounds) or not 0 <= bounds[0] <= bounds[1] <= total
+            or bounds[0] != args.get("offset", 0) or bounds[1] - bounds[0] != len(rows)):
+        return None
+    return rows, {"range": bounds, "total": total, "next_offset": bounds[1] if bounds[1] < total else None}
 
 
 def _collection(result):
@@ -265,6 +295,10 @@ def _result_page(collections, args):
             or any(type(value) not in {str, int, float, bool} for value in where.values())):
         raise _ResultReadError("invalid_filter", "Correct the affected where key or scalar value. Keep the other filters, sort and offset.",
                                argument="where", **_field_choices(columns))
+    if "saved" in where and (type(where["saved"]) is not bool
+                             or any(type(row.get("saved")) is not bool for row in rows)):
+        raise _ResultReadError("invalid_filter", "Saved status must be known and boolean for the whole collection.",
+                               argument="where")
     if type(descending) is not bool or (order is not None and (not isinstance(order, str) or order not in columns)):
         raise _ResultReadError("invalid_sort", "Choose an available order_by field and a boolean descending. Keep the filter and offset.",
                                argument="descending" if type(descending) is not bool else "order_by", **_field_choices(columns))
@@ -312,7 +346,88 @@ def _result_page(collections, args):
     return _read_error("page_too_large", "Request fewer output fields at the same offset. Keep the filter and sort.", offset=start), None
 
 
-def _live_agent(public, channel, thread, apps, emit):
+class _TurnJudge:
+    """Give the daemon exclusive stdin ownership only while adjudicating a submitted turn."""
+
+    def __init__(self, emit):
+        self.emit = emit
+        self.enabled = False
+        self.failed = False
+        self.calls = 0
+        self.completed = Event()
+        self.verdicts = []
+        self.expected = 1
+
+    def attach(self, processor, checkers):
+        native = processor._judge
+        if native is None or processor.nb_turns < 1:
+            raise _Unavailable("native turn judge missing")
+        self.expected = processor.nb_turns
+        original = native.judge_turn
+
+        def observe(turn_idx, agent_events):
+            try:
+                if not self.enabled or turn_idx != len(self.verdicts):
+                    raise _Unavailable("out-of-sequence turn judgment")
+                result = original(turn_idx, agent_events)
+                self.verdicts.append(None if getattr(result, "inconclusive", False) else result.success)
+                return result
+            except Exception:
+                self.failed = True
+                raise
+            finally:
+                self.enabled = False
+                self.completed.set()
+
+        native._llm_checkers = checkers.build_llm_checkers(self)
+        native.judge_turn = observe
+
+    def confirms(self, passed):
+        """A rejection ends the sequence immediately. A pass needs every turn."""
+        return (not self.failed and type(passed) is bool
+                and 0 < len(self.verdicts) <= self.expected
+                and all(v is True for v in self.verdicts[:-1])
+                and self.verdicts[-1] is passed
+                and (not passed or len(self.verdicts) == self.expected))
+
+    def submit(self, channel, thread, text):
+        self.completed.clear()
+        self.enabled = True
+        channel.send_response(text)
+        deadline = time.monotonic() + 540
+        while thread.is_alive() and not self.completed.wait(0.1):
+            if time.monotonic() >= deadline:
+                raise _Unavailable("diagnostic judgment timed out")
+        if not thread.is_alive():
+            return
+        if self.failed or not self.verdicts or self.verdicts[-1] is None:
+            raise _Unavailable("diagnostic judge unavailable")
+        final = len(self.verdicts) >= self.expected or not self.verdicts[-1]
+        # Allow immediate successor events to reach the channel. Delayed events
+        # stay on the upstream clock and may require additional wait actions.
+        thread.join(timeout=10 if final else 1)
+        if final and thread.is_alive():
+            raise _Unavailable("daemon did not finalize the judgment")
+
+    def __call__(self, messages):
+        if self.failed or not self.enabled or self.calls >= 8:
+            self.failed = True
+            return None, {}
+        self.calls += 1
+        self.emit({"judge_request": messages})
+        try:
+            row = json.loads(sys.stdin.buffer.readline(64_001))
+            if set(row) == {"judge_reply"} and isinstance(row["judge_reply"], str) and row["judge_reply"].strip():
+                return row["judge_reply"], {}
+        except (ValueError, TypeError, OSError):
+            pass
+        self.failed = True
+        return None, {}
+
+
+def _live_agent(public, channel, thread, apps, emit, max_steps=10, *, judge=None):
+    if type(max_steps) is not int or not 1 <= max_steps <= MAX_DIAGNOSTIC_CALLS:
+        raise ValueError("invalid native step budget")
     schemas = {}
     dispatched = set()
     collections = {}
@@ -330,8 +445,14 @@ def _live_agent(public, channel, thread, apps, emit):
             if app is None or ref["source"].partition(".")[0] == app:
                 del refs[identifier], collections[identifier]
 
-    emit({"goal": public, "apps": sorted(apps)})
-    for _ in range(10):
+    def clock_fields():
+        if not _CLOCK.is_file():
+            return {}
+        value = _CLOCK.read_text().strip()
+        return {"simulation_utc": value} if re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", value) else {}
+
+    emit({"goal": public, "apps": sorted(apps), **clock_fields()})
+    for _ in range(max_steps):
         raw = sys.stdin.buffer.readline(12_001)
         if not raw:
             return False
@@ -368,9 +489,12 @@ def _live_agent(public, channel, thread, apps, emit):
                 if text == last_reply:
                     result = {"duplicate_suppressed": True}
                 else:
-                    channel.send_response(text)
+                    if judge:
+                        judge.submit(channel, thread, text)
+                    else:
+                        channel.send_response(text)
+                        thread.join(timeout=3)
                     last_reply = text
-                    thread.join(timeout=3)
                     if not thread.is_alive():
                         return True
                     result = {"user_response_delivered": True}
@@ -409,9 +533,7 @@ def _live_agent(public, channel, thread, apps, emit):
                         specs = {operation: schemas[app][operation]}
                     else:
                         specs = schemas[app]
-                    result = {cmd: {"about": str(spec["description"]).splitlines()[0] if spec["description"] else "",
-                                    "parameters": {p["name"]: p["type"] + ("" if p["required"] else "?")
-                                                   for p in spec["parameters"]}}
+                    result = {cmd: _describe_command(spec, detailed=operation is not None)
                               for cmd, spec in specs.items()}
                     if len(json.dumps(result)) > 3000 and operation is None:
                         result = {"operations": list(result), "hint": "Describe an individual operation for parameters."}
@@ -473,7 +595,8 @@ def _live_agent(public, channel, thread, apps, emit):
                 read_verified, page, ref = False, None, None
         content = json.dumps(result, ensure_ascii=False)
         if app is not None and (request.get("capture_collection") is True or len(content) > _OBSERVATION_LIMIT) and read_verified:
-            rows = _collection(result)
+            window = _contact_window(action, args, result)
+            rows = window[0] if window else _collection(result)
             if rows is not None and len(rows) <= 5000:
                 result_number += 1
                 identifier = f"r{result_number}"
@@ -493,6 +616,7 @@ def _live_agent(public, channel, thread, apps, emit):
                 refs[identifier] = ref
                 choices = _field_choices(columns)
                 content = json.dumps({"result_id": identifier, "total": len(rows), "fields": choices["available_fields"],
+                                      **({"source_window": window[1]} if window else {}),
                                       "field_count": choices["available_field_count"],
                                       "hint": "Use read_result with the same query scope to read the snapshot. Specify allow_fewer_pages only if fewer whole pages are acceptable."},
                                      ensure_ascii=False)
@@ -500,7 +624,7 @@ def _live_agent(public, channel, thread, apps, emit):
         over_limit = len(content) > _OBSERVATION_LIMIT
         if over_limit:
             content = json.dumps(_read_error("result_too_large", "No complete result is available at this size. Retry the original read with a narrower authorized projection if supported."))
-        emit({"observation": content, "truncated": over_limit,
+        emit({**clock_fields(), "observation": content, "truncated": over_limit,
               "messages": messages[:3], "read_verified": read_verified and not over_limit,
               "verified_write": verified_write, "blocked": blocked, "page": page,
               **({"collection": ref} if ref and not over_limit else {})})
@@ -509,7 +633,7 @@ def _live_agent(public, channel, thread, apps, emit):
     return False
 
 
-def _run_control(raw, identifier, mode, speed, work, emit=None):
+def _run_control(raw, identifier, mode, speed, work, emit=None, max_steps=10, diagnostic_judge=False):
     from gaia2_cli.app_registry import APP_TO_CLI, resolve_scenario_tools
     from gaia2_cli.daemon.channel import FileChannelAdapter
     from gaia2_cli.daemon.eventd import Gaia2EventDaemon
@@ -547,11 +671,20 @@ def _run_control(raw, identifier, mode, speed, work, emit=None):
     if abs(float(wrote) - start) > 1:
         raise _Unavailable("Gaia2 CLI child clock did not match the scenario start")
 
-    fallbacks = _observe_soft_fallback(checkers)
+    comparisons = Counter()
+    fallbacks = _observe_soft_fallback(checkers, comparisons)
+    # Local read_result pages consume real time but create no upstream events.
+    # Preserve the pinned daemon's normal 300s idle window for live agents.
     daemon = Gaia2EventDaemon(scenario_path=str(scenario), state_dir=str(state), log_dir=str(logs),
                               log_path=str(logs / "eventd.log"), poll_interval=_PAUSE,
-                              faketime_path=str(_CLOCK), time_speed=speed, idle_timeout=120)
+                              faketime_path=str(_CLOCK), time_speed=speed, idle_timeout=300 if mode == "agent" else 120)
     daemon.setup()
+    judge = None
+    if diagnostic_judge:
+        if mode != "agent":
+            raise _Unavailable("diagnostic judge requires an agent scenario")
+        judge = _TurnJudge(emit)
+        judge.attach(daemon._processor, checkers)
     thread = Thread(target=daemon.run, daemon=True)
     thread.start()
     if mode == "agent":
@@ -560,7 +693,7 @@ def _run_control(raw, identifier, mode, speed, work, emit=None):
             apps.discard("cloud-drive")
         channel = FileChannelAdapter(state / "notifications.jsonl", state / "agent_responses.jsonl",
                                      state / "events.jsonl")
-        executed = _live_agent(loader.task, channel, thread, apps, emit)
+        executed = _live_agent(loader.task, channel, thread, apps, emit, max_steps, judge=judge)
         if not executed and thread.is_alive():
             daemon.shutdown("not_submitted")
     elif mode == "oracle":
@@ -577,6 +710,12 @@ def _run_control(raw, identifier, mode, speed, work, emit=None):
         channel.send_response("This reply-only control performs no task actions.")
         executed = True
     outcome = _score(_wait_for_daemon(thread, logs), executed, len(fallbacks))
+    if judge:
+        outcome.update(diagnostic_judge_calls=judge.calls, judge_model_relation="same_backbone_diagnostic",
+                       comparison_counts=dict(comparisons), expected_turns=judge.expected,
+                       turn_verdicts=judge.verdicts)
+        if outcome["graded"] and not judge.confirms(outcome["passed"]):
+            outcome.update(graded=False, status="ungraded", passed=None, reason="diagnostic judge unavailable")
     return {**outcome, **_trial_metrics(data, state, start), **assets,
             "upstream_replay_completed": executed if mode == "oracle" else None,
             "scenario_sha256": sha256(raw.encode("utf-8")).hexdigest(), "private_network": True,
@@ -585,7 +724,7 @@ def _run_control(raw, identifier, mode, speed, work, emit=None):
 
 
 def main():
-    identifier, mode, speed = sys.argv[1:]
+    identifier, mode, speed, *steps = sys.argv[1:]
     protocol = sys.stdout
 
     def emit(value):
@@ -595,7 +734,9 @@ def main():
         with TemporaryDirectory(prefix="gaia2-native-") as scratch, open(os.devnull, "w") as sink:
             with redirect_stdout(sink), redirect_stderr(sink):
                 raw = read_scenario(Path("/input.parquet"), identifier)
-                result = _run_control(raw, identifier, mode, float(speed), Path(scratch), emit=emit)
+                result = _run_control(raw, identifier, mode, float(speed), Path(scratch), emit=emit,
+                                      max_steps=int(steps[0]) if steps else 10,
+                                      diagnostic_judge=steps[1:] == ["diagnostic-judge"])
     except _Unavailable as error:
         result = {"status": "ungraded", "graded": False, "passed": None, "reason": str(error)}
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError, ImportError) as error:
