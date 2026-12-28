@@ -1,0 +1,56 @@
+# OfficeQA Pro / Full / Pro V2 -- default configuration
+#
+# OfficeQA is a gated Databricks benchmark over U.S. Treasury Bulletins
+# (OfficeQA Pro: 133 questions; OfficeQA Full: 246). Any OpenAI-compatible
+# model endpoint can be paired with the benchmark -- set agent.model /
+# agent.base_url here or override with --model / --base-url.
+#
+#   python -m environments.benchmarks.officeqa.bench download \
+#       --config environments/benchmarks/officeqa/default.yaml --subset pro
+#   python -m environments.benchmarks.officeqa.bench run \
+#       --config environments/benchmarks/officeqa/default.yaml \
+#       --name my-run --model <model> --base-url <url>
+#   python -m environments.benchmarks.officeqa.bench summary \
+#       --config environments/benchmarks/officeqa/default.yaml --name my-run
+#
+# The key named by agent.api_key_env is read from the environment or
+# paths.daclaw_env_file and is never written to results or logs.
+
+data:
+  subset: pro                  # metadata: pro | full | pro_v2
+  # Default locations written by the `download` subcommand.
+  questions_file: ~/officeqa_bench/data/officeqa/officeqa_pro.csv
+  corpus_dir: ~/officeqa_bench/data/officeqa/treasury_bulletins_parsed/transformed
+
+paths:
+  bench_root: ~/officeqa_bench
+  daclaw_env_file: ~/.daclaw/.env
+
+agent:
+  base_url: https://api.openai.com/v1
+  model: ""                    # required: pass --model or edit this line
+  api_key_env: OPENAI_API_KEY
+  max_agent_turns: 60
+  agent_temperature: 1.0
+  max_token_length: null       # null = provider default
+  extra_body: null
+  enabled_toolsets: ["terminal", "file"]
+  terminal_backend: local
+  system_prompt: null          # null = built-in OfficeQA prompt (runner.py)
+
+scoring:
+  # Official reward.py default is exact match (tolerance=0.0).
+  # Relative numeric tolerance: 0.01 = 1%.
+  tolerance: 0.0
+  report_tolerances: [0.0, 0.001, 0.01, 0.05]
+
+run:
+  task_timeout: 1800           # wall-clock seconds per question
+  max_retries: 3               # HTTP retries for one model call
+  workers: 1                   # concurrent questions (one local terminal each)
+  keep_workspaces: false
+  sample_size: 0               # 0 = all selected; else random sample of this size
+  sample_seed: 20260309
+  limit: 0                     # 0 = all selected; else take first N
+  uids: []                     # non-empty -> only these uids
+  difficulty: ""               # easy | hard | "" for all
