@@ -191,6 +191,8 @@ environments/
     │   └── tblite_env.py
     ├── yc_bench/                 # Long-horizon strategic benchmark
     │   └── yc_bench_env.py
+    ├── officeqa/                 # OfficeQA Pro/Full/V2 grounded-reasoning bench
+    │   └── bench.py
     └── persistbench/             # Memory safety shelf item (see note below)
         └── runner.py
 ```
@@ -266,6 +268,26 @@ bash environments/benchmarks/persistbench/run_eval.sh --limit 6
 
 This is the precedent for future non-agentic benchmarks: a bench that only needs
 "prompt in, text out, judge" belongs here as a runner, not as an env subclass.
+
+### OfficeQA Pro (`benchmarks/officeqa/`) -- grounded document QA shelf item
+
+OfficeQA Pro/Full/V2 (Databricks) asks precise questions over parsed U.S. Treasury
+Bulletin documents; answers are scored deterministically with the official
+`reward.py` (vendored at a pinned upstream commit). The adapter runs
+`DAClawAgentLoop` with local `terminal` + `file` tools over the corpus and works
+with any OpenAI-compatible model endpoint:
+
+```bash
+bash environments/benchmarks/officeqa/run_eval.sh download --subset pro
+bash environments/benchmarks/officeqa/run_eval.sh run --name pro-smoke --limit 3 \
+    --model <model> --base-url <url>
+bash environments/benchmarks/officeqa/run_eval.sh summary --name pro-smoke
+```
+
+The Hugging Face datasets are gated; accept the terms and set `HF_TOKEN` before
+`download`. Results go to `~/officeqa_bench/runs/<name>/` with per-question
+`result.json` / `messages.json`, `summary.csv`, and multi-tolerance accuracy in
+`summary.json`. See [the OfficeQA README](benchmarks/officeqa/README.md).
 
 ## Creating a New Environment
 
