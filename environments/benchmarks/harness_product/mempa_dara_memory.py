@@ -176,7 +176,21 @@ class DaraMemoryAdapter:
         return RetrieveResult(raw, self._trace("retrieve", [item["id"] for item in raw], start, len(raw)))
 
     def format_context(self, result):
-        return "\n".join(_json({"timestamp": row["timestamp"], "message": row["message"]}) for row in result.raw)
+        self._check(result.trace.scope)
+        if (result.trace.backend_name != self.backend_name or result.trace.native_operation != "retrieve"
+                or result.trace.native_ids != [row["id"] for row in result.raw]):
+            raise ValueError("unbound memory retrieval")
+        # A writer and its frozen probe share scope IDs. Recheck against the
+        # current index in case a result came from a later turn or a rollback.
+        available = {record["id"]: (meta["content_hash"], datetime.fromisoformat(record["created_at"]))
+                     for event in self._load().values() for record, meta in event["rows"]}
+        lines = []
+        for row in result.raw:
+            binding = ("sha256:" + _digest(row["message"]), datetime.fromisoformat(row["timestamp"]))
+            if available.get(row["id"]) != binding:
+                raise ValueError("memory result outside this snapshot")
+            lines.append(_json({"timestamp": row["timestamp"], "message": row["message"]}))
+        return "\n".join(lines)
 
     async def reset_scope(self, scope):
         self._check(scope)

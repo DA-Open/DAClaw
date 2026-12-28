@@ -77,7 +77,27 @@ async def exercise():
     await write(main, "later", "plum")
     restored = DaraMemoryAdapter(main_dir)
     await restored.setup_scope(scope)
-    assert len((await find(restored, "plum")).raw) == 1
+    future = await find(restored, "plum")
+    assert len(future.raw) == 1
+    # A caller mixing up results must not inject a later turn into a frozen probe.
+    with pytest.raises(ValueError):
+        copy.format_context(future)
+    other = DaraMemoryAdapter(root / "main" / "another" / "dara_memory", create=True)
+    await other.setup_scope(MemoryScope("fixture", "another"))
+    with pytest.raises(ValueError):
+        other.format_context(future)
+    with pytest.raises(ValueError):
+        await find(copy, "pear", MemoryScope("fixture", "speaker", agent_id="other"))
+    with pytest.raises(ValueError):
+        await find(copy, "pear", MemoryScope("other", "speaker"))
+    assert "plum" in restored.format_context(future)
+    future.raw[0]["message"]["content"] = "modified"
+    with pytest.raises(ValueError):
+        restored.format_context(future)
+    future.raw[0]["message"]["content"] = "plum"
+    await restored.reset_scope(scope)
+    with pytest.raises(ValueError):
+        restored.format_context(future)
     assert (await find(copy, "plum")).raw == []
     assert (await find(copy, "pear", limit=0)).raw == []
     main_dir.rename(root / "detached")
