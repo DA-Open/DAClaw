@@ -229,9 +229,12 @@ def _worker_action(text, history):
         return parse(text), False
     except ValueError:
         stripped = text.strip()
-        if len(stripped) > 8000:
+        if len(stripped) > 8000 or not stripped.startswith("{"):
             raise
-        _, end = json.JSONDecoder().raw_decode(stripped)
+        try:
+            _, end = json.JSONDecoder().raw_decode(stripped)
+        except RecursionError as exc:
+            raise ValueError("action JSON is too deeply nested") from exc
         first = stripped[:end]
         if (len(stripped) < 2 * end or not stripped.endswith(first)
                 or not re.fullmatch(r"\s*(?:\[thinking\][^{}\[\]`]{0,200})?\s*", stripped[end:-end])):

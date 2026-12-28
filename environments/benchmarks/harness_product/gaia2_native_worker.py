@@ -247,19 +247,25 @@ def _combine_windows(window, source, args, windows, collections):
     start, end = meta["range"]
     total = meta["total"]
     ranges = {}
-    for identifier, (signature, previous) in reversed(windows.items()):
-        if signature != query:
-            continue
-        if previous["total"] != total:
-            break
+    matching = [key for key, (signature, _) in windows.items() if signature == query]
+    for identifier in reversed(matching):
+        previous = windows[identifier][1]
         left, right = previous["range"]
-        if left < end and right > start:
-            lo, hi = max(left, start), min(right, end)
-            if rows[lo-start:hi-start] != collections[identifier][0][lo-left:hi-left]:
-                ranges.clear()
-                break
-        elif left < right:
-            ranges.setdefault((left,right), identifier)
+        lo, hi = max(left, start), min(right, end)
+        changed = previous["total"] != total
+        if not changed and lo < hi:
+            # JSON distinguishes booleans from integers even where Python equality does not.
+            before = collections[identifier][0][lo - left:hi - left]
+            after = rows[lo - start:hi - start]
+            changed = json.dumps(before, sort_keys=True) != json.dumps(after, sort_keys=True)
+        if changed:
+            # Keep snapshots readable by ID, but never stitch these older pages into a later scan.
+            for old in matching:
+                del windows[old]
+            ranges.clear()
+            break
+        if lo >= hi and left < right:
+            ranges.setdefault((left, right), identifier)
     # A newly fetched gap can bridge two prior windows. Never concatenate across a gap.
     while rows:
         touching = [(i,j) for i,j in ranges if (j == start or i == end)
@@ -352,7 +358,8 @@ def _group_sum(rows, fields, option):
     groups = {}
     for row in rows:
         key, value = (row.get(name) for name in fields)
-        if not isinstance(key,str) or type(value) not in (int,float) or not math.isfinite(value):
+        if (not isinstance(key, str) or type(value) not in (int, float)
+                or (type(value) is float and not math.isfinite(value))):
             raise _ResultReadError("invalid_group", "All group labels must be text and all measures numeric.")
         if option:
             try:
@@ -363,7 +370,8 @@ def _group_sum(rows, fields, option):
             raise _ResultReadError("invalid_group", "Empty group label. Inspect source values.")
         groups.setdefault(key,[]).append(value)
     try:
-        return [{fields[0]:key, fields[1]:math.fsum(values)} for key,values in groups.items()]
+        return [{fields[0]: key, fields[1]: sum(values) if all(type(v) is int for v in values)
+                 else math.fsum(values)} for key, values in groups.items()]
     except OverflowError as exc:
         raise _ResultReadError("invalid_group", "Cannot represent the sum.") from exc
 
@@ -553,10 +561,10 @@ def _live_agent(public, channel, thread, apps, emit, max_steps=10, *, judge=None
                 and row["content"] != public]
 
     def invalidate(app=None):
+        windows.clear()
         for identifier, ref in tuple(refs.items()):
             if app is None or ref["source"].partition(".")[0] == app:
                 del refs[identifier], collections[identifier]
-                windows.pop(identifier, None)
 
     def clock_fields():
         if not _CLOCK.is_file():
@@ -596,6 +604,7 @@ def _live_agent(public, channel, thread, apps, emit, max_steps=10, *, judge=None
                 blocked = "request_changed" if before else "snapshot_unavailable"
                 result = _read_error(blocked, "No operation ran. Reconfirm the request and refresh the source.")
             elif action == "finish":
+                windows.clear()
                 text = args.get("answer")
                 if set(args) != {"answer"} or not isinstance(text, str) or len(text) > 1800:
                     raise ValueError("invalid user response")
@@ -625,6 +634,7 @@ def _live_agent(public, channel, thread, apps, emit, max_steps=10, *, judge=None
             elif action == "wait":
                 if args:
                     raise ValueError("wait takes no arguments")
+                windows.clear()
                 time.sleep(4)
                 result = {"waited": True}
             else:

@@ -1,5 +1,7 @@
 """Unrelated warehouse fixtures for window scope, decision repair and output reservations."""
+from io import BytesIO
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -86,3 +88,74 @@ def test_warehouse_group_by_is_bounded_to_requested_filtered_projection():
     rows[0]["kg"]=None
     with pytest.raises(worker._ResultReadError):
         worker._result_page(source,args)
+
+
+def test_conflicting_short_refresh_invalidates_older_prefix_for_future_pages():
+    windows, views = {}, {}
+
+    def fetch(start, values):
+        key = f"r{len(views)}"
+        window = ([{"v": value} for value in values],
+                  {"range": [start, start + len(values)], "total": 4})
+        rows, windows[key] = worker._combine_windows(
+            window, "stock.list", {"offset": start, "limit": len(values)}, windows, views)
+        views[key] = rows, {"v"}
+        return [r["v"] for r in rows], windows[key][1]["range"]
+
+    fetch(0, [1, 2])
+    fetch(0, [9])
+    # The latest refresh contradicts the old prefix. Row 1 must be fetched again.
+    assert fetch(2, [3, 4]) == ([3, 4], [2, 4])
+    assert fetch(1, [8]) == ([9, 8, 3, 4], [0, 4])
+    assert views["r0"][0][0]["v"] == 1
+
+
+def test_group_sum_preserves_exact_integer_order_and_rejects_numeric_overflow():
+    rows = [{"lot": "A", "qty": 2**53}, {"lot": "B", "qty": 2**53}, {"lot": "B", "qty": 1}]
+    source = {"r1": (rows, {"lot", "qty"})}
+    args = dict(result_id="r1", fields=["lot", "qty"], group_sum={}, order_by="qty",
+                descending=True, page_index=0, page_limit=2)
+    result, _ = worker._result_page(source, args)
+    assert result["items"][0] == {"lot": "B", "qty": 2**53 + 1}
+    rows.extend([{"lot": "B", "qty": 10**400}, {"lot": "B", "qty": 0.5}])
+    with pytest.raises(worker._ResultReadError):
+        worker._result_page(source, args)
+
+
+def test_deep_invalid_action_uses_normal_format_recovery():
+    with pytest.raises(ValueError):
+        product._worker_action("[" * 3000 + "]" * 3000, [])
+
+
+@pytest.mark.parametrize("barrier", [None, "wait", "finish"])
+def test_worker_combines_only_uninterrupted_native_reads(monkeypatch, barrier):
+    requests = [{"name": "stock.list", "arguments": {"offset": 0}, "scan_windows": True}]
+    if barrier:
+        requests.append({"name": barrier, "arguments": {"answer": "Update"} if barrier == "finish" else {}})
+    requests.extend([
+        {"name": "stock.list", "arguments": {"offset": 1}, "scan_windows": True},
+        {"name": "read_result", "arguments": {"result_id": "r2", "fields": ["lot", "qty"],
+                                              "group_sum": {}, "page_index": 0, "page_limit": 1}},
+    ])
+    wire = BytesIO(b"".join(json.dumps(item).encode() + b"\n" for item in requests))
+    monkeypatch.setattr(worker.sys, "stdin", SimpleNamespace(buffer=wire))
+    schema = [{"command": "list", "oracle_function": "stock_list",
+               "parameters": [{"name": "offset", "type": "integer", "required": True}]}]
+    monkeypatch.setattr(worker.subprocess, "check_output", lambda *a, **kw: json.dumps(schema))
+    monkeypatch.setattr(worker.time, "sleep", lambda _: None)
+    events, observed = [], []
+    monkeypatch.setattr(worker, "_jsonl", lambda _: list(events))
+
+    def execute(argv):
+        i = len(events)
+        assert argv == ["stock", "list", f"--offset={i}"]
+        events.append({"fn": "stock_list", "w": False})
+        return {"data": {"rows": [{"lot": "A", "qty": i + 1}], "range": [i, i + 1], "total": 2}}
+
+    monkeypatch.setattr(worker, "_cli_result", execute)
+    channel = SimpleNamespace(events_jsonl_path="fixture", read_notifications=lambda: [], send_response=lambda _: None)
+    thread = SimpleNamespace(is_alive=lambda: True, join=lambda timeout: None)
+    worker._live_agent("Inventory", channel, thread, {"stock"}, observed.append)
+    assert len(events) == 2 and observed[-1]["read_verified"]
+    assert json.loads(observed[-2]["observation"])["source_window"]["range"] == [int(bool(barrier)), 2]
+    assert json.loads(observed[-1]["observation"])["items"] == [{"lot": "A", "qty": 2 if barrier else 3}]
