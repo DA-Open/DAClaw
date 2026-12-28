@@ -32,6 +32,7 @@ export default function ResearchWorkbenchSetup({ board, client, pick, copy: t, c
   pending?: Plan; rememberPlan: (plan: Plan | null) => void;
 }) {
   const [suiteId, setSuiteId] = useState(pending?.suite ?? "");
+  const [partition, setPartition] = useState("ambiguity");
   const [profile, setProfile] = useState(board.default_profile ?? "");
   const [effort, setEffort] = useState(board.effort ?? "low");
   const [inspection, setInspection] = useState<Inspection>();
@@ -87,6 +88,7 @@ export default function ResearchWorkbenchSetup({ board, client, pick, copy: t, c
     stop();
     resetConfirmation();
     setSuiteId(value);
+    setPartition("ambiguity");
     setInspection(undefined);
     setFolder(undefined);
     setDestination(undefined);
@@ -138,16 +140,32 @@ export default function ResearchWorkbenchSetup({ board, client, pick, copy: t, c
     setAmount("1");
   }
 
+  async function inspectFolder(ref: string, split: string, signal: AbortSignal) {
+    if (!suite) return;
+    setInspection(undefined);
+    resetConfirmation();
+    const gaia = suite.suite === "gaia2-cli";
+    const next = await client.write<Inspection>(workbenchPath, "POST", {
+      action: "inspect", suite: suite.suite, dataset_ref: ref, ...(gaia ? { partition: split } : {}),
+    }, undefined, signal);
+    if (signal.aborted) return;
+    if (gaia && next.split !== split) return setError(t.invalid);
+    acceptInspection(next);
+  }
+
+  function changePartition(value: string) {
+    stop();
+    resetConfirmation();
+    setPartition(value);
+    if (inspection) void run("dataset", signal => inspectFolder(inspection.dataset_ref, value, signal));
+  }
+
   function pickDataset() {
     if (!suite) return;
     void run("dataset", async signal => {
       const selected = await pick("dataset");
       if (!selected || signal.aborted) return;
-      setInspection(undefined);
-      resetConfirmation();
-      const next = await client.write<Inspection>(workbenchPath, "POST",
-        { action: "inspect", suite: suite.suite, dataset_ref: selected.ref }, undefined, signal);
-      if (!signal.aborted) acceptInspection(next);
+      await inspectFolder(selected.ref, partition, signal);
     });
   }
 
@@ -165,12 +183,13 @@ export default function ResearchWorkbenchSetup({ board, client, pick, copy: t, c
     void run("prepare", async signal => {
       const next = await client.write<Plan>(workbenchPath, "POST", {
         action: "prepare", suite: suite.suite, dataset_ref: inspection.dataset_ref, offset, count,
+        ...(suite.suite === "gaia2-cli" ? { partition } : {}),
         ...(selected ? { profile_id: selected.id, effort } : {}),
         ...(folder ? { output_ref: folder.ref } : {}),
       }, undefined, signal);
       if (signal.aborted) return;
       setConfirmed(false);
-      if (!hasDestination(next) || next.offset !== offset || next.planned !== count
+      if (!hasDestination(next) || next.split !== inspection.split || next.offset !== offset || next.planned !== count
           || (selected?.source === "account" && next.profile_id !== selected.id)) {
         setError(t.invalid);
         return;
@@ -260,6 +279,12 @@ export default function ResearchWorkbenchSetup({ board, client, pick, copy: t, c
         <option value="">{t.chooseSuite}</option>
         {board.benchmarks?.map(option => <option key={option.suite} value={option.suite}>{displayName(option.label)}</option>)}
       </select></label>
+      {suiteId === "gaia2-cli" && <label className="dara-workbench-field">{t.gaia2Partition}
+        <select value={partition} disabled={Boolean(busy)} onChange={event => changePartition(event.target.value)}>
+          {["ambiguity", "execution", "search", "adaptability", "time"].map(name =>
+            <option key={name} value={name}>{name}</option>)}
+        </select>
+      </label>}
       <div className="dara-workbench-setting">
         <div><strong>{t.dataset}</strong><small>{displayName(inspection?.label, t.noDataset)}{inspection && <> · {displayName(inspection.split)}</>}</small>
           {inspection && <small>{t.availableScope} {pair(inspection.available, inspection.total)}</small>}</div>

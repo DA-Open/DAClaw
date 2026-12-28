@@ -17,7 +17,7 @@ from uuid import uuid4
 from .evaluation_profile import FORMAL_EFFORT, FORMAL_MODEL as _MODEL
 from .research_evaluation_runner import _office, _root, _stop
 from .research_benchmarks import (PERSONAL, SAMPLES, SELECTED_APPWORLD_CALLS, check_files, checked_case_id, input_scope,
-                                  selected_sample, spider_replay_available)
+                                  gaia2_case, selected_sample, spider_replay_available)
 from .research_assessment import FAILURES, GRADERS, assessment_kind, pending, project
 
 
@@ -351,6 +351,11 @@ def _sample_receipt(output, suite, result, case_id=None):
     fingerprint = sha256(evidence).hexdigest()
     if info.get("submission_sha256") != fingerprint:
         raise ValueError("sample digest mismatch")
+    if suite == "gaia2-cli":
+        report = _document(evidence)
+        if ((report.get("partition"), report.get("scenario_id")) != gaia2_case(spec.task)
+                or report.get("status") != "submitted" or report.get("model_calls") != calls):
+            raise ValueError("unbound Gaia2-CLI sample submission")
     if suite == "miulife" and not miulife_submission_matches(_document(evidence), spec.task, calls):
         raise ValueError("unbound MiuLife sample submission")
     if suite in ("pare", "halo"):

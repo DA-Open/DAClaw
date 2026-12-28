@@ -22,7 +22,7 @@ _FAILURES = {
     "agentabstain": "缺少完整且校验通过的笔记配对材料。",
     "appworld": "缺少可读的 AppWorld 开发集索引或模拟数据。",
     "gaia": "需选择已获授权且可读的 GAIA 验证集。",
-    "gaia2-cli": "缺少可读且校验通过的 Gaia2 ambiguity 数据。",
+    "gaia2-cli": "缺少可读且校验通过的 Gaia2-CLI 所选分区数据。",
     "miulife": "缺少可读且校验通过的 MiuLifeBench Lite 源包。",
     "tau2": "缺少可读且校验通过的 tau2 英语零售源包。",
 }
@@ -163,21 +163,23 @@ def _agentabstain(folder):
                      reason="仅支持已绑定的笔记组件配对，待接原生 MCP 判分。")
 
 
-def _gaia2(folder):
+def _gaia2(folder, partition):
     from .gaia2_native_assets import REVISION
     from .gaia2_native_data import PARTITIONS, public_ids
 
-    name = "hf/data/ambiguity-test-00000-of-00001.parquet"
+    name = f"hf/data/{partition}-test-00000-of-00001.parquet"
     path = _input(folder, name)
-    pin = PARTITIONS["ambiguity"]
+    pin = PARTITIONS[partition]
     verify_hash(path, pin)
     ids = _ids(public_ids(path))
+    if partition != "ambiguity":
+        ids = tuple(f"{partition}/{value}" for value in ids)
     assets = f"filesystem-{REVISION}"
     files = (name,)
     if (folder / assets).is_dir():
         _input(folder, assets, directory=True)
         files += (assets,)
-    return TaskIndex(_SPLITS["gaia2-cli"], ids, len(ids), files, pins={name: pin},
+    return TaskIndex(partition, ids, len(ids), files, pins={name: pin},
                      reason="需已校验的 Gaia2-CLI 源包、Linux 环境及场景时钟；文件场景还需同版本素材。")
 
 
@@ -249,13 +251,19 @@ _DISCOVER = {"agentabstain": _agentabstain, "appworld": _appworld, "gaia": _gaia
              "gaia2-cli": _gaia2, "miulife": _miulife, "tau2": _tau2}
 
 
-def discover(suite: str, folder: Path) -> TaskIndex:
+def discover(suite: str, folder: Path, *, partition=None) -> TaskIndex:
     """Return static IDs and snapshot inputs, without starting a runner."""
+    from .gaia2_native_data import PARTITIONS
+
+    if partition is not None and (suite != "gaia2-cli" or partition not in PARTITIONS):
+        raise ValueError("unsupported benchmark partition")
     reader = _DISCOVER.get(suite)
     if reader is None:
         return TaskIndex("", (), 0, reason="当前套件没有跨应用批量索引。")
     try:
         folder = folder.resolve(strict=True)
+        if suite == "gaia2-cli":
+            return reader(folder, partition or _SPLITS[suite])
         return reader(folder)
     except (BadZipFile, ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError):
-        return TaskIndex(_SPLITS[suite], (), 0, reason=_FAILURES[suite])
+        return TaskIndex(partition or _SPLITS[suite], (), 0, reason=_FAILURES[suite])

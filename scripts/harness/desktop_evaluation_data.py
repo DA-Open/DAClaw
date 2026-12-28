@@ -74,7 +74,12 @@ def locate(grant, suite):
     return grant
 
 
-def discover(suite, folder):
+def discover(suite, folder, *, partition=None):
+    if partition is not None:
+        if suite != "gaia2-cli":
+            raise ValueError("unexpected partition")
+        from environments.benchmarks.harness_product import batch_action
+        return batch_action.discover(suite, folder, partition=partition)
     group = describe(suite)[1]
     if group == "data":
         from environments.benchmarks.harness_product import batch_data as adapter

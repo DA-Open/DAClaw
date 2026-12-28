@@ -48,7 +48,11 @@ def _memory_score(folder, case, answer, dest):
 
 def _native(suite, case, evidence):
     if suite == "gaia2-cli":
-        _require(evidence["scenario_id"] == case and evidence["status"] == "submitted")
+        from harness.research_benchmarks import gaia2_case
+
+        partition, scenario = gaia2_case(case)
+        _require(evidence["scenario_id"] == scenario and evidence["status"] == "submitted"
+                 and evidence.get("partition", "ambiguity") == partition)
         native = evidence["native"]
         if native.get("graded") is not True or native.get("soft_checks_without_model"):
             return None

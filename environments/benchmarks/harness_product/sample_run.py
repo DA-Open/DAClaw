@@ -8,7 +8,7 @@ import time
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
-from harness.research_benchmarks import PERSONAL, SAMPLES, selected_sample
+from harness.research_benchmarks import PERSONAL, SAMPLES, gaia2_case, selected_sample
 from harness.research_evaluation_formal import miulife_submission_matches
 from .product import FORMAL_MODEL, digest, formal_config, run_case, track_attempts, write_json
 from .trial import run_metadata
@@ -120,11 +120,14 @@ async def generate(suite, bank, out, spec):
     if suite == "gaia2-cli":
         from .gaia2_native_product import solve
         assets = bank / "official/gaia2-cli/filesystem-132e26376f5e963bb59f64bcccdd02188cb08dee"
-        await solve(bank, out, "ambiguity", spec.task, Path(os.environ["DARA_EVAL_GAIA2_CLOCK"]),
+        partition, scenario = gaia2_case(spec.task)
+        await solve(bank, out, partition, scenario, Path(os.environ["DARA_EVAL_GAIA2_CLOCK"]),
                     assets if assets.is_dir() else None, os.environ["DARA_EVAL_GAIA2_PYTHON"], spec.calls,
                     bind_public_comparisons=True)
         result = read(out / "run.json")
-        return result["model_calls"], result["status"] == "submitted" and result["scenario_id"] == spec.task, "run.json"
+        verified = (result["status"] == "submitted" and result["scenario_id"] == scenario
+                    and result.get("partition") == partition)
+        return result["model_calls"], verified, "run.json"
     if suite in {"gaia", "datascibench"}:
         return await _text_only(suite, bank, out, spec)
     if suite in {"longmemeval", "memoryagentbench"}:
