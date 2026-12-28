@@ -186,3 +186,25 @@ def test_local_source_preview_preserves_base_and_does_not_claim_release(tmp_path
     path.write_text(json.dumps(source))
     (tmp_path / "benchmark-revision.txt").write_text("a" * 40)
     assert not runner._packaged()
+
+
+def test_gaia2_receipt_rejects_same_id_from_another_partition(tmp_path):
+    suite = "gaia2-cli"
+    _write_run(tmp_path, suite, dict(partition="execution", scenario_id=SAMPLES[suite].task,
+                                    status="submitted", model_calls=1))
+    with pytest.raises(ValueError, match="unbound Gaia2"):
+        formal._sample_receipt(tmp_path, suite, formal._receipt(suite))
+
+
+def test_partition_request_is_restricted_to_registered_gaia2_splits():
+    from pydantic import TypeAdapter, ValidationError
+    from harness.api.research_evaluations import Action
+
+    schema = TypeAdapter(Action)
+    for operation in ("inspect", "prepare"):
+        body = dict(action=operation, suite="gaia2-cli", dataset_ref="dir_" + "a" * 32)
+        assert schema.validate_python(body).partition is None
+        assert schema.validate_python(dict(body, partition="search")).partition == "search"
+        for invalid in (dict(partition="unknown"), dict(suite="gaia", partition="search")):
+            with pytest.raises(ValidationError):
+                schema.validate_python(body | invalid)

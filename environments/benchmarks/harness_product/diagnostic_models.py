@@ -45,3 +45,20 @@ def model_receipt(requested, response, *, direct=False):
             receipt["matched"] = True
         receipt["version_verified"] = receipt["matched"] and expected in (reported, receipt.get("resolved"))
     return receipt
+
+
+def judge_model_receipt(requested, response):
+    """The independent judge requests provider/model. Relays may return a bare resolved build."""
+    provider, name = requested.split("/")
+    expected = _PINNED.get(name, name)
+    data = response if isinstance(response, dict) else {}
+    reported = _identifier(data.get("model"))
+    qualified = f"{provider}/{expected}"
+    matched = reported == qualified
+    receipt = {"requested": requested, "expected": expected, "reported": reported}
+    if "resolved_model" in data:
+        resolved = _identifier(data["resolved_model"])
+        receipt["resolved"] = resolved
+        matched = reported in (requested, qualified) and resolved in (expected, qualified)
+    receipt["matched"] = matched
+    return receipt

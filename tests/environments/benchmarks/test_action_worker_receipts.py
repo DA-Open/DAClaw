@@ -96,3 +96,14 @@ async def test_action_receipts_keep_task_bound_capabilities_on_success_and_failu
     assert [(row["requested_capability"], row["effective_capability"]) for row in receipts] == [
         (row.get("requested_capability"), row.get("effective_capability")) for row in task_rows]
     assert "receipt-canary-must-not-be-copied" not in json.dumps(report)
+
+
+def test_failed_checks_only_include_public_failure_codes():
+    from environments.benchmarks.harness_product.product import failed_checks
+
+    row = {"verification": [{"checks": [
+        {"id": "result_schema", "status": "failed", "reason": "summary", "evidence_refs": ["private"]},
+        {"id": "coverage", "status": "passed", "detail": "private"},
+    ]}]}
+    assert failed_checks(row) == [{"id": "result_schema", "reason": "summary"}]
+    assert failed_checks({}) == []

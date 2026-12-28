@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from zipfile import ZipFile
 
+MAX_DIAGNOSTIC_CALLS = 48
 SOURCE_COMMIT = "e51adc1c22a5fd3a1f047292fe13b4024f28dfbe"
 DATA_REVISION = "240ac47bfc62b24c934f95d014ffa5a3cab8b04c"
 _SOURCE_SHA = "0ad6554fb4d7ae255927d534fc7bf293c2c9d78491561243ff5e710f1f356921"

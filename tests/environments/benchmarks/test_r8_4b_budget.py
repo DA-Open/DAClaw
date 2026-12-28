@@ -57,3 +57,16 @@ async def test_shared_loop_retries_known_non_commit_only(committed):
         with pytest.raises(Unconfirmed):
             await call
         assert len(seen) == 1
+
+
+@pytest.mark.asyncio
+async def test_gaia_explicit_extended_budget_allows_recovery_without_crediting_invalid_actions(monkeypatch, tmp_path):
+    bad = action("inventory.remove", item_id="old") | {"goal": "undeclared"}
+    decisions = [bad, action("inventory.remove", item_id="old"), action("inventory.list", **FILTER),
+                 page(count=2), action("inventory.retain", item_id="best"), action("finish", answer="Done.")]
+    run, calls, _ = await exercise(monkeypatch, tmp_path, decisions, cap=24)
+    assert run["max_calls"] == 24 and run["model_calls"] == 6 and run["status"] == "submitted"
+    assert run["steps"][0]["rejection_stage"] == "goal_binding"
+    assert [name for name, _ in calls].count("inventory.remove") == 1
+    with pytest.raises(ValueError, match="48"):
+        await exercise(monkeypatch, tmp_path / "over", [], cap=49)

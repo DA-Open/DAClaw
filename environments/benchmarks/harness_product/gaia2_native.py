@@ -10,10 +10,10 @@ import subprocess
 import sys
 
 if __package__:
-    from .gaia2_native_data import CLOCK_SHA, DATA_REVISION, PARTITIONS, SOURCE_COMMIT
+    from .gaia2_native_data import CLOCK_SHA, DATA_REVISION, MAX_DIAGNOSTIC_CALLS, PARTITIONS, SOURCE_COMMIT
     from .gaia2_native_data import dataset_path, public_ids, source_path, verify_hash
 else:
-    from gaia2_native_data import CLOCK_SHA, DATA_REVISION, PARTITIONS, SOURCE_COMMIT
+    from gaia2_native_data import CLOCK_SHA, DATA_REVISION, MAX_DIAGNOSTIC_CALLS, PARTITIONS, SOURCE_COMMIT
     from gaia2_native_data import dataset_path, public_ids, source_path, verify_hash
 
 _SCENARIO_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}")
@@ -123,6 +123,8 @@ def main():
     serve.add_argument("--scenario", required=True)
     serve.add_argument("--clock-library", type=Path, required=True)
     serve.add_argument("--assets", type=Path)
+    serve.add_argument("--diagnostic-judge", action="store_true")
+    serve.add_argument("--max-steps", type=int, default=10, choices=range(1, MAX_DIAGNOSTIC_CALLS + 1))
     args = parser.parse_args()
     if args.action == "list":
         print(json.dumps(list_tasks(args.root, args.partition), indent=2))
@@ -135,7 +137,9 @@ def main():
         data = dataset_path(args.root, args.partition).resolve()
         source = source_path(args.root)
         assets = args.assets.resolve(strict=True) if args.assets else None
-        argv = [*_sandbox(data, source, clock, assets), args.scenario, "agent", "1"]
+        argv = [*_sandbox(data, source, clock, assets), args.scenario, "agent", "1", str(args.max_steps)]
+        if args.diagnostic_judge:
+            argv.append("diagnostic-judge")
         os.execve(argv[0], argv, {"PATH": "/usr/bin:/bin"})
     if args.output and (args.output.exists() or args.output.is_symlink()):
         parser.error("use a fresh receipt path")

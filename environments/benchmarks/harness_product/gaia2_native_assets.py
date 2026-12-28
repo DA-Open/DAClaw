@@ -1,9 +1,16 @@
-"""Restore the pinned public Gaia2 backing files without credentials."""
+"""Restore a verified, pinned Gaia2 public filesystem without credentials.
+
+Obtain --manifest as JSON using DATASET_API. Use separate directories for an
+existing cache (--source), restored files (--output), and resumable downloads
+(--staging). --report is a path for local verification, not agent input.
+This only verifies the published files. Keep scenario-specific checks for
+unpublished or missing cloud-drive references.
+"""
 
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from hashlib import file_digest, sha1
+from hashlib import file_digest, sha1, sha256
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -13,22 +20,24 @@ import time
 from urllib.parse import quote
 
 REVISION = "132e26376f5e963bb59f64bcccdd02188cb08dee"
-_MANIFEST_SHA = "63e3c34bb6a15bf36ebbe0941a7ad49e57b60405e6f984bac819580dd91c9812"
+DATASET_API = ("https://huggingface.co/api/datasets/meta-agents-research-environments/"
+               f"gaia2_filesystem/revision/{REVISION}?blobs=true")
+_INVENTORY_SHA = "bdba128aaabaa78f014b7d4a7196a1c4a2aaf87f5eac480450fd13e726e75903"
 _ORIGIN = "https://huggingface.co/datasets/meta-agents-research-environments/gaia2_filesystem/resolve/"
 
 
 def manifest_rows(path):
-    with path.open("rb") as stream:
-        if file_digest(stream, "sha256").hexdigest() != _MANIFEST_SHA:
-            raise ValueError("unexpected Gaia2 filesystem manifest SHA256")
-        stream.seek(0)
-        manifest = json.load(stream)
+    manifest = json.loads(path.read_bytes())
     if manifest["sha"] != REVISION:
         raise ValueError("unexpected Gaia2 filesystem revision")
     rows = [row for row in manifest["siblings"] if row["rfilename"].startswith("demo_filesystem/")]
-    names = {row["rfilename"] for row in rows}
-    if len(rows) != 294 or len(names) != len(rows):
-        raise ValueError("unexpected Gaia2 filesystem manifest inventory")
+    # Download counts, card metadata and JSON formatting can change at a
+    # fixed revision. Bind the complete set of names, sizes and content IDs.
+    identities = sorted((row["rfilename"], row["size"], row.get("lfs", {}).get("sha256"), row["blobId"])
+                        for row in rows)
+    encoded = json.dumps(identities, separators=(",", ":")).encode()
+    if sha256(encoded).hexdigest() != _INVENTORY_SHA:
+        raise ValueError("unexpected Gaia2 filesystem inventory")
     return rows
 
 
@@ -36,7 +45,7 @@ def verified(path, row):
     if not path.is_file() or path.stat().st_size != row["size"]:
         return False
     with path.open("rb") as stream:
-        if "lfs" in row:
+        if row.get("lfs"):
             actual = file_digest(stream, "sha256").hexdigest()
             return actual == row["lfs"]["sha256"]
         git_digest = sha1(f"blob {row['size']}\0".encode())
@@ -108,6 +117,13 @@ def restore(manifest, source, output, staging, *, seconds=240, curl=None):
         return max(sizes, default=0)
 
     pending = [row for row in rows if row["rfilename"] not in present]
+    # On Windows resolving a missing path while another worker creates
+    # its parents can look like a link traversal. Stabilize the directory
+    # tree first, then keep the worker's checks on the actual file paths.
+    for row in pending:
+        name = row["rfilename"]
+        stage_path(name).parent.mkdir(parents=True, exist_ok=True)
+        _within(output, name).parent.mkdir(parents=True, exist_ok=True)
     pending.sort(key=lambda row: row["size"] - initial_partial(row))
 
     def fetch(row):
@@ -115,7 +131,6 @@ def restore(manifest, source, output, staging, *, seconds=240, curl=None):
         stage = stage_path(name)
         target = _within(output, name)
         old_partial = _within(source, name + ".partial")
-        stage.parent.mkdir(parents=True, exist_ok=True)
         if old_partial.is_file() and old_partial.stat().st_size == initial_partial(row) and not stage.exists():
             shutil.copyfile(old_partial, stage)
         attempts = []
@@ -132,7 +147,6 @@ def restore(manifest, source, output, staging, *, seconds=240, curl=None):
             query = "" if attempt == 0 else "?download=true"
             attempts.append(_fetch(curl, row, stage, min(remaining - 2, 18), resume, query))
         if verified(stage, row):
-            target.parent.mkdir(parents=True, exist_ok=True)
             temporary = target.with_suffix(target.suffix + ".gaia2-install")
             shutil.copyfile(stage, temporary)
             temporary.replace(target)

@@ -344,20 +344,24 @@ class DesktopEvaluations:
         board["results"] = [item.public(desktop) for item in rows]
         return board
 
-    def _index(self, suite, ref):
+    def _index(self, suite, ref, partition=None):
         if suite not in SUITES:
             raise InvalidRequest("请选择已登记的评测。")
         folder = locate(self._get("dataset", ref), suite)
-        key = suite, ref, folder
+        key = suite, ref, folder, partition
         if self._inspection and self._inspection[0] == key:
             return folder, self._inspection[1]
-        index = discover(suite, folder.checked())
+        path = folder.checked()
+        if partition is None:
+            index = discover(suite, path)
+        else:
+            index = discover(suite, path, partition=partition)
         folder.checked()
         self._inspection = (key, index) if index.ids else None
         return folder, index
 
-    def _inspect(self, suite, ref):
-        folder, index = self._index(suite, ref)
+    def _inspect(self, suite, ref, partition=None):
+        folder, index = self._index(suite, ref, partition)
         _, _, calls = describe(suite)
         deps, reason = self._dependencies(suite) if index.ids else ({}, index.reason)
         summary = dict(suite=suite, dataset_ref=ref, label=folder.path.name, split=index.split,
@@ -367,8 +371,8 @@ class DesktopEvaluations:
             summary["reason"] = reason
         return summary
 
-    def _prepare(self, suite, dataset_ref, output_ref, offset, count, source, binding):
-        folder, index = self._index(suite, dataset_ref)
+    def _prepare(self, suite, dataset_ref, output_ref, offset, count, source, binding, partition=None):
+        folder, index = self._index(suite, dataset_ref, partition)
         deps, reason = self._dependencies(suite)
         if not index.ids or reason:
             raise InvalidRequest(reason or index.reason or "未找到可运行的题目。")
@@ -426,7 +430,7 @@ class DesktopEvaluations:
                     ref = self.grant("dataset", str(path))["ref"]
                     return await asyncio.to_thread(self._inspect, suite, ref)
                 if action == "inspect":
-                    return await asyncio.to_thread(self._inspect, suite, args["dataset_ref"])
+                    return await asyncio.to_thread(self._inspect, suite, args["dataset_ref"], args.get("partition"))
                 if action == "prepare":
                     choices, default = await self._choices()
                     pick = args.get("profile_id")
@@ -446,7 +450,7 @@ class DesktopEvaluations:
                         _, key = await self._credential()
                         binding = sha256(key.encode()).hexdigest() if key else ""
                     plan = await asyncio.to_thread(self._prepare, suite, args["dataset_ref"], args.get("output_ref"),
-                                                   args["offset"], args["count"], source, binding)
+                                                   args["offset"], args["count"], source, binding, args.get("partition"))
                     # The pinned profile is authoritative. Both direct routes use the fixed OpenAI endpoint.
                     plan.public.update(model=selected["model"], effort=effort,
                                        recipient=pinned["recipient"] if account else "api.openai.com")
