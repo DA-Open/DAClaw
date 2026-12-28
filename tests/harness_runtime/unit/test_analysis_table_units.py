@@ -71,6 +71,8 @@ async def test_units_follow_each_period_and_ingredient(style, source, display):
     ("mass（公斤）", "{{n}}", True),
     ("mass（克）", "{{n}}", False),
     ("mass [g]", "**{{n}}** kg", False),
+    ("mass [g]", "*{{n}} kg*", False),
+    ("mass [g]", "*Limit: {{n}}*", True),
     ("mass (kg) | mass_unit", "{{n}} kg | g", False),
     ("mass (g) | mass_unit", "{{n}} kg | kg", False),
     ("mass (kg) | mass_unit", "{{n}} g | kg", False),
@@ -142,28 +144,30 @@ async def test_shared_unit_still_applies_to_mass_when_its_local_unit_is_redundan
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("key", ["code", "region"])
-async def test_prediction_identity_follows_the_verified_key_or_its_alias(key):
-    reader = evidence([key, "period", "estimate"], [["Hill", "2026-08", "11"], ["Dale", "2026-08", "9"]],
+@pytest.mark.parametrize("label", ["Dale", "East Dale", "São José (Loja A)"])
+async def test_prediction_identity_follows_the_verified_key_or_its_alias(key, label):
+    reader = evidence([key, "period", "estimate"], [["Hill", "2026-08", "11"], [label, "2026-08", "9"]],
                       ("estimate",))
     table = await reader.table("q")
     table.record.science = {
         "spec": dict(method="linear_regression", target="y", key="code", keep=[key, "period"], output="estimate"),
-        "scored_key_hash": canonical_hash(["Hill", "Dale"]),
+        "scored_key_hash": canonical_hash(["Hill", label]),
     }
-    report = grid(f"{key} | period | estimate", "Dale | 2026-08 | {{n}}")
+    report = grid(f"{key} | period | estimate", label + " | 2026-08 | {{n}}")
     ref = NumberReference(label="n", row=0, column="estimate", query_ref="q", period="2026-08")
     await check(reader, report, [ref], "identifier_mismatch")
     await check(reader, report, [ref.model_copy(update={"row": 1})])
 
 
 @pytest.mark.asyncio
-async def test_hidden_measure_cannot_replace_the_visible_column():
+@pytest.mark.parametrize("cell", ["{{n}}", "*{{n}}*", "**{{n}}** kg", "***{{n}} kg***"])
+async def test_hidden_measure_cannot_replace_the_visible_column(cell):
     reader = evidence(["period", "gross", "net", "unit"], [["2026-08", "800", "650", "kg"]], ("gross", "net"))
     ref = NumberReference(label="n", row=0, column="gross", query_ref="q", period="2026-08")
-    report = grid("period | net", "2026-08 | {{n}}")
+    report = grid("period | net", "2026-08 | " + cell)
     await check(reader, report, [ref], "column_mismatch")
     await check(reader, report, [ref.model_copy(update={"column": "net"})])
-    await check(reader, grid("period | custom", "2026-08 | {{n}}"), [ref])
+    await check(reader, grid("period | custom", "2026-08 | " + cell), [ref])
 
 
 @pytest.mark.asyncio

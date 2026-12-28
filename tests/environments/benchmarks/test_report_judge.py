@@ -95,6 +95,32 @@ def test_subcriterion_must_belong_to_the_selected_path_and_fit_its_cap(part, poi
             judge.rubric_score(result, caps, paths=paths)
 
 
+@pytest.mark.parametrize("rule", [
+    "\n#### Path 1.1.A [3 points] (If Path 1.1.A is not matched, Standard 1.1 receives no points)",
+    "\n#### Path 1.1.A [3 points] (If Path 1.1.A is not matched, do not create a new path. "
+    "Criterion 1.1 gets 0 points directly.)",
+    " (If this standard path does not match, do not generate a new path; directly score 0 points)",
+])
+def test_explicit_unmatched_zero_only_applies_to_that_criterion(rule):
+    paths = {}
+    limits = judge.rubric_limits(f"""### Standard 1.1 [3 points]{rule}
+### Criterion 1.2 [2 points]
+#### Path 1.2.A [2 points]""", 5, paths=paths)
+
+    def score(tag, points):
+        first = {"score": points}
+        if tag:
+            first["best_path_analysis"] = {f"Criterion 1.1.{tag}.1": {"score": points}}
+        second = {"score": 2, "best_path_analysis": {"Criterion 1.2.notfound.1": {"score": 2}}}
+        group = {"Criterion 1.1": first, "Criterion 1.2": second, "total_score": points + 2}
+        return judge.rubric_score({"Requirement 1": group, "total_score": points + 2}, limits, paths=paths)
+
+    assert score("notfound", 0) == 2
+    assert score("A" if "Path 1.1.A" in rule else None, 3) == 5
+    with pytest.raises(ValueError, match="invalid score"):
+        score("notfound", 3)
+
+
 def test_direct_subcriteria_and_zero_point_paths():
     paths = {}
     caps = judge.rubric_limits("""### Criterion 1.1 [2 points]

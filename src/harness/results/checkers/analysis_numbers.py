@@ -516,8 +516,9 @@ def _check_projection(layout, line, citation, table, row, column, *, cited=True)
         if left <= citation.start() and citation.end() <= right:
             prefix = line[left:citation.start()].strip()
             suffix = line[citation.end():right].strip()
-            if prefix == "**" and (suffix.startswith(prefix) or suffix.endswith(prefix)):
-                suffix = (suffix[2:] if suffix.startswith(prefix) else suffix[:-2]).strip()
+            if prefix in ("*", "**", "***") and (suffix.startswith(prefix) or suffix.endswith(prefix)):
+                width = len(prefix)
+                suffix = (suffix[width:] if suffix.startswith(prefix) else suffix[:-width]).strip()
                 prefix = ""
             if prefix or (suffix and not _known_unit(suffix)):
                 continue
@@ -535,7 +536,8 @@ def _check_projection(layout, line, citation, table, row, column, *, cited=True)
             code = _table_label(line[left:right].strip())
             if (table.columns.count(name) == headers.count(name) == 1
                     and name not in table.record.series_numeric_columns
-                    and re.fullmatch(r"[A-Za-z\u4e00-\u9fff][A-Za-z\u4e00-\u9fff0-9_.-]*", code)
+                    and (name == table.prediction_key
+                         or re.fullmatch(r"[A-Za-z\u4e00-\u9fff][A-Za-z\u4e00-\u9fff0-9_.-]*", code))
                     and table.rows[row][table.columns.index(name)] != code):
                 raise AnalysisEvidenceError(
                     "[identifier_mismatch] Use the identifier and measures from the same query row."

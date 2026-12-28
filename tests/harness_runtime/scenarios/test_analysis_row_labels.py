@@ -52,20 +52,21 @@ async def test_only_exact_row_labels_are_metadata(label, valid):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("prediction", [False, True])
-async def test_worker_rejects_misbound_table_before_delivery(tmp_path, prediction):
+@pytest.mark.parametrize("capability", ["data_analysis@4", "data_analysis@5"])
+async def test_worker_rejects_misbound_table_before_delivery(tmp_path, prediction, capability):
     source = tmp_path / "records.csv"
     if prediction:
         pytest.importorskip("sklearn")
-        source.write_text("code,period,x,y,part\nHill,now,5,,predict\nDale,now,4,,predict\n"
+        source.write_text("code,period,x,y,part\nWest Hill,now,5,,predict\nEast Dale,now,4,,predict\n"
                           "A,now,1,3,train\nB,now,3,7,train\n", encoding="utf8")
         request = {"sql": "select * from records order by code desc", "full_csv": True,
                    "science": {"method": "linear_regression", "key": "code", "features": ["x"],
                                "target": "y", "split": "part", "output": "estimate", "keep": ["code", "period"]}}
-        text = "| code | period | estimate |\n|---|---|---|\n| Dale | now | {{ref}} |"
+        text = "| code | period | estimate |\n|---|---|---|\n| East Dale | now | {{ref}} |"
     else:
         source.write_text("period,gross,net,unit\nnow,800,650,kg\n", encoding="utf8")
         request = {"sql": "select * from records"}
-        text = "| period | net |\n|---|---|\n| now | {{ref}} |"
+        text = "| period | net |\n|---|---|\n| now | *{{ref}}* |"
 
     def write(ctx, retry=False):
         if retry:
@@ -80,7 +81,8 @@ async def test_worker_rejects_misbound_table_before_delivery(tmp_path, predictio
              tool_step(("data.query", request)), write, lambda ctx: write(ctx, True),
              lambda ctx: result_step("Ready.", {"analysis": written_artifact(ctx)}, query_refs(ctx))]
     task, verdict, _ = await run_analysis(tmp_path, source, steps, goal="Report the requested values in a table.",
-                                          required=["analysis"], model_calls=5, total_tokens=40_000)
+                                          required=["analysis"], model_calls=5, total_tokens=40_000,
+                                          capability=capability)
     assert task.status == "succeeded" and verdict.status == "passed", task.error
 
 

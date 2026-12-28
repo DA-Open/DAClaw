@@ -116,6 +116,11 @@ def rubric_limits(rubric, maximum, *, paths=None):
                       r"(\d+\.\d+)\.([a-z])\.([1-9]\d*)\b", re.I)
     item_points = re.compile(r"(?<![\d.])(\d{1,2})\s*(?:points?|pts?)\b", re.I)
     points = re.compile(r"(?:[\[(]\s*|\b(?:up to|max(?:imum)?\.?|worth)\s+)(\d{1,2})\s*(?:points?|pts?)\b", re.I)
+    unmatched_zero = re.compile(
+        r"\bif (?:this standard path|path (\d+\.\d+)\.[a-z]) (?:does not match|is not matched),\s*"
+        r"(?:do not (?:create|generate) a new path[.;]\s*)?"
+        r"(?:(?:criterion|standard) (\d+\.\d+) (?:receives|gets)|(?:directly )?score) (?:0|no|zero) points?\b", re.I)
+    no_credit = set()
     alternatives = {}
     current = None
     for raw in rubric.splitlines():
@@ -130,7 +135,8 @@ def rubric_limits(rubric, maximum, *, paths=None):
             label = re.split(r"[\]）】):：]", line[match.end():], maxsplit=1)[0]
             limit = item_points.search(label)
             option.items[match[3]] = int(limit[1]) if limit else None
-        elif match := heading.match(line):
+            continue
+        if match := heading.match(line):
             key = "Criterion " + match[1]
             if key in limits:
                 raise ValueError("duplicate criterion")
@@ -148,6 +154,12 @@ def rubric_limits(rubric, maximum, *, paths=None):
                 raise ValueError("duplicate rubric path")
             limit = points.search(line)
             options[label] = _PathLimit(int(limit[1]) if limit else None)
+        else:
+            continue
+        if rule := unmatched_zero.search(line):
+            if any(ref and ref != match[1] for ref in rule.groups()):
+                raise ValueError("unbound unmatched-path rule")
+            no_credit.add(current)
     for key, options in alternatives.items():
         caps = [option.maximum for option in options.values()]
         if not limits[key] and all(caps):
@@ -158,6 +170,9 @@ def rubric_limits(rubric, maximum, *, paths=None):
         raise ValueError("incomplete or inconsistent DAComp rubric")
     if paths is not None:
         paths.update(alternatives)
+        # Fallback limits must not participate in the maximum of declared paths.
+        for key in no_credit:
+            paths.setdefault(key, {})["NOTFOUND"] = _PathLimit(0)
     return limits
 
 
@@ -194,8 +209,9 @@ def rubric_score(result, limits, *, paths=None):
         for name in expected:
             entry = section[name]
             score = checked_score(entry["score"], 0, limits[name])
-            options = (paths or {}).get(name)
-            if options and score and "best_path_analysis" not in entry:
+            options = (paths or {}).get(name, {})
+            declared = options.keys() - {"NOTFOUND"}
+            if declared and score and "best_path_analysis" not in entry:
                 raise ValueError("missing rubric path breakdown")
             if "best_path_analysis" in entry:
                 parts = entry["best_path_analysis"]
@@ -214,15 +230,15 @@ def rubric_score(result, limits, *, paths=None):
                     raise ValueError("mutually exclusive rubric paths")
                 tag = tags.pop()
                 item_caps = {}
-                # Upstream permits independent reasoning when no declared path fits.
-                if options and tag != "NOTFOUND":
-                    if tag not in options:
-                        raise ValueError("unknown rubric path")
+                # Independent reasoning is allowed unless the criterion explicitly rules it out.
+                if tag in options:
                     option = options[tag]
                     checked_score(score, 0, option.maximum if option.maximum is not None else limits[name])
                     item_caps = option.items
                     if item_caps and scores.keys() - item_caps.keys():
                         raise ValueError("unknown rubric subcriterion")
+                elif declared and tag != "NOTFOUND":
+                    raise ValueError("unknown rubric path")
                 subtotal = sum(checked_score(value, 0, item_caps[i] if item_caps.get(i) is not None else limits[name])
                                for i, value in scores.items())
                 checked_score(score, subtotal, subtotal)
