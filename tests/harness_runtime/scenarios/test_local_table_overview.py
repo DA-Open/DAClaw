@@ -112,6 +112,9 @@ async def test_local_overview_reports_unsupported_join_without_publishing_a_part
      ("2025-02-01", 52, "line"), "字段「amount」合计 96"),
     ("按 region 看记录数分布", b"region,customer_id\nEast,101\nEast,102\nWest,103\n", ("East", 2, "bar"), "读到 3 行"),
     ("画 quantity 的趋势图", b"quantity\n7\n11\n", None, "没有足够可靠、可比较的分组或日期"),
+    pytest.param("概览表格", b"amount,password\n7,hidden-source\n11,hidden-source\n",
+                 None, "已检查 1 个字段", id="one-visible-field"),
+    pytest.param("概览表格", b"password\nhidden-source\n", None, "读到 1 行、1 个字段", id="no-visible-fields"),
     ("比较各门店的净销售额，生成报告",
      "日期," + ",".join(f"元数据{i}" for i in range(13)) + ",门店,数量,销售额,净销售额\n"
      "2025-01-01," + ",".join("甲" for _ in range(13)) + ",东区,4,40,11\n"
@@ -164,6 +167,12 @@ async def test_local_report_charts_only_comparable_verified_data(repos, tmp_path
         assert not re.search(r'<details[^>]*\bopen(?:=|\s|>)', html)
         assert "字段非空与缺失分布" not in html
         assert expected in reply["text"]
+        if isinstance(source, bytes) and b"hidden-source" in source:
+            assert "hidden-source" not in reply["text"] + html
+            if b"amount" in source:
+                assert "读到 2 行、2 个字段" in reply["text"]
+            else:
+                assert "已检查" not in reply["text"]
         if "净销售额" in goal:
             assert "「数量」合计" not in reply["text"] and "「销售额」合计" not in reply["text"]
         if comparative_chart:
