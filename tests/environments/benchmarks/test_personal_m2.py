@@ -23,7 +23,7 @@ def test_persona_export_contains_no_target_and_time_filter_never_admits_equal(tm
             row, row | {"source_timestamp": 12}, row | {"source_timestamp": 13}, row | {"is_dm": True},
         ]
         (persona / (app + ".json")).write_text(json.dumps(payload), encoding="utf-8")
-    assert history(persona, 12) == [Fact("chatbot", 11, "RAW-HISTORY")]
+    assert history(persona, 12) == [Fact("chatbot", 11, "RAW-HISTORY", chat=0)]
     response = {"query_id": "1:sample", "user_id": "1", "task": "personal_qa_hallucination",
                 "agent_response": "VISIBLE-REPLY", "status": "ok", "groundtruth": "PRIVATE-RUBRIC"}
     export_replay(tmp_path, [response])

@@ -5,9 +5,9 @@ import pytest
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 
-from environments.benchmarks.harness_product.data_suites import _public_csv_schema
 from harness.context.builder import _entity_review
 from harness.contracts import RunLane, TaskStatus, Usage
+from harness.results.checkers.analysis_evidence import CsvOutputSchema, requires_full_csv
 from harness.runtime import context_sizes
 from harness.runtime.models import ScriptedModelAdapter, result_step, tool_step
 from harness.storage.memory import InMemoryRepositories
@@ -22,11 +22,11 @@ from .test_w5_da1_analysis import make_system, rendered_ref
 def test_public_output_schema_and_entity_review_use_user_request_only():
     task = ('Calculate the Score for each eligible record. Save output.csv with one row per record, '
             'containing columns "Record ID", "Score", and "Optional Notes".')
-    schema = _public_csv_schema(task)
+    schema = CsvOutputSchema.from_goal(task)
     assert schema.columns == ["Record ID", "Score", "Optional Notes"]
     assert schema.nonempty == ["Score"]
-    assert _public_csv_schema("The input contains a column named score. Export the result.") is None
-    assert _public_csv_schema('Export a CSV containing columns "ID", score and note.') is None
+    assert CsvOutputSchema.from_goal("The input contains a column named score. Export the result.") is None
+    assert CsvOutputSchema.from_goal('Save ledger.csv containing columns "ID", score and note.') is None
     aliases = "Rank locations by total revenue. Duplicate records from different sources can describe the same location."
     assert _entity_review(aliases)
     assert _entity_review("按供应商别名归并后给出总额排名。")
@@ -202,3 +202,35 @@ async def test_real_chart_and_report_preserve_missing_values(tmp_path):
         option = json.JSONDecoder().raw_decode(contents.split("ch.setOption(", 1)[1])[0]
         assert option["series"][0]["data"] == [8.0, None]
     assert "<td>B</td><td></td>" in html["report_numbers"]
+
+@pytest.mark.parametrize("goal", [
+    "Save the results to parcels.csv with one row per shipment.",
+    "Output: Save the result as amounts.csv.",
+    "Please export the final table to revised.csv",
+    "Write 'sample.csv'.",
+])
+def test_requested_file_export_requires_the_complete_query(goal):
+    assert requires_full_csv(goal)
+
+
+@pytest.mark.parametrize("goal", [
+    'Read input.csv containing columns "Code" and "Quantity". Summarize the delivery.',
+    'Do not save the result as notes.csv.',
+    'Explain how to export the table to info.csv.',
+    'Save the result to notes.csv.xlsx.',
+    'The example runs save input.csv for the next job.',
+])
+def test_referencing_a_file_is_not_a_delivery_contract(goal):
+    assert not requires_full_csv(goal)
+    assert CsvOutputSchema.from_goal(goal) is None
+
+
+def test_requested_schema_ignores_earlier_input_columns():
+    request = ('Open stock.csv with columns "product" and "weight". '
+               'Save the results to shipment.csv containing columns "product" and "mass".')
+    assert CsvOutputSchema.from_goal(request).columns == ["product", "mass"]
+
+
+def test_input_description_after_output_does_not_set_columns():
+    request = 'Save the final result to items.csv. Read stock.csv with columns "ID" and "Quantity".'
+    assert requires_full_csv(request) and CsvOutputSchema.from_goal(request) is None

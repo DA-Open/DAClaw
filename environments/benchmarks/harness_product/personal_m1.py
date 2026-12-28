@@ -3,7 +3,7 @@ from collections import Counter
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from itertools import islice
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 import re
@@ -12,10 +12,12 @@ from time import monotonic
 
 from httpx import HTTPError
 
+from harness.runtime import messages
 from harness.runtime.models import ScriptedModelAdapter, result_step, tool_step
 
 from .personal_common import formal_model, new_conversation, post_fact, product_turn
 from .personal_m1_inputs import _metric, fact_summary, long_cases, mab_cases, selected_memory_case
+from .product import digest, published_reply_text
 from .session import product_session
 
 _LONG = {"longmemeval", "longmemeval_s", "longmemeval-s"}
@@ -79,20 +81,66 @@ def _score_state(dataset, source):
     return {"metric": metric, "judge_required": metric is None}
 
 
-async def _replay_case(case, model, temp, action, on_answer):
+async def published_answer(api, cid, reviewed):
+    """Export only the verified owner-visible answer. A preview is not a submission."""
+    reply = reviewed["reply"]
+    if not reviewed["verified"] or reply["status"] != "succeeded":
+        return ""
+    text = await published_reply_text(api, f"/conversations/{cid}/messages", reply, reviewed["task"]["result_ref"])
+    return text if isinstance(text, str) and text.strip() else ""
+
+
+@dataclass(frozen=True)
+class _QuestionDate:
+    """Attach the source date as user metadata before the Worker measures its input."""
+    builder: object
+    prompt: str
+    date: str
+
+    async def build(self, task, profile, lease):
+        context = await self.builder.build(task, profile, lease)
+        view = list(context.messages)
+        at = next((i for i, row in enumerate(view) if row["role"] == "user"), None)
+        if context.goal != self.prompt or at is None or self.prompt not in view[at]["content"]:
+            raise ValueError("changed memory question")
+        view.insert(at + 1, messages.user("Date of question: " + self.date, kind="question_date"))
+        return context.model_copy(update={"messages": view})
+
+
+async def _replay_case(case, model, temp, action, on_answer, *, index_history=False):
+    notice = None
+    if index_history and action == "formal":
+        from .longmem_read import FactReadNotice
+        notice = FactReadNotice(model)
     clock = ReplayClock()
     memory_count = 0
+    archive_refs = {}
     begun = monotonic()
     questions = case.questions[:1] if action == "smoke" else case.questions
     results = []
     ingest_error = None
     route_counts = {}
     try:
-        async with product_session(temp, model, clock=clock) as (system, api, routes):
+        async with product_session(temp, notice or model, clock=clock) as (system, api, routes):
+            if any(q.question_date is not None for q in questions):
+                question, = questions  # One question per LongMemEval archive.
+                system.builder = _QuestionDate(system.builder, question.prompt, question.question_date)
             (await api.patch("/me", json={"use_memory": True})).raise_for_status()
             try:
                 for memory in case.chunks:
-                    await post_fact(api, memory, summary=fact_summary(memory))
+                    if index_history:
+                        from .longmem_archive import archived_summary, archived_tags
+                        from .longmem_read import source_tag
+                        key = source_tag(memory)
+                        response = await api.post("/memories", json={"kind": "fact", "text": memory,
+                            "summary": archived_summary(memory), "tags": [*archived_tags(memory)[:15],key]})
+                        record = response.raise_for_status().json()
+                        if notice:
+                            ref = f"memory:{record['id']}@{record['version']}"
+                            notice.imported.add(ref)
+                            archive_refs[key] = ref
+                    else:
+                        await post_fact(api, memory, summary=fact_summary(memory))
                     memory_count += 1
                     clock.tick()
             except (HTTPError, ValueError) as exc:
@@ -100,18 +148,28 @@ async def _replay_case(case, model, temp, action, on_answer):
             ingestion = monotonic() - begun
             if ingest_error is None:
                 for number, question in enumerate(questions):
+                    if notice:
+                        from .longmem_read import historical_candidates
+                        selected = historical_candidates(question.prompt,case.chunks)
+                        tags = [source_tag(case.chunks[i]) for i in selected]
+                        notice.reset([(t,archive_refs[t]) for t in tags])
                     started = monotonic()
                     try:
                         cid = await new_conversation(api, "Memory benchmark query")
-                        reviewed = await product_turn(system, api, cid, question.prompt, f"m1-query-{number}")
-                        healthy = reviewed["verified"] and reviewed["reply"]["status"] == "succeeded"
-                        prediction = reviewed["reply"].get("text") or ""
-                        result = {"id": question.id, "conversation_id": cid, "verified": healthy,
-                                  "prediction": prediction if healthy else "", "receipt": reviewed["receipt"],
+                        reviewed = await product_turn(system, api, cid, question.prompt, f"m1-query-{number}",
+                                                      workspace=("", ""))
+                        prediction = await published_answer(api, cid, reviewed)
+                        result = {"id": question.id, "conversation_id": cid, "verified": bool(prediction),
+                                  "prediction": prediction, "receipt": reviewed["receipt"],
+                                  "published_sha256": digest(prediction.encode()) if prediction else None,
+                                  "preview_truncated": bool(reviewed["reply"].get("preview_truncated")),
                                   "task": reviewed["task"], "seconds": monotonic() - started}
                     except (HTTPError, RuntimeError, ValueError, LookupError) as exc:
                         result = {"id": question.id, "verified": False, "prediction": "", "error": type(exc).__name__,
                                   "seconds": monotonic() - started}
+                    if notice:
+                        result["fact_directory"] = notice.counts
+                        result["selected_positions"] = selected
                     on_answer(question, result, ingestion)
                     results.append({key: value for key, value in result.items() if key != "prediction"})
             route_counts = dict(Counter(routes))
@@ -150,7 +208,7 @@ def _materialize_cases(data, loader, limit):
     return selected, counts, questions
 
 
-async def replay(dataset, cases, out, action, *, max_calls=None, export_answers=True):
+async def replay(dataset, cases, out, action, *, max_calls=None, export_answers=True, index_history=False):
     max_questions = sum(1 if action == "smoke" else len(case.questions) for case in cases)
     if not max_questions:
         raise ValueError("no selected questions")
@@ -184,7 +242,8 @@ async def replay(dataset, cases, out, action, *, max_calls=None, export_answers=
                                             "verified": result["verified"]})
                         current[case.kind] += 1
                 with TemporaryDirectory(prefix="dara-r1-m1-") as sandbox:
-                    result = await _replay_case(case, model, Path(sandbox).resolve(), action, on_answer)
+                    result = await _replay_case(case, model, Path(sandbox).resolve(), action, on_answer,
+                                                index_history=index_history)
                 summaries.append(result)
                 # Keep case receipts available even if a longer run stops.
                 with (out / "product-cases.jsonl").open("a", encoding="utf-8", newline="\n") as witness:

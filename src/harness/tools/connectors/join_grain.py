@@ -143,6 +143,8 @@ def _profile(con, sides, keys, sums, filters, *, coverage=False):
             measures.extend((f"count(*) FILTER (WHERE {condition})", f"max({other}.n) FILTER (WHERE {condition})"))
     projections = ["(SELECT count(*) FROM l_sample)", "(SELECT count(*) FROM r_sample)", *measures]
     if coverage:
+        projections.extend(["count(*) FILTER (WHERE l.n > 1 AND r.n > 1)",
+                            "coalesce(sum(l.n * r.n) FILTER (WHERE l.n > 1 AND r.n > 1), 0)"])
         for own, other in (("l", "r"), ("r", "l")):
             projections.extend((f"(SELECT count(*) FROM {own}_selected)",
                                 f"(SELECT count(*) FROM {own}_selected WHERE k IS NULL)",
@@ -151,7 +153,7 @@ def _profile(con, sides, keys, sums, filters, *, coverage=False):
                                 f"(SELECT coalesce(sum(a.n), 0) FROM {own}_counts a LEFT JOIN {other}_counts b "
                                 "ON a.k=b.k WHERE b.k IS NULL)"))
     row = con.execute(f"WITH {', '.join(ctes)} SELECT {', '.join(projections)}"
-                      + (" FROM l_counts l JOIN r_counts r ON l.k = r.k" if measures else ""), params).fetchone()
+                      + (" FROM l_counts l JOIN r_counts r ON l.k = r.k" if measures or coverage else ""), params).fetchone()
     if any(count > MAX_SIDE_ROWS for count in row[:2]):
         return _unknown("row_budget")
     findings = []
@@ -164,6 +166,7 @@ def _profile(con, sides, keys, sums, filters, *, coverage=False):
                                  "output_columns": outputs, "matched_keys": count, "max_matches": largest})
     review = {"status": "suspected", "findings": findings} if findings else {"status": "no_repeat_observed"}
     if coverage:
+        shared_repeats, pairs = next(counts), next(counts)
         observed = []
         for side, key in zip(sides, keys):
             total, null, blank, repeated, unmatched = (next(counts) for _ in range(5))
@@ -171,6 +174,8 @@ def _profile(con, sides, keys, sums, filters, *, coverage=False):
                              "blank_key_rows": blank, "missing_key_rows": null + blank,
                              "repeated_keys": repeated, "unmatched_rows": unmatched + null})
         review["coverage"] = {"scope": "filtered_inputs", "sides": observed}
+        if shared_repeats:
+            review["coverage"]["many_to_many"] = {"keys": shared_repeats, "pairs": pairs}
     return review
 
 

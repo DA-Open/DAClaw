@@ -155,6 +155,13 @@ def _save_submission(out, candidate, manifest):
 
 async def solve(root, out, ask, *, partition, task_id, max_calls=12):
     """Run bounded read/search/edit turns using the caller's async ask function."""
+    instruction, original = _load_input(root, partition, task_id)
+    return await solve_workbook(instruction, original, out, ask, partition=partition,
+                                task_id=task_id, max_calls=max_calls)
+
+
+async def solve_workbook(instruction, original, out, ask, *, partition, task_id, max_calls=12):
+    """Allow the official packer to supply its sanitized, pre-calculated public workbook."""
     from .sheet_batch_workbook import WorkbookView
 
     if type(max_calls) is not int or not 1 <= max_calls <= 24:
@@ -163,7 +170,6 @@ async def solve(root, out, ask, *, partition, task_id, max_calls=12):
     if any((out / name).exists() or (out / name).is_symlink()
            for name in ("submission.xlsx", "submission.json")):
         raise FileExistsError("use a fresh submission directory")
-    instruction, original = _load_input(root, partition, task_id)
     view = WorkbookView(original)
     try:
         base = _GUIDE + "\nTask:\n" + instruction + "\nVisible worksheets: " + _compact(view.overview())

@@ -2,10 +2,11 @@
 
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import secrets
 from threading import Lock, Thread
+from time import monotonic
 from urllib.parse import urlsplit
 
 import httpx
@@ -21,6 +22,7 @@ UPSTREAM_URL = "https://api.openai.com/v1"
 ROLE_MODELS = {"upstream_default": UPSTREAM_ROLE_MODEL, "same_model_low": FORMAL_MODEL,
                paper_deepseek.VARIANT: paper_deepseek.MODEL}
 MAX_BODY = 2 * 1024 * 1024
+_NATIVE_WAIT = 180  # Per-vote AbortSignal in the pinned eval/llm.ts.
 
 
 @dataclass(frozen=True)
@@ -110,9 +112,10 @@ class NativeProcessRole:
     url: str
     token: str = field(repr=False)
     model: str
+    host_timeout: int = 90
 
     def environment(self, operation):
-        return {"PA_LLM": "openai", "PA_LLM_BASE_URL": self.url, "PA_LLM_API_KEY": self.token,
+        return {"PA_LLM": "openai", "PA_LLM_PARALLEL": "1", "PA_LLM_BASE_URL": self.url, "PA_LLM_API_KEY": self.token,
                 "PA_LLM_EFFORT": FORMAL_EFFORT, ("PA_SIM" if operation == "say" else "PA_JUDGE"): self.model}
 
 
@@ -124,6 +127,7 @@ def native_role(endpoint, variant, role, budget):
     endpoint.validate(variant)
     model = ROLE_MODELS.get(variant, UPSTREAM_ROLE_MODEL)
     token = secrets.token_urlsafe()
+    failed = False
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args):
@@ -138,6 +142,8 @@ def native_role(endpoint, variant, role, budget):
             self.wfile.write(body)
 
         def do_POST(self):
+            nonlocal failed
+            started = monotonic()
             allowed = (self.path == "/v1/chat/completions"
                        and self.headers.get("Authorization") == f"Bearer {token}")
             # On Windows, closing with an unread POST body can reset the connection
@@ -159,9 +165,12 @@ def native_role(endpoint, variant, role, budget):
                     raise ValueError
             except (TypeError, ValueError):
                 return self.respond(400, {"error": {"message": "invalid native role request"}})
-            if not budget.take(role):
+            # The upstream CLI polls again after errors. A failed or uncertain
+            # outbound call must never be sent a second time.
+            if failed or not budget.take(role):
                 return self.respond(429, {"error": {"message": "shared MiuLife model budget exhausted"}})
             value = receipt = None
+            failed = True
             try:
                 headers = {"Authorization": f"Bearer {endpoint.api_key}"} if endpoint.api_key else {}
                 if endpoint.base_url == paper_deepseek.BASE:
@@ -183,14 +192,26 @@ def native_role(endpoint, variant, role, budget):
                 return self.respond(502, {"error": {"message": "configured native role service failed"}})
             finally:
                 budget.measure(role, value, receipt)
-            self.respond(200, value)
+            # Keep the failure latch set if the native client has already given
+            # up, or the reply cannot be delivered. A CLI poll must not replay it.
+            if monotonic() - started >= _NATIVE_WAIT:
+                return self.respond(504, {"error": {"message": "native vote window expired"}})
+            try:
+                self.respond(200, value)
+            except OSError:
+                return
+            failed = False
 
     with httpx.Client(timeout=55, trust_env=endpoint.base_url == paper_penguin.BASE, follow_redirects=False) as client:
-        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        with HTTPServer(("127.0.0.1", 0), Handler) as server:
             thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
             thread.start()
             try:
-                yield NativeProcessRole(f"http://127.0.0.1:{server.server_port}/v1", token, model)
+                # say runs three votes. score may run all remaining votes serially.
+                # Extend only the host process wait; no tool, vote or simulation budget changes.
+                votes = 3 if role == "user" else budget.maximum - budget.agent_calls() - budget.user
+                yield NativeProcessRole(f"http://127.0.0.1:{server.server_port}/v1", token, model,
+                                        host_timeout=90 + _NATIVE_WAIT * votes)
             finally:
                 server.shutdown()
                 thread.join()

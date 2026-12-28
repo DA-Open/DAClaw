@@ -148,3 +148,39 @@ def test_native_judge_preserves_a_negative_verdict():
     _validate_assertions(json.dumps({"results": [
         {"expectedOutcome": "observed", "reasoning": "not met", "metExpectation": False},
     ]}), ["observed"])
+
+
+@pytest.mark.asyncio
+async def test_official_channel_audit_is_separate_from_native_reward(tmp_path, monkeypatch):
+    data = make_frame(tmp_path)
+    monkeypatch.setattr(live, "inspect_source", lambda _: {})
+    monkeypatch.setattr(live, "_check_release", lambda _: {})
+    monkeypatch.setattr(live, "_venv_python", lambda _: Path("python"))
+    calls = [{"id": "one"}, {"id": "two"}]
+    messages = [
+        {"role": "assistant", "content": "Hello"},
+        {"role": "user", "content": "Do not count user tools", "tool_calls": calls},
+        {"role": "assistant", "content": "  \n", "tool_calls": calls[:1]},
+        {"role": "assistant", "content": "Looking up", "tool_calls": calls},
+        {"role": "tool", "content": "Result"},
+        {"role": "assistant", "content": None, "tool_calls": calls},
+        {"role": "assistant", "content": "Updating", "tool_calls": calls[:1]},
+    ]
+    original = json.dumps(messages)
+
+    async def phase(_binary, _upstream, name, trial, callbacks, _timeout):
+        assert not json.loads((trial / "settings.json").read_bytes())["enforce_communication_protocol"]
+        if name == "simulate":
+            return {"terminal_state": {}, "simulation": {"messages": messages}}, {"agent": 4}
+        assert not callbacks and json.dumps(messages) == original
+        return {"native_reward": {"reward": 1.0}, "components": {"environment": {"reward": 1.0}},
+                "pending_judge": []}, {}
+
+    monkeypatch.setattr(live, "_phase", phase)
+    out = tmp_path / "results"
+    result = await live.run_text(data, out, domain="retail", task_id="selected", official=True,
+                                 seed=300, max_steps=200, choose_agent=lambda _: None, choose_user=lambda _: None)
+    row, = result["trials"]
+    assert row["assistant_channel"] == {"text_with_tools": [3, 6], "multiple_tool_calls": [3, 5]}
+    assert row["native_reward"] == 1.0 and row["status"] == "evaluated"
+    assert row == json.loads((out / "trial-000/receipt.json").read_bytes())

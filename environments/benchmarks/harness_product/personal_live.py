@@ -67,7 +67,7 @@ async def _call(child, callbacks, audit, cap, counts):
 
 
 async def run_live(dataset, data, out, *, case, callbacks, native_python=None, repeat=1, max_calls=100,
-                   max_turns=10, timeout=240, pare_execute_iterations=1):
+                   max_turns=10, timeout=240, pare_execute_iterations=1, official=False, pare_run_number=None):
     """Select one published case and repeat fresh native runs.
 
     Callbacks accept a role and role-local messages, and return native-protocol text.
@@ -80,6 +80,12 @@ async def run_live(dataset, data, out, *, case, callbacks, native_python=None, r
         raise ValueError("invalid proactive benchmark selection or limits")
     if type(pare_execute_iterations) is not int or not 1 <= pare_execute_iterations <= 20:
         raise ValueError("PARE execute iterations must be between 1 and 20")
+    if pare_run_number is not None and not (dataset == "pare" and official and repeat == 1
+                                             and type(pare_run_number) is int and 1 <= pare_run_number <= 4):
+        raise ValueError("select one official PARE repetition in 1..4")
+    if official and dataset == "pare" and (max_turns != 10 or pare_execute_iterations != 10
+                                           or (pare_run_number is None and repeat != 4)):
+        raise ValueError("official PARE requires four numbered repetitions, 10 turns and 10 execute steps")
     data, out = Path(data).resolve(strict=True), Path(out).resolve()
     source = _pinned_source(dataset, data).resolve(strict=True)
     if out.is_relative_to(data) or out.is_relative_to(source):
@@ -92,6 +98,7 @@ async def run_live(dataset, data, out, *, case, callbacks, native_python=None, r
     env = {key: os.environ[key] for key in ("SYSTEMROOT", "WINDIR") if key in os.environ}
     trials = []
     for index in range(repeat):
+        run_number = pare_run_number or index + 1
         trial = out / f"trial-{index:03}"
         trial.mkdir()
         receipt = trial / "native.json"
@@ -102,10 +109,17 @@ async def run_live(dataset, data, out, *, case, callbacks, native_python=None, r
                 trial / "native.log"
             ).open("xb") as log, (trial / "model-calls.jsonl").open("x", encoding="utf-8") as audit:
                 settings = (["--pare-execute-iterations", str(pare_execute_iterations)] if dataset == "pare" else [])
+                flags = ["-I"]
+                child_env = env | dict.fromkeys(("TEMP", "TMP", "TMPDIR"), cwd)
+                if official and dataset == "pare":
+                    # -I ignores PYTHONHASHSEED. Retain safe paths, no user site and an allowlisted environment.
+                    flags = ["-s", "-P"]
+                    child_env["PYTHONHASHSEED"] = str(run_number)
+                    settings.append("--official")
                 child = await asyncio.create_subprocess_exec(
-                    str(binary), "-I", "-B", "-X", "utf8", str(_CHILD), dataset, str(source), case,
-                    str(trial), str(max_turns), str(index + 1), *settings, cwd=cwd,
-                    env=env | dict.fromkeys(("TEMP", "TMP", "TMPDIR"), cwd), limit=_MAX_WIRE,
+                    str(binary), *flags, "-B", "-X", "utf8", str(_CHILD), dataset, str(source), case,
+                    str(trial), str(max_turns), str(run_number), *settings, cwd=cwd,
+                    env=child_env, limit=_MAX_WIRE,
                     stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=log,
                 )
                 try:
@@ -126,6 +140,11 @@ async def run_live(dataset, data, out, *, case, callbacks, native_python=None, r
             row["error"] = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
         if dataset == "pare":
             complete = row["status"] == "native_evaluated"
+            if official:
+                row["requested_run_number"] = run_number
+                if complete and (row.get("run_number") != run_number or not counts["user"] or not counts["observe"]):
+                    row.update(status="incomplete", native_task_success=None)
+                    complete = False
             row["goal_progress"] = terminal_state(
                 ("native_trace", "terminal_state"),
                 {"native_trace": row.get("trace_sha256"), "terminal_state": row.get("terminal_state_sha256")},
@@ -138,11 +157,14 @@ async def run_live(dataset, data, out, *, case, callbacks, native_python=None, r
               "official_score": None, "trials_requested": repeat,
               "trials_failed": sum(row["status"] in {"failed", "incomplete", "budget_exhausted"} for row in trials),
               "trials": trials}
+    if official and dataset == "pare":
+        result["protocol"] = {"split": "full", "turns": 10, "user": 1, "observe": 5, "execute": 10,
+                              "runs_per_scenario": 4, "run_numbers": [row["requested_run_number"] for row in trials]}
     _write(out / "run.json", result)
     return result
 
 
-def dara_text(adapter, *, max_output_tokens=2048):
+def dara_text(adapter, *, max_output_tokens=2048, json_retry=False, action_only=False):
     """Preserve the benchmark's text/JSON protocol through Dara's model adapter."""
     if type(max_output_tokens) is not int or max_output_tokens < 16:
         raise ValueError("invalid output token limit")
@@ -156,14 +178,26 @@ def dara_text(adapter, *, max_output_tokens=2048):
         ):
             raise ValueError("unexpected message in text-only proactive model protocol")
         goal = "Follow the simulated environment protocol."
-        context = (native_context(worker_context, messages, [], goal) if worker_context is not None else ContextBundle(
+        context = (native_context(worker_context, messages, [], goal, action_only=action_only)
+                   if worker_context is not None else ContextBundle(
             task_id="proactive-" + view["role"], goal=goal,
             acceptance=Acceptance(), messages=messages, tool_specs=[],
             remaining_budget=RemainingBudget(model_calls=1, tool_calls=0, total_tokens=output_limit,
                                              seconds=0, fraction=1),
         ))
         cap = min(output_limit, max_output_tokens or output_limit)
+        if json_retry and adapter.calls and adapter.calls[-1].get("output_limit_reached"):
+            context = context.model_copy(update={"messages": [*context.messages, {
+                "role": "system", "content": "The previous attempt reached its token limit. "
+                "Emit only one compact JSON decision in the requested protocol. Do not explain your reasoning."
+            }]})
         step = await adapter.next_step(context, max_output_tokens=cap)
+        if json_retry and ((step.message or {}).get("native") or {}).get("finish_reason") == "length":
+            from harness.runtime.models.base import ModelError
+            adapter.calls[-1]["output_limit_reached"] = True
+            # A length-limited fragment never reaches the simulator, even if it parses.
+            raise ModelError("truncated interactive JSON", retryable=True, usage=step.usage,
+                             responded=True, discarded_json_length=not step.tool_calls)
         if step.tool_calls or step.candidate is None:
             raise ValueError("expected a native-protocol text reply")
         return (step.candidate.summary, step) if worker_context is not None else step.candidate.summary

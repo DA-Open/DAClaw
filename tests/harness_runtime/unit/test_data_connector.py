@@ -57,6 +57,21 @@ async def test_reconnecting_the_same_file_reuses_the_view(tmp_path):
     assert second.data["table"] == first.data["table"]
 
 
+async def test_preview_count_tracks_complete_rows_inside_the_character_budget(tmp_path):
+    path, store, connect, query = session(tmp_path)
+    await connect.execute(call("data.connect", path=str(path)))
+    sql = "SELECT i, repeat('package', 8) AS shipment FROM range(300) AS t(i) ORDER BY i"
+    out = await query.execute(call("data.query", sql=sql, limit=200))
+    rows = [line for line in out.summary.split("\n") if line.startswith("| ") and line.endswith(" |")][1:]
+    assert 0 < len(rows) < 200 and out.data["row_count"] == 300
+    assert f"300 rows; showing {len(rows)}. Columns:" in out.summary
+    assert "[preview truncated" in out.summary and out.summary.splitlines()[-2] == rows[-1]
+    assert "citation_rows" not in out.data
+
+    small = await query.execute(call("data.query", sql=sql, limit=2))
+    assert "300 rows; showing 2." in small.summary and "[preview truncated" not in small.summary
+
+
 async def test_query_reports_exact_count_and_writes_evidence(tmp_path):
     path, store, connect, query = session(tmp_path)
     await connect.execute(call("data.connect", path=str(path)))
@@ -282,3 +297,18 @@ async def test_path_in_a_real_sql_string_is_refused(tmp_path, literal):
     out = await query.execute(call("data.query", sql=f"SELECT {literal} AS label"))
     assert out.status is ToolStatus.FAILED
     assert out.error.code is ErrorCode.INVALID_REQUEST
+
+
+async def test_duckdb_list_error_explains_null_semantics_without_rewriting_sql(tmp_path):
+    path, _, connect, query = session(tmp_path)
+    await connect.execute(call("data.connect", path=str(path)))
+    bad = await query.execute(call("data.query", sql="SELECT cardinality([3, NULL, 4]) AS n FROM sales LIMIT 1"))
+    assert bad.status is ToolStatus.FAILED and "Cardinality can only operate on MAPs" in bad.error.message
+    assert "len(list)" in bad.error.message and "list_count(list)" in bad.error.message
+    scalar = await query.execute(call("data.query", sql="SELECT cardinality(units) FROM sales"))
+    assert scalar.status is ToolStatus.FAILED and "If input is a LIST" in scalar.error.message
+    good = await query.execute(call("data.query", sql=(
+        "SELECT len([3, NULL, 4]) AS slots, list_count([3, NULL, 4]) AS items FROM sales LIMIT 1")))
+    assert good.status is ToolStatus.SUCCEEDED and "| 3 | 2 |" in good.summary
+    other = await query.execute(call("data.query", sql="SELECT unknown_field FROM sales"))
+    assert other.status is ToolStatus.FAILED and "list_count(list)" not in other.error.message

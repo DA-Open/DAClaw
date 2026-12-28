@@ -27,6 +27,7 @@ from .files import _Base, _failed
 _TURN_REF = re.compile(r"^turn:(msg_[0-9a-f]{32})@(task_[0-9a-f]{32})$")
 _URL = re.compile(r"https?://[^\s<>\"'，。！？；、（）]+", re.IGNORECASE)
 _HISTORY_READ_LIMIT = 32_000
+_FACT_CATALOG_LIMIT = 5
 _FACT_BODY_CANDIDATES = 64
 
 
@@ -243,7 +244,7 @@ async def _search_facts(dialogue, actor, task, args, current):
             index_terms[term] = None
     records = await dialogue.repos.memories.search(actor.scope_id, " ".join(index_terms), **filters) if terms else []
     recent = None
-    if len(records) < 5:
+    if len(records) < _FACT_CATALOG_LIMIT:
         seen = {r.id for r in records}
         recent = await dialogue.repos.memories.list(actor.scope_id, **filters)
         records.extend(r for r in recent if r.id not in seen)
@@ -252,6 +253,7 @@ async def _search_facts(dialogue, actor, task, args, current):
     named.add(_fact_name(current))
     matches = {}
     indexed_days = {}
+    exact_tag_hits = set()
     indexed_matches = 0
     for record in records:
         title = _fact_name(record.summary)
@@ -270,16 +272,18 @@ async def _search_facts(dialogue, actor, task, args, current):
             await current_fact(dialogue, actor, ref)
         except NotFound:
             continue
+        if synthesis and subject and not days and set(terms).issubset(map(_fact_name, record.tags)):
+            exact_tag_hits.add(ref)
         matches[ref] = (record, facets, title in named, matched_days)
     missing_days = days.difference(*(match[3] for match in matches.values()))
-    if terms and (not matches or missing_days or ((synthesis or subject) and len(matches) < 5)):
+    if terms and (not matches or missing_days or ((synthesis or subject) and len(matches) < _FACT_CATALOG_LIMIT)):
         # Older confirmed facts may have generic summaries or no useful tags.
         # Search a bounded window of currently permitted owner text without
         # placing any of that text in the directory or a persistent index.
         body_matchers = [(i, pattern) for i, (term, pattern) in enumerate(zip(terms, matchers))
                          if len(term) >= 3 or (len(term) == 2 and not term.isascii())]
         if body_matchers:
-            if days and indexed_matches >= 5:
+            if days and indexed_matches >= _FACT_CATALOG_LIMIT:
                 # An already dense index lookup doesn't warrant opening dozens
                 # of unrelated bodies simply because a requested day is scarce.
                 candidates = [record for record in records if indexed_days[record.id] & missing_days]
@@ -320,6 +324,13 @@ async def _search_facts(dialogue, actor, task, args, current):
         return named_match, len(total), heading_match, record.updated_at, record.id
 
     ranked = sorted(matches.values(), key=candidate_key, reverse=True)
+    # A sparse index triggers a body scan. Keep one exact tag match when
+    # newer mentions or inflections would otherwise fill all the tied slots.
+    if exact_tag_hits and len(ranked) > _FACT_CATALOG_LIMIT:
+        first = next(i for i, item in enumerate(ranked) if _fact_ref(item[0]) in exact_tag_hits)
+        last = _FACT_CATALOG_LIMIT - 1
+        if first > last and candidate_key(ranked[first])[:3] == candidate_key(ranked[last])[:3]:
+            ranked.insert(last, ranked.pop(first))
     if len(days) > 1 and synthesis:
         # Give each requested day a slot before spending remaining slots on
         # repeated records for a single day. Recheck authorization at selection.
@@ -341,8 +352,17 @@ async def _search_facts(dialogue, actor, task, args, current):
         rows.append({"ref": ref, "kind": "fact", "title": redact_text(record.summary[:80])})
         if named_match:
             explicit.add(ref)
-        if len(rows) == 5:
+        if len(rows) == _FACT_CATALOG_LIMIT:
             break
+    # For authorized synthesis only, distinguish otherwise opaque titles
+    # using positions in the caller's own query, never body text or tags.
+    # Skip date filters, dropped terms and ambiguous numbering.
+    if synthesis and not days and len(terms) > 1 and len(rows) > 1:
+        words = re.split(r"[\s,;，、；]+", _fact_name(args.query))
+        hits = [sorted(i + 1 for i in matches[row["ref"]][1]) for row in rows]
+        if words == terms and any(hit != hits[0] for hit in hits[1:]):
+            for row, hit in zip(rows, hits, strict=True):
+                row["matched_query_positions"] = hit
     refs = [row["ref"] for row in rows]
     recent_only = False
     if (not rows and args.recent and synthesis and not subject and not days
@@ -362,20 +382,23 @@ async def _search_facts(dialogue, actor, task, args, current):
         recent_only = bool(refs)
     if refs:
         await dialogue.store.remember_context_refs(actor, task, refs, field="memory_evidence")
-    multiple = synthesis or (args.multiple and len(explicit) > 1 and not _SINGLE_FACT.search(current))
-    selected = rows if multiple or len(rows) <= 1 else [row for row in rows if row["ref"] in explicit]
-    needs_choice = len(rows) > 1 and not multiple and len(selected) != 1
-    if len(rows) == 1 and not explicit and not multiple:
-        # A search narrowed using a name copied from this turn's directory
-        # cannot stand in for the user's clarification.
-        _, _, needs_choice, _ = await _fact_catalogs(dialogue, actor, task)
+    # A repeated title is not a selection of several records.
+    names = {_fact_name(matches[ref][0].summary) for ref in explicit}
+    named_group = args.multiple and len(names) == len(explicit) > 1 and not _SINGLE_FACT.search(current)
+    selected = rows if synthesis or len(rows) <= 1 else [row for row in rows if row["ref"] in explicit]
+    needs_choice = len(rows) > 1 and not (synthesis or named_group) and len(selected) != 1
+    if selected and not synthesis and not needs_choice:
+        # Narrower tool queries cannot resolve a choice the user has not made.
+        candidates, chosen, ambiguous, _ = await _fact_catalogs(dialogue, actor, task)
+        needs_choice = ambiguous and (not explicit or bool(explicit & (candidates - chosen)))
     if needs_choice:
+        explicit.clear()
         selected = [{"kind": row["kind"], "title": row["title"], "next": "ask_user_to_choose"} for row in rows]
     else:
         selected = [row | {"next": "read_fact_for_evidence"} for row in selected]
     data = {"fact_candidates": refs,
-            "fact_choice_required": needs_choice or (len(rows) > 1 and not multiple),
-            "fact_user_selected": refs if multiple else sorted(explicit)}
+            "fact_choice_required": needs_choice or len(selected) < len(rows),
+            "fact_user_selected": refs if synthesis else sorted(explicit)}
     if recent_only:
         data["recent_context_only"] = True
     return ToolResult(status=ToolStatus.SUCCEEDED, summary=canonical_json(selected), data=data)
@@ -680,7 +703,7 @@ def dialogue_connectors(access):
     specs = (
         ("dialogue.search_history", "用一至三个关键词找当前会话的旧问答候选。候选不是原文。", Query),
         ("dialogue.read_history", "读取当前会话候选或滚动摘要中的版本引用。有 next_offset 时使用该偏移继续读取。省略细节只能以实际读取为依据。", HistoryRead),
-        ("dialogue.search_facts", "用最多三个具体关键词找本人已确认事实的目录，例如事件、动作、主题或约束。指定的人或事件可填 subject。只有明确获准查阅多条记录时才用 multiple，只有获准查阅最近记录且搜索无结果时才用 recent；返回 ask_user_to_choose 时先澄清。", FactQuery),
+        ("dialogue.search_facts", "查本人已确认事实目录，最多三个关键词，任一匹配。优先用能区分目标的原词，读后核对情境。指定的人或事件可填 subject。只有明确获准查阅多条记录时才用 multiple，只有获准查阅最近记录且搜索无结果时才用 recent；返回 ask_user_to_choose 时先澄清。", FactQuery),
         ("dialogue.read_fact", "读取本人已确认的事实正文，若有 next_offset 可继续读取。在建议中用能改变选择的证据，区分原话、主动互动与被动浏览。只提到某人无法证明其喜好，用户本人的历史不能当作他人的偏好。", MemoryRead),
         ("dialogue.read_preference", "读取本轮版本所指的已确认偏好原文，若有 next_offset 请继续读取。", MemoryRead),
         ("public.search_papers", "仅在用户本轮请求时，从 arXiv 查询其本轮明确提供的主题词。返回可核对链接。", PaperQuery),

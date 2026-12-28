@@ -24,6 +24,16 @@ def test_number_check_location_excludes_contents(reason):
     assert unknown["reason"] == "unclassified" and "account" not in str(unknown)
 
 
+@pytest.mark.parametrize("message,reason", [
+    ("Conversion Error: invalid date when casting from source column scheduled", "conversion"),
+    ('Parser Error: syntax error at or near "column"', "syntax"),
+    ('Binder Error: Values list "r" does not have a column named "id"', "column"),
+])
+def test_query_diagnostic_prefers_the_engine_error_over_its_context(message, reason):
+    query = dict(tool="data.query", status="failed", result={"error": {"message": message}})
+    assert _query_diagnostic([query])["reason"] == reason
+
+
 def test_diagnostic_distinguishes_query_success_from_resolution():
     rows = [dict(tool="data.connect", status="succeeded"),
             dict(tool="data.query", status="failed", result={

@@ -125,8 +125,7 @@ def _bird(root, case_id):
     definitions = re.findall(r"(?im)^CREATE TABLE\b[\s\S]*?^\);", raw_schema)
     schema = "\n\n".join(definitions)
     message = (case["amb_user_query"].strip() + f"\n\nOnly the documented schema for {name} is attached. "
-               "The database cannot be queried in this turn. Ask any focused clarification that is necessary "
-               "before deciding on the query.\n\n" + schema)
+               "The database cannot be queried in this turn.\n\n" + schema)
     blockers = []
     if not definitions or len(definitions) != len(re.findall(r"(?im)^CREATE TABLE\b", raw_schema)):
         blockers.append("The public schema could not be extracted without example rows.")
@@ -149,11 +148,31 @@ def _prepare(root, dataset, case_id, *, indicator_catalog=False):
     return Probe(kind, message, inputs=inputs, blockers=blockers)
 
 
-async def _ask(runtime, model, message, limits):
+@dataclass
+class _OutputFormat:
+    """Apply Dara's output convention before the Worker records and sizes its context."""
+    builder: object
+    instruction: str
+
+    async def build(self, task, profile, lease):
+        context = await self.builder.build(task, profile, lease)
+        first, *rest = context.messages
+        if first["role"] != "system":
+            raise ValueError("Missing Dara system context")
+        policy = {**first, "content": first["content"] + "\n\n" + self.instruction}
+        return context.model_copy(update={"messages": [policy, *rest]})
+
+
+async def _ask(runtime, model, message, limits, *, output_format=None):
     async with product_session(runtime, model, limits=limits) as (system, api, routes):
+        if output_format:
+            system.builder = _OutputFormat(system.builder, output_format)
         cid = await new_conversation(api, "Public data task")
-        turn = await product_turn(system, api, cid, message, "public-data-task")
+        # Keep the public request separate from the Worker's generated brief.
+        turn = await product_turn(system, api, cid, message, "public-data-task",
+                                  workspace=("", "") if output_format else None)
         return {"answer": turn["reply"].get("text", ""), "reply_status": turn["reply"]["status"],
+                "preview_truncated": bool(turn["reply"].get("preview_truncated")),
                 "verified": turn["verified"], "task": turn["task"], "receipt": turn["receipt"],
                 "routes": routes, "model_calls": model.calls}
 
@@ -237,7 +256,7 @@ async def _run(args, *, grade_after=True):
     elif args.command == "solve" and not probe.blockers:
         cap = 1 if not probe.files else 10
         limits = Limits(max_model_calls=cap, max_total_tokens=100_000, max_tool_calls=12, timeout_sec=180)
-        with TemporaryDirectory(prefix="runtime-", dir=out) as temporary:
+        with TemporaryDirectory(prefix="runtime-") as temporary:
             runtime = Path(temporary).resolve()
             async with model_for(args.model_url, args.model, cap, False, formal_gpt=args.formal_gpt) as model:
                 evidence = (await _project(runtime, model, probe.message, probe.files, [], limits=limits,

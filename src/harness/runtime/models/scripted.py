@@ -109,6 +109,7 @@ def _message_for(step: AssistantStep, text: str = "") -> dict[str, Any]:
     return Message(
         role="assistant",
         content=text,
+        kind="scripted_tool_call" if step.tool_calls and step.model == "scripted" else None,
         tool_calls=[
             ToolCallPart(id=c.native_call_id or new_id("call"), name=c.tool, args=c.args)
             for c in step.tool_calls

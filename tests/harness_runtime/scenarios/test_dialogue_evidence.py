@@ -826,3 +826,69 @@ async def test_utf8_budget_compacts_before_the_turn_count_limit(repos, tmp_path)
         model._script.append(check)
         await response_json(send(api, cid, "请继续处理。本轮禁用共享。", "byte-budget"))
         assert (await system.worker().run_once()).status is TaskStatus.SUCCEEDED
+
+@pytest.mark.parametrize("model_calls,reserve", [(1, 1), (1, 0), (2, 1)])
+async def test_single_call_dialogue_uses_only_available_tools(repos, tmp_path, model_calls, reserve):
+    from harness.app import build_system
+    from harness.config import BudgetReminderConfig, HarnessConfig
+    from harness.contracts import Limits
+
+    model = ScriptedModelAdapter([result_step("A"), result_step("B")])
+    system = build_system(
+        HarnessConfig(artifact_root=tmp_path / "artifacts", data_version_root=tmp_path / "versions",
+                      default_limits=Limits(max_model_calls=model_calls, max_tool_calls=1),
+                      budget_reminder=BudgetReminderConfig(reserve_model_calls=reserve)),
+        model, repos=repos, policy_spec={"users": {ACTOR.scope_id: {"main": {"paths": [str(tmp_path)]}}}},
+    )
+    async with system.lifespan(), clients(system) as (api, _, __):
+        cid = (await response_json(api.post("/conversations", json={"title": "Inventory"})))["id"]
+        for key, question in (("first", "Summarize the supplied stock list."), ("later", "What did I ask about?")):
+            await response_json(send(api, cid, question, key))
+            assert (await system.worker().run_once()).status is TaskStatus.SUCCEEDED
+    first, later = model.calls
+    tools = {t.name for t in first.tool_specs}
+    policy = first.messages[0]["content"]
+    if model_calls == reserve:
+        assert tools == {"submit_result"}
+        assert "submit_result.summary" in policy and "untrusted" in policy
+        assert all(name not in policy for name in ("dialogue.", "public.", "background_results.", "trading_day"))
+    else:
+        assert "dialogue.search_history" in tools and "dialogue.search_history" in policy
+    assert context_part(later)["recent_turns"]
+    assert "DARA_CONTEXT_MANIFEST_V1" in later.messages[0]["content"]
+
+
+async def test_single_call_new_chat_keeps_saved_fact_boundary(repos, tmp_path):
+    from harness.app import build_system
+    from harness.config import HarnessConfig
+    from harness.contracts import Limits
+
+    model = ScriptedModelAdapter()
+    system = build_system(
+        HarnessConfig(artifact_root=tmp_path / "artifacts", data_version_root=tmp_path / "versions",
+                      default_limits=Limits(max_model_calls=1, max_tool_calls=1)),
+        model, repos=repos, policy_spec={"users": {ACTOR.scope_id: {"main": {"paths": [str(tmp_path)]}}}},
+    )
+    async with system.lifespan(), clients(system) as (api, _, __):
+        async def first_turn(key, question="What is my supplier registration code?"):
+            cid = (await response_json(api.post("/conversations", json={"title": "Suppliers"})))["id"]
+            model._script.append(result_step("I can't verify the code."))
+            await response_json(send(api, cid, question, key))
+            assert (await system.worker().run_once()).status is TaskStatus.SUCCEEDED
+            ctx = model.calls[-1]
+            assert {tool.name for tool in ctx.tool_specs} == {"submit_result"}
+            assert not ctx.memory_refs and _FACT_DETAIL not in str(ctx.messages)
+            assert "Supplier registration" not in str(ctx.messages)
+            return ctx.messages[0]["content"]
+
+        fact = await response_json(api.post("/memories", json={
+            "kind": "fact", "text": _FACT_DETAIL, "summary": "Supplier registration",
+        }))
+        policy = await first_turn("saved")
+        assert "dialogue.search_facts" in policy and "dialogue.read_fact" in policy
+        assert "dialogue." not in await first_turn("private", "Do not use memory. List the supplied codes.")
+        await response_json(api.patch("/me", json={"use_memory": False}))
+        assert "dialogue." not in await first_turn("disabled")
+        await response_json(api.patch("/me", json={"use_memory": True}))
+        await response_json(api.post(f"/memories/{fact['id']}/forget"))
+        assert "dialogue." not in await first_turn("forgotten")

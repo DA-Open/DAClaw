@@ -7,7 +7,8 @@ from contextlib import asynccontextmanager
 
 from harness.runtime.models import create_adapter
 
-from .product import RecordingModel, formal_config, is_verified, record_task, selected_model
+from .product import (_RequestContext as _RequestContext, RecordingModel, formal_config, is_verified,
+                      record_task, run_with_request, selected_model)
 
 
 async def new_conversation(api, title="Benchmark"):
@@ -20,11 +21,15 @@ async def post_fact(api, text, *, summary, kind="fact"):
     return response.raise_for_status().json()
 
 
-async def product_turn(system, api, cid, text, key):
+async def product_turn(system, api, cid, text, key, *, workspace=None):
     path = f"/conversations/{cid}/messages"
     response = await api.post(path, json={"text": text, "mode": "text"}, headers={"Idempotency-Key": key})
     receipt = response.raise_for_status().json()
-    report = await system.worker().run_once()
+    worker = system.worker()
+    if workspace is None:
+        report = await worker.run_once()
+    else:
+        report = await run_with_request(worker, receipt["task_id"], text, workspace=workspace)
     if report is None or report.task_id != receipt["task_id"]:
         raise RuntimeError("the Worker did not claim the submitted benchmark turn")
     task = await record_task(api, system, report)

@@ -25,6 +25,17 @@ def test_duckdb_repair_feedback_and_unicode_normalization_warning():
     assert not _normalization_note("SELECT lower(trim(label)) FROM admitted")
 
 
+def test_path_rejection_locates_string_without_echoing_values():
+    prefix = "WHERE category = '冷藏' AND batch = "
+    query = "SELECT units FROM stock\n" + prefix + "'W7/box' AND note = 'T/1'"
+    with duckdb.connect() as con:
+        problem = _check_select(con, query)
+        assert f"line 2, column {len(prefix) + 1}" in problem
+        assert "W7" not in problem and "T/1" not in problem
+        assert _check_select(con, "SELECT 'batch.csv' AS label").startswith("sql may not name a file path")
+        assert _check_select(con, "SELECT '冷藏' AS category, 18 / 3 AS units") is None
+
+
 def test_compaction_keeps_successful_query_and_unsolved_error_pairs():
     def pair(call_id, name, error=False):
         assistant = msg.Message(role="assistant", tool_calls=[msg.ToolCallPart(id=call_id, name=name)]).to_dict()

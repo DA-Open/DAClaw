@@ -20,7 +20,7 @@ def _linux_path(path):
 
 
 @asynccontextmanager
-async def bridge(root, mode, name, *, scenario=None, task=None, scratch=None):
+async def bridge(root, mode, name, *, scenario=None, task=None, scratch=None, exchange_timeout=75):
     work = root / "appworld"
     if not (work / "data").is_dir():
         raise FileNotFoundError("missing AppWorld data")
@@ -47,14 +47,15 @@ async def bridge(root, mode, name, *, scenario=None, task=None, scratch=None):
     process = await asyncio.create_subprocess_exec(
         *prefix, python, "-I", "-B", _linux_path(script), mode, name, *extra, cwd=work, env=env,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        limit=2**20 if mode == "official" else 65536,
     )
 
     async def exchange(value=None):
         if value is not None:
             process.stdin.write(json.dumps(value, allow_nan=False).encode() + b"\n")
             await process.stdin.drain()
-        line = await asyncio.wait_for(process.stdout.readline(), timeout=75)
-        if not line or len(line) > 16000:
+        line = await asyncio.wait_for(process.stdout.readline(), timeout=exchange_timeout)
+        if not line or len(line) > (2**20 if mode == "official" else 16000):
             raise RuntimeError("missing simulator response")
         data = json.loads(line)
         if "error_type" in data:

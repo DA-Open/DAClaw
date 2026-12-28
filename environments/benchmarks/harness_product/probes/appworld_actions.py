@@ -216,6 +216,82 @@ def play(task, experiment, limit):
             emit(observation(result, read_verified=name not in WRITES))
 
 
+def _batch_cell(app, method, args, request, schema):
+    """One typed interpreter cell. The planner supplies every argument, never source code."""
+    items = request.get("each")
+    if app in {"supervisor", "api_docs"} or method in {"login", "logout"}:
+        return None
+    if not isinstance(items, list) or not 1 <= len(items) <= 32:
+        return None
+    if set(request) - {"app", "method", "arguments", "each", "select"}:
+        return None
+    params = {p["name"]: p["required"] for p in schema["parameters"]}
+    required = {key for key, needed in params.items() if needed}
+    calls, seen = [], set()
+    for item in items:
+        if not isinstance(item, dict) or not item or args.keys() & item.keys():
+            return None
+        values = args | item
+        key = json.dumps(values, sort_keys=True)
+        if key in seen or not required <= values.keys() <= params.keys():
+            return None
+        seen.add(key)
+        calls.append(values)
+    select = request.get("select", [])
+    if "select" in request:
+        fields = (schema.get("response_schemas") or {}).get("success")
+        if (not isinstance(select, list) or not select or not isinstance(fields, dict)
+                or not all(isinstance(k, str) and k in fields for k in select)):
+            return None
+    # A native exception stops the loop. Completed calls are retained by AppWorld.
+    cell = (f"for _params in {calls!r}:\n"
+            f"    _receipt = apis.{app}.{method}(**_params)\n")
+    if select:
+        cell += (f"    if isinstance(_receipt, dict) and all(_k in _receipt for _k in {select!r}):\n"
+                 f"        _receipt = {{_k: _receipt[_k] for _k in {select!r}}}\n")
+    return cell + "    print(_receipt)"
+
+
+def play_official(task, name, limit):
+    """Expose every documented public method in a clean synthetic world, never arbitrary Python."""
+    from appworld import AppWorld
+
+    catalog = {(p.stem, method): schema for p in Path("data/api_docs/standard").glob("*.json")
+               for method, schema in json.loads(p.read_bytes()).items()
+               if all(re.fullmatch("[a-z][a-z_0-9]*", part) for part in (p.stem, method))}
+    with AppWorld(task_id=task, experiment_name=name, load_ground_truth=False) as world:
+        if world.task.ground_truth is not None:
+            raise RuntimeError("unexpected ground truth")
+        emit({"goal": world.task.instruction, "supervisor": json.loads(
+            Path(f"data/tasks/{task}/specs.json").read_bytes())["supervisor"],
+              "version": version("appworld"), "methods": len(catalog)})
+        for _ in range(limit):
+            request = json.loads(sys.stdin.buffer.readline(65536))
+            if request == {"_end_of_budget": True}:
+                emit({"stopped": True})
+                break
+            app, method, args = request.get("app"), request.get("method"), request.get("arguments")
+            if (not isinstance(app, str) or not isinstance(method, str)
+                    or (app, method) not in catalog or not isinstance(args, dict)):
+                emit({"result": "Expected a documented app, method and arguments object.", "completed": False,
+                      "method": None})
+                continue
+            cell = f"print(apis.{app}.{method}(**{args!r}))"
+            if "each" in request:
+                cell = _batch_cell(app, method, args, request, catalog[app, method])
+                if not cell:
+                    emit({"result": "Batch rejected before execution. Check the documented keys, unique rows, "
+                          "response fields and batch size.", "completed": False, "method": None, "api_requests": 0})
+                    continue
+            before = len(world.requester.requests)
+            result = world.execute(cell)
+            count = len(world.requester.requests) - before
+            done = world.task_completed()
+            emit({"result": result, "completed": done, "method": f"{app}.{method}", "api_requests": count})
+            if done:
+                break
+
+
 def grade(task, name):
     from appworld.evaluator import evaluate_task
     result = evaluate_task(task_id=task, experiment_name=name, suppress_errors=True)
@@ -233,6 +309,8 @@ def main():
         raise ValueError("invalid task")
     if mode == "solve":
         play(task, name, int(budget))
+    elif mode == "official":
+        play_official(task, name, int(budget))
     elif mode == "grade":
         grade(task, name)
     else:

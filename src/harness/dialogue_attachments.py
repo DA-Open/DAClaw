@@ -1,6 +1,8 @@
 """Private, immutable conversation and project uploads on the API-owned version volume."""
 from asyncio import to_thread
 import base64
+from contextlib import contextmanager
+from contextvars import ContextVar
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -14,6 +16,19 @@ MEDIA = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".web
 NAMESPACE = "private-uploads"
 IMAGE_LIMIT = 4 * 1024 * 1024
 TABLE_LIMIT = 16 * 1024 * 1024
+_snapshot = ContextVar("project_snapshot", default=None)
+
+
+@contextmanager
+def project_snapshot(project_id: str, filename: str, size: int, digest: str):
+    """Authorize one exact server-prepared database within an in-process request scope."""
+    if not filename.endswith(".duckdb") or not 0 < size <= 500 * 1024**2:
+        raise InvalidRequest("invalid read-only project snapshot")
+    token = _snapshot.set((project_id, filename, size, digest))
+    try:
+        yield
+    finally:
+        _snapshot.reset(token)
 
 
 def vision_model(model):
@@ -130,6 +145,11 @@ async def upload(dialogue, actor, target, target_id, filename, key, chunks, *, f
         raise InvalidRequest("upload a screenshot inside a conversation")
     content = bytearray()
     byte_limit = IMAGE_LIMIT if suffix in MEDIA else TABLE_LIMIT
+    grant = _snapshot.get() if target == "projects" and foreground else None
+    if grant:
+        if grant[:2] != (target_id, filename):
+            raise InvalidRequest("project snapshot does not match destination")
+        byte_limit = grant[2]
     async for chunk in chunks:
         if len(content) + len(chunk) > byte_limit:
             raise InvalidRequest("attachment exceeds the upload limit")
@@ -139,6 +159,8 @@ async def upload(dialogue, actor, target, target_id, filename, key, chunks, *, f
     if suffix in MEDIA:
         await to_thread(_validate_image, content, MEDIA[suffix])
     digest = sha256(content).hexdigest()
+    if grant and (len(content), digest) != grant[2:]:
+        raise InvalidRequest("project snapshot content changed")
     identity = [actor.scope_id, actor.actor_id, target, target_id, key]
     if foreground:
         identity.insert(0, "foreground-v1")

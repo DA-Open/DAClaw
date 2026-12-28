@@ -263,10 +263,10 @@ def _dataagentbench(root, archive):
         prompt = archive.json(name)
         case = Case(f"{base}/{query}", "website" if key in listed else "repository_only", grading=DAB_GRADE)
         if isinstance(prompt, str) and prompt.strip():
-            case.prompt = prompt.strip()
+            case.prompt = prompt
             description = base + "/db_description.txt"
             if description in archive.entries:
-                case.prompt += "\n\n" + archive.text(description).strip()
+                case.prompt += "\n\n" + archive.text(description)
         else:
             case.missing.append(f"{name}: expected a nonempty question string")
         clients = yaml.safe_load(archive.text(base + "/db_config.yaml"))["db_clients"]

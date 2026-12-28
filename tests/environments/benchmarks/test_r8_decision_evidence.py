@@ -46,7 +46,19 @@ async def test_choice_contract_is_current_turn_only_and_trace_does_not_change_re
             assert sorted(trace["catalogs"][0]) == [0, 1]
             assert trace["read_pages"] == [0] and trace["decision_use"] == "unknown"
             assert "memory:" not in json.dumps(trace)
+            assert trace["read_spans"] == [[0, len(turn.facts[0][1])]]
+            assert "ceramic" not in json.dumps(trace)
     assert observed[0] == observed[1]
+
+
+def test_read_offsets_require_the_actual_excerpt_and_never_an_inferred_position():
+    contents = "alpha repeat beta repeat"
+    assert probes._read_span(contents, "repeat", 12) == [6, 12]
+    assert probes._read_span(contents, "repeat", None) == [18, 24]
+    assert probes._read_span(contents, "beta", 16) is None
+    assert probes._read_span(contents, "unseen", None) is None
+    assert probes._read_span(contents, "", None) is None
+    assert probes._read_span("x" * 4000 + "later", "x" * 3, None) == [3997, 4000]
 
 
 @pytest.mark.parametrize("goal", ["只告诉我事实，不要建议", "不要参考我的偏好，帮我选一份", "No advice; facts only.",

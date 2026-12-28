@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import csv
 import io
+import json
+import re
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
+from functools import cached_property
 from pathlib import Path
 
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
@@ -20,6 +23,23 @@ from . import successful_tool_results
 _JSON_OBJECT = TypeAdapter(dict)
 ARCHIVE_QUERY_ERRORS = (HarnessError, OSError, ValueError, csv.Error, KeyError)
 CSV_OUTPUT_PREFIX = "CSV output schema: "
+CSV_SELECTION_ERROR = "CSV output requires exactly one final result query as evidence"
+CSV_FULL_ERROR = "CSV output requires a completed full_csv=true query"
+
+
+# A direct file export command is enough. Reading a CSV or mentioning a filename
+# elsewhere in the request does not make a query preview a deliverable.
+_CSV_COMMAND = re.compile(
+    r"(?:^|[.!?;:]\s+|\n)\s*(?:please\s+)?(?:save|export|write)\s+"
+    r"(?:(?:(?:the|your)\s+)?(?:(?:final|complete)\s+)?(?:results?|output|table|dataframe)\s+(?:as|to|into)\s+)?"
+    r"(?:['\x60\"])?[\w.-]+\.csv(?=[\s,;:!?'\"\x60]|\.(?:\s|$)|$)",
+    re.I,
+)
+
+
+def requires_full_csv(goal: str) -> bool:
+    """Honor explicit query flags and direct requests to save a CSV file."""
+    return bool(re.search(r"\bfull_csv\s*=\s*true\b", goal, re.I) or _CSV_COMMAND.search(goal))
 
 
 class AnalysisEvidenceError(ValueError):
@@ -39,6 +59,26 @@ class CsvStackSchema(BaseModel, extra="forbid"):
     distinct: bool | None = None
 
 
+def _public_csv_schema(question: str, start: int = 0) -> CsvOutputSchema | None:
+    """Project only an explicit ordered, quoted output list from the public instructions."""
+    name = r'"([^"\r\n]+)"'
+    sequence = r'(?:"[^"\r\n]+"(?:\s*,\s*(?:and\s+)?|\s+and\s+))*"[^"\r\n]+"'
+    match = re.search(r"\b(?:containing|with) (?:the )?(?:following )?columns\s*:?\s*(" + sequence + ")",
+                      question[start:], flags=re.IGNORECASE)
+    if not match or re.search(r"[.?!;](?:\s|$)", question[start:start + match.start()]):
+        return None
+    suffix = question[start + match.end():].lstrip()
+    if (re.match(r"and\b", suffix, flags=re.IGNORECASE)
+            or (suffix.startswith(",") and not re.match(r"\s*(?:where|which)\b", suffix[1:], flags=re.IGNORECASE))):
+        return None  # Do not enforce a partial list when public names mix formats.
+    columns = re.findall(name, match[1])
+    if len(columns) > 128 or len(set(columns)) != len(columns) or not all(column.strip() for column in columns):
+        return None
+    nonempty = [column for column in columns if re.search(
+        r"\bcalculate (?:the )?" + re.escape(column) + r" for each\b", question, flags=re.IGNORECASE)]
+    return CsvOutputSchema(columns=columns, nonempty=nonempty)
+
+
 class CsvOutputSchema(BaseModel, extra="forbid"):
     columns: list[str] = Field(min_length=1, max_length=128)
     nonempty: list[str] = Field(default_factory=list, max_length=128)
@@ -49,7 +89,8 @@ class CsvOutputSchema(BaseModel, extra="forbid"):
         requested = [line.removeprefix(CSV_OUTPUT_PREFIX) for line in goal.splitlines()
                      if line.startswith(CSV_OUTPUT_PREFIX)]
         if not requested:
-            return None
+            command = _CSV_COMMAND.search(goal)
+            return _public_csv_schema(goal, command.end()) if command else None
         if len(requested) != 1:
             raise AnalysisEvidenceError("CSV output requires one explicit schema")
         try:
@@ -112,6 +153,7 @@ class _QueryRecord(BaseModel):
     columns: list[str]
     row_count: int = Field(ge=0)
     row_count_capped: bool
+    full_csv: bool = Field(default=False, strict=True)
     csv_ref: str
     source_versions: dict[str, str]
     series_numeric_columns: list[str]
@@ -128,6 +170,168 @@ class QueryTable:
     @property
     def columns(self) -> list[str]:
         return self.record.columns
+
+    @cached_property
+    def _select(self) -> dict:
+        """Parse the locked SQL once per query, without executing author-supplied SQL."""
+        import duckdb
+
+        sql = getattr(self.record, "sql", "")
+        if not sql:
+            return {}
+        try:
+            with duckdb.connect(":memory:", config={"threads": 1, "enable_external_access": False}) as con:
+                result = con.execute("SELECT json_serialize_sql(?, skip_null := true)", [sql]).fetchone()
+            statement, = json.loads(result[0])["statements"]
+            return statement["node"]
+        except (duckdb.Error, KeyError, TypeError, ValueError, RecursionError):
+            return {}
+
+    @cached_property
+    def projections(self) -> dict[str, dict]:
+        try:
+            node = self._select
+            fields = node["select_list"]
+            if len(fields) != len(self.columns):
+                return {}
+            return self._resolve(dict(zip(self.columns, fields, strict=True)))
+        except (KeyError, TypeError, ValueError, RecursionError):
+            return {}
+
+    def input_expression(self, field: dict) -> dict:
+        """Follow one aggregate argument through direct, unambiguous inputs."""
+        if field.get("class") != "COLUMN_REF":
+            return field
+        return self._resolve({"": field}, strict=True).get("", {})
+
+    def _resolve(self, projections: dict[str, dict], *, strict: bool = False) -> dict[str, dict]:
+        node = self._select
+        try:
+            # Resolve transparent projections through a single named CTE or subquery.
+            # Never guess lineage through joins, positional aliases or ambiguous names.
+            ctes = {item["key"]: item["value"]["query"]["node"]
+                    for item in node.get("cte_map", {}).get("map", [])
+                    if not item["value"].get("aliases")}
+            for _ in range(len(ctes) + 1):
+                source = node.get("from_table", {})
+                if source.get("column_name_alias") or (strict and (source.get("schema_name") or source.get("catalog_name"))):
+                    break
+                if source.get("type") == "SUBQUERY":
+                    node = source["subquery"]["node"]
+                elif source.get("type") == "BASE_TABLE" and source.get("table_name") in ctes:
+                    node = ctes.pop(source["table_name"])
+                else:
+                    break
+                aliases = {}
+                fields = node.get("select_list", [])
+                stars = [f for f in fields if f.get("class") == "STAR"]
+                if strict and (node.get("cte_map", {}).get("map") or len(stars) > 1 or
+                               any(f.get(key) for f in stars for key in
+                                   ("replace_list", "rename_list", "exclude_list", "qualified_exclude_list", "columns"))):
+                    break
+                for field in fields:
+                    alias = field.get("alias") or (field.get("column_names") or [""])[-1]
+                    aliases[alias] = field if alias not in aliases else None
+                for column, field in projections.items():
+                    if field["class"] == "COLUMN_REF":
+                        name = field["column_names"][-1]
+                        if strict and ((name not in aliases and not stars) or
+                                       (name in aliases and aliases[name] is None)):
+                            return {}
+                        projections[column] = aliases.get(name) or field
+            return projections
+        except (KeyError, TypeError, ValueError, RecursionError):
+            return {}
+
+    @cached_property
+    def grouped_bands(self) -> bool:
+        return self._verified_bands()
+
+    @cached_property
+    def keyed_bands(self) -> bool:
+        """Repeated bands are eligible only as part of a complete, paired projection."""
+        keys = [i for i, name in enumerate(self.columns)
+                if name != "period" and name not in self.record.series_numeric_columns]
+        return len(keys) == 1 and self._verified_bands(keys[0])
+
+    def _verified_bands(self, key: int | None = None) -> bool:
+        """Require direct grouped source columns, never amounts or generated labels."""
+        if (self.columns.count("period") != 1 or getattr(self.record, "row_count_capped", True)
+                or len(self.rows) < 3 or self.record.row_count != len(self.rows)):
+            return False
+        pos = self.columns.index("period")
+        labels = {row[pos] for row in self.rows}
+        repeated = len(labels) < len(self.rows)
+        if len(labels) < 3 or repeated != (key is not None):
+            return False
+        spans = []
+        for label in labels:
+            if left := re.fullmatch(r"<(\d{1,9})", label):
+                spans.append((-1, int(left[1])))
+            elif mid := re.fullmatch(r"(\d{1,9})[-–](\d{1,9})", label):
+                spans.append((int(mid[1]), int(mid[2])))
+            elif right := re.fullmatch(r"(\d{1,9})\+", label):
+                spans.append((int(right[1]), 10**9))
+            else:
+                return False
+        spans.sort()
+        if (spans[0][0] != -1 or spans[-1][1] != 10**9 or any(lo >= hi for lo, hi in spans)
+                or any(c - b not in (0, 1) for (_, b), (c, _) in zip(spans, spans[1:]))):
+            return False
+
+        # Check the locked query, not a model-authored header or a list of constants.
+        node = self._select
+        groups = node.get("group_expressions", [])
+        fields = node.get("select_list", [])
+        positions = [pos] if key is None else [pos, key]
+        if (len(groups) != len(positions) or len(fields) != len(self.columns)
+                or any(fields[i].get("class") != "COLUMN_REF" for i in positions)):
+            return False
+        source = node.get("from_table", {})
+        if key is not None and (source.get("column_name_alias") or node.get("group_sets") != [[0, 1]]):
+            return False
+        if ctes := node.get("cte_map", {}).get("map"):
+            # The band must still be a direct source column. A numeric cast on
+            # a different measure cannot generate a literal interval label.
+            if (len(ctes) != 1 or source.get("type") != "BASE_TABLE"
+                    or source.get("table_name") != ctes[0]["key"]):
+                return False
+            inner = ctes[0]["value"]["query"]["node"]
+            if inner.get("type") != "SELECT_NODE" or inner.get("cte_map", {}).get("map"):
+                return False
+            items = inner.get("select_list", [])
+            if key is not None or any(item.get("class") == "CAST" for item in items):
+                # Positional renames, stars or duplicate aliases obscure which expression is grouped.
+                if ctes[0]["value"].get("aliases") or source.get("column_name_alias"):
+                    return False
+                named = {}
+                for item in items:
+                    name = (item.get("alias") or (item.get("column_names") or [""])[-1]).casefold()
+                    if not name or name in named:
+                        return False
+                    named[name] = item.get("class")
+                    if named[name] != "COLUMN_REF" and not (
+                        named[name] == "CAST" and item.get("child", {}).get("class") == "COLUMN_REF"
+                        and item.get("cast_type", {}).get("id") in {"DOUBLE", "FLOAT", "DECIMAL", "INTEGER", "BIGINT"}
+                    ):
+                        return False
+                if any(named.get(fields[i]["column_names"][-1].casefold()) != "COLUMN_REF" for i in positions):
+                    return False
+            elif any(item.get("class") not in {"COLUMN_REF", "STAR"} or item.get("replace_list")
+                     or item.get("columns") for item in items):
+                return False
+            source = inner.get("from_table", {})
+        pending = [source]
+        while pending:
+            table = pending.pop()
+            if table.get("type") == "JOIN":
+                pending.extend((table.get("left", {}), table.get("right", {})))
+            elif table.get("type") != "BASE_TABLE":
+                return False
+        return all(any((group.get("class") == "COLUMN_REF" and
+                        group.get("column_names") == fields[i]["column_names"])
+                       or (group.get("class") == "CONSTANT" and group.get("value", {}).get("value") == i + 1)
+                       for group in groups) for i in positions)
 
     def number(self, reference: NumberReference) -> str:
         if reference.row >= len(self.rows):
@@ -265,6 +469,8 @@ class AnalysisEvidence:
         record = _QueryRecord.model_validate(raw)
         if record.csv_ref not in result.artifact_refs or metadata.source_refs != [record.csv_ref]:
             raise AnalysisEvidenceError("query record does not point to the CSV returned by its action")
+        if record.full_csv != ((result.data or {}).get("full_csv") is True):
+            raise AnalysisEvidenceError("query export flag does not match its action receipt")
         if record.stack_review is not None and record.stack_review != (result.data or {}).get("stack_review"):
             raise AnalysisEvidenceError("CSV stack review does not match its query action receipt")
 

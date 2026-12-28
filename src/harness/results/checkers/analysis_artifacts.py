@@ -13,9 +13,12 @@ from agent.data_agent.artifacts import ResultTable
 from pydantic import BaseModel, Field, ValidationError
 
 from ...contracts import CheckResult, HarnessError, ToolResult, VerificationStatus
-from .analysis_evidence import AnalysisEvidence, AnalysisEvidenceError, CsvOutputSchema, NumberReference, QueryTable, decimal
+from .analysis_evidence import (
+    CSV_FULL_ERROR, CSV_SELECTION_ERROR, AnalysisEvidence, AnalysisEvidenceError, CsvOutputSchema,
+    NumberReference, QueryTable, decimal, requires_full_csv,
+)
 from .analysis_stack import stack_intent_id, stack_review_guidance
-from .analysis_numbers import fill_numbers, verify_numbers
+from .analysis_numbers import check_projection_breaks, fill_numbers, verify_numbers
 
 ChartType = Literal["bar", "bar_horizontal", "line", "area", "pie", "scatter", "heatmap"]
 
@@ -293,27 +296,131 @@ async def chart_provenance(spec, ctx) -> CheckResult:
 _HEADING = re.compile(r"^[ \t]{0,3}#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$")
 
 
-def _answer(text: str) -> str:
-    active = fenced = False
+def answer_lines(text: str) -> tuple[int, list[str]]:
+    """Return the first body line (zero-based) and exactly the rows the verifier sees."""
+    active = has_body = False
+    start = 0
+    fence = ""
     answer: list[str] = []
-    for line in text.splitlines():
-        if line.lstrip().startswith(("~~~", "\x60\x60\x60")):
-            fenced = not fenced
-        heading = None if fenced else _HEADING.fullmatch(line)
-        if heading:
+    for index, line in enumerate(text.splitlines()):
+        delimiter = re.match(r"^ {0,3}(\x60{3,}|~{3,})", line)
+        if delimiter:
+            if not fence:
+                fence = delimiter[1]
+            elif delimiter[1].startswith(fence) and not line[delimiter.end():].strip():
+                fence = ""
+        heading = None if fence else _HEADING.fullmatch(line)
+        if not active:
+            active = bool(heading and heading[1].strip().casefold() == "answer")
             if active:
-                break
-            active = heading[1].strip().casefold() == "answer"
+                start = index + 1
             continue
-        if active:
-            answer.append(line)
-    if not "\n".join(answer).strip():
+        # The published Answer retains headings and their contents until Evidence.
+        # Stopping at a subheading would leave visible claims unchecked.
+        if heading and re.fullmatch(r"#{2,3}[ \t]+(?:Evidence|证据|依据|计算依据)[ \t]*[:：]?[ \t]*", line, re.I):
+            break
+        if not heading and not delimiter and line.strip():
+            has_body = True
+        answer.append(line)
+    if not has_body:
         raise AnalysisEvidenceError("analysis Answer: [invalid_reference] [answer_section] Add a nonempty Markdown Answer section.")
-    return "\n".join(answer)
+    return start, answer
+
+
+def _answer(text: str) -> str:
+    check_projection_breaks(text)
+    return "\n".join(answer_lines(text)[1])
 
 
 async def _current_text(evidence: AnalysisEvidence, text: str, *, answer: bool = False) -> list[str]:
     return await verify_numbers(evidence, text)
+
+
+def _draft_locations(errors: list[str], issue: str) -> str:
+    """Report only positions and error codes from the same pass, never values."""
+    extra = []
+    first = re.match(r"line \d+, column \d+: (?:\[[a-z_:]+\] *)+", issue)
+    if not first:
+        return ""
+    for error in errors:
+        match = re.match(r"(line \d+, column \d+):", error)
+        if not match:
+            continue
+        code = re.search(r"\[(?!invalid_reference\])([a-z_:]+)\]", error)
+        location = match[1] + (f" [{code[1]}]" if code else "")
+        if len(first[0] + " Also check " + " and ".join([*extra, location]) + ".") > 300:
+            break
+        extra.append(location)
+    return " Also check " + " and ".join(extra) + "." if extra else ""
+
+
+async def draft_number_issue(evidence: AnalysisEvidence, ref: str) -> str | None:
+    """Check only the saved Answer against this task's queries. Never issue a verdict."""
+    try:
+        metadata = await evidence.records.get(evidence.task.scope_id, ref)
+        if metadata.task_id != evidence.task.id or metadata.name != "analysis":
+            return None
+        artifact = await evidence.artifacts.read(ref, evidence.actor)
+        text = artifact.content.decode("utf-8")
+    except RENDER_ERRORS:
+        return "Unable to check the saved analysis against the current query receipts."
+    return await draft_text_issue(evidence, text)
+
+
+async def draft_text_issue(evidence: AnalysisEvidence, text: str) -> str | None:
+    """Check the exact Answer that would be saved, including expanded cell citations."""
+    schema = None
+    errors: list[str] = []
+    try:
+        schema = CsvOutputSchema.from_goal(evidence.task.goal)
+        await verify_numbers(evidence, _answer(text), draft_issues=errors)
+    except AnalysisEvidenceError as error:
+        issue = render_error(error)
+        extra = _draft_locations(errors, issue)
+        if "[reference_period_column]" in issue and (schema or requires_full_csv(evidence.task.goal)):
+            return (issue.partition("[reference_period_column]")[0] + "[reference_period_column] "
+                    "This source cannot bind a prose amount. Keep the requested CSV columns unchanged. "
+                    "Leave tabular values in the export." + extra)
+        if schema and "period" not in schema.columns and "[uncited_" in issue:
+            return (issue.split("]", 1)[0] + "] Keep the required CSV columns unchanged. Leave table values "
+                    "in the final result query. Avoid repeating unverified amounts in the narrative." + extra)
+        if len(issue) + len(extra) > 300 and "[uncited_" in issue:
+            issue = issue.split("]", 1)[0] + "]"
+        return issue[:300 - len(extra)] + extra
+    except RENDER_ERRORS:
+        # A failed read is not a diagnosis about the writer's numbers.
+        return "Unable to check the saved analysis against the current query receipts."
+    return None
+
+
+@dataclass(frozen=True)
+class CsvResultContract:
+    """Public structural checks shared by candidate discovery and final verification."""
+
+    schema: CsvOutputSchema | None
+    require_full: bool
+    stack_intent: str | None
+
+    @classmethod
+    def from_goal(cls, goal: str) -> CsvResultContract | None:
+        schema = CsvOutputSchema.from_goal(goal)
+        stack = stack_intent_id(goal) if not (schema and schema.stack) else None
+        full = requires_full_csv(goal)
+        return cls(schema, full, stack) if schema or full or stack else None
+
+    def verify(self, table: QueryTable, index: int = 0) -> None:
+        if self.schema:
+            self.schema.verify(table)
+        if self.require_full and (not table.record.full_csv or table.record.row_count_capped):
+            raise AnalysisEvidenceError(CSV_FULL_ERROR)
+        if self.stack_intent:
+            review = table.record.stack_review or {}
+            matched = review.get("intent") == self.stack_intent
+            if not matched or review.get("status") != "matched" or table.record.row_count_capped:
+                reason = (review.get("reason") if matched else None) or "parser_has_no_matching_review"
+                raise AnalysisEvidenceError(
+                    f"evidence[{index}]: CSV append is unverified ({reason}). {stack_review_guidance(reason)}"
+                )
 
 
 async def report_numbers(spec, ctx, *, check_text=_current_text,
@@ -327,22 +434,13 @@ async def report_numbers(spec, ctx, *, check_text=_current_text,
         metadata = await evidence.records.get(ctx.task.scope_id, analysis_ref)
         if metadata.task_id != ctx.task.id:
             raise AnalysisEvidenceError("analysis must be a Markdown artifact of this task")
-        csv_schema = CsvOutputSchema.from_goal(ctx.task.goal)
-        stack_intent = stack_intent_id(ctx.task.goal) if not (csv_schema and csv_schema.stack) else None
-        if (csv_schema or stack_intent) and len(set(ctx.candidate.evidence_refs)) != 1:
-            raise AnalysisEvidenceError("CSV output requires exactly one final result query as evidence")
+        contract = CsvResultContract.from_goal(ctx.task.goal)
+        if contract and len(set(ctx.candidate.evidence_refs)) != 1:
+            raise AnalysisEvidenceError(CSV_SELECTION_ERROR)
         for index, ref in enumerate(ctx.candidate.evidence_refs):
             table = await _number_location(f"evidence[{index}]", evidence.table(ref))
-            if csv_schema:
-                csv_schema.verify(table)
-            if stack_intent:
-                review = table.record.stack_review or {}
-                if review.get("intent") != stack_intent or review.get("status") != "matched" or table.record.row_count_capped:
-                    reason = review.get("reason") if review.get("intent") == stack_intent else None
-                    reason = reason or "parser_has_no_matching_review"
-                    raise AnalysisEvidenceError(
-                        f"evidence[{index}]: CSV append is unverified ({reason}). {stack_review_guidance(reason)}"
-                    )
+            if contract:
+                contract.verify(table, index)
         text, _ = await ctx.read_text("analysis")
         if text is None:
             raise AnalysisEvidenceError(

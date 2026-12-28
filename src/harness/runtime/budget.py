@@ -29,15 +29,88 @@ from ..storage.repositories import UsageRepository
 REMINDER_PREFIX = "[budget]"
 ANALYSIS_DELIVERY = "analysis_delivery"
 ANALYSIS_DELIVERY_TEXT = (
-    "With query or verified archive evidence, write Markdown (Question, Answer, Evidence). "
-    "For each exact amount, cite row and period. Put its da-ref or da-history comment immediately after it. "
-    "Batch independent chart and file calls. HTML: use query tables or charts, number_refs for current amounts "
-    "in prose. Submit promptly with brief status and actual artifact and evidence refs. Reserve time for fixes."
+    "Write Markdown (Question, Answer, Evidence) from queries or verified archives. "
+    "Cite each amount by row and period. Put its da-ref or da-history comment immediately after it. "
+    "Batch independent calls. HTML: use tables/charts and number_refs for amounts in prose. "
+    "Submit brief status with real artifact and evidence refs. Leave time for fixes."
 )
 
 # Output tokens a call needs at least to be worth making when the token
 # budget is nearly used up.
 MIN_OUTPUT_TOKENS = 256
+
+# A submission can include several opaque artifact IDs plus a short status.
+# A 256-token minimum was often consumed by reasoning before the JSON closed.
+ANALYSIS_SUBMIT_TOKENS = 1024
+
+
+def _mean_round_seconds(remaining: RemainingBudget, limits: Limits) -> float:
+    used = limits.max_model_calls - remaining.model_calls
+    return (limits.timeout_sec - remaining.seconds) / used if used else 0
+
+
+def analysis_revision_tokens(draft_output: int, compact_submit: int) -> int:
+    """Beyond the two work inputs: draft, its replay, feedback, rewrite and final submission."""
+    return 3 * draft_output + 512 + compact_submit + ANALYSIS_SUBMIT_TOKENS
+
+
+def analysis_query_capacity(remaining: RemainingBudget, limits: Limits, *, work_input: int,
+                            submit_input: int, draft_output: int, receipt_tokens: int,
+                            dispatched: bool = False, compact_submit: bool = False,
+                            revision_submit: int | None = None) -> int:
+    """Output room for one more query, keeping a full draft and standalone submission.
+
+    At dispatch the assistant turn is already charged and in both inputs. Only
+    the next tool receipt is outstanding. A negative result means stop querying.
+    """
+    revision = int(revision_submit is not None)
+    calls = (2 if dispatched else 3) + revision
+    # One slow connection is poor evidence of sustained model latency.
+    elapsed_rounds = limits.max_model_calls - remaining.model_calls
+    if (remaining.model_calls < calls or remaining.tool_calls < 2 + revision or remaining.seconds <= 0
+            or (elapsed_rounds >= 3 and remaining.seconds < calls * _mean_round_seconds(remaining, limits))):
+        return -1
+    # A required final CSV query may use a compact receipt-only submission.
+    # Exploration must still leave room to replay the entire conversation.
+    delivery = work_input + submit_input + receipt_tokens + draft_output + ANALYSIS_SUBMIT_TOKENS
+    if not compact_submit:
+        delivery += receipt_tokens + draft_output + MIN_OUTPUT_TOKENS
+    if revision_submit is not None:
+        # Both writing turns replay the next query's full result. Only the
+        # final submission may be reduced to instructions and receipt IDs.
+        delivery = max(delivery, 2 * (work_input + receipt_tokens)
+                       + analysis_revision_tokens(draft_output, revision_submit))
+    spare = remaining.total_tokens - delivery
+    if dispatched:
+        return spare
+    return (spare - work_input) // (2 if compact_submit else 3)
+
+
+def analysis_delivery_stage(remaining: RemainingBudget, limits: Limits, *, work_cost: int,
+                            submit_cost: int, required_tools: int, reserve_revision: bool = False) -> str | None:
+    """Forecast complete work rounds, including replay, before a separate submit_result."""
+    mean_seconds = _mean_round_seconds(remaining, limits)
+    # Allow for generation, its replay and a bounded tool receipt. This is a
+    # scheduling estimate only. The repository still enforces every real limit.
+    growth = 1536
+    rounds = max(0, remaining.total_tokens - submit_cost - growth) // (work_cost + growth)
+    # A draft can require one more tool round before the standalone submission.
+    # This advances the advisory only. It does not refuse a legitimate query.
+    revision = int(reserve_revision)
+    if (remaining.model_calls <= 2 + revision or remaining.tool_calls <= required_tools + revision
+            or rounds <= 1 + revision or remaining.seconds <= (2 + revision) * mean_seconds):
+        return "write"
+    if (remaining.model_calls <= 3 + revision or remaining.tool_calls <= required_tools + 2 + revision
+            or rounds <= 2 + revision or remaining.seconds <= (3 + revision) * mean_seconds):
+        return "finish_checks"
+    return None
+
+
+def analysis_work_cap(slack: int) -> int:
+    """Budget a work answer, its replay and a receipt after reserving the submission."""
+    extra = max(0, slack - 2 * MIN_OUTPUT_TOKENS)
+    receipt = min(1536, extra // 3)
+    return MIN_OUTPUT_TOKENS + (extra - receipt) // 2
 
 
 @dataclass(frozen=True)
@@ -149,7 +222,7 @@ class BudgetReminders:
 
     def check(self, remaining: RemainingBudget, limits: Limits, state: ReminderState, *,
               analysis_delivery_due: bool = False, token_wrap_up: bool = False,
-              token_last_tool_turn: bool = False) -> Reminder | None:
+              token_last_tool_turn: bool = False, dialogue_reply: bool = False) -> Reminder | None:
         """Switches: ``enabled`` turns the percentage tiers on, ``final_turn``
         the last-tool-turn notice. The wrap-up notice is sent whenever the
         runner restricts the turn to submission."""
@@ -169,11 +242,13 @@ class BudgetReminders:
         tightest = max(new, key=order.index)
         provisional_last_tool_turn = (tightest == "last_tool_turn" and token_last_tool_turn
                                       and not self._is_last_tool_turn(remaining))
-        if provisional_last_tool_turn:
+        if tightest == "wrap_up" and dialogue_reply:
+            text = (f"{REMINDER_PREFIX} {describe(remaining, limits)}. "
+                    "Send the complete reply now in submit_result.summary.")
+        elif provisional_last_tool_turn:
             text = (f"{REMINDER_PREFIX} {describe(remaining, limits)}. This may be the last affordable work-tool turn. "
-                    "If the evidence is sufficient, write the analysis artifact now and finish requested renders. "
-                    "Keep the next model call for submission. Use a single consolidated query only if an essential "
-                    "check is still missing.")
+                    "Write analysis and requested renders now if ready. Query only for a missing essential check. "
+                    "Submit next turn.")
         else:
             text = self.text(tightest, remaining, limits)
         if ANALYSIS_DELIVERY in new and tightest != "wrap_up":

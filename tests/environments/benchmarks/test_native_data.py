@@ -70,10 +70,10 @@ def test_dataagentbench_checks_lfs_and_selects_only_no_hint_description(tmp_path
     digest = sha256(content).hexdigest()
     members = {
         "docs/data/queries.json": json.dumps([{"dataset": "sales", "queryId": "query1"}]),
-        "query_sales/query1/query.json": json.dumps("What is the total?"),
+        "query_sales/query1/query.json": json.dumps("  What is the total?\n"),
         "query_sales/query1/ground_truth.csv": CANARY,
         "query_sales/query1/validate.py": CANARY,
-        "query_sales/db_description.txt": "The database records sales.",
+        "query_sales/db_description.txt": "The database records sales.\r\n",
         "query_sales/db_description_withhint.txt": CANARY,
         "query_sales/db_config.yaml": "db_clients: {sales: {db_type: sqlite, db_path: query_dataset/sales.db}}",
         path: f"version https://git-lfs.github.com/spec/v1\noid sha256:{digest}\nsize {len(content)}\n",
@@ -91,7 +91,7 @@ def test_dataagentbench_checks_lfs_and_selects_only_no_hint_description(tmp_path
     files, visible = _solve_inputs(tmp_path, case)
     assert case.ready and case.split == "website"
     assert files == [("sales.sqlite", content)]
-    assert visible["question"] == "What is the total?\n\nThe database records sales."
+    assert visible["question"] == "  What is the total?\n\n\nThe database records sales.\r\n"
     assert CANARY not in json.dumps(visible)
 
 
@@ -140,3 +140,25 @@ async def test_scalar_control_delivers_query_value_with_daily_verification(tmp_p
     assert evidence["model_calls"] and not any(call["blocked_fixture_label"] for call in evidence["model_calls"])
     assert evidence["operator_query_csv"].splitlines() == ["period,answer", "full snapshot,8"]
     assert [step["tool"] for step in evidence["tool_results"]] == ["data.connect", "data.query", "artifacts.write"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("request_text", "expression", "expected"), [
+    ("Return only the code of the warehouse with the most units.",
+     "code AS answer FROM input_1 ORDER BY units DESC LIMIT 1", "QN"),
+    ("Return only the mean inventory, to two decimal places.",
+     "CAST(AVG(units) AS DECIMAL(12,2)) AS answer FROM input_1", "4.50"),
+])
+async def test_exact_analysis_answer_retains_query_evidence(tmp_path, request_text, expression, expected):
+    binding = []
+    model = _control_model(binding, 1, "SELECT " + expression)
+    files = [("stock.csv", b"code,units\nXT,3\nQN,6\n")]
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    result = await _project(runtime.resolve(), model, request_text, files, binding)
+    assert result["verified"] and result["answer"] == expected
+    assert result["task"]["effective_capability"] == "data_analysis@4"
+    assert result["operator_query_csv"].splitlines()[-1] == "full snapshot," + expected
+    for context in model.adapter.calls:
+        assert context.messages[1]["content"] == request_text
+        assert "Only the Answer body is published" in context.messages[0]["content"]

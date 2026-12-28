@@ -1,4 +1,5 @@
 import asyncio
+import json
 import subprocess
 import sys
 
@@ -25,6 +26,24 @@ assert not loaded, loaded
         cwd=tmp_path, env=local_process._environment(), capture_output=True, text=True, timeout=10,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_duckdb_progress_does_not_corrupt_worker_stdout(tmp_path):
+    probe = """
+import json
+from harness.tools.connectors.data import open_readonly
+
+with open_readonly([]) as con:
+    # Trigger the slow-query display immediately, without a timing dependency.
+    con.execute("SET progress_bar_time = 0")
+    print(json.dumps(con.execute("SELECT sum(i) FROM range(5) t(i)").fetchone()))
+"""
+    result = subprocess.run(
+        [sys.executable, "-B", "-s", "-c", probe],
+        cwd=tmp_path, env=local_process._environment(), capture_output=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == [10]
 
 
 def test_missing_seccomp_dependency_is_named(monkeypatch):

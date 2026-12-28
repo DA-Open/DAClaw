@@ -48,12 +48,13 @@ from ..contracts import (
     utcnow,
 )
 from ..interfaces import ArtifactStore
-from ..personal.memory_lookup import analysis_pack, effective_acceptance
+from ..personal.memory_lookup import ANALYSIS_V4, analysis_pack, effective_acceptance
 from ..storage.repositories import ArtifactRepository, Repositories
 from .checkers import query_evidence
 from .checkers.analysis_artifacts import (
-    GRAIN_OUTPUT_CHECK, GRAIN_REVIEW_CHECK, GRAIN_REVIEW_TEXT, chart_provenance, report_numbers,
+    GRAIN_OUTPUT_CHECK, GRAIN_REVIEW_CHECK, GRAIN_REVIEW_TEXT, chart_provenance, draft_number_issue, report_numbers,
 )
+from .checkers.analysis_evidence import AnalysisEvidence
 
 CHECKER_VERSION = "verifier@1"
 PASSED, FAILED, INCONCLUSIVE = VerificationStatus.PASSED, VerificationStatus.FAILED, VerificationStatus.INCONCLUSIVE
@@ -313,6 +314,15 @@ class CapabilityVerifier:
         self._checkers = dict(DEFAULT_CHECKERS if checkers is None else checkers)
         self._clock = clock
         self._features = features or {}
+
+    async def analysis_draft_issue(self, task: Task, ref: str) -> str | None:
+        # Historical analyses require the time intent and memory refs of a real submission.
+        effective = analysis_pack(task.capability_ref, task.agent_role, self._features.get(task.scope_id, FeatureFlags()))
+        if effective != ANALYSIS_V4:
+            return None
+        actions = await self._repos.actions.list_for_task(task.id)
+        evidence = AnalysisEvidence(task, self._artifacts, self._repos.artifacts, actions)
+        return await draft_number_issue(evidence, ref)
 
     async def verify(self, result: CandidateResult, task: Task) -> VerificationResult:
         verdict = await self.verify_with_repair(result, task, None)

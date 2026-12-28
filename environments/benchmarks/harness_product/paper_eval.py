@@ -148,7 +148,7 @@ async def execute(root, suite, case, out, shared, solve_cap, grade_cap, judge_mo
             if suite == "gdpval":
                 task = gdpval.rows(root)[case]
                 async with formal_model(solve_cap, workspace_actions=True) as model:
-                    result = await gdpval.solve(task, root, run, model)
+                    result = await gdpval.solve(task, root, run, model, recover_actions=deepseek)
                 calls = len(model.calls)
             else:
                 result = await personal_probes.run_probe(suite, root.parent, run, case=case,
