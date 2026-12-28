@@ -126,7 +126,7 @@ async def test_body_repair_reserves_new_receipts_without_discarding_evidence(sla
                              _reminders=SimpleNamespace(is_wrap_up=lambda _: False))
     run = SimpleNamespace(messages=list(messages), lease=SimpleNamespace(scope_id="u", task_id="t"),
                           context=SimpleNamespace(checkpoint=None), tools=[], model=SimpleNamespace(),
-                          steps=5, analysis_rejected=None, focus_report=False)
+                          steps=5, analysis_rejected=None, focus_report=False, saved_sources=None)
     candidate = SimpleNamespace(artifact_refs={"analysis": artifact})
     failures = [SimpleNamespace(id="report_numbers", detail="Answer: ambiguous_cell")]
     accepted = await AgentRunner._retry_analysis_submission(runner, task, run, candidate, submission, failures)
