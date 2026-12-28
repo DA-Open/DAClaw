@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
 
 import duckdb
@@ -11,7 +12,7 @@ from ...contracts import ArtifactInput, AuthorizedCall, ErrorCode, ToolResult, T
 from ...interfaces import ArtifactStore
 from ..local_process import LocalProcessTerminated, read_local_request, run_local_module
 from ..parse_client import ParserContainerOOM, parser_image, run_parser
-from .data import MAX_SOURCE_BYTES, ReadonlySource, _restricted_connection, _SUFFIXES, open_readonly, register_source
+from .data import MAX_SOURCE_BYTES, ReadonlySource, _restricted_connection, _SUFFIXES, file_digest, open_readonly, register_source
 from .files import _Base, _failed
 
 PROFILE_TIMEOUT_SECONDS = 30
@@ -56,6 +57,10 @@ class DataProfileConnector(_Base):
         except TimeoutError:
             code = ErrorCode.DEADLINE_EXCEEDED if parser_image() else ErrorCode.TOOL_ERROR
             return _failed(code, f"data profile exceeded {PROFILE_TIMEOUT_SECONDS:g} seconds")
+        except (FileNotFoundError, PermissionError):
+            if not call.expected_source_sha256:
+                raise
+            return _failed(ErrorCode.FORBIDDEN, "the selected snapshot is unavailable")
         except ValueError as exc:
             return _failed(ErrorCode.INVALID_REQUEST, str(exc))
         data = {"action_id": call.action_id, "profile": profile}
@@ -88,13 +93,26 @@ class DataProfileConnector(_Base):
 
 async def _run_profile(call):
     path = Path(call.args["path"])
+    expected = call.expected_source_sha256
     if not parser_image():
-        return await _profile_dataset(path), None
+        if not expected:
+            return await _profile_dataset(path), None
+        before = path.stat()
+        if before.st_size > MAX_SOURCE_BYTES or await asyncio.to_thread(file_digest, path) != expected:
+            raise PermissionError("the selected snapshot has changed")
+        profile = await _profile_dataset(path)
+        after = path.stat()
+        if (not os.path.samestat(before, after) or before.st_size != after.st_size
+                or before.st_mtime_ns != after.st_mtime_ns or before.st_ctime_ns != after.st_ctime_ns):
+            raise PermissionError("the selected snapshot changed during profiling")
+        return profile, None
     result = await run_parser("profile", {"path": str(path.resolve())}, call, timeout=PROFILE_TIMEOUT_SECONDS)
     if "memory_limit" in result:
         raise duckdb.OutOfMemoryException(result["memory_limit"])
     if "invalid" in result:
         raise ValueError(result["invalid"])
+    if expected and result["source_sha256"] != expected:
+        raise PermissionError("the selected snapshot has changed")
     return result["result"], result["source_sha256"]
 
 
@@ -118,7 +136,7 @@ async def _profile_file(path: Path) -> dict:
         raise ValueError(f"unsupported file type {path.suffix!r}")
     meta = register_source(path, kind, path.stem, [], None)
     source = ReadonlySource(path, kind, meta["primary"], meta["tables"])
-    with open_readonly([source]) as connection:
+    with open_readonly([source], digests={str(path): meta["sha256"]}) as connection:
         return _statistics(DataEngine(restore_sources=False, connection=connection), source.tables)
 
 

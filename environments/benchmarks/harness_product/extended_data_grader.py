@@ -1,5 +1,6 @@
 """Offline published DABstep and DV-World judges. Starts after product teardown."""
 import csv
+from collections import Counter
 from hashlib import file_digest
 import importlib.util
 import json
@@ -40,12 +41,42 @@ def grade(scorer, gold, predictions, selected):
     return {"split": "public-dev", "correct": sum(scores.values()), "selected": len(scores), "by_task": scores}
 
 
-def grade_dv(archive, gold, candidate):
-    for path, expected in ((archive, DV_ARCHIVE_SHA256), (gold, DV_GOLD_SHA256)):
+def row_diagnostics(gold, candidate, normalize):
+    """Keep field and record coverage separate from upstream marginal similarity."""
+    import pandas as pd
+
+    frames = []
+    for path in (gold, candidate):
+        with path.open(encoding="utf-8-sig", newline="") as source:
+            fields = next(csv.reader(source))
+        if not fields or len(fields) != len(set(fields)):
+            raise ValueError("ambiguous table header")
+        frames.append(pd.read_csv(path))
+    expected, actual = frames
+    aligned = set(expected) == set(actual)
+
+    def counts(df):
+        return Counter(tuple(normalize(cell) for cell in row)
+                       for row in df.itertuples(index=False, name=None))
+
+    matched = sum((counts(expected) & counts(actual[list(expected)])).values()) if aligned else None
+    return dict(matched_columns=len(set(expected) & set(actual)), expected_columns=len(expected.columns),
+                actual_columns=len(actual.columns), matched_rows=matched, expected_rows=len(expected),
+                actual_rows=len(actual), all_rows_match=aligned and matched == len(expected) == len(actual) > 0)
+
+
+def grade_dv(archive, gold, candidate, *, case="dv-evol-001", gold_digest=None):
+    import re
+    if not re.fullmatch(r"dv-evol-[0-9]{3,5}", case):
+        raise ValueError("invalid DV task")
+    legacy = gold_digest is None
+    if legacy and case != "dv-evol-001":
+        raise ValueError("provide the pinned gold digest for this task")
+    for path, expected in ((archive, DV_ARCHIVE_SHA256), (gold, DV_GOLD_SHA256 if legacy else gold_digest)):
         with path.open("rb") as source:
             if file_digest(source, "sha256").hexdigest() != expected:
                 raise ValueError(f"unexpected DV-World bytes: {path.name}")
-    for metadata in (gold, candidate):
+    for metadata in ((gold, candidate) if legacy else ()):
         with metadata.open(encoding="utf-8-sig", newline="") as source:
             header = next(csv.reader(source))
             if header != ["Type", "Low (0-10)", "Medium (10-50)", "High (50-100)", "Very High (100+)", "Avg Comments"]:
@@ -60,15 +91,23 @@ def grade_dv(archive, gold, candidate):
         try:
             from evaluation_suite.dv_evolution.evaluator import table_similarity
 
-            return {"case": "dv-evol-001", "table_similarity": table_similarity(gold, candidate), "visual_scored": False}
+            score = {"case": case, "table_similarity": table_similarity(gold, candidate), "visual_scored": False}
+            if not legacy:
+                from evaluation_suite.dv_evolution.evaluator import _normalize_val
+                score["coverage"] = row_diagnostics(gold, candidate, _normalize_val)
+            return score
         finally:
             sys.path.pop(0)
 
 
 if __name__ == "__main__":
-    visual = sys.argv[1] == "dv-table"
+    visual = sys.argv[1] in {"dv-table", "dv-evolution-table"}
     start = 2 if visual else 1
     source, gold, candidate, output = map(Path, sys.argv[start:start + 4])
-    result = grade_dv(source, gold, candidate) if visual else grade(source, gold, candidate, sys.argv[5:])
+    if sys.argv[1] == "dv-evolution-table":
+        case, gold_digest = sys.argv[start + 4:]
+        result = grade_dv(source, gold, candidate, case=case, gold_digest=gold_digest)
+    else:
+        result = grade_dv(source, gold, candidate) if visual else grade(source, gold, candidate, sys.argv[5:])
     with output.open("x", encoding="utf-8") as target:
         json.dump(result, target, ensure_ascii=False, indent=2)

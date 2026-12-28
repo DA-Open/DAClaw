@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, Protocol
 
+import httpx
 from pydantic import BaseModel, Field, ValidationError
 
 from ...contracts import (
@@ -29,7 +30,8 @@ from ...contracts import (
 )
 from ..context_sizes import measure
 from ..messages import SUBMIT_RESULT, Message, ToolCallPart
-from .config import WireProtocol
+from ..model_measurement import CallObservation
+from .config import ModelConfig, WireProtocol
 
 
 class ModelError(HarnessError):
@@ -122,9 +124,36 @@ class ToolNames:
     def from_wire(self, wire: str) -> str:
         return self._from_wire.get(wire, wire)
 
+    def openai_choice(self, context: ContextBundle, config: ModelConfig) -> str | None:
+        # OpenAI-compatible relays may not support named choices. History-only
+        # names also live in this map, but they are not available this turn.
+        choice = context.tool_choice
+        if (not choice or config.provider != "openai" or config.base_url != config.preset.base_url
+                or "tool_choice" in config.extra_body or "tools" in config.extra_body
+                or not any(spec.name == choice for spec in context.tool_specs)):
+            return None
+        return self.to_wire(choice)
+
 
 def history_tool_names(messages: Iterable[Message]) -> list[str]:
     return [c.name for m in messages for c in m.tool_calls]
+
+
+def request_output_cap(config: ModelConfig, requested: int | None, *fields: str, minimum: int = 1) -> int:
+    """Check the protocol limit before dispatch, including SDK body overrides."""
+    if requested is not None and type(requested) is not int:
+        raise ModelError("Invalid output token limit")
+    cap = config.max_output_tokens if requested is None else min(config.max_output_tokens, requested)
+    if cap < minimum:
+        raise ModelError(f"Insufficient output budget for this protocol (minimum {minimum} tokens)")
+    # The SDK merges extra_body after explicit arguments. Only check this
+    # protocol's output fields, leaving unrelated provider options alone.
+    for field in fields:
+        if field in config.extra_body:
+            value = config.extra_body[field]
+            if type(value) is not int or not minimum <= value <= cap:
+                raise ModelError("Provider override conflicts with the allowed output token range")
+    return cap
 
 
 def tool_schema(spec: ToolSpec) -> dict[str, Any]:
@@ -191,7 +220,8 @@ def build_step(
     protocol: WireProtocol | str,
     text: str,
     calls: list[ToolCallPart],
-    usage: Usage,
+    usage: Usage | None,
+    estimate: Usage | None = None,
     reasoning: str | None = None,
     native: dict[str, Any] | None = None,
     native_ref: str | None = None,
@@ -211,6 +241,8 @@ def build_step(
         reasoning=reasoning or None,
         native=native,
     ).to_dict()
+    # A useful answer can have no bill. Standalone estimates are never a receipt.
+    charge = usage or estimate or Usage(model_calls=1)
     if calls:
         if len(calls) == 1 and calls[0].name == SUBMIT_RESULT:
             candidate = _candidate_from_submit(calls[0])
@@ -218,7 +250,7 @@ def build_step(
                 return AssistantStep(
                     kind=StepKind.CANDIDATE_RESULT,
                     candidate=candidate,
-                    usage=usage,
+                    usage=charge, usage_unavailable=usage is None,
                     model=model,
                     native_ref=native_ref,
                     message=message,
@@ -226,7 +258,7 @@ def build_step(
         return AssistantStep(
             kind=StepKind.TOOL_CALLS,
             tool_calls=[ToolCall(tool=c.name, args=c.args, native_call_id=c.id) for c in calls],
-            usage=usage,
+            usage=charge, usage_unavailable=usage is None,
             model=model,
             native_ref=native_ref,
             message=message,
@@ -235,7 +267,7 @@ def build_step(
         return AssistantStep(
             kind=StepKind.CANDIDATE_RESULT,
             candidate=CandidateResult(summary=text.strip()),
-            usage=usage,
+            usage=charge, usage_unavailable=usage is None,
             model=model,
             native_ref=native_ref,
             message=message,
@@ -244,11 +276,84 @@ def build_step(
         f"{protocol} model {model} returned neither text nor tool calls",
         retryable=True,
         usage=usage,
+        usage_missing=usage is None,
     )
 
 
-def model_usage(input_tokens: int | None, output_tokens: int | None) -> Usage:
-    return Usage(model_calls=1, input_tokens=max(input_tokens or 0, 0), output_tokens=max(output_tokens or 0, 0))
+def sdk_receipt(response: Any, observation: CallObservation | None) -> Any:
+    """Owned SDKs can coerce invalid counts. Use only the bound, raw whitelisted fields."""
+    if observation is None:
+        return response
+    observation.sdk_usage(response)
+    if observation.hook_owner is None or not isinstance(response, BaseModel):
+        return response  # Injected clients expose just their parsed protocol object.
+    native = observation.native_usage
+    fields = native.fields if native is not None else {}
+    # Preserve the distinction between a nullable cache counter and a malformed one.
+    usage = {
+        name: f.value if f.reason in (None, "null") else f.reason
+        for name, f in fields.items() if f.status != "absent"
+    }
+    return response.model_copy(update={"usage": usage})
+
+
+def reported_usage(protocol: WireProtocol, usage: Any) -> Usage | None:
+    """Only complete, strictly typed protocol counters can replace a reservation."""
+    def get(name: str, default=None):
+        if isinstance(usage, Mapping):
+            return usage.get(name, default)
+        if isinstance(usage, BaseModel) and name not in usage.model_fields_set:
+            return default
+        return getattr(usage, name, default)
+
+    if protocol == WireProtocol.OPENAI_CHAT:
+        inputs, outputs = get("prompt_tokens"), get("completion_tokens")
+    else:
+        inputs, outputs = get("input_tokens"), get("output_tokens")
+    # OpenAI cache/reasoning details are subsets. Only Anthropic adds cache tokens.
+    cache: tuple[Any, ...] = ()
+    if protocol == WireProtocol.ANTHROPIC_MESSAGES:
+        cache = tuple(n for n in (get("cache_read_input_tokens"), get("cache_creation_input_tokens"))
+                      if n is not None)
+    if any(type(n) is not int or n < 0 for n in (inputs, outputs, *cache)):
+        return None
+    if not (inputs or outputs or any(cache)):
+        return None  # An all-zero pair cannot substantiate a generated answer.
+    return Usage(model_calls=1, input_tokens=inputs + sum(cache), output_tokens=outputs)
+
+
+def sdk_failure(protocol: WireProtocol, exc: Any) -> ModelError:
+    """OpenAI SDKs can unwrap 'error' and drop its sibling usage receipt."""
+    status = exc.status_code
+    body = getattr(exc, "body", None)
+    response = getattr(exc, "response", None)
+    if isinstance(response, httpx.Response) and response.is_stream_consumed:
+        try:
+            if len(response.content) <= 16384:
+                payload = response.json()
+                if isinstance(payload, Mapping):
+                    body = payload
+        except (ValueError, RecursionError, httpx.ResponseNotRead):
+            pass  # Keep the SDK's parsed body. Never reread an error stream.
+    return http_failure(protocol, status, f"model request failed with HTTP {status}", body)
+
+
+def http_failure(protocol: WireProtocol, status: int, message: str, body: Any = None) -> ModelError:
+    """Use a bill when supplied. A server/timeout error is not an explicit rejection."""
+    body = body if isinstance(body, Mapping) else {}
+    error = body["error"] if isinstance(body.get("error"), Mapping) else body
+    receipt = body if "usage" in body else error
+    supplied = "usage" in receipt
+    usage = reported_usage(protocol, receipt.get("usage")) if supplied else None
+    # The evaluation worker stops a batch on an exhausted account. Never copy provider text.
+    exhausted = status == 429 and any(
+        error.get(key) in ("insufficient_quota", "credit_balance_exhausted") for key in ("code", "type")
+    )
+    if exhausted:
+        message += " (insufficient_quota)"
+    refused = 300 <= status < 400 or status in (400, 401, 403, 404, 405, 413, 415, 422, 429)
+    return ModelError(message, retryable=retryable_status(status) and not exhausted, status_code=status, responded=True,
+                      usage=usage, usage_missing=usage is None and (supplied or not refused))
 
 
 def drop_none(value: Any) -> Any:

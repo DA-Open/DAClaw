@@ -149,7 +149,9 @@ async def _project(runtime, model, prompt, files, binding, *, limits=LIMITS, que
         binding.extend(sources_by_name[name] for name, _ in files)
         conversation = (await api.post("/conversations", json={"project_id": project["id"]})).raise_for_status().json()
         endpoint = f"/conversations/{conversation['id']}/messages"
-        request = {"mode": "analysis", "text": prompt, "source_ids": [item["id"] for item in binding]}
+        # This protocol consumes a text answer and query evidence, never rendered artifacts.
+        request = {"mode": "analysis", "analysis_output": "markdown", "text": prompt,
+                   "source_ids": [item["id"] for item in binding]}
         receipt = (await api.post(endpoint, json=request, headers={"Idempotency-Key": "analysis"})).raise_for_status().json()
         report = await run_with_request(system.worker(), receipt["task_id"], prompt)
         if report is None or report.task_id != receipt["task_id"]:
@@ -231,6 +233,12 @@ def _dataagent_request(prompt):
     return {"question": prompt, "limits": DATAAGENT_LIMITS.model_dump(mode="json"), "limits_origin": "Dara solver"}
 
 
+def _choice_submission(text: str) -> str:
+    """Exclude a trailing internal receipt only when the entire answer is one choice."""
+    match = re.fullmatch(r"([A-Za-z])\.?\s+\[query_ref: (?:【已隐藏】|art_[0-9a-f]{32})\]", text.strip())
+    return match[1] if match else text
+
+
 async def _execute(args, root, case, files):
     out = args.output
     bindings = []
@@ -243,14 +251,24 @@ async def _execute(args, root, case, files):
         else:
             sample = _dataagent_sample(args)
             limits = DATAAGENT_LIMITS if sample else LIMITS
+            prompt = case.prompt
+            if getattr(args, "dataset", None) == "dsbench":
+                    prompt += ("\n\nOutput contract: In the Answer section of the report, give only the option "
+                               "letter for a multiple choice question, or the numeric result alone for a numeric "
+                               "question. Keep required citation markers. Put the method in Evidence.")
             request = (_dataagent_request(case.prompt) if sample else
-                       {"question": case.prompt,
+                       {"question": prompt,
                         "limits": limits.model_dump(mode="json")})
             write_json(out / "solver-request.json", request)
             async with model_for(args.model_url, args.model, limits.max_model_calls, False,
                                  formal_gpt=args.formal_gpt, extended_analysis=sample) as model:
                 result = await _project(runtime, model, request["question"], files, bindings,
                                         **({"limits": limits} if sample else {}))
+    if getattr(args, "dataset", None) == "dsbench" and result["verified"]:
+        submission = _choice_submission(result["answer"])
+        if submission != result["answer"]:
+            result["published_answer"] = result["answer"]
+            result["answer"] = submission
     write_json(out / "product-evidence.json", result)
     return result
 

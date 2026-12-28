@@ -68,7 +68,9 @@ from ..contracts import (
 )
 from ..interfaces import ArtifactStore, Connector
 from ..personal.transform_types import TRANSFORM_CAPABILITY, TRANSFORM_TOOL
-from ..personal.memory_lookup import ANALYSIS_V5, MAIN_MEMORY_TOOLS, MainMemoryLookup
+from ..capabilities.analysis import ANALYSIS_V5, MAIN_MEMORY_TOOLS, is_dialogue_analysis
+from ..personal.memory_lookup import MainMemoryLookup
+from ..personal.analysis_methods import METHOD_KEY, project_method
 from .connectors.memory import MemoryReadConnector, MemorySearchConnector
 from ..storage.repositories import EventRepository, Repositories
 from ..storage.runtime_controls import execution_pause_keys
@@ -215,7 +217,31 @@ class ToolGateway:
     def specs(self) -> list[ToolSpec]:
         return [c.spec for c in self._connectors.values()]
 
-    async def invoke(self, execution: ExecutionContext, call: ToolCall) -> ToolOutcome:
+    async def invoke_query_pair(
+        self, execution: ExecutionContext, calls: list[ToolCall],
+    ) -> list[ToolOutcome | BaseException] | None:
+        """Return None before dispatch if this session needs the ordinary sequential loop."""
+        from .connectors.data import DataQueryConnector
+        from .query_pair import QueryPair
+
+        if len(calls) != 2 or any(c.tool != "data.query" for c in calls):
+            raise ValueError("expected two data.query calls")
+        connector = self._connectors.get("data.query")
+        if not isinstance(connector, DataQueryConnector) or not connector.can_pair(execution.lease):
+            return None
+
+        pair = QueryPair()
+
+        async def invoke_one(call):
+            try:
+                return await self.invoke(execution, call, query_pair=pair)
+            finally:
+                pair.close()
+
+        # Each action still goes through normal policy, budget, persistence and replay.
+        return await asyncio.gather(*(invoke_one(call) for call in calls), return_exceptions=True)
+
+    async def invoke(self, execution: ExecutionContext, call: ToolCall, *, query_pair=None) -> ToolOutcome:
         if not call.logical_key:
             raise ValueError("ToolGateway needs call.logical_key; the Runner sets it from the step ID")
         lease = execution.lease
@@ -476,11 +502,20 @@ class ToolGateway:
             timeout = (task.deadline - self._clock()).total_seconds()
 
         async def execute() -> ToolResult:
+            checked = authorized
             if read:
                 try:
                     await self._read_access(task, call.tool, authorized.args, recorded=True)
+                    if self.versions and call.tool in PATH_ARGS and (
+                        (is_dialogue_analysis(task))
+                        or (task.capability_ref == "data_card@1" and task.subscription_id)
+                    ):
+                        digest = await self.versions.expected_version_digest(task, Path(authorized.args["path"]))
+                        checked = authorized.model_copy(update={"expected_source_sha256": digest})
                 except _ReadBlocked as exc:
                     return exc.result()
+                except (NotFound, PermissionError):
+                    return _ReadBlocked(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "selected version is unavailable").result()
             restored = await self._restore_data_session(task, execution, authorized)
             if restored is not None:
                 return restored
@@ -489,7 +524,9 @@ class ToolGateway:
                     await self._check_live_query_sources(task, lease)
                 except _ReadBlocked as exc:
                     return exc.result()
-            return await connector.execute(authorized)
+                if query_pair is not None:
+                    return await connector.execute(checked, query_pair=query_pair)
+            return await connector.execute(checked)
 
         try:
             if timeout is not None and timeout <= 0:
@@ -537,6 +574,15 @@ class ToolGateway:
                 if call.tool == "data.connect" and self._data_sessions is not None:
                     self._data_sessions.release(lease)
 
+        # Keep the optional hint out of the durable connector summary.
+        hint = ""
+        if (call.tool == "data.connect" and result.status is ToolStatus.SUCCEEDED
+                and is_dialogue_analysis(task)
+                and task.usage.tool_calls == 0):
+            if method := await project_method(self._main_memories, task, result.data):
+                hint, binding = method
+                result = result.model_copy(update={"data": {**result.data, METHOD_KEY: binding}})
+
         # -- step 5: settle, record, answer ---------------------------------
         now = self._clock()
         if charge_id is not None:
@@ -576,7 +622,7 @@ class ToolGateway:
         return ToolOutcome(
             action_id=action.id,
             status=result.status,
-            summary=result.summary,
+            summary=hint + result.summary,
             artifact_refs=list(result.artifact_refs),
             receipt_ref=result.receipt_ref,
             error=result.error,
@@ -668,6 +714,7 @@ class ToolGateway:
 
     async def _read_access(
         self, task: Task, tool: str, args: dict[str, Any], *, recorded: bool = False, delivered: bool = True,
+        verify_connection: bool = False,
     ) -> tuple[dict[str, Any], Decision]:
         """Authorize current read sources without running a tool or reserving usage."""
         policy_ref = self._profiles.get(task.agent_profile_ref)
@@ -682,9 +729,19 @@ class ToolGateway:
             return args, decision
 
         key = PATH_ARGS.get(tool)
-        path = Path(args[key]).expanduser().resolve() if key else None
-        source = Path(args["logical_source"]).expanduser().resolve() if recorded and args.get("logical_source") else path
         dialogue = getattr(self, "dialogue", None)
+        if key and args[key].startswith("project://selected/"):
+            # Resolve before Path normalization. Never accept selectors as durable read evidence.
+            if (recorded or dialogue is None or not is_dialogue_analysis(task)):
+                raise _ReadBlocked(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "selection unavailable")
+            try:
+                args = {**args, key: await dialogue.selected_path(task, args[key])}
+            except NotFound as exc:
+                raise _ReadBlocked(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "selection unavailable") from exc
+        requested = Path(args[key]).expanduser() if key else None
+        path = requested.resolve() if requested else None
+        logical = Path(args["logical_source"]).expanduser() if recorded and args.get("logical_source") else None
+        source = logical.resolve() if logical else path
         if tool == "workspace.read_page":
             try:
                 pages = dialogue.workspace_pages if dialogue else None
@@ -698,10 +755,16 @@ class ToolGateway:
         try:
             if dialogue is not None:
                 if recorded and path is not None and source == path and task.capability_ref == "data_card@1" and self.versions:
-                    logical = await self.versions.subscriptions.version_subject(task.scope_id, str(path))
-                    if logical:
-                        source = Path(logical).resolve()
+                    subject = await self.versions.subscriptions.version_subject(task.scope_id, str(path))
+                    if subject:
+                        source = Path(subject).resolve()
                 pinned = await dialogue.tool_source(task, tool, str(source) if source is not None else None)
+            # Project bindings already use canonical names. A later redirect
+            # must not substitute another selected table in this same turn.
+            if is_dialogue_analysis(task) and (
+                (requested and requested.absolute() != path) or (logical and logical != source)
+            ):
+                raise NotFound("the selected source changed")
         except (NotFound, ValueError) as exc:
             raise _ReadBlocked(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "resource is outside the dialogue turn") from exc
         if path is None:
@@ -717,9 +780,13 @@ class ToolGateway:
                     # version root still need a registered, authorized lineage.
                     if pinned is not None and pinned != path:
                         raise PermissionError
-                    await self.versions.resolve_task_read(task, path)
+                    bound = await self.versions.resolve_task_read(task, path)
                     if source != path:
-                        await self.versions.resolve_task_read(task, source)
+                        current = await self.versions.resolve_task_read(task, source)
+                        if logical and task.capability_ref != TRANSFORM_CAPABILITY:
+                            bound = current
+                    if verify_connection and bound != path:
+                        raise PermissionError
                     resolved = path
                 else:
                     resolved = pinned or await self.versions.resolve_task_read(task, path)
@@ -810,6 +877,12 @@ class ToolGateway:
         args = await self._recorded_read_args(task, action)
         result = await self._recorded_read_result(task, action)
         await self._read_access(task, action.tool, args, recorded=True)
+        if action.tool == "data.connect" and METHOD_KEY in (result.data or {}):
+            binding = result.data[METHOD_KEY]
+            method = binding and await project_method(self._main_memories, task, result.data, expected=binding)
+            if not method:
+                raise _ReadBlocked(ToolStatus.DENIED, ErrorCode.FORBIDDEN, "saved analysis method unavailable")
+            result = result.model_copy(update={"summary": method[0] + result.summary})
         if action.tool == "data.profile" and _workbook_profile(args):
             self._check_workbook_profile(result)
         if action.tool == "artifacts.read" and "byte_cursor" in args:
@@ -869,24 +942,19 @@ class ToolGateway:
                 if include is not None and not include(path, logical):
                     continue
                 result = await self._recorded_read_result(task, action)
-                await self._read_access(task, action.tool, args, recorded=True)
+                await self._read_access(task, action.tool, args, recorded=True, verify_connection=True)
                 data = result.data or {}
                 table, tables = data.get("table"), data.get("tables")
                 if not isinstance(table, str) or not table or (tables is not None and (
                     not isinstance(tables, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in tables.items())
                 )):
                     raise _ReadBlocked(ToolStatus.FAILED, ErrorCode.TOOL_ERROR, "invalid recorded data connection")
-                if self.versions is not None:
-                    source = path if task.capability_ref == TRANSFORM_CAPABILITY else logical or path
-                    if await self.versions.resolve_task_read(task, source) != path:
-                        raise PermissionError
             except _ReadBlocked as exc:
                 if exc.outcome.error and exc.outcome.error.code is ErrorCode.FORBIDDEN:
                     raise _ReadBlocked(ToolStatus.FAILED, ErrorCode.FORBIDDEN, "a previously connected source is no longer authorized") from exc
                 raise
-            except PermissionError as exc:
-                raise _ReadBlocked(ToolStatus.FAILED, ErrorCode.FORBIDDEN, "a connected dataset is no longer current or authorized") from exc
-            registrations.append(DataRegistration(path, table, tables, logical))
+            registrations.append(DataRegistration(path, table, tables, logical, args.get("xlsx_grid") is True,
+                                                  data.get("sha256")))
 
         return registrations
 
@@ -906,7 +974,7 @@ class ToolGateway:
         for source in live:
             # Old connection receipts may omit the optional table map.
             if source not in registrations and DataRegistration(
-                source.path, source.table, None, source.logical_source,
+                source.path, source.table, None, source.logical_source, source.grid_requested,
             ) not in registrations:
                 raise _ReadBlocked(ToolStatus.FAILED, ErrorCode.FORBIDDEN, "query catalog has an unauthorized source")
 

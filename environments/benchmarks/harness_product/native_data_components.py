@@ -20,6 +20,26 @@ import zlib
 PINS = {"datascibench": "226ea902817ecacc675ff27e14b7b32466d1ce1e85e532320ac2177794a9072e",
         "dataclawbench": "fd31fea188f444456378aefb932a6eabe0cefc188bfe87bfaf0f29b166243d9e"}
 DATA_SCI_CASE = "bcb1089"
+DATA_SCI_CASES = {
+    DATA_SCI_CASE: {"tests": 10, "metrics": 2,
+                    "metric_sha256": "61648fb62d66f6b4f247e4a37e95047c04482c2fb4c43458cf70317ae9eb06d8"},
+    "bcb902": {"tests": 5, "metrics": 2,
+               "metric_sha256": "96a3f37f7d97c7d8f4ba7499a5b3451ce2b70b959e1311e6f194052a8c2f5186"},
+}
+
+
+def _datasci_question(archive, case_id):
+    prompt = json.loads(_archive_member(archive, f"data/{case_id}/prompt.json"))["prompt"]
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise ValueError("missing function prompt")
+    return prompt + (
+        "\nReturn only a Python code block containing one task_func definition without annotations, "
+        "defaults or decorators. The restricted runner permits only these optional top-level imports: "
+        "'import numpy as np' and 'from collections import Counter'. Omit unrelated imports. "
+        "Available calls: sum, len, dict, int, float, Counter, isinstance, name.get and np.sum. "
+        "Use simple assignments, for/if, indexing, lists, dicts, addition and comprehensions "
+        "(list or generator). Comparisons support ==, != and in. No general method calls or I/O."
+    )
 
 
 def _archive_member(archive, name):
@@ -84,11 +104,10 @@ def _spider_case(root, case_id):
 
 def prepare(dataset, root, case_id):
     if dataset == "datascibench":
-        if case_id != DATA_SCI_CASE:
+        if case_id not in DATA_SCI_CASES:
             return "isolated_function", "", {}, ["No isolated runner has been reviewed for this task."]
         with _checked_archive(root, dataset) as archive:
-            data = json.loads(_archive_member(archive, f"data/{case_id}/prompt.json"))
-        return "isolated_function", data["prompt"] + "\nReturn only a Python code block.", {}, []
+            return "isolated_function", _datasci_question(archive, case_id), {}, []
 
     try:
         case, rows, digest = _spider_case(root, case_id)
@@ -172,7 +191,7 @@ def _restricted_func(answer):
         raise ValueError("expected a single task_func declaration")
     allowed = (ast.FunctionDef, ast.arguments, ast.arg, ast.Assign, ast.AugAssign, ast.For, ast.If, ast.Expr,
                ast.Return, ast.Name, ast.Load, ast.Store, ast.Constant, ast.Call, ast.Attribute, ast.Subscript,
-               ast.BinOp, ast.Add, ast.Tuple, ast.List, ast.Dict, ast.comprehension, ast.ListComp,
+               ast.BinOp, ast.Add, ast.Tuple, ast.List, ast.Dict, ast.comprehension, ast.ListComp, ast.DictComp,
                ast.GeneratorExp, ast.IfExp, ast.UnaryOp, ast.USub, ast.Compare, ast.Eq, ast.NotEq, ast.In)
     builtins = {"sum": sum, "len": len, "dict": dict, "float": float, "int": int, "Counter": Counter,
                 "isinstance": isinstance}
@@ -214,17 +233,65 @@ def _restricted_func(answer):
     return scope["task_func"]
 
 
-def _datasci_metric(root, case_id):
-    if case_id != DATA_SCI_CASE:
+def _datasci_metric(root, case_id, *, question_sha256=None):
+    if case_id not in DATA_SCI_CASES:
         raise ValueError("no approved code-task evaluator")
     import yaml
 
     with _checked_archive(root, "datascibench") as archive:
-        return yaml.safe_load(_archive_member(archive, f"metric/{case_id}/metric.yaml"))
+        if question_sha256 is not None:
+            question = _datasci_question(archive, case_id)
+            if sha256(question.encode()).hexdigest() != question_sha256:
+                raise ValueError("unbound function prompt")
+        raw = _archive_member(archive, f"metric/{case_id}/metric.yaml")
+    if sha256(raw).hexdigest() != DATA_SCI_CASES[case_id]["metric_sha256"]:
+        raise ValueError("unexpected DataSciBench metric bytes")
+    return yaml.safe_load(raw)
 
 
 def _grade_datasci(root, case_id, answer):
+    # The legacy probe launches a local Python child, not the pinned container.
+    if case_id != DATA_SCI_CASE:
+        return {"upstream_metric_executed": False, "error": "requires isolated scoring"}
     return _measure_function(_datasci_metric(root, case_id), answer)
+
+
+class _FunctionResult(unittest.TextTestResult):
+    """Record tests that actually start, including failures and skips."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.test_ids = []
+
+    def startTest(self, test):
+        super().startTest(test)
+        self.test_ids.append(f"{type(test).__name__}.{test._testMethodName}")
+
+
+def _run_function_tests(test_class):
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(test_class)
+    tests = unittest.TextTestRunner(stream=StringIO(), resultclass=_FunctionResult).run(suite)
+    return {"tests": tests.testsRun, "test_ids": tests.test_ids, "test_skipped": len(tests.skipped),
+            "test_failures": len(tests.failures), "test_errors": len(tests.errors),
+            "expected_failures": len(tests.expectedFailures), "unexpected_successes": len(tests.unexpectedSuccesses)}
+
+
+def _reference_checks(metric):
+    """Independent copy, in the same isolated grading environment as the submission."""
+    reference = {}
+    exec(metric["ground_truth"], reference)
+    scope = {"task_func": reference["task_func"]}
+    exec(metric["testcase"], scope)
+    tests = _run_function_tests(scope["TestCases"])
+    data, = ast.parse(metric["data"]).body
+    expected = reference["task_func"](*ast.literal_eval(data.value))
+    scores = []
+    for entry in metric["TMC-list"]:
+        namespace = {}
+        exec(entry["code"], namespace)
+        measure, = (v for k, v in namespace.items() if k != "__builtins__")
+        scores.append({"metric": entry["metric"], "passed": bool(measure(expected, expected))})
+    return {"upstream_metric_executed": True, "metrics": scores, **tests}
 
 
 def _measure_function(metric, answer):
@@ -247,12 +314,10 @@ def _measure_function(metric, answer):
             scores.append({"metric": entry["metric"], "passed": bool(measure(output, expected))})
         test_scope = {"task_func": candidate}
         exec(metric["testcase"], test_scope)
-        suite = unittest.defaultTestLoader.loadTestsFromTestCase(test_scope["TestCases"])
-        tests = unittest.TextTestRunner(stream=StringIO()).run(suite)
+        tests = _run_function_tests(test_scope["TestCases"])
     except (TypeError, ValueError, KeyError, NameError, IndexError) as error:
         return {"upstream_metric_executed": False, "candidate_execution_error": type(error).__name__}
-    return {"upstream_metric_executed": True, "metrics": scores, "tests": tests.testsRun,
-            "test_failures": len(tests.failures), "test_errors": len(tests.errors)}
+    return {"upstream_metric_executed": True, "metrics": scores, **tests}
 
 
 def main():

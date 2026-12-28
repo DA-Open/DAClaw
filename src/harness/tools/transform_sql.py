@@ -16,7 +16,7 @@ _LAYER = {"stg": 0, "int": 1, "fct": 2}
 # Deliberate SQL subset. Time and random values must enter through pinned parameters.
 _FUNCTIONS = frozenset("""
     abs approx_count_distinct avg btrim ceil ceiling char_length concat concat_ws count count_star date_diff
-    date_part date_trunc datediff day dayofmonth dense_rank ends_with epoch extract first floor
+    dara_label_key date_part date_trunc datediff day dayofmonth dense_rank ends_with epoch extract first floor
     greatest lag last lead least left length listagg lower lpad ltrim max md5 median min month
     nullif rank regexp_extract regexp_full_match regexp_matches regexp_replace replace right
     round row_number rpad rtrim sha256 split_part starts_with stddev_pop stddev_samp strftime

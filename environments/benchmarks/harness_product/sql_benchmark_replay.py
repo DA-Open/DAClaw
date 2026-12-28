@@ -23,6 +23,16 @@ from .native_data_components import _code
 SPIDER_COMMIT = "cafb867313aab4e674652054198f383cf4018943"
 SPIDER_EVALUATOR_SHA = "e93624e4ffa00e51c67bdee1d9e42b534630087cb453270c0dedc0c73e618480"
 SPIDER_STANDARD_SHA = "5113ddaea6107492c08a898241a9f69ec99b03bc60d014e9f0b12ec59fa28970"
+# Keep the original directory usable. Each added replay is a self-contained
+# package, so a selection never stages another question's database or results.
+SPIDER_REPLAYS = {
+    "local028": ("replay", "Brazilian_E_Commerce.sqlite",
+                 "96d1becb02714d76ef1a728d8ca0de33e52acead1668abd5f7d8a73a45f6d0f3",
+                 "d2f237593dcc91052e830b346c74c2fc1f809de0e5b53143aa103efa3c7081db"),
+    "local168": ("replay/local168", "city_legislation.sqlite",
+                 "6a9714f9fe11676691c38bb6e2cd048ab877415d28c358a2647ff1b8b8bfe763",
+                 "5b820de8bad57c8c394468a889995bd76de8fcd8bac0e877b60d28afd7a45994"),
+}
 CSV_LIMIT = 5 * 1024 * 1024
 SQLITE_LIMIT = 256 * 1024 * 1024
 _READ_ACTIONS = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_RECURSIVE}
@@ -88,6 +98,9 @@ def _archived_answer(root: Path):
     submission = json.loads(raw)
     if submission.get("verified") is not True or not isinstance(submission.get("answer"), str):
         raise ValueError("archived sample lacks a verified candidate")
+    if ("task_id" in submission or "dataset" in submission) and (
+            submission.get("task_id") != run["task"] or submission.get("dataset") != "spider2"):
+        raise ValueError("archived SQL belongs to another task")
     return run["task"], _code(submission["answer"], "sql"), run["submission_sha256"]
 
 
@@ -217,15 +230,15 @@ def spider_replay(bank_root: Path, archived: Path, database: Path, database_sha:
     }
 
 
-def evaluate_pinned_sample(folder: Path, output: Path) -> bool:
+def evaluate_pinned_sample(folder: Path, output: Path, case="local028") -> bool:
     """Evaluate the managed SQLite sample only after its submission was sealed."""
-    upstream = folder / "replay"
-    if _digest(upstream / "gold-sha256.json") != "d2f237593dcc91052e830b346c74c2fc1f809de0e5b53143aa103efa3c7081db":
+    directory, database, database_hash, manifest_hash = SPIDER_REPLAYS[case]
+    upstream = folder / directory
+    if _digest(upstream / "gold-sha256.json") != manifest_hash:
         raise ValueError("unexpected SQLite reference set")
-    record = spider_replay(
-        folder, output, upstream / "Brazilian_E_Commerce.sqlite",
-        "96d1becb02714d76ef1a728d8ca0de33e52acead1668abd5f7d8a73a45f6d0f3", upstream,
-    )
+    record = spider_replay(folder, output, upstream / database, database_hash, upstream)
+    if record["case"] != case:
+        raise ValueError("SQLite replay belongs to another task")
     return record["comparison_passed"]
 
 

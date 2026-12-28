@@ -13,7 +13,8 @@ from .test_w7_data_transform import upload
 pytestmark = pytest.mark.asyncio
 
 
-async def test_turn_skill_selection_is_persistent_and_enforced(repos, tmp_path):
+@pytest.mark.parametrize("output", [None, "markdown"])
+async def test_turn_skill_selection_is_persistent_and_enforced(repos, tmp_path, output):
     system = setup(tmp_path, repos, ScriptedModelAdapter())
     path = tmp_path / "units.csv"
     path.touch()
@@ -25,8 +26,12 @@ async def test_turn_skill_selection_is_persistent_and_enforced(repos, tmp_path):
         await upload(api, path, "v1", b"units\n5\n")
         source = await response_json(api.post(f"/projects/{project}/sources", json={"path": str(path)}))
         args = {"mode": "analysis", "source_ids": [source["id"]]}
-        item = await response_json(send(api, cid, "Count units", "test", skills=[], **args))
-        assert (await response_json(send(api, cid, "Count units", "test", skills=[], **args))) == item
+        opts = {"skills": []} if output is None else {"analysis_output": output}
+        item = await response_json(send(api, cid, "Count units", "test", **opts, **args))
+        assert (await response_json(send(api, cid, "Count units", "test", **opts, **args))) == item
+        invalid = dict(analysis_output="markdown", skills=["charts"])
+        assert (await send(api, cid, "Chart", "mixed", **invalid, **args)).status_code == 400
+        assert (await send(api, cid, "Hi", "chat", mode="text", analysis_output="markdown")).status_code == 400
         assert (await send(api, cid, "Count units", "test", **args)).status_code == 409
         assert (await send(api, cid, "Count units", "bad-mode", skills=["data_transform"], **args)).status_code == 400
         assert (await send(api, cid, "Count units", "bad-tool", skills=["external_cmd"], **args)).status_code == 400
@@ -39,13 +44,18 @@ async def test_turn_skill_selection_is_persistent_and_enforced(repos, tmp_path):
         assert "data.query" in shown and "charts.render" not in shown
         with pytest.raises(NotFound):
             await system.dialogue.tool_source(task, "charts.render")
-        assert (await page(api, cid))["items"][0]["skills"] == []
-        for key, opts in [("legacy", {}), ("enabled", {"skills": ["charts", "table_analysis"]})]:
-            next_item = await response_json(send(api, cid, "Plot units", key, **args, **opts))
+        assert ("reports.render" in shown) == (output is None)
+        if output is not None:
+            with pytest.raises(NotFound):
+                await system.dialogue.tool_source(task, "reports.render")
+        assert (await page(api, cid))["items"][0]["skills"] == ([] if output is None else ["table_analysis"])
+        for key, chart_options in [("legacy", {}), ("enabled", {"skills": ["charts", "table_analysis"]})]:
+            next_item = await response_json(send(api, cid, "Plot units", key, **args, **chart_options))
             next_task = await system.tasks.get(ACTOR.scope_id, next_item["task_id"])
             assert await system.dialogue.tool_source(next_task, "charts.render") is None
+            assert await system.dialogue.tool_source(next_task, "reports.render") is None
         system.policy.disabled_tools = frozenset({"data.connect"})
         restricted = await response_json(api.get("/dialogue/skills"))
         assert not any(i["enabled"] for i in restricted["items"] if i["mode"] == "analysis")
         assert (await send(api, cid, "Count units", "no-base", skills=[], **args)).status_code == 400
-        assert await response_json(send(api, cid, "Count units", "test", skills=[], **args)) == item
+        assert await response_json(send(api, cid, "Count units", "test", **opts, **args)) == item

@@ -14,15 +14,17 @@ from pyarrow.parquet import ParquetWriter
 from ..fixed_job_recipe import FixedJobPlan, MAX_GROUPS, MAX_INPUT_BYTES, OUTPUT_MODEL, csv_column, frequency_result
 from ..order_refunds_recipe import OUTPUT_MODEL as ORDER_REFUND_OUTPUT, RECIPE as ORDER_REFUND_RECIPE, summarize
 from ..personal.transform_types import DUCKDB_VERSION, PYARROW_VERSION, TransformArguments
-from .connectors.data import MAX_SOURCE_BYTES, _literal, _quoted, _restricted_connection, _SUFFIXES, file_digest
+from .connectors.data import (
+    MAX_SOURCE_BYTES, _literal, _quoted, _restricted_connection, _SUFFIXES, bind_delimited, duckdb_relations, file_digest,
+    snapshot_tables,
+)
+from .connectors.data_preparation import PLACEHOLDERS, register_label_key
 from .connectors.data_sql import disable_network, limit_address_space, REPLY
 from .local_process import read_local_request
 from .transform_sql import compile_pipeline
 
 _OUTPUT_ROWS_PER_BATCH = 4096
-_PLACEHOLDERS = ("unknown", "other", "others", "n/a", "na", "none", "null", "", "未知", "其他")
 _NUMBERS = ("INT", "DOUBLE", "FLOAT", "DECIMAL", "REAL")
-_READERS = {"csv": "read_csv_auto", "tsv": "read_csv_auto", "parquet": "read_parquet"}
 
 
 class LimitingWriter(io.RawIOBase):
@@ -61,7 +63,7 @@ def _check_model(con, table, name):
     for col, kind, *_ in columns:
         ident = _quoted(col)
         if kind == "VARCHAR":
-            values = ", ".join(map(_literal, _PLACEHOLDERS))
+            values = ", ".join(map(_literal, PLACEHOLDERS))
             usable = f"lower(trim({ident})) NOT IN ({values})"
         else:
             usable = f"{ident} IS NOT NULL"
@@ -79,37 +81,36 @@ def _check_model(con, table, name):
             "sample": _sample(con, table, columns)}
 
 
-def _bind_sources(con, inputs, worksheets):
-    workbooks = {}
+def _bind_sources(con, inputs, spec):
+    workbooks, databases = {}, {}
     for index, (name, source) in enumerate(sorted(inputs.items())):
         path = Path(source["path"])
         kind = _SUFFIXES.get(path.suffix.lower())
         view = _quoted(f"_de_src_{name}")
         if kind == "xlsx":
-            workbooks.setdefault(path, {})[name] = worksheets.get(name)
+            workbooks.setdefault(path, {})[name] = spec.worksheets.get(name)
             continue
-        elif kind == "sqlite":
-            from .sqlite_snapshot import read_tables
-
-            tables = read_tables(path)
-            if len(tables) != 1:
-                raise ValueError(f"source {name} must be a single-table SQLite database")
-            con.register(f"_de_src_{name}", next(iter(tables.values())))
+        elif kind in ("sqlite", "pgdump", "duckdb"):
+            if path not in databases:
+                databases[path] = (duckdb_relations(con, path, f"_de_db_{index}") if kind == "duckdb"
+                                   else snapshot_tables(kind, path))
+            tables = databases[path]
+            label = spec.database_tables.get(name)
+            if label is None and len(tables) == 1:
+                label = next(iter(tables))
+            if label not in tables:
+                raise ValueError(f"set database_tables for {name} to an exact original table name from data.connect")
+            if kind in ("sqlite", "pgdump"):
+                con.register(f"_de_src_{name}", tables[label])
+                continue
+            relation = tables[label]
+        elif kind in ("csv", "tsv"):
+            decoded = bind_delimited(con, path, kind, f"_de_src_{name}", temporary=True)
+            if decoded and decoded != source["sha256"]:
+                raise ValueError("source changed during CSV decoding")
             continue
-        elif kind == "duckdb":
-            database = _quoted(f"_de_db_{index}")
-            con.execute(f"ATTACH {_literal(path)} AS {database} (READ_ONLY)")
-            tables = con.execute(
-                "SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = ?",
-                [f"_de_db_{index}"],
-            ).fetchall()
-            if len(tables) != 1:
-                raise ValueError(f"source {name} must be a single-table DuckDB database")
-            schema, table = map(_quoted, tables[0])
-            relation = f"{database}.{schema}.{table}"
-        elif kind in _READERS:
-            options = ", delim='\t'" if kind == "tsv" else ""
-            relation = f"{_READERS[kind]}({_literal(path)}{options})"
+        elif kind == "parquet":
+            relation = f"read_parquet({_literal(path)})"
         else:
             raise ValueError(f"unsupported registered source type: {kind}")
         con.execute(f"CREATE TEMP VIEW {view} AS SELECT * FROM {relation}")
@@ -217,24 +218,25 @@ def run_transform(request):
         return _run_fixed_job(request, spec, inputs)
     if request.get("order_refunds") is not None:
         return _run_order_refunds(request, spec, inputs)
+    spec.check_bindings(inputs)
     expected = {}
-    for alias, item in inputs.items():
+    for item in inputs.values():
         path = Path(item["path"])
         digest = item["sha256"]
         if expected.setdefault(path, digest) != digest:
-            raise ValueError("worksheet bindings for one source must have the same admitted version")
-        if alias in spec.worksheets and path.suffix.lower() != ".xlsx":
-            raise ValueError("worksheet selection requires a registered XLSX input")
+            raise ValueError("bindings for one source must have the same admitted version")
     if any(file_digest(path) != digest for path, digest in expected.items()):
         raise ValueError("a source differs from its admitted version")
     with _restricted_connection(list(expected), threads=1) as con:
+        register_label_key(con)
         compiled = compile_pipeline(con, spec)
-        _bind_sources(con, inputs, spec.worksheets)
+        _bind_sources(con, inputs, spec)
         source_samples = {}
         for alias in inputs:
             view = _quoted(f"_de_src_{alias}")
             schema = con.execute(f"DESCRIBE {view}").fetchall()
             source_samples[alias] = _sample(con, view, schema)
+            source_samples[alias]["row_count"] = con.execute(f"SELECT count(*) FROM {view}").fetchone()[0]
         models = []
         for model in compiled.models:
             name = model.definition.name

@@ -386,8 +386,13 @@ The `harness` extra installs DuckDB and the JSON Schema validator.
 | Tool | Does |
 |---|---|
 | `data.list` | List the data files under the directories the user allows (path, size, mtime), optionally filtered by `pattern`. The gateway fills `AuthorizedCall.allowed_paths` from the user grant; the model never supplies the directories. |
-| `data.connect` | Register a CSV / TSV / Parquet / DuckDB file as a view in this task's DuckDB session; returns the table name, columns and row count. The path goes through the same policy check as `files.read` (`gateway.PATH_ARGS`). |
+| `data.connect` | Register a CSV, TSV, XLSX, Parquet, DuckDB, SQLite or restricted `.pgdump` source in this task's DuckDB session. Returns table aliases, columns and row counts. Paths use the same policy check as `files.read` (`gateway.PATH_ARGS`). Choose `delimited_text` on first connect to preserve exact values with a distinct single-line header. Use `xlsx_grid` for irregular worksheet headers. |
 | `data.query` | Run one SELECT over those views. Returns the exact row count and a bounded preview, and stores `query/<id>.json` (SQL, columns, row_count) plus `query/<id>.csv` (up to 10k rows) as artifacts. The summary starts with `query_ref: <id>`, which is what the result cites as evidence. |
+
+The `.pgdump` reader accepts a narrow pg_dump 17 UTF-8 text format with one ordinary public table,
+matching column order and a single COPY data section. It supports text, bigint and double precision.
+It preserves NULL and empty text separately, reads the rows into Arrow, and never executes the dump.
+Use DuckDB semantics for subsequent queries. Extra SQL, unsupported types and ambiguous names fail closed.
 
 Safety rules in `tools/connectors/data.py`:
 
@@ -399,14 +404,90 @@ Safety rules in `tools/connectors/data.py`:
   file-reading table functions (`read_csv`, `read_parquet`, `read_text`, `*_scan`
   ...) and string literals that look like paths. The model queries the tables
   `data.connect` registered and nothing else.
-* At most 10k rows are materialised per query; `row_count` is the exact count
-  (the preview is truncated, the count is not).
+* Regular queries capture up to 10k rows. Explicit `full_csv` exports require a
+  complete result of at most 50k rows and 5 MiB.
 
 `query_evidence` (`results/checkers/__init__.py`) is the checker behind
 "numbers must come from real queries": every `evidence_refs` entry must be a
 stored query record in this scope with a SQL text that only reads, and a result
 that cites nothing fails. It cannot prove the prose used the number; it proves
 the evidence exists and is a read, which is the part a machine can check.
+
+## Optional science calculations
+
+Install the locked `harness-science` extra **in the SQL executor** alongside
+the existing extras. For a local analysis environment, use
+`uv sync --locked --extra harness --extra data --extra harness-science`.
+When using the parser daemon the isolated parser image needs the extra.
+Ordinary SQL does not import scikit-learn. Missing model dependencies fail
+the calculation before a query artifact is written.
+
+On `data_analysis@4` and `@5`, pass `science` to `data.query`. One example
+with a connected table named `observations` follows.
+
+```json
+{
+  "sql": "SELECT id, x, y, part FROM observations ORDER BY id",
+  "science": {
+    "method": "linear_regression", "features": ["x"], "target": "y",
+    "key": "id", "split": "part", "output": "estimate"
+  },
+  "full_csv": true
+}
+```
+
+* The isolated Python process accepts fixed operations only. `describe`
+  computes sample statistics per feature. `pearson` takes two features and
+  returns the correlation and two-sided p-value. Both need only `features`
+  and `method`. Use finite numeric inputs and handle missing data explicitly.
+* For a paired event comparison, supply one row per subject and observed
+  calendar day. For example, use
+  `{"method":"paired_window","key":"person","day":"dt","group":"event","window_days":7,"features":["units"]}`.
+  Dates must be ISO calendar days in a consistent timezone. Use a direction
+  label on the anchor day, SQL NULL on other days and `mixed` on conflicts.
+  Default selection requires a single unambiguous event day per subject.
+  Optional `event_policy:"first_isolated"` takes the earliest unambiguous
+  event separated by more than twice the window length from all other
+  events. Selection precedes checking coverage. Exclude the anchor day,
+  sum each additive measure on either side and average the paired changes
+  (after minus before). Absent days or NULL measurements invalidate that
+  pair. Only fill zeros when collection is known to be complete. Event and
+  subject counts repeat globally. Candidate and incomplete counts refer to
+  each direction and measure. Intervals use a paired t statistic and assume
+  independent subjects. Disclose any proxy definition and its limitations.
+* To standardize binary exposure differences on one dated cohort, use
+  `{"method":"stratified","key":"person","group":"baseline_band","target":"outcome","features":["last_use"],"diagnostics":true,"window":{"start":"2024-02-01","end":"2024-03-01","active_on":"last_active","observed":"tracked","candidate":"item"}}`.
+  Left join a full roster to the latest dated use per key and candidate
+  as of the exclusive end. Keep one row with NULL item and use date for
+  subjects with no records. Activity and use dates share the same inclusive
+  start. A later snapshot cannot establish earlier absence. Only declare
+  tracking complete (integer 1) when absent pairs really imply nonuse.
+  Unknown coverage (0 or NULL) is outside the eligible denominator. Verify
+  outcome timing separately. Inspect conflicts between activity and use
+  before interpreting results. The descriptive correlation includes only
+  candidates with both arms in every stratum. Limits are 256 candidates
+  and one million expanded key-candidate pairs within the SQL input limits.
+* Models fit in stable unique key order. A `split` column holds `train` or
+  `predict`. Only prediction rows return, in SQL order. Alternatively set
+  `test_size` to a holdout fraction and `seed` (default zero) for an
+  unstratified shuffle. This returns held-out rows unless `score_all` is
+  true, in which case the output includes in-sample predictions. Use an
+  explicit split for time, group or stratification constraints. Ensure SQL
+  features and preprocessing cannot leak targets or future observations.
+* `gaussian_nb` (optional `var_smoothing`) and `logistic_regression` predict
+  class labels. Set `probability_for` to a column containing the desired
+  class per row to get probabilities. `calibrate_sigmoid` uses three folds
+  inside training only. `keep` lists retained columns (default key).
+  `output` names the appended prediction. For a weighted composite,
+  `components` lists extra numeric columns and `weights` assigns nonnegative
+  weights to the numeric prediction first, then each component, totaling one.
+* Inputs must fit 50k rows, 64 columns, one million cells and 5 MiB of CSV.
+  The limits are 32 features, 64 classes and 12 million row-feature-class
+  combinations. Outputs must fit 5 MiB and require `full_csv` above 10k rows.
+  The query JSON records source versions, SQL, parameters, library versions,
+  fit and scoring key hashes and CSV digests. Reuse the successful
+  `query_ref`. SQL alone cannot replay a fit, so these results are excluded
+  from automatic SQL watch baselines.
 
 ## Versioned data transformations
 

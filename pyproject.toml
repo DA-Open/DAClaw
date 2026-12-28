@@ -97,6 +97,11 @@ harness = [
   "pyarrow==23.0.1",
   "jsonschema>=4,<5",
 ]
+# Optional, installed only where the isolated analysis executor needs model fitting.
+harness-science = [
+  "numpy>=1.26,<3", "pandas>=2.2,<3", "scipy>=1.15,<2", "scikit-learn>=1.6,<2",
+  "matplotlib>=3.9,<4; python_version >= '3.12'",
+]
 # The self-contained Windows desktop has neither system zoneinfo data nor the
 # full DataAgent extra. Keep its existing XLSX profile backend available.
 harness-windows = [
