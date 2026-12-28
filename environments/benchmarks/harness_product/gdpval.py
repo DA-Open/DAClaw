@@ -369,7 +369,8 @@ def deliverables(dest, files, *, staged=None):
     return payload
 
 
-def grade(root, case, out, judge):
+def grade(root, case, out, judge, *, evidence_dir=None):
+    """Use a fresh evidence directory outside the original trial when regrading."""
     run = json.loads((out / "run.json").read_bytes())
     dest = out / "files"
     if (run["task"] != case or run["status"] != "submitted" or not run.get("files")
@@ -393,5 +394,8 @@ def grade(root, case, out, judge):
             for name, text in inputs(root, task):
                 if name.lower().endswith(".xlsx") and len(json.dumps(evidence, ensure_ascii=False)) + len(text) <= 24000:
                     evidence.setdefault("public_inputs", []).append(dict(file=name, content=text))
-            write_json(out.parent / "workbook-evidence.json", evidence)
+            directory = out.parent if evidence_dir is None else evidence_dir.resolve()
+            if evidence_dir is not None and (directory.is_relative_to(out.parent) or any(directory.iterdir())):
+                raise ValueError("regrading requires an empty evidence directory outside the original trial")
+            write_json(directory / "workbook-evidence.json", evidence)
     return score(rows(root, grading=True)[case], bundle, judge, evidence=evidence)

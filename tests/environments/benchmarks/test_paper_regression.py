@@ -97,7 +97,7 @@ def test_regrade_rejects_changed_reference_before_judge(tmp_path, monkeypatch, l
     monkeypatch.setattr(gdpval, "rows", lambda *args, **kwargs: tasks)
     hashes = gdpval.source_hashes(root, task["reference_files"])
     monkeypatch.setattr(gdpval, "INPUT_PIN", gdpval.digest(json.dumps(hashes, separators=(",", ":")).encode()))
-    out = root / "run"
+    out = root / "trial" / "solve"
     dest = out / "files"
     dest.mkdir(parents=True)
     (dest / "answer.xlsx").write_bytes(src.read_bytes())
@@ -107,9 +107,28 @@ def test_regrade_rejects_changed_reference_before_judge(tmp_path, monkeypatch, l
     (out / "run.json").write_text(json.dumps(run), encoding="utf8")
     monkeypatch.setattr(gdpval, "score", lambda task, bundle, judge, **kw: judge())
     assert gdpval.grade(root, "fixture", out, lambda: "accepted") == "accepted"
+
+    name = "workbook-evidence.json"
+    archived = out.parent / name
+    expected = archived.read_bytes()
+    assert "answer.xlsx" in json.loads(expected)["submitted_workbooks"]
+    # A deterministic rewrite could otherwise leave identical bytes.
+    archived.write_bytes(b'{"archived": true}')
+    before = {f: f.read_bytes() for f in out.parent.rglob("*") if f.is_file()}
+    for review in (root / "review-1", root / "review-2"):
+        review.mkdir()
+        assert gdpval.grade(root, "fixture", out, lambda: "accepted", evidence_dir=review) == "accepted"
+        assert (review / name).read_bytes() == expected
+        assert {f: f.read_bytes() for f in out.parent.rglob("*") if f.is_file()} == before
+    for invalid in (out.parent, review):
+        with pytest.raises(ValueError, match="evidence directory"):
+            gdpval.grade(root, "fixture", out, lambda: pytest.fail("reached the judge"), evidence_dir=invalid)
+    review = root / "review-3"
+    review.mkdir()
     src.write_bytes(gdpval_files.render(src.name, {"Sheet": [["value"], [20]]}))
     with pytest.raises(ValueError, match="reference files changed"):
-        gdpval.grade(root, "fixture", out, lambda: pytest.fail("reached the judge"))
+        gdpval.grade(root, "fixture", out, lambda: pytest.fail("reached the judge"), evidence_dir=review)
+    assert not any(review.iterdir())
 
 
 def test_structured_delivery_independent_readback(tmp_path):

@@ -61,5 +61,5 @@
 
 有原件时按以下步骤复核。原始判分目录保持只读。只核验摘要和计数无需模型，重新投票会产生新请求。
 
-1. GDPval 对照提交清单逐文件核对原字节，沿用原题号、原 `solve/run.json` 和 `files/`。新建独立的判分输出目录，使用 `document_judge.Judge` 的 DeepSeek 和 GDPval 参数、额度 4，调用 `gdpval.grade(root, case, solve, judge)`。按原顺序重判所有批次，完整覆盖后才计算分数。旧记录没有逐题来源摘要，需先核验固定来源清单。
+1. GDPval 对照提交清单逐文件核对原字节，沿用原题号、原 `solve/run.json` 和 `files/`。在原运行目录之外新建空目录 `review`，将它同时用作裁判日志和工作簿证据的输出目录。使用 `document_judge.Judge(key, review, 4, paper_deepseek.MODEL, deepseek=True, gdpval=True)` 创建 `judge`，调用 `gdpval.grade(root, case, solve, judge, evidence_dir=review)`。每次重判另建目录，省略 `evidence_dir` 仅适用于首次判分。按原顺序重判所有批次，完整覆盖后才计算分数。旧记录没有逐题来源摘要，需先核验固定来源清单。
 2. MiuLife 用 `miulife._closed_state` 对照原 `submission_sha256`。在新建空目录只复制已关闭的 `scenario/`、`native-user-attempts.txt` 和 `run.json`，不复用旧 `native-grade/`、`grade.json` 或票。仅在副本中将 `judge_reserve` 从 15 调为 27、`max_model_calls` 从 45 调为 57。再次核对场景摘要、助手 24 次和用户 6 次不变，用原变体和固定归档调用 `miulife.grade_submission`。仅采信完整新判定，初次 15 次消耗仍在总账中。
