@@ -3,6 +3,7 @@
 from collections import Counter
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
+from decimal import Decimal, localcontext
 from hashlib import sha256
 import json
 import math
@@ -347,13 +348,31 @@ def _fits_observation(value):
     return len(json.dumps(value, ensure_ascii=False)) <= _OBSERVATION_LIMIT
 
 
+def _sum_measures(values):
+    if all(type(value) is int for value in values):
+        return sum(values)
+    # Sum the displayed decimal values before converting to the JSON number type.
+    # 309 whole digits, 324 fractional digits and carry for at most 5,000 rows.
+    with localcontext() as context:
+        context.prec = 640
+        total = sum(Decimal(str(value)) for value in values)
+    number = float(total)
+    if not math.isfinite(number):
+        raise _ResultReadError("invalid_group", "Cannot represent the sum.")
+    if total == total.to_integral_value():
+        return int(total)
+    return number
+
+
 def _group_sum(rows, fields, option):
     """Arithmetic on an explicit projection of already observed data only."""
-    if (not isinstance(option, dict) or set(option) not in (set(), {"delimiter","index"})
+    if (not isinstance(option, dict) or set(option) not in (
+            set(), {"delimiter", "index"}, {"delimiter", "index", "from_start"})
             or len(fields) != 2 or len(set(fields)) != 2):
         raise _ResultReadError("invalid_group", "Use fields [group, numeric measure] with group_sum {}.")
     if option and (not isinstance(option["delimiter"],str) or not 1 <= len(option["delimiter"]) <= 8
-                   or type(option["index"]) is not int):
+                   or type(option["index"]) is not int
+                   or ("from_start" in option and (option["from_start"] is not True or option["index"] < 0))):
         raise _ResultReadError("invalid_group", "Use a short delimiter and a zero-based integer index.")
     groups = {}
     for row in rows:
@@ -369,11 +388,7 @@ def _group_sum(rows, fields, option):
         if not key:
             raise _ResultReadError("invalid_group", "Empty group label. Inspect source values.")
         groups.setdefault(key,[]).append(value)
-    try:
-        return [{fields[0]: key, fields[1]: sum(values) if all(type(v) is int for v in values)
-                 else math.fsum(values)} for key, values in groups.items()]
-    except OverflowError as exc:
-        raise _ResultReadError("invalid_group", "Cannot represent the sum.") from exc
+    return [{fields[0]: key, fields[1]: _sum_measures(values)} for key, values in groups.items()]
 
 
 def _result_page(collections, args):
@@ -409,12 +424,28 @@ def _result_page(collections, args):
                                argument="descending" if type(descending) is not bool else "order_by", **_field_choices(columns))
     rows = [row for row in rows if all(type(row.get(key)) is type(value) and row[key] == value
                                      for key, value in where.items())]
-    widths = None
+    group_info = {}
     if "group_sum" in args:
         option = args["group_sum"]
         grouped = _group_sum(rows, fields, option)
         if option:
             widths = Counter(1 + row[fields[0]].count(option["delimiter"]) for row in rows)
+            if len(widths) > 1:
+                counts = {str(n): widths[n] for n in sorted(widths)}
+                # A variable prefix can split one logical key into several groups.
+                # Never silently reinterpret a left index as a suffix position.
+                if option["index"] > 0 and not option.get("from_start"):
+                    suffix = option["index"] - min(widths)
+                    details = {"suffix_index": suffix}
+                    if len(counts) <= 12:
+                        details["rows_by_part_count"] = counts
+                    raise _ResultReadError(
+                        "ambiguous_group_index",
+                        "Labels have different part counts. No totals returned. Inspect raw labels. "
+                        "For a stable suffix retry group_sum with a negative index (suffix_index "
+                        "matches the shortest row). For a stable prefix confirm the original index "
+                        "with from_start=true. Restart at page_index 0.", **details)
+                group_info = {"rows_by_part_count": counts, "rows_summed": len(rows)}
         rows = grouped
         if order and order not in fields:
             raise _ResultReadError("invalid_sort", "Choose one of the two grouped fields.")
@@ -449,10 +480,8 @@ def _result_page(collections, args):
         if pages > 1:
             page["first_index"] = index
         # Only report mixed part counts if the original page still fits.
-        if widths and len(widths) > 1:
-            detail = {"rows_by_part_count": {str(n): widths[n] for n in sorted(widths)}}
-            if _fits_observation(result | detail):
-                result.update(detail)
+        if group_info and _fits_observation(result | group_info):
+            result.update(group_info)
         return result, page
 
     if not _fits_observation(project(1)):

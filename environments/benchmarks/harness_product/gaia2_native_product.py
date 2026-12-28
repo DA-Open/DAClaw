@@ -725,7 +725,9 @@ async def solve(root, out, partition, scenario, clock, assets, native_python, ma
                                        "with the full JSON action as summary and evidence=[]. No simulated results. "
                                        "Use only published arguments. For grouped totals use read_result with "
                                        "fields [label,measure], group_sum {} or {delimiter,index} (zero-based, "
-                                       "negative from end) for a trimmed part. Summed field keeps its name.")
+                                       "negative from end) for a trimmed part. Inspect raw labels before splitting. "
+                                       "For variable prefixes, count from the end of a stable suffix. "
+                                       "Check all groups before ranking. Summed field keeps its name.")
                     if timed_dialogue:
                         if start_time:
                             active += "\nInitial simulator clock (UTC): " + start_time

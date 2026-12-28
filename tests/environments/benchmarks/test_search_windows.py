@@ -159,3 +159,61 @@ def test_worker_combines_only_uninterrupted_native_reads(monkeypatch, barrier):
     assert len(events) == 2 and observed[-1]["read_verified"]
     assert json.loads(observed[-2]["observation"])["source_window"]["range"] == [int(bool(barrier)), 2]
     assert json.loads(observed[-1]["observation"])["items"] == [{"lot": "A", "qty": 2 if barrier else 3}]
+
+
+def test_mixed_width_group_requires_alignment_before_crediting_totals():
+    rows = [{"lot": "line1|North|bin", "qty": 7},
+            {"lot": "line2|shelf|North|bin", "qty": 5},
+            {"lot": "line3|South|bin", "qty": 10}]
+    source = {"r1": (rows, {"lot", "qty"})}
+    args = dict(result_id="r1", fields=["lot", "qty"], group_sum={"delimiter": "|", "index": 1},
+                order_by="qty", descending=True, page_limit=1, page_index=0)
+    with pytest.raises(worker._ResultReadError) as error:
+        worker._result_page(source, args)
+    issue = error.value.result
+    assert issue["code"] == "ambiguous_group_index" and "items" not in issue
+    assert issue["suffix_index"] == -2
+    assert issue["rows_by_part_count"] == {"3": 2, "4": 1}
+    retry = dict(args, group_sum={"delimiter": "|", "index": issue["suffix_index"]})
+    first, page = worker._result_page(source, retry)
+    last, _ = worker._result_page(source, dict(retry, page_index=page["next_index"]))
+    assert first["items"] + last["items"] == [{"lot": "North", "qty": 12}, {"lot": "South", "qty": 10}]
+    assert first["total"] == 2 and first["rows_summed"] == 3
+    # Deliberately grouping by the second segment must still work when confirmed.
+    fixed, _ = worker._result_page(source, dict(args, group_sum=dict(args["group_sum"], from_start=True)))
+    assert fixed["total"] == 3 and fixed["items"] == [{"lot": "South", "qty": 10}]
+    assert args["group_sum"] == {"delimiter": "|", "index": 1}
+
+
+def test_group_alignment_uses_only_filtered_rows_and_rejects_bad_confirmation():
+    rows = [{"lot": "L:A:1", "qty": 7, "live": True}, {"lot": "L:B:A:2", "qty": 5, "live": False}]
+    args = dict(result_id="r1", fields=["lot", "qty"], group_sum={"delimiter": ":", "index": 1},
+                page_limit=10, page_index=0)
+    source = {"r1": (rows, set(rows[0]))}
+    result, _ = worker._result_page(source, dict(args, where={"live": True}))
+    assert result["items"] == [{"lot": "A", "qty": 7}]
+    for option in ({"delimiter": ":", "index": -2, "from_start": True},
+                   {"delimiter": ":", "index": 1, "from_start": 1},
+                   {"delimiter": ":", "index": 1, "from_start": False}):
+        with pytest.raises(worker._ResultReadError):
+            worker._result_page(source, dict(args, group_sum=option))
+
+
+def test_group_sum_checks_decimal_totals_independently_across_pages():
+    from decimal import Decimal
+
+    rows = [{"site": f"unit-{i}:rack:W:bin" if i % 2 else f"unit-{i}:W:bin", "cost": x}
+            for i, x in enumerate([0.1, 0.2, 5, -5])]
+    rows += [{"site": "unit-4:E:bin", "cost": 0.3}]
+    args = dict(result_id="r", fields=["site", "cost"], group_sum={"delimiter": ":", "index": -2},
+                page_limit=1, order_by="site")
+    expected = {}
+    for row in rows:
+        key = row["site"].rsplit(":", 2)[1]
+        expected[key] = expected.get(key, Decimal(0)) + Decimal(str(row["cost"]))
+    found = {}
+    for i in range(len(expected)):
+        result, _ = worker._result_page({"r": (rows, set(rows[0]))}, dict(args, page_index=i))
+        item, = result["items"]
+        found[item["site"]] = Decimal(str(item["cost"]))
+    assert found == expected
