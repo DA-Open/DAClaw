@@ -416,12 +416,6 @@ async def chart_provenance(spec, ctx) -> CheckResult:
                        detail="chart output matches its query CSV" if refs else "no chart output")
 
 
-# Recognize explicit export instructions, not arbitrary mentions of a tool
-# parameter (e.g. in a question about disabling it).
-_FULL_CSV_REQUEST = re.compile(
-    r"^[ \t]*(?:(?:use|set|使用|设置)\s+|(?:export|deliver|save|导出|交付|保存)\s+[^\n!?。！？]{0,140}?"
-    r"\bdata\.query\s+with\s+)?full_csv\s*=\s*true\b", re.I | re.M,
-)
 _HEADING = re.compile(r"^[ \t]{0,3}#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$")
 _FENCE = re.compile(r"^ {0,3}(\x60{3,}|~{3,})")
 
@@ -465,7 +459,7 @@ def _answer(text: str) -> str:
 def csv_requirements(goal: str):
     csv_schema = CsvOutputSchema.from_goal(goal)
     stack_intent = stack_intent_id(goal) if not (csv_schema and csv_schema.stack) else None
-    full_csv = _FULL_CSV_REQUEST.search(goal)
+    full_csv = requires_full_csv(goal)
     return csv_schema, stack_intent, full_csv
 
 
@@ -883,9 +877,7 @@ class CsvResultContract:
 
     @classmethod
     def from_goal(cls, goal: str) -> CsvResultContract | None:
-        schema = CsvOutputSchema.from_goal(goal)
-        stack = stack_intent_id(goal) if not (schema and schema.stack) else None
-        full = requires_full_csv(goal)
+        schema, stack, full = csv_requirements(goal)
         return cls(schema, full, stack) if schema or full or stack else None
 
     def verify(self, table: QueryTable, index: int = 0) -> None:
@@ -1042,14 +1034,15 @@ async def report_numbers(spec, ctx, *, check_text=_current_text,
             raise AnalysisEvidenceError(
                 "[invalid_artifact] artifacts.analysis: use a Markdown artifact of this task named analysis."
             )
-        csv_schema, stack_intent, full_csv = csv_requirements(ctx.task.goal)
-        csv_output = bool(csv_schema or stack_intent or full_csv)
+        contract = CsvResultContract.from_goal(ctx.task.goal)
+        csv_output = contract is not None
+        full_csv = contract and contract.require_full
         manifests = [line.removeprefix("CSV output files: ") for line in ctx.task.goal.splitlines()
                      if line.startswith("CSV output files: ")]
-        if ctx.output_evidence is not None and (manifests or csv_output):
+        if ctx.output_evidence is not None and (manifests or contract):
             raise AnalysisEvidenceError("CSV output requires explicit final query IDs in file order.")
         if manifests:
-            if csv_output or len(manifests) != 1:
+            if contract or len(manifests) != 1:
                 raise AnalysisEvidenceError("conflicting single and multiple CSV requests")
             try:
                 files = json.loads(manifests[0])
@@ -1062,25 +1055,17 @@ async def report_numbers(spec, ctx, *, check_text=_current_text,
                     or len(ctx.candidate.evidence_refs) != len(files)
                     or len(set(ctx.candidate.evidence_refs)) != len(files)):
                 raise AnalysisEvidenceError("submit one distinct full_csv query per listed CSV in file order")
-        if csv_output and len(set(ctx.candidate.evidence_refs)) != 1:
-            raise AnalysisEvidenceError("CSV output requires exactly one final result query as evidence")
+        if contract and len(set(ctx.candidate.evidence_refs)) != 1:
+            raise AnalysisEvidenceError(CSV_SELECTION_ERROR)
         for index, ref in enumerate(ctx.candidate.evidence_refs):
             table = await _number_location(f"evidence[{index}]", evidence.table(ref))
+            if contract:
+                contract.verify(table, index)
             if full_csv or manifests:
                 returned = (await evidence.receipts("data.query")).get(ref)
                 if not returned or (returned[1].data or {}).get("full_csv") is not True or table.record.row_count_capped:
                     raise AnalysisEvidenceError(
                         f"evidence[{index}]: [full_csv_required] Select the complete result from data.query with full_csv=true."
-                    )
-            if csv_schema:
-                csv_schema.verify(table)
-            if stack_intent:
-                review = table.record.stack_review or {}
-                if review.get("intent") != stack_intent or review.get("status") != "matched" or table.record.row_count_capped:
-                    reason = review.get("reason") if review.get("intent") == stack_intent else None
-                    reason = reason or "parser_has_no_matching_review"
-                    raise AnalysisEvidenceError(
-                        f"evidence[{index}]: CSV append is unverified ({reason}). {stack_review_guidance(reason)}"
                     )
         text, _ = await ctx.read_text("analysis")
         if text is None:
@@ -1105,7 +1090,10 @@ async def report_numbers(spec, ctx, *, check_text=_current_text,
         start, end = _section(text, "evidence")
         notes = [ref for ref in re.findall(r"\bart_[a-f0-9]{32}\b", text[start:end]) if ref in queries]
         ctx.track_sources("evidence", notes)
-        dependencies.extend(notes)
+        # @cited selects bound claims. Notes can also name exploratory queries.
+        # Keep checking every numeric claim and every attached chart or report.
+        if not ctx.cited_only:
+            dependencies.extend(notes)
         # A single export is selected explicitly. A separate diagnostic
         # receipt cited in Evidence is support, never an alternate export.
         supporting = set()
@@ -1153,7 +1141,7 @@ async def report_numbers(spec, ctx, *, check_text=_current_text,
         ctx.csv_output = csv_output
         ctx.supporting_queries.update(supporting)
         ctx.delivery_queries.update(dependencies)
-        if ctx.output_evidence is not None or (ctx.complete_report and not (manifests or csv_output)):
+        if ctx.output_evidence is not None or (ctx.complete_report and not (manifests or contract)):
             # Keep receipt order. The explicit @outputs path starts with an
             # empty candidate. For a partial list retain and check every ID.
             missing = ctx.delivery_queries.difference(ctx.candidate.evidence_refs)

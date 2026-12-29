@@ -251,20 +251,15 @@ async def _execute(args, root, case, files):
         else:
             sample = _dataagent_sample(args)
             limits = DATAAGENT_LIMITS if sample else LIMITS
-            prompt = case.prompt
-            if getattr(args, "dataset", None) == "dsbench":
-                    prompt += ("\n\nOutput contract: In the Answer section of the report, give only the option "
-                               "letter for a multiple choice question, or the numeric result alone for a numeric "
-                               "question. Keep required citation markers. Put the method in Evidence.")
             request = (_dataagent_request(case.prompt) if sample else
-                       {"question": prompt,
+                       {"question": case.prompt,
                         "limits": limits.model_dump(mode="json")})
             write_json(out / "solver-request.json", request)
             async with model_for(args.model_url, args.model, limits.max_model_calls, False,
                                  formal_gpt=args.formal_gpt, extended_analysis=sample) as model:
                 result = await _project(runtime, model, request["question"], files, bindings,
                                         **({"limits": limits} if sample else {}))
-    if getattr(args, "dataset", None) == "dsbench" and result["verified"]:
+    if getattr(args, "dataset", None) == "dsbench" and result.get("verified"):
         submission = _choice_submission(result["answer"])
         if submission != result["answer"]:
             result["published_answer"] = result["answer"]

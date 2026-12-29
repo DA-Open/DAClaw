@@ -28,10 +28,10 @@ async def test_query_after_first_receipt_respects_delivery_budget(tmp_path, monk
     extra_query = ("data.query", {"sql": extra})
     invoke = ToolGateway.invoke
 
-    async def trace(self, execution, call):
+    async def trace(self, execution, call, **kwargs):
         if call.tool == "data.query":
             queries.append(call.args["sql"])
-        return await invoke(self, execution, call)
+        return await invoke(self, execution, call, **kwargs)
 
     monkeypatch.setattr(ToolGateway, "invoke", trace)
 

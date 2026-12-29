@@ -74,6 +74,7 @@ class CallObservation:
         self.count = 0
         self.attempts: list[_Attempt] = []
         self.native_usage: ModelNativeUsage | None = None
+        self.chat_total: int | None = None
         self.usage_attempt: _Attempt | None = None
         self._candidate: tuple[_Attempt, httpx.Response] | None = None
 
@@ -179,6 +180,9 @@ class CallObservation:
                 return
 
             usage = payload.get("usage")
+            # JSON recovery requires an independent total from this same, bound response.
+            if self.protocol == "openai_chat" and isinstance(usage, dict) and type(usage.get("total_tokens")) is int:
+                self.chat_total = usage["total_tokens"]
             self.native_usage = ModelNativeUsage.from_report(
                 self.protocol, usage if isinstance(usage, dict) else None,
             )

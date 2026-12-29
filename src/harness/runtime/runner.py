@@ -62,7 +62,6 @@ from ..contracts import (
     HarnessError,
     InvalidRequest,
     InvalidTransition,
-    Limits,
     NotFound,
     ModelBudgetSource,
     ModelCallErrorClass,
@@ -189,11 +188,13 @@ class _Run:
     redraft: str | None = None
     truncated_query_batch: bool = False
     delivery_stage: str | None = None
+    token_last_tool_turn: bool = False
     reserve_analysis_write: bool = False
     reserve_analysis_revision: bool = False
     guard_queries: bool = False
     query_capacity: int | None = None
     csv_delivery: CsvDelivery | None = None
+    multi_csv: bool = False
     last_csv_issue: str | None = None
     repair_submission_only: bool = False
     repair_analysis: bool = False
@@ -299,7 +300,10 @@ class AgentRunner:
             submission = msg.ANALYSIS_SUBMIT_RESULT_SPEC if effective == ANALYSIS_V5 else msg.CURRENT_ANALYSIS_SUBMIT_RESULT_SPEC
             if (task.capability_ref == ANALYSIS_V5 and submission is msg.CURRENT_ANALYSIS_SUBMIT_RESULT_SPEC
                     and context.checkpoint is None and not set(task.acceptance.required_artifacts) - {"analysis"}):
-                run.csv_delivery = CsvDelivery.from_goal(task.goal)
+                # Multi-file requests bind several ordered receipts, not one final query.
+                run.multi_csv = any(line.startswith("CSV output files: ") for line in task.goal.splitlines())
+                if not run.multi_csv:
+                    run.csv_delivery = CsvDelivery.from_goal(task.goal)
             run.plan = AnalysisPlan.draft(task.goal, task.acceptance.required_artifacts,
                                           required_actions=bool(task.acceptance.required_actions))
         if task.capability_ref == "table_preview@1":
@@ -417,7 +421,7 @@ class AgentRunner:
                 delivery_due, token_wrap_up, work_turns = self._analysis_budget(task, run, remaining, submission)
             await self._remind(task, run, remaining, analysis_delivery_due=delivery_due, token_wrap_up=token_wrap_up,
                                v5=submission is msg.ANALYSIS_SUBMIT_RESULT_SPEC,
-                               token_last_tool_turn=work_turns is not None and work_turns <= 1)
+                               token_last_tool_turn=run.token_last_tool_turn)
             wrap_up = token_wrap_up or self._reminders.is_wrap_up(remaining)
             if wrap_up and run.focus_report and (run.pending_report is not None or run.draft_issue_ref):
                 return self._failed(run, ErrorCode.BUDGET_EXHAUSTED,
@@ -450,11 +454,12 @@ class AgentRunner:
                 candidate = step.candidate.model_copy(update={"personal_preference": None})
                 # An explicit, all-or-nothing selection, scoped to this exact write.
                 # Pass resolved IDs through all normal verifier checks.
-                if (run.saved_sources and candidate.evidence_refs == ["@cited"]
-                        and candidate.artifact_refs.get("analysis") == run.saved_sources[0]):
+                cited_only = (run.saved_sources is not None and candidate.evidence_refs == ["@cited"]
+                              and candidate.artifact_refs.get("analysis") == run.saved_sources[0])
+                if cited_only:
                     candidate = candidate.model_copy(update={"evidence_refs": run.saved_sources[1]})
                 verdict = await verify(candidate, task, lambda failures: self._retry_analysis_submission(
-                    task, run, candidate, submission, failures))
+                    task, run, candidate, submission, failures), cited_only=cited_only)
                 if verdict is None:
                     continue
                 run.add_artifacts(list(candidate.artifact_refs.values()))
@@ -562,17 +567,17 @@ class AgentRunner:
         # the last likely tool turn, while a checked artifact can still be written.
         delivery_margin = min(max_output, 1536)
         token_last_tool_turn = remaining.total_tokens < tool_cost + submit_cost + delivery_margin
-        if task.capability_ref == ANALYSIS_V5 and run.context.checkpoint is None:
+        if (task.capability_ref == ANALYSIS_V5 and run.context.checkpoint is None
+                and submission is msg.CURRENT_ANALYSIS_SUBMIT_RESULT_SPEC):
             run.delivery_stage = None
             run.reserve_analysis_write = False
             run.reserve_analysis_revision = False
             run.query_capacity = None
             artifacts, queries = _analysis_receipt_ids(run.messages)
             # Do not collapse a historical or mixed-evidence conversation to SQL receipts.
-            current = (_current_queries_only(run.messages)
+            current = (_current_queries_only(run.messages) and not run.multi_csv
                        and any(spec.name == "artifacts.write" for spec in run.tools))
-            run.guard_queries = (current and submission is msg.CURRENT_ANALYSIS_SUBMIT_RESULT_SPEC
-                                 and not set(task.acceptance.required_artifacts) - {"analysis"})
+            run.guard_queries = current and not set(task.acceptance.required_artifacts) - {"analysis"}
             if current and (queries or (run.csv_delivery and "analysis" in artifacts)):
                 missing = {"analysis", *task.acceptance.required_artifacts} - artifacts.keys()
                 draft_output = int(getattr(run.model, "max_draft_output_tokens", max_output))
@@ -605,7 +610,8 @@ class AgentRunner:
                         # a rewrite after multiple receipts and with three turns left.
                         run.reserve_analysis_revision = (
                             not run.csv_delivery and "analysis" not in artifacts and not pending
-                            and (len(set(queries)) >= 2 or run.focus_report)
+                            and (run.focus_report or (len(set(queries)) >= 2
+                                                      and hasattr(run.model, "max_draft_output_tokens")))
                             and remaining.model_calls >= 3 and remaining.tool_calls >= 2
                         )
                         # Price the same explicit diagnostic compression the author sees.
@@ -692,8 +698,11 @@ class AgentRunner:
                 elif stage == "write" or run.repair_submission_only or (run.csv_delivery and run.csv_delivery.candidates):
                     token_wrap_up = True
                     run.delivery_stage = "submit"
-            if not token_last_tool_turn:
-                work_turns = max(2, work_turns)
+            # The delivery stage controls reminders. Keep the independent cost
+            # estimate for the planner even when a compact submission fits.
+            run.token_last_tool_turn = token_last_tool_turn
+        else:
+            run.token_last_tool_turn = work_turns <= 1
         return delivery_due, token_wrap_up, work_turns
 
     def _plan_turn(self, task: Task, run: _Run, remaining: RemainingBudget,
@@ -909,6 +918,7 @@ class AgentRunner:
         sizes = context_sizes.measure(messages, tools)
         # The default isolated profile requests v5 but resolves to the memory-free v4 schema.
         current_v5 = (task.capability_ref == ANALYSIS_V5 and run.context.checkpoint is None
+                      and submission is msg.CURRENT_ANALYSIS_SUBMIT_RESULT_SPEC
                       and _current_queries_only(run.messages))
         if current_v5 and not wrap_up and run.query_capacity and run.delivery_stage != "write":
             # Enlarge only the existing retry. The provider profile must have
@@ -955,7 +965,10 @@ class AgentRunner:
                     receipt_note["content"] = ("Keep the summary to a short status without numerical claims. "
                                                + (_cited_receipts(run.saved_sources) + " " if run.saved_sources else "")
                                                + receipt_note["content"])
-                    compacted = _trim_resumed_history([*run.messages, receipt_note], tools, max(0, input_limit))
+                    # With an explicit source menu the last draft can be unusually large.
+                    # Keep its verified IDs together and drop old planning text.
+                    keep = 0 if run.saved_sources else max(0, input_limit)
+                    compacted = _trim_resumed_history([*run.messages, receipt_note], tools, keep)
                     compact_size = context_sizes.measure(compacted, tools)
                     if compact_size.est_tokens < sizes.est_tokens:
                         # Keep full receipts for verification and any permitted repair.
@@ -1028,7 +1041,10 @@ class AgentRunner:
                 if run.reserve_analysis_revision and not images and run.analysis_rejected is None:
                     # Compress only the first view. A correction must be able to
                     # replay the unmodified transcript and the draft feedback.
-                    room = remaining.total_tokens - sizes.est_tokens - analysis_revision_tokens(max_output, compact_cost)
+                    # Prefer preserving the complete submission history when a shorter
+                    # first draft context can cover its cost without dropping any query.
+                    submit_room = max(compact_cost, submit_input)
+                    room = remaining.total_tokens - sizes.est_tokens - analysis_revision_tokens(max_output, submit_room)
                     deficit = sizes.est_tokens - room
                     if 0 < room < sizes.est_tokens:
                         # An optional rewrite must not displace any successful
@@ -1550,7 +1566,7 @@ class AgentRunner:
         if run.reserve_analysis_write and not replay and not wrap_up:
             delivery_slots = RemainingBudget.for_task(task, self._clock()).tool_calls
             # Reserve the final tool slot even for non-query tools.
-            if (run.delivery_stage == "write" and task.limits.max_model_calls - task.usage.model_calls <= 2
+            if (run.delivery_stage == "write" and task.limits.max_model_calls - task.usage.model_calls <= 1
                     and not set(task.acceptance.required_artifacts) - {"analysis"}):
                 delivery_slots = min(delivery_slots, 1)
         pair = None
@@ -1616,8 +1632,8 @@ class AgentRunner:
                 final_csv = bool(run.csv_delivery and not run.csv_delivery.candidates
                                  and (call.args.get("full_csv") is True or not run.csv_delivery.contract.require_full))
                 if call.tool != "data.query":
-                    if (run.delivery_stage in ("write", "final_csv", "final_result") or run.query_capacity == 0
-                            or (needs_write and not await self._query_fits_after_step(task, run))):
+                    if (run.delivery_stage in ("final_csv", "final_result")
+                            or (needs_write and (run.query_capacity == 0 or not await self._query_fits_after_step(task, run)))):
                         problem = ("Skip optional rendering. Reuse completed outputs. Finish any missing required "
                                    "table and analysis, then submit separately.")
                 elif run.delivery_stage == "final_csv" and not final_csv:
@@ -1750,7 +1766,9 @@ class AgentRunner:
                 continue
             try:
                 outcome, pending = pending, None
-                if outcome is None and pair and index + 1 < len(calls):
+                if (outcome is None and pair and index + 1 < len(calls)
+                        and (not run.guard_queries or (slots - index >= 3
+                             and await self._query_fits_after_step(task, run, receipts=2)))):
                     outcomes = await pair(run.execution, calls[index:index + 2])
                     if outcomes is None:
                         pair = None
@@ -1861,7 +1879,8 @@ class AgentRunner:
         await self._checkpoint(task, run, step_number, [], "tools_completed", [])
         return None
 
-    async def _query_fits_after_step(self, task: Task, run: _Run, *, compact_submit: bool = False) -> bool:
+    async def _query_fits_after_step(self, task: Task, run: _Run, *, compact_submit: bool = False,
+                                     receipts: int = 1) -> bool:
         """Recheck the charged turn and all earlier receipts in this batch before executing SQL."""
         current = await self._repos.tasks.get(task.scope_id, task.id)
         remaining = RemainingBudget.for_task(current, self._clock())
@@ -1880,7 +1899,7 @@ class AgentRunner:
         revision = _query_revision_reserve(run, msg.CURRENT_ANALYSIS_SUBMIT_RESULT_SPEC, work)
         return analysis_query_capacity(
             remaining, task.limits, work_input=work, submit_input=submit,
-            draft_output=int(draft), receipt_tokens=_QUERY_RECEIPT_TOKENS, dispatched=True,
+            draft_output=int(draft), receipt_tokens=receipts * _QUERY_RECEIPT_TOKENS, dispatched=True,
             compact_submit=compact_submit, revision_submit=revision) >= 0
 
     async def _report_query_feedback(self, task, run, logical_key, outcome, reply):
@@ -3529,7 +3548,7 @@ def _query_preview(summary: str) -> str:
         return preview
     shown = int(match[1])
     if width < 6 and shown < 16:
-        return preview
+        return summary
 
     # data.query may clip inside the last row. Leave that fragment and notice verbatim.
     body = summary[match.end() + len(header):]

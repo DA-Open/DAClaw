@@ -309,7 +309,8 @@ class NamedMetricMismatch(AnalysisEvidenceError):
         self.names = names
 
 
-def check_measure(prefix: str, suffix: str, header: str, ref: NumberReference, table: QueryTable | None):
+def check_measure(prefix: str, suffix: str, header: str, ref: NumberReference, table: QueryTable | None,
+                  *, declared_unit: str = ""):
     """Reject conflicting units and explicit metric names, including units after a generated comment."""
     context = re.split(r"[|。；;，,\n]|\.\s", prefix)[-1].strip(" *:_")
     # In "load 40% and waiting time 5 days", load describes the first
@@ -333,6 +334,10 @@ def check_measure(prefix: str, suffix: str, header: str, ref: NumberReference, t
         written = "share"
     if not written and re.search(r"(?:\b(?:count|quantity)|数量|人数)(?:\s*(?:was|is|为|是))?$", context, re.I):
         written = "count"
+    # The table checker handles companion units only on unambiguous cells.
+    # Use them here to disambiguate explicit rates, not to infer a table layout.
+    if written in {"percent", "share", "point"} and not observed:
+        observed = _unit(declared_unit, exact=True)
     if written and observed and written != observed and not (
         (written == "share" and observed in {"percent", "ratio"})
         or (observed == "amount" and written in {"usd", "eur", "cny"})

@@ -168,6 +168,9 @@ def _period_near(text: str, start: int) -> ReportPeriod | None:
                     and ord(following[1].lower()) == ord(current[1].lower()) + 1
                     and text[start:following.start()].rstrip().endswith((".", "!", "?", "。", "！", "？"))):
                 return None
+        if re.search(r"[\u3002\uff01\uff1f]|(?<!\bvs)(?<!\be\.g)(?<!\bi\.e)[.!?]\s+(?=[A-Z\u3400-\u9fff])",
+                     text[start:matches[0].start() + 1]):
+            return None
         return _period(matches[0])
     previous = preceding[-1]
     # In "A in March → B in April" the previous date belongs to A. Require an
@@ -349,7 +352,8 @@ def check_cell_context(line: str, start: int, end: int, ref: NumberReference,
     term = _equation_term(line, start, ref, table)
     if term is None and table and not header:
         term = _paired_measure(line, start, ref, table)
-    check_measure(visible[:start] if term is None else term, visible[end:], header, ref, table)
+    check_measure(visible[:start] if term is None else term, visible[end:], header, ref, table,
+                  declared_unit=_measure_unit(table, ref.row, ref.column) if table else "")
 
 
 def _number_kind(text: str, start: int, end: int) -> str:
@@ -592,6 +596,8 @@ def _mask_row_codes(line: str, remaining: str, table: QueryTable, row: int, line
         return matches == [code]
 
     for match in _ROW_CODE.finditer(line):
+        if not remaining[slice(*match.span("value"))].strip():
+            continue
         parts = [part for part in (match["prefix"], match["suffix"]) if part]
         field = match["field"]
         code = match["value"]
@@ -618,6 +624,9 @@ def _mask_row_codes(line: str, remaining: str, table: QueryTable, row: int, line
             )
         start, end = match.span("value")
         remaining = remaining[:start] + " " * (end - start) + remaining[end:]
+    for code in _MIXED_CODE.finditer(remaining):
+        if not _code_has_unit(code) and not _DISPLAY_UNIT.match(remaining, code.end()) and supported(None, code[0]):
+            remaining = remaining[:code.start()] + " " * len(code[0]) + remaining[code.end():]
     return remaining
 
 
@@ -701,7 +710,7 @@ def _check_projection(layout, line, citation, table, row, column, *, cited=True)
             if (cited and measure != column and measure in measures
                     and table.columns.count(measure) == headers.count(name) == 1):
                 raise AnalysisEvidenceError(
-                    "[column_mismatch] Match the Markdown header to the cited query column. "
+                    "[column_mismatch] [metric_mismatch] Match the Markdown header to the cited query column. "
                     "Check number_refs and move the reference together with its value."
                 )
             if measure == column and headers.count(name) == 1:
@@ -1369,7 +1378,7 @@ async def verify_numbers(
                     tip = ("For list items use '1. ' with a space. For amounts use {{label}} with number_refs "
                            "or an exact da-ref.")
                 elif matching == "no_same_period_cell":
-                    tip = ("File only? Omit incidental counts. For requested values filter and recompute by period. "
+                    tip = ("File only? Omit incidental counts. Select one period column for requested values. "
                            "Use {{label}} + number_refs or exact da-ref.")
                     if tables and all(t.is_prediction for t in tables):
                         tip += " science.keep: key and period."
@@ -1378,6 +1387,9 @@ async def verify_numbers(
                 token = literal[0] if len(literal[0]) <= 10 else literal[0][:6] + "..."
                 hint = tip
                 if matching == "ambiguous_cell":
+                    extra = [str(m.start() + 1) for m in islice(_NUMBER.finditer(remaining, literal.end()), 3)]
+                    if extra:
+                        detail += " Also check columns " + ", ".join(extra) + " on this line."
                     hint = ("For a year keep the full scope in number_refs.period. Cite a numeric year cell "
                             "if reporting the year separately." if re.fullmatch(r"(?:19|20)[0-9]{2}", token) else
                             "For short codes keep the whole identifier including its suffix. "
@@ -1410,7 +1422,7 @@ async def verify_numbers(
     for index, row in enumerate(zip(lines, visible_lines, labels_by_line, strict=True)):
         try:
             await check_line(index, *row)
-            if problems and draft_issues is not None:
+            if problems:
                 reject()
         except AnalysisEvidenceError as error:
             problems.clear()

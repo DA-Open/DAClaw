@@ -1,5 +1,4 @@
 """Exercise figure detection with synthetic data and the actual verification/repair path."""
-import json
 from types import SimpleNamespace
 
 import pytest

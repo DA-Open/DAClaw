@@ -14,7 +14,7 @@ import yaml
 
 from . import extended_m1 as ext
 from .archive_terms import _chunks
-from .personal_m1_inputs import restricted_file, verified
+from .personal_m1_inputs import restricted_file
 from .personal_m2_mempa import CODE as MEMPA_CODE, REVISION as MEMPA_REVISION
 from .personal_m2_persona import CHAT_APPS, SOCIAL_APPS, TEXT_TASKS, REVISION as PERSONA_REVISION
 from .personal_m2_persona import (

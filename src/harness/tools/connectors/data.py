@@ -58,7 +58,6 @@ from ...contracts import (
     ActionRef,
     AgentRole,
     ArtifactInput,
-    ArtifactRef,
     AuthorizedCall,
     AttemptLease,
     ErrorCode,
@@ -1058,6 +1057,7 @@ class DataConnector(_Base):
             return _failed(ErrorCode.LIMITS_EXCEEDED, str(exc))
         except (duckdb.Error, OSError) as exc:
             message = _short(f"query failed: {exc}")
+            original = message
             hint = " DuckDB try_strptime(text, [fmt1, fmt2]) uses the first match or returns NULL."
             # The SQL worker preserves the exception type in its message.
             if isinstance(exc, duckdb.Error) and len(message) + len(hint) <= 400:
@@ -1070,7 +1070,7 @@ class DataConnector(_Base):
                     message += hint
                 elif detail == "BinderException: Binder Error: Cardinality can only operate on MAPs":
                     message += " If input is a LIST, len(list) counts all slots and list_count(list) non-NULL items."
-            if message == _short(f"query failed: {exc}") and versions and "Binder Error:" in str(exc):
+            if message == original and versions and "Binder Error:" in str(exc):
                 return _failed(ErrorCode.TOOL_ERROR, _short(f"query failed: {exc}", 260)
                                + " Check data.connect columns and SQL aliases at this step. "
                                "Qualify ambiguous names and verify their meaning before retrying.")

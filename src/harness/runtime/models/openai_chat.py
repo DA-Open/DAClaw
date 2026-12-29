@@ -189,16 +189,16 @@ class OpenAIChatAdapter:
         request: dict[str, Any] | None = None,
         names: ToolNames | None = None,
     ) -> AssistantStep:
-        usage = reported_usage(PROTOCOL, getattr(response, "usage", None))
+        observed = getattr(response, "usage", None)
+        usage = reported_usage(PROTOCOL, observed)
+        total = observed.get("total_tokens") if isinstance(observed, dict) else getattr(observed, "total_tokens", None)
+        consistent = (usage is not None and usage.input_tokens > 0 and usage.output_tokens > 0
+                      and type(total) is int and total == usage.total_tokens)
         # Opt-in only for a single, metered JSON decision. Never substitute estimates
         # or accept a first choice from an ambiguous or refused response.
         if self.require_billed_json:
-            observed = getattr(response, "usage", None)
             cap = (request or {}).get(self.config.max_tokens_param or "max_tokens")
-            if (observed is None or type(cap) is not int or type(observed.prompt_tokens) is not int
-                    or type(observed.completion_tokens) is not int or observed.prompt_tokens <= 0
-                    or not 0 < observed.completion_tokens <= cap
-                    or observed.total_tokens != observed.prompt_tokens + observed.completion_tokens):
+            if not consistent or type(cap) is not int or usage.output_tokens > cap:
                 raise ModelError("missing or inconsistent JSON usage", responded=True)
             charged = usage
             if (len(getattr(response, "choices", None) or ()) != 1 or request.get("tools")
@@ -211,7 +211,7 @@ class OpenAIChatAdapter:
         raw = choice.message.model_dump(mode="json", exclude_none=True)
         if self.require_billed_json and (
                 choice.finish_reason not in ("stop", "length")
-                or (choice.finish_reason == "length" and observed.completion_tokens != cap)
+                or (choice.finish_reason == "length" and usage.output_tokens != cap)
                 or raw.get("role") != "assistant" or not isinstance(raw.get("content", ""), str)
                 or set(raw) - {"role", "content", "reasoning_content", "reasoning"}):
             raise ModelError("unsupported JSON response channel", responded=True, usage=charged)
@@ -251,15 +251,12 @@ class OpenAIChatAdapter:
                 and request and len(response.choices) == 1 and raw.get("role") == "assistant"
                 and set(raw) <= {"role", "content", "reasoning_content", "reasoning", "tool_calls"}
                 and not raw.get("tool_calls") and isinstance(raw.get("content", ""), str) and not text.strip()):
-            observed = getattr(response, "usage", None)
-            if (observed is not None and type(observed.prompt_tokens) is int and observed.prompt_tokens > 0
-                    and type(observed.completion_tokens) is int and observed.completion_tokens > 0
-                    and observed.total_tokens == observed.prompt_tokens + observed.completion_tokens):
+            if consistent:
                 charged = usage
                 limit = request.get(self.config.max_tokens_param or "max_tokens")
                 if ((self.require_billed_json or self.describe_actionless_length) and self.config.provider == "deepseek"
                         and choice.finish_reason == "length" and type(limit) is int
-                        and observed.completion_tokens == limit):
+                        and usage.output_tokens == limit):
                     raise ModelError("openai_chat model returned neither text nor tool calls", usage=charged,
                                      responded=True, actionless_length=True)
                 if ((self.require_billed_json or self.describe_empty_json) and choice.finish_reason == "stop"

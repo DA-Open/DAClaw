@@ -43,7 +43,7 @@ _JSON_OBJECT = TypeAdapter(dict)
 ARCHIVE_QUERY_ERRORS = (HarnessError, OSError, ValueError, csv.Error, KeyError)
 CSV_OUTPUT_PREFIX = "CSV output schema: "
 CSV_SELECTION_ERROR = "CSV output requires exactly one final result query as evidence"
-CSV_FULL_ERROR = "CSV output requires a completed full_csv=true query"
+CSV_FULL_ERROR = "CSV output requires a completed full_csv=true query [full_csv_required]"
 
 
 # A direct file export command is enough. Reading a CSV or mentioning a filename
@@ -56,9 +56,17 @@ _CSV_COMMAND = re.compile(
 )
 
 
+# Recognize explicit export instructions, not arbitrary mentions of a tool
+# parameter (e.g. in a question about disabling it).
+_FULL_CSV_REQUEST = re.compile(
+    r"^[ \t]*(?:(?:use|set|使用|设置)\s+|(?:export|deliver|save|导出|交付|保存)\s+[^\n!?。！？]{0,140}?"
+    r"(?:\bdata\.query\s+)?with\s+)?full_csv\s*=\s*true\b", re.I | re.M,
+)
+
+
 def requires_full_csv(goal: str) -> bool:
     """Honor explicit query flags and direct requests to save a CSV file."""
-    return bool(re.search(r"\bfull_csv\s*=\s*true\b", goal, re.I) or _CSV_COMMAND.search(goal))
+    return bool(_FULL_CSV_REQUEST.search(goal) or _CSV_COMMAND.search(goal))
 
 
 PREDICTION_CITATION = (

@@ -294,6 +294,8 @@ def sdk_receipt(response: Any, observation: CallObservation | None) -> Any:
         name: f.value if f.reason in (None, "null") else f.reason
         for name, f in fields.items() if f.status != "absent"
     }
+    if observation.chat_total is not None:
+        usage["total_tokens"] = observation.chat_total
     return response.model_copy(update={"usage": usage})
 
 

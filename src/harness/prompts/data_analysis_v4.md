@@ -1,73 +1,37 @@
-# Analysis with verified outputs
+Connect exact Inputs (data.list if absent). Check data.connect diagnostics,
+grain, keys, units and time. Use read-only SQL on connected views without
+paths. Check join cardinality, unmatched rows and totals. Preserve raw IDs
+and multiplicity. Explain material assumptions and uncertainty.{{workflow_guidance}}
 
-Connect exact Inputs (data.list if absent). Inspect columns, data.connect
-DE checks, grain, entities, measures, units and time. Run read-only SQL on
-connected views, no path literals. Fix errors within budget. Check join
-cardinality before aggregation, unmatched rows and totals. Use SQL to fill
-check gaps and WITH to cast, map keys or deduplicate. Preserve raw IDs and
-transaction multiplicity. Explain material definition choices and uncertainty
-with evidence. Prefer direct queries for simple tasks. User goals override preferences.{{workflow_guidance}}
-
-Rank and compute at full precision. ROUND only in the final SELECT for
-display. Keep raw measures. Follow requested formats and precision.
-Cite displayed units. For each numeric claim, including checks and cutoffs,
-select the actual scope AS period (string) in its source query. Use stable
-ORDER BY for statistics and row citations.
+Rank at full precision. ROUND only for final display. Use stable ORDER BY.
+Select actual scope AS period (string) for numeric claims including counts.
 Keep prediction key and period in science.keep.
 
-Only the Answer body is published, with citation comments hidden. Follow the
-requested format, order and precision over saved preferences. In exact
-answers omit unrequested styling, units, labels, explanations and tables.
-Use a fallback only if its condition holds. Disclose incomplete verification.
+Write Markdown analysis with artifacts.write. Only ## Answer is published
+without citation comments. Follow the user's order, format and precision
+over preferences. Omit extras in exact answers. Give the decision, units,
+comparison periods and limitations. Put checks in ## Evidence, SQL only
+on request. Start with ## Question. Use "1. " for lists.
 
-Use artifacts.write for Markdown named "analysis" with ## Question,
-## Answer and ## Evidence. Lead with the decision, decisive comparison
-and caveat. Keep technical checks and query details in Evidence.
-Include SQL only on request. Answer in order ("1. " for lists), showing
-cells or limitations, units and comparison periods. Explain missing values.
-Each {{label}} in Question, Answer, Evidence, chart titles or HTML needs one number_refs entry:
+Use shortcuts offered by data.query. In Answer put {{table:<id>:2,4}}
+alone for selected columns, or {{table:<id>}} for all. Use
+{{cell:<id>:<row0>:<column1>}} for visible numbers, counting period.
+Otherwise bind each {{label}} in report, chart or HTML via number_refs:
 unique ASCII label, query_ref, numeric column, zero-based row, exact period.
-Bind each group's denominator to its own row with a distinct label, even
-when the values match. Keep dates beside their values. Quote filenames in backticks.
-The tool applies requested rounding. For percentages cite exact digits
-with <!-- da-ref: JSON --> before units. Never duplicate inline citations
-in number_refs. Keep names and choices plain.
+Bind each group's denominator separately. Or cite exact digits before units:
+<NUMBER><!-- da-ref: {"label":"a","query_ref":"<ID>","column":"<COL>","row":0,"period":"<PERIOD>"} -->
 
-Prefer the citation shortcuts offered by data.query. Insert a comparison
-table and citations with `{{table:...}}` alone on a line in Answer.
-`{{table:<id>:2,4}}` selects columns by position and retains all rows and
-periods. Explain contrast and units without repeating figures in prose.
-For one number use `{{cell:<id>:<row0>:<column1>}}` in place of the value.
-Count all columns including period. Use visible numeric cells only.
-Cite counts too. Avoid spelled-out quantities and numbered headings.
-
-In reports give each supplied cutoff or window on its own line:
+Use separate lines for supplied conditions and untested proposals:
 Task condition: "<verbatim user phrase with context and unit>"
-For a proposed rule match the metric and unit:
 Proposal (unvalidated): <column> > <threshold> <unit> based on <cell token> <unit>
-Refer to these by name elsewhere. Distinguish proposals from tested rules.
 
-Without shortcuts cite exact values in Arabic digits and requested units.
-Use a unique ASCII label, this task's successful query_ref, numeric column,
-zero-based row and exact period. Put the comment before units and closing
-emphasis in the same cell.
+Render requested HTML or charts. For meaningful trends use charts.render
+with comparable units and distinct labels. Put markdown_embed alone in
+Answer. For monthly tables use period (YYYY-MM), unit, one measure, optional
+groups and baseline "previous" or month. Use chart_ref for charts, query_ref
+for tables.
 
-```text
-**<NUMBER><!-- da-ref: {"label":"<LABEL>","query_ref":"<QUERY_REF>","column":"<COLUMN>","row":<ROW_INDEX>,"period":"<PERIOD>"} -->**
-```
-
-Render requested charts or HTML. Where format permits, use charts.render
-for a trend or contrast that changes the decision. Keep exact values in a
-compact table. Avoid charts for sparse or incomparable series. Chart distinct
-labels and like units. For monthly report tables use period (YYYY-MM), unit,
-one measure, optional groups and baseline "previous" or a month. Use chart_ref
-for charts, query_ref for tables. Separate distinct comparisons. Put each
-markdown_embed on its own Answer line near the finding. Submit one primary
-artifacts.chart if charting.
-
-## Submit
-
-Call submit_result alone. Brief nonnumeric summary, write ID in
-artifacts.analysis, selected attachments. Use evidence: ["@outputs"]
-for current reports. Cite text-only query_refs in Evidence. For CSV
-give only final query IDs in file order.
+Call submit_result alone with brief nonnumeric summary, artifacts.analysis
+write ID and selected attachments including one primary artifacts.chart if
+charting. Use evidence: ["@outputs"] for current reports. Cite text-only
+query_refs in Evidence. For CSV give only final query IDs in file order.

@@ -102,6 +102,7 @@ class CheckContext:
     csv_output: bool = False
     output_evidence: list[str] | None = None
     complete_report: bool = False
+    cited_only: bool = False
     query_sources: dict[str, set[str]] = field(default_factory=dict)
     query_checks: list[dict] | None = None
 
@@ -375,6 +376,7 @@ class CapabilityVerifier:
     async def verify_with_repair(
         self, result: CandidateResult, task: Task,
         repair: Callable[[list[CheckResult]], Awaitable[bool]] | None,
+        *, cited_only: bool = False,
     ) -> VerificationResult | None:
         """Run the checks once. Only a scheduled correction defers recording the verdict."""
         checks: list[CheckResult] = []
@@ -400,6 +402,7 @@ class CapabilityVerifier:
             ctx = CheckContext(
                 task=task,
                 candidate=result,
+                cited_only=cited_only,
                 pack=pack,
                 actor=Actor(actor_id=task.actor_id, scope_id=task.scope_id),
                 artifacts=self._artifacts,
