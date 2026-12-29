@@ -513,8 +513,13 @@ def _has_spelled_out_quantity(text: str) -> bool:
     return _spelled_quantity(text) is not None
 
 
+def _code_unit(part: str) -> bool:
+    return (part.upper() in {"FY", "Q", "Y", "GBP", "JPY", "RMB", "HKD", "AUD", "CAD", "CHF", "INR"}
+            or bool(_CODE_UNIT.fullmatch(part)))
+
+
 def _code_has_unit(code: re.Match[str]) -> bool:
-    return any(_CODE_UNIT.fullmatch(part) for part in (code["prefix"], code[0].partition(".")[2]) if part)
+    return any(_code_unit(part) for part in (code["prefix"], code[0].partition(".")[2]) if part)
 
 
 def _entity_labels(line: str, *, cited: bool = False) -> list[tuple[str, int, int]]:
@@ -565,10 +570,6 @@ def _mask_proven_labels(line: str, labels: list[tuple[str, int, int]], proved: s
         if label in proved:
             line = line[:start] + " " * (end - start) + line[end:]
     return line
-
-
-def _code_unit(part: str) -> bool:
-    return part.upper() in {"FY", "Q", "Y"} or bool(re.fullmatch(_UNIT, part, re.I))
 
 
 def _id_field(name: str) -> str:
@@ -777,8 +778,7 @@ def _mask_list_codes(remaining: str, table: QueryTable, row: int, line_no: int) 
     if len(groups) != 1:
         return remaining
     for match in _INLINE_CODE.finditer(remaining):
-        if (_code_unit(match["prefix"]) or _DISPLAY_UNIT.match(remaining, match.end())
-                or match["prefix"] in {"GBP", "JPY", "RMB", "HKD", "AUD", "CAD", "CHF", "INR"}):
+        if _code_unit(match["prefix"]) or _DISPLAY_UNIT.match(remaining, match.end()):
             continue
         if match[0] not in groups[0]:
             raise AnalysisEvidenceError(
