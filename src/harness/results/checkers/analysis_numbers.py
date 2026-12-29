@@ -352,8 +352,11 @@ def check_cell_context(line: str, start: int, end: int, ref: NumberReference,
     term = _equation_term(line, start, ref, table)
     if term is None and table and not header:
         term = _paired_measure(line, start, ref, table)
+    # A column-only check has no bound row from which to read a companion unit.
+    row = getattr(ref, "row", None)
+    declared = _measure_unit(table, row, ref.column) if table is not None and row is not None else ""
     check_measure(visible[:start] if term is None else term, visible[end:], header, ref, table,
-                  declared_unit=_measure_unit(table, ref.row, ref.column) if table else "")
+                  declared_unit=declared)
 
 
 def _number_kind(text: str, start: int, end: int) -> str:
@@ -1079,8 +1082,9 @@ async def verify_numbers(
     evidence: AnalysisEvidence, text: str, *,
     period_at: Callable[[int, str, int], ReportPeriod | None] = _line_period,
     draft_issues: list[str] | None = None,
+    collect_hints: bool = False,
 ) -> list[str]:
-    """Always raise on failure. Draft review can also collect subsequent line errors."""
+    """Stop at the first failing line unless collecting draft diagnostics for the author."""
     from .analysis_periods import ReportPeriods
 
     check_projection_breaks(text)
@@ -1422,9 +1426,11 @@ async def verify_numbers(
     for index, row in enumerate(zip(lines, visible_lines, labels_by_line, strict=True)):
         try:
             await check_line(index, *row)
-            if problems:
+            if problems and not collect_hints:
                 reject()
         except AnalysisEvidenceError as error:
+            if problems and collect_hints:
+                reject()
             problems.clear()
             if draft_issues is None or not str(error).startswith("line "):
                 raise
@@ -1534,7 +1540,10 @@ async def fill_numbers(
             "already in percentage units and at display precision with da-ref."
         )
     annotated = annotate()
-    used = await check(evidence, annotated)
+    if keep_citations and check is verify_numbers:
+        used = await verify_numbers(evidence, annotated, collect_hints=True)
+    else:
+        used = await check(evidence, annotated)
     if keep_citations:
         if places is not None:
             annotated = annotate(places)

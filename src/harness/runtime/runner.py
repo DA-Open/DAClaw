@@ -2288,7 +2288,7 @@ class AgentRunner:
         )
         for check in failures:
             if check.id != "report_numbers" or check.detail.startswith((
-                "summary:", "evidence[", "CSV output requires exactly one final result query",
+                "summary:", "evidence[", CSV_SELECTION_ERROR, CSV_FULL_ERROR,
             )):
                 continue
             field = re.match(r"\[(?:missing_attachment|invalid_artifact)\] artifacts\.(analysis|chart|report):", check.detail)
