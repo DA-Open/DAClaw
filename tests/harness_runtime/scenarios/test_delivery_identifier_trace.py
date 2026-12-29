@@ -21,6 +21,7 @@ from .test_w5_da1_analysis import outlet, query_rows
     ("device", "device_id", "DX052", "DX053"),
     ("hyphen", "product_code", "PX-5060123456", "PX-5060123457"),
     ("product", "product_code", "PX031.JV", "PX031.KR"),
+    ("wrong_product", "product_code", "PX031.JV", "PX031.KR"),
     ("wrong_row", "device_id", "DX052", "DX053"),
     ("name_only", "sku", "0086.ZX", "0086.RT"),
     ("padded", "sku", "00086", "00087"),
@@ -51,11 +52,11 @@ async def test_identifier_from_query_to_scoring_input(tmp_path, monkeypatch, cas
         if case == "name_only":
             trace["draft"] = name
             return tool_step(draft(name, ref))
-        if not retry and case == "wrong_row":
+        if not retry and case in {"wrong_row", "wrong_product"}:
             code = rows[1 - index][0]
         prefix = {"device": "Device ID ", "wrong_row": "Device ID ", "padded": "SKU "}.get(case, "")
         text = prefix + code + ": {{units}}"
-        if not retry and case == "product":
+        if not retry and case in {"product", "wrong_product"}:
             text = "Product " + code + " has {{units}} units."
         trace["revision" if retry else "draft"] = text
         return tool_step(draft(text, ref, number_refs=[outlet("units", ref, "units", index, period)]))
@@ -95,7 +96,13 @@ async def test_identifier_from_query_to_scoring_input(tmp_path, monkeypatch, cas
     else:
         assert first in result["answer"] and second not in result["answer"]
         assert re.search(r"\b42\b", result["answer"])
-    assert len(result["model_calls"]) == (5 if case in {"wrong_row", "product"} else 4)
+    if case == "product":
+        assert trace["published"].strip() == f"Product {first} has 42 units."
+    if case in {"wrong_row", "wrong_product"}:
+        assert second in trace["draft"] and first in trace["revision"]
+        assert len(result["model_calls"]) == 5
+    else:
+        assert len(result["model_calls"]) == 4
 
 
 @pytest.mark.asyncio

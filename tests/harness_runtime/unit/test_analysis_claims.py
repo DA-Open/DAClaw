@@ -39,6 +39,20 @@ def mark(*args, **kwargs):
     return "<!-- da-ref: " + ref(*args, **kwargs).model_dump_json() + " -->"
 
 
+@pytest.mark.parametrize("side", ["lower", "upper"])
+async def test_mean_confidence_limit_keeps_its_own_column_even_when_values_match(side):
+    columns = ("mean", "mean_lower95", "mean_upper95")
+    evidence = Evidence(columns, ("25", "25", "25"))
+    for label, expected in [(f"{side} confidence bound for the mean", f"mean_{side}95"), ("mean", "mean")]:
+        for column in columns:
+            text = f"The {label} is 25" + mark(column)
+            if column == expected:
+                assert await verify_numbers(evidence, text) == ["query"]
+            else:
+                with pytest.raises(AnalysisEvidenceError, match="metric_mismatch"):
+                    await verify_numbers(evidence, text)
+
+
 async def test_cash_flow_amount_rejects_duration():
     columns = ("avg_net_cash_flow", "operating_cash_flow", "月均净现金流量")
     evidence = Evidence(columns, ["25"] * len(columns))

@@ -249,6 +249,12 @@ def _duration_count(column: str, expr: dict) -> str | None:
 
 def _named_columns(text: str, columns: list[str]) -> set[str]:
     plain = re.sub(r"[_\s]+", " ", text.casefold())
+    # Distribution diagnostics expose the estimate and both confidence limits.
+    # The word "mean" inside a bound's label does not name the point estimate.
+    if "mean_lower95" in columns or "mean_upper95" in columns:
+        bound = re.search(r"\b(lower|upper) confidence (?:bound|limit) (?:for|of) (?:the )?mean\b", plain)
+        if bound:
+            return {f"mean_{bound[1]}95"}
     # A lone A-B can express subtraction. Require a multiword label.
     spaced = re.sub(r"(?<=[a-z])-(?=[a-z])", " ", plain) if " " in plain else plain
     compounds = set()
