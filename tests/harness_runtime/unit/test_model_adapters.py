@@ -25,8 +25,10 @@ from harness.runtime.models import (
     ModelError,
     OpenAIChatAdapter,
     OpenAIResponsesAdapter,
+    ScriptedModelAdapter,
     WireProtocol,
     create_adapter,
+    tool_step,
 )
 
 from ..fakes import READ
@@ -75,6 +77,27 @@ class Recorder:
 
 
 # -- config -----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("adapter", [OpenAIChatAdapter, OpenAIResponsesAdapter])
+async def test_named_selection_cannot_add_a_tool_or_override_provider_options(adapter):
+    ctx = bundle(HISTORY)
+    assert "tool_choice" not in ctx.model_dump()
+    ctx.tool_choice = "artifacts.write"
+    official = ModelConfig(provider="openai", model="test")
+    assert "tool_choice" not in adapter(official, client=object()).build_request(ctx)
+    ctx.tool_choice = READ.name
+    assert "tool_choice" in adapter(official, client=object()).build_request(ctx)
+    custom = ModelConfig(provider="custom", model="test", base_url="http://localhost")
+    assert "tool_choice" not in adapter(custom, client=object()).build_request(ctx)
+    proxy = ModelConfig(provider="openai", model="test", base_url="http://localhost")
+    assert "tool_choice" not in adapter(proxy, client=object()).build_request(ctx)
+    ctx.tool_specs = [msg.SUBMIT_RESULT_SPEC]
+    assert "tool_choice" not in adapter(official, client=object()).build_request(ctx)
+    ctx.tool_specs = [READ]
+    preset = ModelConfig(provider="openai", model="test", extra_body={"tool_choice": "auto"})
+    request = adapter(preset, client=object()).build_request(ctx)
+    assert "tool_choice" not in request and request["extra_body"]["tool_choice"] == "auto"
 
 
 async def test_every_preset_builds_an_adapter():
@@ -197,6 +220,42 @@ async def test_chat_empty_answer_is_a_retryable_error():
     assert info.value.retryable and info.value.usage.input_tokens == 100
 
 
+async def test_local_tool_history_in_thinking_mode_preserves_tool_pairs_and_original_user():
+    start = HISTORY[:2]
+    plan = tool_step(("files.read", {"path": "notes.md"}))
+    local = await ScriptedModelAdapter([plan]).next_step(bundle(start))
+    call_id = local.tool_calls[0].native_call_id
+    history = [*start, local.message, msg.tool_result(call_id, "files.read", "untrusted text")]
+    frozen = json.dumps(history)
+    deepseek, _ = chat_adapter(provider="deepseek", reasoning_effort="low")
+    wire = deepseek.build_request(bundle(history))["messages"]
+    assert wire[:2] == start
+    assert wire[2]["reasoning_content"] == ""
+    assert wire[2]["tool_calls"][0]["id"] == call_id
+    assert wire[3] == {"role": "tool", "tool_call_id": call_id, "content": "untrusted text"}
+    assert deepseek.build_request(bundle([*history, msg.system("1 step left")]))["messages"][:-1] == wire
+    assert json.dumps(history) == frozen
+    other, _ = chat_adapter(provider="custom", echo_fields=("reasoning_content",))
+    disabled, _ = chat_adapter(provider="deepseek", extra_body={"thinking": {"type": "disabled"}})
+    for adapter in (other, disabled):
+        assert "reasoning_content" not in adapter.build_request(bundle(history))["messages"][2]
+    assert "reasoning_content" not in deepseek.build_request(bundle(history, tools=()))["messages"][2]
+
+
+async def test_local_evidence_excerpt_is_not_a_provider_reply():
+    deepseek, _ = chat_adapter(provider="deepseek", reasoning_effort="low")
+    for kind in ("analysis_report_sources", "analysis_revision_excerpt"):
+        note = msg.Message(role="assistant", content="local evidence", kind=kind).to_dict()
+        current = deepseek.build_request(bundle([*HISTORY, note]))["messages"]
+        assert current[-1] == {"role": "assistant", "content": "local evidence", "reasoning_content": ""}
+        assert "reasoning_content" not in current[2]  # unknown history cannot be repaired by guessing
+        # Never replace native reasoning or repair a real reply that lost its provider data.
+        for values in ({"reasoning_content": "fixture"}, {}):
+            native = {"protocol": "openai_chat", "fields": values}
+            actual = deepseek.build_request(bundle([*HISTORY, dict(note, native=native)]))["messages"]
+            assert actual[-1] == {"role": "assistant", "content": "local evidence", **values}
+
+
 async def test_chat_reasoning_content_is_echoed_only_where_required():
     resp = chat_response(
         {
@@ -249,6 +308,17 @@ async def test_chat_http_errors_are_classified():
     assert info.value.retryable and info.value.details["responded"] is False
 
 
+async def test_responses_timeout_does_not_retry_an_unconfirmed_request():
+    import httpx
+    import openai
+
+    timeout = openai.APITimeoutError(request=httpx.Request("POST", "http://x/v1/responses"))
+    adapter = OpenAIResponsesAdapter(ModelConfig(provider="openai", model="gpt"), client=Recorder(error=timeout))
+    with pytest.raises(ModelError) as info:
+        await adapter.next_step(bundle(HISTORY))
+    assert not info.value.retryable and info.value.details["responded"] is False
+
+
 # -- Anthropic Messages ---------------------------------------------------------------
 
 
@@ -283,6 +353,17 @@ async def test_anthropic_request_shape():
     assert merged[0]["type"] == "tool_result" and merged[0]["tool_use_id"] == "call_1"
     assert merged[1]["type"] == "text"
     assert req["tools"][0]["name"] == "files_read" and "input_schema" in req["tools"][0]
+
+
+async def test_empty_dialogue_context_distinguishes_omission_from_a_saved_fact_search():
+    manifest, data = context_messages({}, [], [], [])
+    assert manifest["role"] == "system" and data["role"] == "user"
+    meta = json.loads(manifest["content"].removeprefix(MANIFEST_MARKER))
+    assert meta["saved_fact_search"] == "not_part_of_this_block"
+    assert not any(json.loads(data["content"].removeprefix(CONTEXT_MARKER)).values())
+    assert context_messages({}, [], [], [], manifest=False) == []
+    populated, _ = context_messages({}, [], [], [], [{"type": "explicit_turn", "user": "Private text"}])
+    assert "saved_fact_search" not in populated["content"] and "Private text" not in populated["content"]
 
 
 async def test_dialogue_projects_semantics_to_real_system_roles_without_raw_text():

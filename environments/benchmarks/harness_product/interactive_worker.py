@@ -1,5 +1,6 @@
 """Deliver a native simulator decision through an isolated daily Dara turn."""
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -9,26 +10,38 @@ from harness.contracts import AssistantStep, CandidateResult, Limits, StepKind
 from harness.runtime.models.base import ModelError, estimate_tokens
 
 from .personal_common import new_conversation, product_turn
+from .product import ACTION_POLICY
 from .session import product_session
 
 
 LIMITS = Limits(max_model_calls=2, max_tool_calls=1, max_total_tokens=100_000, timeout_sec=180)
 
 
+def enable_json(model):
+    """Keep the selected provider, effort and output limit. Only request a JSON reply."""
+    config = getattr(model.adapter, "config", None)
+    if config is not None and config.provider == "deepseek":
+        model.adapter.config = replace(config, extra_body={**config.extra_body, "response_format": {"type": "json_object"}})
+
+
 def quota_exhausted(error):
     return any(code in error.message for code in ("insufficient_quota", "credit_balance_exhausted"))
 
 
-def native_context(context, messages, specs, goal):
-    """Keep runtime policy, replace only the goal data and simulated tool catalog."""
+def native_context(context, messages, specs, goal, *, action_only=False):
+    """Use the action policy only for ports that delegate the entire reply to the simulator."""
     if context is None:
         return None
     policy = [message for message in context.messages if message["role"] == "system"
               and message.get("kind") is None]
+    if action_only:
+        if not policy or policy[0] is not context.messages[0]:
+            raise ModelError("missing Worker system policy")
+        policy[0] = policy[0] | {"content": ACTION_POLICY}
     boundary = {"role": "system", "content": (
-        "You are operating an isolated simulated environment. The native transcript below supplies the current "
-        "role, authorization, observations and response protocol. Use its supplied action catalog. "
-        "A proposed action is a request to the simulator, and simulator feedback is the evidence of execution."
+        "This is an isolated simulated environment. The Worker handles the outer submit_result and artifact checks. "
+        "Return only the native decision in the supplied role, permissions and format. Use the listed actions. "
+        "Only simulator feedback confirms execution."
     )}
     wire = [*policy, boundary, *messages]
     if estimate_tokens(wire, specs) >= context.remaining_budget.total_tokens:
@@ -58,7 +71,7 @@ class NativeWorkerModel:
             decision, step = await decide(view, worker_context=context, max_output_tokens=max_output_tokens)
         except ModelError as error:
             exhausted_quota = quota_exhausted(error)
-            retryable = error.retryable and not exhausted_quota and self.calls < LIMITS.max_model_calls
+            retryable = error.retryable and not exhausted_quota and context.remaining_budget.model_calls > 1
             self.errors.append({"retryable": error.retryable, "will_retry": retryable, "http_status": error.status_code,
                                 "responded": error.details.get("responded"), "quota_exhausted": exhausted_quota})
             raise ModelError("native role model produced no usable response", retryable=retryable,
@@ -70,10 +83,14 @@ class NativeWorkerModel:
 
 
 @asynccontextmanager
-async def native_worker(model_name, guard, records, routes):
+async def native_worker(model_name, guard, records, routes, *, max_output_tokens=None, limits=LIMITS):
     model = NativeWorkerModel(model_name, guard)
+    if max_output_tokens is not None:
+        if type(max_output_tokens) is not int or max_output_tokens <= 0:
+            raise ValueError("expected a positive Worker output reservation")
+        model.max_output_tokens = max_output_tokens
     with TemporaryDirectory(prefix="native-dara-worker-") as temporary:
-        async with product_session(Path(temporary).resolve(), model, limits=LIMITS) as (system, api, observed):
+        async with product_session(Path(temporary).resolve(), model, limits=limits) as (system, api, observed):
             async def deliver(role, view, decide):
                 if model.pending is not None:
                     raise ValueError("native Worker turns must be serial")

@@ -1,6 +1,7 @@
 """Registered sources can opt into verified versioned data-card overviews."""
 import asyncio
 import json
+from pathlib import Path
 
 import pytest
 
@@ -38,6 +39,85 @@ def card_steps(path, expected_version):
         return result_step("数据统计完成", {"data_card": output.split(" as ")[1].split(" ")[0]})
 
     return [tool_step(("data.profile", {"path": str(path)})), write, submit]
+
+
+async def test_registered_directory_overview_can_query_the_trigger_snapshot(repos, tmp_path):
+    source = tmp_path / "sales.csv"
+    source.write_bytes(b"amount\n12\n8\n")
+
+    class WithQuery(LocalTableOverview):
+        async def next_step(self, context, **kwargs):
+            tools = [m for m in context.messages if m["role"] == "tool"]
+            if len(tools) == 1:
+                return tool_step(("data.connect", {"path": str(source), "name": "sales"}))
+            if len(tools) == 2:
+                return tool_step(("data.query", {"sql": "SELECT SUM(amount) AS total FROM sales"}))
+            return await super().next_step(context, **kwargs)
+
+    model = WithQuery(ACTOR.scope_id)
+    system = setup(tmp_path, repos, model)
+    model.bind(system)
+    async with system.lifespan(), clients(system) as (api, _, __):
+        pid = (await response_json(api.post("/projects", json={"name": "overview"})))["id"]
+        sid = (await response_json(api.post(f"/projects/{pid}/sources", json={"path": str(source)})))["id"]
+        url = f"/projects/{pid}/sources/{sid}"
+        await response_json(api.put(url + "/versions", headers={"Idempotency-Key": "first"}, content=source.read_bytes()))
+        assert (await response_json(api.post(url + "/overview")))["status"] == "queued"
+        source.write_bytes(b"amount\n999\n")
+        report = await system.worker(lanes=("background",)).run_once()
+        assert report.status is TaskStatus.SUCCEEDED
+        query, = [a for a in await repos.actions.list_for_task(report.task_id) if a.tool == "data.query"]
+        receipt = json.loads((await system.artifacts.read(query.result_ref, ACTOR)).content)
+        assert receipt["status"] == "succeeded" and "| 20 |" in receipt["summary"]
+
+
+@pytest.mark.parametrize("phase", ["before", "replay"])
+async def test_overview_requires_the_uploaded_revision_even_with_equal_statistics(repos, tmp_path, monkeypatch, phase):
+    from harness.tools.connectors.data_profile import DataProfileConnector
+
+    model = LocalTableOverview(ACTOR.scope_id)
+    system = setup(tmp_path, repos, model)
+    model.bind(system)
+    async with system.lifespan(), clients(system) as (api, _, __):
+        pid = (await response_json(api.post("/projects", json={"name": "overview"})))["id"]
+        data = b"amount,kind\n12,a\n8,b\n"
+        uploaded = await response_json(api.post(f"/projects/{pid}/uploads", params={"filename": "sales.csv"},
+                                            headers={"Idempotency-Key": "upload"}, content=data))
+        overview = f"/projects/{pid}/sources/{uploaded['source_id']}/overview"
+        assert (await response_json(api.post(overview)))["status"] == "queued"
+        sub, = [s for s in await repos.subscriptions.list_for_scope(ACTOR.scope_id) if s.capability_ref == "data_card@1"]
+        event = (await repos.subscriptions.current_versions(ACTOR.scope_id, [sub.subject_ref]))[sub.subject_ref]
+        snapshot = Path(event.payload["version_path"])
+        assert snapshot.is_relative_to(tmp_path) and snapshot.read_bytes() == data
+
+        def replace_snapshot(content):
+            replacement = tmp_path / "replacement.csv"
+            replacement.write_bytes(content)
+            replacement.replace(snapshot)
+
+        if phase == "before":
+            replace_snapshot(data.replace(b"12", b"36"))
+        else:
+            original = DataProfileConnector.replay
+
+            async def changed(self, call):
+                replace_snapshot(b"amount,kind\n8,b\n12,a\n")
+                return await original(self, call)
+
+            monkeypatch.setattr(DataProfileConnector, "replay", changed)
+        report = await system.worker(lanes=("background",)).run_once()
+        assert snapshot.read_bytes() != data
+        assert report.status is TaskStatus.FAILED
+        profiles = [a for a in await repos.actions.list_for_task(report.task_id) if a.tool == "data.profile"]
+        assert profiles and all((a.status.value == "succeeded") == (phase == "replay") for a in profiles)
+        current = (await response_json(api.get(overview)))["current"]
+        assert current["status"] == "failed" and current["verified"] is False
+        assert current["tables"] == [] and "metrics" not in current
+        if phase == "before":
+            receipt = json.loads((await system.artifacts.read(profiles[0].result_ref, ACTOR)).content)
+            assert receipt["error"]["code"] == "forbidden"
+        else:
+            assert current["reason"] == "verification_failed"
 
 
 async def test_project_data_overview_no_baseline_runs_verified_versions_and_respects_revocation(repos, tmp_path):

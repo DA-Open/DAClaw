@@ -37,6 +37,15 @@ def message_chars(message: dict[str, Any]) -> int:
     # These adapters replay the native assistant output or regenerate it from the
     # normalized transcript after a protocol change. They never send both.
     native = message.get("native")
+    # Chat stores the same reasoning both on Message and in fields for
+    # provider replay. Only the native field can go on the chat wire.
+    if (message.get("role") == "assistant" and isinstance(native, dict)
+            and native.get("protocol") == "openai_chat" and isinstance(native.get("fields"), dict)):
+        reasoning = message.get("reasoning")
+        if isinstance(reasoning, str) and reasoning and any(
+            native["fields"].get(key) == reasoning for key in ("reasoning_content", "reasoning")
+        ):
+            return len(canonical_json({key: value for key, value in message.items() if key != "reasoning"}))
     if isinstance(native, dict) and (
         (native.get("protocol") == "openai_responses" and native.get("output"))
         or (native.get("protocol") == "anthropic_messages" and native.get("content"))
@@ -90,7 +99,8 @@ def _section_of(index: int, message: dict[str, Any], brief_index: int | None) ->
 def measure(messages: Sequence[dict[str, Any]], tools: Iterable[ToolSpec] = ()) -> ContextSizes:
     """Split one model input into sections and size each one."""
     brief_index = next(
-        (i for i, m in enumerate(messages) if m.get("role") == "user" and not m.get("kind")),
+        (i for i, m in enumerate(messages) if m.get("role") == "user"
+         and (not m.get("kind") or m["kind"].startswith("selected_inputs_"))),
         None,
     )
     chars: dict[str, int] = {}

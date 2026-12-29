@@ -20,11 +20,18 @@ from .extended_data import _independent_judge
 from .native_data_inputs import (Archive, DATASETS, DS_ARCHIVE, DS_REVIEWED_INPUTS, DS_SOURCE_SHA, LFS,
                                  disk_path, inspect_cases, sha256_file)
 from .product import (FORMAL_MODEL, RecordingModel, is_verified, loopback_url, model_for, published_reply_text,
-                      record_task, upload_sources, write_json)
+                      record_task, run_with_request, upload_sources, write_json)
 from .session import product_session
 
 
 LIMITS = Limits(max_model_calls=24, max_total_tokens=40_000, max_tool_calls=22, timeout_sec=180)
+# A separately opted-in Dara sample profile. These are local limits, not leaderboard settings.
+DATAAGENT_LIMITS = Limits(max_model_calls=20, max_total_tokens=240_000, max_tool_calls=24, timeout_sec=600)
+DATAAGENT_INPUTS = {
+    "query_stockindex/query1": "3559e110c1a65d3a208d1f43d0db9c53edee3ce53f0985f85bf6c2d5d074222c",
+    "query_stockindex/query2": "feb9e267e24c3440f5d8d0fa472afe219cd9c7901baf0850169afe843f02fba4",
+    "query_stockindex/query3": "a9bca1f13e1b1d7dd74b1a7012f034e7247e149c84505ae13c32570cb59b157a",
+}
 QUERY_REF = re.compile(r"^query_ref: (\S+)$", re.MULTILINE)
 
 
@@ -124,8 +131,9 @@ def _query_diagnostic(results):
             continue
         error = step["result"].get("error") or {}
         message = (error.get("message") or "").lower()
-        patterns = (("sql may not name a file path", "path_literal"), ("column", "column"),
-                    ("parser error", "syntax"), ("table", "table"), ("conversion error", "conversion"))
+        # Engine errors often include the offending column or table in their detail.
+        patterns = (("sql may not name a file path", "path_literal"), ("conversion error", "conversion"),
+                    ("parser error", "syntax"), ("column", "column"), ("table", "table"))
         reason = next((kind for marker, kind in patterns if marker in message), "unclassified")
         return {"first_failure": index + 1, "reason": reason,
                 "later_query_succeeded": any(q["status"] == "succeeded" for q in queries[index + 1:])}
@@ -133,6 +141,7 @@ def _query_diagnostic(results):
 
 
 async def _project(runtime, model, prompt, files, binding, *, limits=LIMITS, query_columns=()):
+    model.expected_analysis_goal = prompt
     async with product_session(runtime, model, limits=limits) as (system, api, routes):
         project = (await api.post("/projects", json={"name": "Data analysis"})).raise_for_status().json()
         sources = await upload_sources(api, project["id"], files)
@@ -140,9 +149,11 @@ async def _project(runtime, model, prompt, files, binding, *, limits=LIMITS, que
         binding.extend(sources_by_name[name] for name, _ in files)
         conversation = (await api.post("/conversations", json={"project_id": project["id"]})).raise_for_status().json()
         endpoint = f"/conversations/{conversation['id']}/messages"
-        request = {"mode": "analysis", "text": prompt, "source_ids": [item["id"] for item in binding]}
+        # This protocol consumes a text answer and query evidence, never rendered artifacts.
+        request = {"mode": "analysis", "analysis_output": "markdown", "text": prompt,
+                   "source_ids": [item["id"] for item in binding]}
         receipt = (await api.post(endpoint, json=request, headers={"Idempotency-Key": "analysis"})).raise_for_status().json()
-        report = await system.worker().run_once()
+        report = await run_with_request(system.worker(), receipt["task_id"], prompt)
         if report is None or report.task_id != receipt["task_id"]:
             raise RuntimeError("the Worker did not claim the submitted project turn")
         task = await record_task(api, system, report)
@@ -208,24 +219,51 @@ async def _query_component(api, results, columns, cited_queries):
     return {"error": "no eligible query returned the required output columns"}
 
 
+def _dataagent_sample(args):
+    if not getattr(args, "dataagent_sample", False):
+        return False
+    if args.dataset != "dataagentbench" or args.case_id not in DATAAGENT_INPUTS:
+        raise ValueError("the DataAgentBench sample profile requires a reviewed StockIndex task")
+    if args.command == "solve" and not getattr(args, "deepseek", False):
+        raise ValueError("the DataAgentBench sample profile requires --deepseek")
+    return True
+
+
+def _dataagent_request(prompt):
+    return {"question": prompt, "limits": DATAAGENT_LIMITS.model_dump(mode="json"), "limits_origin": "Dara solver"}
+
+
+def _choice_submission(text: str) -> str:
+    """Exclude a trailing internal receipt only when the entire answer is one choice."""
+    match = re.fullmatch(r"([A-Za-z])\.?\s+\[query_ref: (?:【已隐藏】|art_[0-9a-f]{32})\]", text.strip())
+    return match[1] if match else text
+
+
 async def _execute(args, root, case, files):
     out = args.output
     bindings = []
-    with TemporaryDirectory(prefix="runtime-", dir=out) as temp:
+    with TemporaryDirectory(prefix="runtime-") as temp:
         runtime = Path(temp).resolve()
         if args.command == "control":
             sql = args.sql.read_text(encoding="utf-8-sig").strip()
             model = _control_model(bindings, len(files), sql)
             result = await _project(runtime, model, case.prompt, files, bindings)
         else:
-            async with model_for(args.model_url, args.model, LIMITS.max_model_calls, False,
-                                 formal_gpt=args.formal_gpt) as model:
-                prompt = case.prompt
-                if getattr(args, "dataset", None) == "dsbench":
-                    prompt += ("\n\nOutput contract: In the Answer section of the report, give only the option "
-                               "letter for a multiple choice question, or the numeric result alone for a numeric "
-                               "question. Keep required citation markers. Put the method in Evidence.")
-                result = await _project(runtime, model, prompt, files, bindings)
+            sample = _dataagent_sample(args)
+            limits = DATAAGENT_LIMITS if sample else LIMITS
+            request = (_dataagent_request(case.prompt) if sample else
+                       {"question": case.prompt,
+                        "limits": limits.model_dump(mode="json")})
+            write_json(out / "solver-request.json", request)
+            async with model_for(args.model_url, args.model, limits.max_model_calls, False,
+                                 formal_gpt=args.formal_gpt, extended_analysis=sample) as model:
+                result = await _project(runtime, model, request["question"], files, bindings,
+                                        **({"limits": limits} if sample else {}))
+    if getattr(args, "dataset", None) == "dsbench" and result.get("verified"):
+        submission = _choice_submission(result["answer"])
+        if submission != result["answer"]:
+            result["published_answer"] = result["answer"]
+            result["answer"] = submission
     write_json(out / "product-evidence.json", result)
     return result
 
@@ -259,6 +297,10 @@ async def _run(args, *, grade_after=True):
 
     root = _root(args.data, args.dataset)
     expected = getattr(args, "reviewed_digest", None)
+    if _dataagent_sample(args):
+        expected = DATAAGENT_INPUTS[args.case_id]
+    if args.dataset == "dsbench" and args.command in {"control", "solve"} and args.reviewed_inputs:
+        expected = expected or DS_REVIEWED_INPUTS.get(args.case_id)
     if args.dataset == "dsbench" and expected:
         if expected != DS_REVIEWED_INPUTS.get(args.case_id):
             raise ValueError("DSBench task has no matching input review")
@@ -280,6 +322,8 @@ async def _run(args, *, grade_after=True):
     out.mkdir(parents=True, exist_ok=False)
     write_json(out / "visible-input.json", visible)
     if args.command == "prepare":
+        if _dataagent_sample(args):
+            write_json(out / "solver-request.json", _dataagent_request(case.prompt))
         paths = out / "inputs"
         paths.mkdir()
         for name, content in files:
@@ -297,6 +341,7 @@ async def _run(args, *, grade_after=True):
                "model": args.model if args.command == "solve" else None,
                "model_calls": len(result["model_calls"]) if args.command == "solve" else 0,
                "product_verified": result["verified"], "successful_data_query": queried,
+               "grading_scope": case.grading if score else None,
                "score": score, "benchmark_aggregate": False}
     write_json(out / "summary.json", summary)
     return summary
@@ -306,11 +351,21 @@ def add_model_arguments(parser):
     transport = parser.add_mutually_exclusive_group(required=True)
     transport.add_argument("--model-url", type=loopback_url, help="numeric loopback OpenAI-compatible base URL")
     transport.add_argument("--formal-gpt", action="store_true", help="use the managed formal GPT preset")
+    transport.add_argument("--deepseek", action="store_true", help="use the fixed DeepSeek profile with DEEPSEEK_KEY")
     parser.add_argument("--model", help="model name for --model-url")
 
 
 def resolve_model_arguments(parser, args):
-    if args.formal_gpt:
+    if getattr(args, "deepseek", False):
+        from . import paper_deepseek
+        from .product import selected_model
+        import os
+        if (args.model is not None or os.getenv("DARA_EVAL_FORMAL_KEY_ENV") != paper_deepseek.KEY
+                or selected_model() != paper_deepseek.MODEL):
+            parser.error("--deepseek needs DARA_EVAL_FORMAL_KEY_ENV=DEEPSEEK_KEY and no --model override")
+        args.model = paper_deepseek.MODEL
+        args.formal_gpt = True
+    elif args.formal_gpt:
         if args.model is not None:
             parser.error("--model is only valid with --model-url")
         args.model = FORMAL_MODEL
@@ -319,6 +374,8 @@ def resolve_model_arguments(parser, args):
 
 
 def model_path(args):
+    if getattr(args, "deepseek", False):
+        return "product_deepseek"
     return "product_formal_gpt" if args.formal_gpt else "product_loopback_model"
 
 
@@ -334,6 +391,9 @@ def main():
             sub.add_argument("case_id")
         if action in {"solve", "control"}:
             sub.add_argument("--reviewed-inputs", action="store_true", help="attest that the DSBench inputs were checked for solutions")
+        if action in {"prepare", "solve"}:
+            sub.add_argument("--dataagent-sample", action="store_true",
+                             help="reviewed StockIndex inputs with a separate local Dara budget")
         if action == "solve":
             add_model_arguments(sub)
         if action == "control":

@@ -1,4 +1,5 @@
 import asyncio
+import json
 import subprocess
 import sys
 
@@ -27,6 +28,24 @@ assert not loaded, loaded
     assert result.returncode == 0, result.stderr
 
 
+def test_duckdb_progress_does_not_corrupt_worker_stdout(tmp_path):
+    probe = """
+import json
+from harness.tools.connectors.data import open_readonly
+
+with open_readonly([]) as con:
+    # Trigger the slow-query display immediately, without a timing dependency.
+    con.execute("SET progress_bar_time = 0")
+    print(json.dumps(con.execute("SELECT sum(i) FROM range(5) t(i)").fetchone()))
+"""
+    result = subprocess.run(
+        [sys.executable, "-B", "-s", "-c", probe],
+        cwd=tmp_path, env=local_process._environment(), capture_output=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == [10]
+
+
 def test_missing_seccomp_dependency_is_named(monkeypatch):
     def missing(name):
         assert name == "libseccomp.so.2"
@@ -43,6 +62,7 @@ async def test_profile_child_receives_only_trusted_environment(monkeypatch, tmp_
     monkeypatch.setenv("DARAOS_HARNESS_DATABASE_DSN", "fixture-secret")
     monkeypatch.setenv("OPENAI_API_KEY", "fixture-secret")
     monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    monkeypatch.setenv("ARROW_DEFAULT_MEMORY_POOL", "untrusted")
     spawn = asyncio.create_subprocess_exec
 
     async def inspect(executable, *args, **kwargs):
@@ -64,6 +84,7 @@ print(json.dumps({"environment": dict(os.environ), "no_user_site": sys.flags.no_
     assert "DARAOS_HARNESS_DATABASE_DSN" not in inherited and "OPENAI_API_KEY" not in inherited
     assert str(tmp_path) not in inherited["PYTHONPATH"]
     assert inherited["PYTHONNOUSERSITE"] == "1"
+    assert inherited.get("ARROW_DEFAULT_MEMORY_POOL") == ("system" if sys.platform == "linux" else None)
     assert observed["no_user_site"] == 1
 
 

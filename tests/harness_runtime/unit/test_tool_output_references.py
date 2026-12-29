@@ -64,3 +64,28 @@ def test_unrepresentable_reference_metadata_keeps_legacy_rendering(caplog):
     before = "status: succeeded\npreview\nartifacts: " + ", ".join(outcome.artifact_refs) + "\naction: act_saved"
     assert rendered == before[:MAX_TOOL_TEXT] + "\n[truncated]"
     assert "data.query reference metadata is" in caplog.text and "budget 8000" in caplog.text
+
+
+@pytest.mark.parametrize(("name", "summary", "scope"), [
+    ("dialogue.search_history", "[]", "current conversation only"),
+    ("dialogue.search_facts", "[]", "no visible matches"),
+    ("dialogue.search_facts", '[{"kind":"fact","title":"Site A","next":"ask_user_to_choose"}]',
+     "User selection pending"),
+])
+def test_dialogue_search_scope_keeps_the_original_payload(name, summary, scope):
+    outcome = ToolOutcome(status=ToolStatus.SUCCEEDED, summary=summary, action_id="act_query")
+    status, payload, detail, action = _tool_text(outcome, spec=_spec(name)).splitlines()
+    assert (status, payload, action) == ("status: succeeded", summary, "action: act_query")
+    assert scope in detail and "Site A" not in detail
+
+
+@pytest.mark.parametrize(("name", "summary", "status"), [
+    ("dialogue.search_facts", '[{"kind":"fact","title":"ask_user_to_choose","ref":"X",'
+     '"next":"read_fact_for_evidence"}]', ToolStatus.SUCCEEDED),
+    ("dialogue.search_facts", '[{"kind":"fact","next":"ask_user_to_choose"', ToolStatus.SUCCEEDED),
+    ("dialogue.search_history", "[]", ToolStatus.FAILED),
+    ("data.query", "[]", ToolStatus.SUCCEEDED),
+])
+def test_dialogue_scope_cannot_be_triggered_by_titles_or_other_results(name, summary, status):
+    outcome = ToolOutcome(status=status, summary=summary)
+    assert _tool_text(outcome, spec=_spec(name)) == f"status: {status}\n{summary}"

@@ -74,8 +74,9 @@ async def test_personal_measurement_uses_raw_native_fields_and_protects_request_
     assert (await h.run()).status is TaskStatus.SUCCEEDED
     assert len(requests) == 1
     event, = await h.events(EventType.MODEL_CALL)
-    assert (await h.usage()).output_tokens == 3  # The existing adapter still consumes SDK-normalized Usage.
     metrics = event.payload["measurement"]
+    assert metrics["budget"]["source"] == "reserved_on_missing_usage"
+    assert (await h.usage()).model_dump() == metrics["budget"]["reserved"] == metrics["budget"]["settled"]
     assert metrics["native_usage_attribution"] == "terminal_attempt"
     transport = metrics["transport"]
     assert transport["status"] == "observed" and transport["dispatch_count_lower_bound"] == 1
@@ -98,7 +99,7 @@ async def test_personal_measurement_uses_raw_native_fields_and_protects_request_
 
 
 @pytest.mark.parametrize("error_type,reason", [(httpx.ReadTimeout, "timeout"), (httpx.ReadError, "http_error")])
-async def test_personal_body_failure_is_observed_without_extra_reads_or_budget_changes(monkeypatch, error_type, reason):
+async def test_personal_body_failure_is_charged_once_without_extra_reads(monkeypatch, error_type, reason):
     class BrokenBody(httpx.AsyncByteStream):
         reads = 0
 
@@ -117,12 +118,16 @@ async def test_personal_body_failure_is_observed_without_extra_reads_or_budget_c
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
     h = Harness([], model=_model(), measure_model_calls=True)
     assert (await h.run()).status is TaskStatus.FAILED
-    assert await h.usage() == Usage()  # Existing PersonalModel timeout/error branch releases reservations.
     events = await h.events(EventType.MODEL_CALL)
     assert len(events) == 3 and [body.reads for body in bodies] == [1, 1, 1]
+    assert await h.usage() == sum(
+        (Usage.model_validate(e.payload["measurement"]["budget"]["reserved"]) for e in events), Usage()
+    )
     for event in events:
         metrics = event.payload["measurement"]
-        assert metrics["budget"]["status"] == "released"
+        assert metrics["budget"]["status"] == "settled"
+        assert metrics["budget"]["source"] == "reserved_on_no_response"
+        assert metrics["budget"]["settled"] == metrics["budget"]["reserved"]
         assert metrics["native_usage"]["status"] == "unknown"
         assert metrics["native_usage_attribution"] == "unknown"
         attempt, = metrics["transport"]["attempts"]

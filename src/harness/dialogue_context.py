@@ -395,6 +395,8 @@ def context_messages(preferences, summary, candidates, recent, references=(), *,
         "recent_turns": [{key: item[key] for key in ("position", "kind", "topics")} for item in recent],
         "explicit_reference_types": [item["type"] for item in references],
     }
+    if not any(payload.values()):
+        trusted["saved_fact_search"] = "not_part_of_this_block"
     policy = msg.system(MANIFEST_MARKER + canonical_json(trusted)) | {"kind": MANIFEST_KIND}
     return [policy, data]
 

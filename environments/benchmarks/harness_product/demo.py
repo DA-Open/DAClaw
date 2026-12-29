@@ -61,8 +61,15 @@ def draft(context, goal, *, bad=False, workbook=False):
 
 
 def submit_analysis(context):
-    query, _, _ = query_parts(context)
-    artifact = re.findall(r"wrote artifact.+? as (art_[a-zA-Z0-9]+)", tool_text(context))[-1]
+    receipt = next((m["content"] for m in reversed(context.messages)
+                    if m.get("kind") == "analysis_submission_receipts"), None)
+    if receipt:
+        artifacts, refs = receipt.split("Artifact IDs: ", 1)[1].split(". Current query receipt IDs: ", 1)
+        artifact = json.loads(artifacts)["analysis"]
+        query, = json.loads(refs)
+    else:
+        query, _, _ = query_parts(context)
+        artifact = re.findall(r"wrote artifact.+? as (art_[a-zA-Z0-9]+)", tool_text(context))[-1]
     step = result_step("Analysis completed.", {"analysis": artifact}, [query])
     if any(check.id == "analysis_time_evidence" for check in context.acceptance.checks):
         # Both fixtures ask for a fresh calculation from the uploaded file.

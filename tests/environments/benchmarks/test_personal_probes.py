@@ -92,7 +92,28 @@ def test_mempa_uses_backing_file_and_only_public_user_side_of_timed_event(tmp_pa
     assert "observable preference" not in pre.prompt and "observable preference" in post.prompt
     assert all(text not in str(runner._visible(post)) for text in ("SECRET ANSWER", "GOLD_LABEL",
                                                                    "REF_ASSISTANT", "PRIVATE_STEERING"))
+    before = inputs.mempa_dialogue(tmp_path, "user_a/fin_02", "before")
+    after = inputs.mempa_dialogue(tmp_path, "user_a/fin_02", "after")
+    assert before["probe_id"] == "pre_01" and not before["history"]
+    assert after["probe_id"] == "fin_02" and "observable preference" not in after["opening"]
+    event, _, messages = after["history"][0]
+    assert before["timestamp"] < event < after["timestamp"]
+    assert messages == ["An observable preference statement."]
+    assert all(value not in str((before, after)) for value in ("SECRET ANSWER", "REF_ASSISTANT", "PRIVATE_STEERING"))
     if with_backing:
+        from environments.benchmarks.harness_product import batch_memory
+
+        overlay = user / "Authoring/probe/drafts/user_a/pre_01/fixture/approved.md"
+        overlay.parent.mkdir()
+        overlay.write_text("Paired source")
+        source.unlink()
+        index = batch_memory.discover("mempabench", tmp_path)
+        assert index.ids == ("user_a/fin_02",)
+        assert overlay.relative_to(tmp_path).as_posix() in index.inputs(index.ids)
+        pair = inputs.mempa_probe(tmp_path, "user_a/fin_02")
+        assert all("Paired source" in turn.facts[0][1] for turn in pair.turns)
+        for phase in ("before", "after"):
+            assert inputs.mempa_dialogue(tmp_path, "user_a/fin_02", phase)["documents"] == (("approved.md", overlay),)
         pre_file = "Authoring/probe/drafts/user_a/pre_01/pre_01.yaml"
         put(pre_file, body | {"world": [{"role": "backing", "path": "../unapproved.md"}]})
         with pytest.raises(ValueError, match="invalid source path"):

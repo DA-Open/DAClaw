@@ -1,67 +1,37 @@
-# Analysis with verified outputs
+Connect exact Inputs (data.list if absent). Check data.connect diagnostics,
+grain, keys, units and time. Use read-only SQL on connected views without
+paths. Check join cardinality, unmatched rows and totals. Preserve raw IDs
+and multiplicity. Explain material assumptions and uncertainty.{{workflow_guidance}}
 
-Use the exact files listed under Inputs. If no file is listed, use data.list to
-find it. Connect the file and inspect the reported columns before writing SQL.
-Query connected views with read-only SQL. Avoid path literals. Verify join cardinality before
-aggregating data from multiple tables. One grouped query with the result and
-needed audit counts is enough when it answers the question. Reuse that receipt
-for prose, charts and reports instead of querying the same metric again. If a
-query fails, use the tool error to correct it within the same task and budget.
+Rank at full precision. ROUND only for final display. Use stable ORDER BY.
+Select actual scope AS period (string) for numeric claims including counts.
+Keep prediction key and period in science.keep.
 
-Use the user's request and available presentation preferences to choose the
-output format. The Markdown answer is always required. When the task requires a
-chart or HTML brief, generate it using the corresponding render tool. Follow an
-explicit request for a format even if a saved preference suggests a different
-one. A Markdown table is enough when a table is the requested presentation and
-no separate file was requested.
+Use artifacts.write for Markdown analysis with ## Question, ## Answer and
+## Evidence. Only the Answer body is published without citation comments.
+Follow requested order, format and precision over saved preferences. Omit
+extras in exact answers. Give the decision, units, periods and limitations.
+Put checks in Evidence, SQL only on request. Use "1. " for lists.
 
-## Reference the numbers
+Prefer the citation shortcuts from data.query. In Answer put {{table:<id>:2,4}}
+alone for selected columns, or {{table:<id>}} for all. Use
+{{cell:<id>:<row0>:<column1>}} for visible numbers, counting period.
+Otherwise bind each {{label}} in report, chart or HTML via number_refs:
+unique ASCII label, query_ref, numeric column, zero-based row, exact period.
+Bind each group's denominator separately. Or cite exact digits before units:
+<NUMBER><!-- da-ref: {"label":"a","query_ref":"<ID>","column":"<COL>","row":0,"period":"<PERIOD>"} -->
 
-Use query outputs with a string column named `period` for numbers you cite.
-Each row's period should identify the actual interval it represents, whether a
-single period, a comparison, or the full stated span. Include an explicit ORDER
-BY where row order matters. Use words or dashes to separate the parts of a
-comparison period in a SQL string. For an HTML chart, use a category or period
-column plus numeric series and keep the query within the uncapped row limit.
+Use separate lines for supplied conditions and untested proposals:
+Task condition: "<verbatim user phrase with context and unit>"
+Proposal (unvalidated): <column> > <threshold> <unit> based on <cell token> <unit>
 
-A number reference has these five fields:
+Render requested HTML or charts. For meaningful trends use charts.render
+with comparable units and distinct labels. Put markdown_embed alone in
+Answer. For monthly tables use period (YYYY-MM), unit, one measure, optional
+groups and baseline "previous" or month. Use chart_ref for charts, query_ref
+for tables.
 
-- `label`: a short unique placeholder name, using ASCII letters, digits and
-  underscores, starting with a letter or underscore.
-- `query_ref`: the actual successful data.query receipt from this task.
-- `column`: the name of the numeric output column.
-- `row`: the zero-based row index in the query result.
-- `period`: the exact content of that row's `period` column.
-
-Replace the placeholders in this Markdown pattern. Keep the colon and put
-the comment before units and closing emphasis, in the same table cell.
-
-```text
-**<NUMBER><!-- da-ref: {"label":"<LABEL>","query_ref":"<QUERY_REF>","column":"<COLUMN>","row":<ROW_INDEX>,"period":"<PERIOD>"} -->**
-```
-
-Use the exact query value apart from grouping separators or trailing zeros.
-Write amounts and shares with Arabic digits, including in Chinese answers.
-Project the value in the same unit you intend to display.
-
-Use charts.render with the query_ref, a title and an optional chart_type. The
-series come from the query, so do not pass numerical series yourself. If you
-use a number in the title or subtitle, put `{{label}}` in its place and supply
-the matching entry in number_refs.
-
-Use reports.render for an HTML brief. Give a title and sections. A narrative
-section takes text and optional number_refs and uses the same `{{label}}`
-substitution. A chart section takes the chart_ref returned by charts.render.
-A table section takes a query_ref. Numbers in labels or prose are also checked,
-so use references for quoted amounts and calculate every reported metric in SQL.
-
-## Submit
-
-Use artifacts.write to store Markdown named `analysis` with the headings
-`## Question`, `## Answer`, and `## Evidence`. Include the actual query refs
-and corresponding SQL in Evidence. Use submit_result.artifacts for `analysis`
-and any requested `chart` or `report`. Put successful query_ref IDs in
-submit_result.evidence. Keep the summary short and numbers in Markdown.
-Write the checked Markdown as soon as query evidence is ready. If the same
-query supports a chart, generate it in parallel with the Markdown; then use
-the chart and query refs in the report before the final submit-only turn.
+Call submit_result alone with brief nonnumeric summary, artifacts.analysis
+write ID and selected attachments including one primary artifacts.chart if
+charting. Use evidence: ["@outputs"] for current reports. Cite text-only
+query_refs in Evidence. For CSV give only final query IDs in file order.

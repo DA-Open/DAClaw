@@ -318,3 +318,37 @@ async def test_v4_keeps_its_original_number_path(repos, tmp_path):
         wrong = annotated(OLD, ref | {"period": OTHER})
         assert (await verify_markdown(case, good, version=4)).status == "passed"
         assert (await verify_markdown(case, f"{PERIOD} subtotal {wrong}.", version=4)).status == "failed"
+
+
+async def test_structured_markdown_checks_current_cells_and_preserves_history(comparison):
+    case = comparison
+    rows, refs = comparison_rows(case, brief=True)
+    current, = refs
+    content = f"## Question\nWarehouse\n## Answer\n{rows}\n## Evidence\n{case.query_ref}"
+
+    async def draft(text, bindings):
+        return await invoke(case, "artifacts.write", {"name": "analysis", "content": text, "number_refs": bindings})
+
+    for body, bindings, reason in [
+        (content, [current | {"row": 9}], "reference_row"),
+        (content, [current | {"row": 0}], "reference_period"),
+        (content, [current | {"column": "missing"}], "reference_column"),
+        (content, [current, current], "placeholder_binding"),
+        (content.replace("{{reading}}", "{{reading}} {{reading}}"), refs, "placeholder_binding"),
+        (content.replace("{{reading}}", "{{other}}"), refs, "placeholder_binding"),
+        (content, [current | {"query_ref": case.archive["queries"][0]["query_ref"]}], "authorized query"),
+    ]:
+        rejected = await draft(body, bindings)
+        assert rejected.status == "failed" and not rejected.artifact_refs
+        assert reason in rejected.error.message and CURRENT not in rejected.error.message
+    wrote = await draft(content, refs)
+    assert wrote.status == "succeeded", wrote.error
+    ref, = wrote.artifact_refs
+    markdown = (await case.system.artifacts.read(ref, ACTOR)).content.decode()
+    assert historic(case) in markdown and f"{CURRENT}<!-- da-ref:" in markdown
+    candidate = CandidateResult(summary="Warehouse review.", artifact_refs={"analysis": ref},
+                                evidence_refs=[case.query_ref], time_intent="compare", memory_refs=[case.memory_ref])
+    verdict = await case.system.verifier.verify(candidate, case.task)
+    assert verdict.status == "passed", verdict
+    binding, = [check for check in verdict.checks if check.id == "delivery_evidence"]
+    assert binding.evidence_refs == [case.query_ref]

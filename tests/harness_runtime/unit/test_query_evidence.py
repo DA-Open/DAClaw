@@ -134,6 +134,11 @@ async def test_real_query_output_verifies(tmp_path):
     action = await recorded_action(store, task, out)
     result = await run_check(store, task, candidate(out.artifact_refs[:1]), [action])
     assert result.status is VerificationStatus.PASSED, result.detail
+    for changed in (out.model_copy(update={"artifact_refs": out.artifact_refs[:1]}),
+                    out.model_copy(update={"data": out.data | {"query_id": "another"}})):
+        action = await recorded_action(store, task, changed)
+        verdict = await run_check(store, task, candidate(out.artifact_refs[:1]), [action])
+        assert verdict.status == "failed" and "[receipt_mismatch]" in verdict.detail
 
 
 @pytest.mark.parametrize("change", [
@@ -155,3 +160,18 @@ async def test_uncited_query_output_cannot_substitute_for_cited_record(tmp_path)
     action = await recorded_action(store, task, returned)
     result = await run_check(store, task, candidate([second]), [action])
     assert result.status is VerificationStatus.FAILED
+
+
+async def test_read_receipt_does_not_authorize_another_statement(tmp_path):
+    import hashlib
+
+    _, store, task = await make(tmp_path)
+    ref = await put_query(store, sql="SELECT 'sensitive value'")
+    data = {"query_ref": ref, "read_sql_sha256": hashlib.sha256(b"SELECT 1").hexdigest()}
+    result = ToolResult(status=ToolStatus.SUCCEEDED, data=data, artifact_refs=[ref])
+    action = await recorded_action(store, task, result)
+    verdict = await run_check(store, task, candidate([ref]), [action])
+    assert verdict.status == "failed" and "[sql_mismatch]" in verdict.detail
+    assert "sensitive" not in verdict.detail
+    legacy = await put_query(store, sql="FROM sales SELECT units")
+    assert (await check_records(store, task, [legacy])).status == "failed"

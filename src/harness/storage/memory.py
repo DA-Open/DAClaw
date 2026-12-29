@@ -93,6 +93,7 @@ class _Store:
         self.verifications: dict[str, VerificationResult] = {}
         self.reservations: dict[str, UsageReservation] = {}
         self.reservation_results: dict[str, ReservationResult] = {}
+        self.model_call_ids: dict[str, list[str]] = {}
         self.approvals: dict[tuple[str, str], Approval] = {}
 
     @asynccontextmanager
@@ -195,9 +196,11 @@ class _Store:
         now: datetime,
         *, model_limits=None,
     ) -> ReservationResult:
+        task = self.task(task_id)
+        if kind == UsageKind.MODEL and task.current_attempt_id != attempt_id:
+            raise StaleLease("model reservation requires the current attempt", task_id=task_id)
         if call_id in self.reservation_results:
             return self.reservation_results[call_id]
-        task = self.task(task_id)
         projected = task.usage + self.open_usage(task_id) + amount
         exceeded = projected.exceeded(task.limits)
         if kind == UsageKind.MODEL:
@@ -225,6 +228,8 @@ class _Store:
             self.reservations[call_id] = reservation
             result = ReservationResult(granted=True, reservation=_copy(reservation))
         self.reservation_results[call_id] = result
+        if kind == UsageKind.MODEL:
+            self.model_call_ids.setdefault(task_id, []).append(call_id)
         return result
 
     def pauses(self):
@@ -1084,6 +1089,12 @@ class InMemoryUsageRepository:
             released = _replace(reservation, status=ReservationStatus.RELEASED, settled_at=now)
             self._s.reservations[call_id] = released
             return _copy(released)
+
+    async def model_call_ids(self, scope_id: str, task_id: str) -> list[str]:
+        async with self._s.read():
+            if self._s.task(task_id).scope_id != scope_id:
+                raise NotFound(f"task {task_id} not found")
+            return list(self._s.model_call_ids.get(task_id, ()))
 
     async def open_reservations(self, task_id: str) -> list[UsageReservation]:
         async with self._s.lock:

@@ -25,6 +25,17 @@ def test_duckdb_repair_feedback_and_unicode_normalization_warning():
     assert not _normalization_note("SELECT lower(trim(label)) FROM admitted")
 
 
+def test_path_rejection_locates_string_without_echoing_values():
+    prefix = "WHERE category = '冷藏' AND batch = "
+    query = "SELECT units FROM stock\n" + prefix + "'W7/box' AND note = 'T/1'"
+    with duckdb.connect() as con:
+        problem = _check_select(con, query)
+        assert f"line 2, column {len(prefix) + 1}" in problem
+        assert "W7" not in problem and "T/1" not in problem
+        assert _check_select(con, "SELECT 'batch.csv' AS label").startswith("sql may not name a file path")
+        assert _check_select(con, "SELECT '冷藏' AS category, 18 / 3 AS units") is None
+
+
 def test_compaction_keeps_successful_query_and_unsolved_error_pairs():
     def pair(call_id, name, error=False):
         assistant = msg.Message(role="assistant", tool_calls=[msg.ToolCallPart(id=call_id, name=name)]).to_dict()
@@ -38,6 +49,34 @@ def test_compaction_keeps_successful_query_and_unsolved_error_pairs():
     assert [m["tool_call_id"] for m in after if m["role"] == "tool"] == ["connect", "verified", "unresolved"]
     assert after[-1]["kind"] == "superseded_query_history"
     assert _compact_superseded_query_errors(after) is None
+
+
+def test_compress_complete_failed_sql_batches_only():
+    def batch(keys, *, error):
+        calls = [msg.ToolCallPart(id=key, name="data.query") for key in keys]
+        return [msg.Message(role="assistant", tool_calls=calls).to_dict(),
+                *(msg.tool_result(key, "data.query", key, is_error=error) for key in keys)]
+
+    def plan(text):
+        return msg.user(text, kind="analysis_plan")
+
+    prefix = [msg.system("Rules"), msg.user("Do both analyses"), plan("Track both")]
+    failed = batch("ab", error=True)
+    verified = batch("cd", error=False)
+    pending = batch("e", error=True)
+    before = prefix + failed + [plan("Two retries")] + verified + [plan("Review")] + pending
+    after = _compact_superseded_query_errors(before)
+    assert after[:-1] == prefix + verified + [plan("Review")] + pending
+    assert after[-1]["kind"] == "superseded_query_history"
+    assert _compact_superseded_query_errors(after) is None
+    assert _compact_superseded_query_errors(prefix + failed + batch("c", error=False)) is None
+    for keep in (
+        failed[:2], [failed[0], failed[2], failed[1]],
+        [failed[0], failed[1], failed[2] | {"is_error": False}],
+        [failed[0] | {"content": "[goals 1;2]"}, *failed[1:]],
+        [failed[0], failed[1], failed[2] | {"name": "artifacts.write"}],
+    ):
+        assert _compact_superseded_query_errors(prefix + keep + verified) is None
 
 
 def test_two_source_worker_recovers_and_exports_unicode_group_totals(tmp_path, monkeypatch):

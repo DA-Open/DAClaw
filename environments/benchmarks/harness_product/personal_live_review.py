@@ -222,6 +222,34 @@ def collect(manifest, answers):
             "rows": result}
 
 
+def collect_halo(manifest, answers, trial):
+    """Bind returned blind sheets to the actual run. Keep partial coverage distinct from scores."""
+    trial = Path(trial).resolve(strict=True)
+    source = _read(trial / "eval-items.json")
+    execution = _read(trial / "arena-run.json")
+    receipt = json.loads(_read(trial / "native.json"))
+    evidence = _read(trial / "review-evidence.json")
+    if (manifest["dataset"] != "halo" or receipt["status"] != "ready_for_human_review"
+            or sha256(source).hexdigest() != manifest["source_sha256"]
+            or sha256(execution).hexdigest() != manifest["execution_sha256"]
+            or sha256(evidence).hexdigest() != receipt["review_evidence_sha256"]
+            or json.loads(evidence)["arena_run_sha256"] != manifest["execution_sha256"]):
+        raise ValueError("review packet does not match a completed HALO trial")
+    ids = [key for key, _ in _halo_items(json.loads(source), json.loads(execution))]
+    if (len(ids) != receipt["checkpoint_count"] or not ids
+            or sorted(ids) != sorted(manifest["items"].values())):
+        raise ValueError("HALO checkpoint scope differs")
+    report = collect(manifest, answers)
+    for item in report["rows"]:
+        if item["status"] == "reviewed":
+            item["source_id"] = manifest["items"][item["item_id"]]
+    complete = report["counts"]["reviewed"] == len(ids) == len(report["rows"])
+    report.update(status="reviewed" if complete else "pending_human_review", human_score=None,
+                  accepted=sum(row["annotation"]["verdict"] == "acceptable" for row in report["rows"])
+                  if complete else None)
+    return report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -235,12 +263,15 @@ def main():
     read.add_argument("manifest", type=Path)
     read.add_argument("answers", type=Path)
     read.add_argument("out", type=Path)
+    read.add_argument("--halo-trial", type=Path, help="bind the blind sheet to a complete native HALO trial")
     args = parser.parse_args()
     if args.command == "prepare":
         print(json.dumps(prepare(args.dataset, args.source, args.out, execution=args.execution,
                                  aliases=json.loads(_read(args.aliases)) if args.aliases else None)))
     else:
-        report = collect(json.loads(_read(args.manifest)), args.answers)
+        manifest = json.loads(_read(args.manifest))
+        report = (collect_halo(manifest, args.answers, args.halo_trial) if args.halo_trial
+                  else collect(manifest, args.answers))
         _json(args.out, report)
         print(json.dumps(report["counts"]))
 

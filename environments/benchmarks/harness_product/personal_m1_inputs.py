@@ -28,7 +28,6 @@ _JSON_BLOCK = 4 << 20
 _JSON_CASE_LIMIT = 16 << 20
 _JSON_WS = re.compile(r"[ \t\n\r]*")
 _MAB_METRIC_COLUMNS = ["metadata.source", "metadata.qa_pair_ids"]
-_REPLAY_PREFIX = "Use evidence from your saved memories. If the requested fact cannot be established, say so."
 
 
 @dataclass(frozen=True)
@@ -38,6 +37,7 @@ class EvaluationQuestion:
     gold: object
     kind: str
     upstream_id: str | None = None
+    question_date: str | None = None
 
 
 @dataclass(frozen=True)
@@ -146,8 +146,12 @@ def long_case(item: dict) -> ReplayCase:
             turns.append(f"{role.title()}: {turn['content']}")
         memories.extend(fact_chunks("\n".join(turns), f"Historical session {ordinal}, {stamp}."))
     question_id, kind = item["question_id"], item["question_type"]
-    prompt = f"{_REPLAY_PREFIX}\nDate of question: {item['question_date']}\n\n{item['question']}"
-    return ReplayCase(question_id, kind, tuple(memories), (EvaluationQuestion(question_id, prompt, item["answer"], kind),))
+    stamp = item["question_date"]
+    if not isinstance(stamp, str) or not re.fullmatch(
+            r"[0-9]{4}/[0-9]{2}/[0-9]{2}(?: \([A-Za-z]{3}\) [0-9]{2}:[0-9]{2})?", stamp):
+        raise ValueError("invalid LongMemEval question date")
+    question = EvaluationQuestion(question_id, item["question"], item["answer"], kind, question_date=stamp)
+    return ReplayCase(question_id, kind, tuple(memories), (question,))
 
 
 def long_cases(root: Path) -> Iterator[ReplayCase]:

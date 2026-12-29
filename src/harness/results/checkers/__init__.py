@@ -6,6 +6,7 @@ check spec and a CheckContext, and returns a CheckResult.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 
@@ -48,49 +49,72 @@ async def query_evidence(spec, ctx) -> CheckResult:
         return _result(spec.id, VerificationStatus.FAILED, "the result cites no query evidence")
     problems: list[str] = []
     evidence: list[str] = []
-    returned_refs: set[str] = set()
+    receipts = {}
     for _, result in await successful_tool_results(ctx.actions, ctx.artifacts, ctx.actor, ctx.task.id, "data.query"):
-        query_ref = (result.data or {}).get("query_ref")
+        data = result.data or {}
+        query_ref = data.get("query_ref")
         if isinstance(query_ref, str) and query_ref in result.artifact_refs:
-            returned_refs.add(query_ref)
+            receipts[query_ref] = result
+
     for ref in refs:
-        if ref not in returned_refs:
-            problems.append(f"evidence {ref} was not returned by a successful data.query on this task")
-            continue
-        try:
-            content = await ctx.artifacts.read(ref, ctx.actor)
-        except NotFound:
-            problems.append(f"evidence {ref} does not exist in this scope")
-            continue
-        except HarnessError as exc:
-            problems.append(f"evidence {ref} cannot be read: {exc.message}")
-            continue
-        if not content.ref.media_type.startswith(("application/json", "text/")):
-            problems.append(f"evidence {ref} is {content.ref.media_type}, not a stored query")
-            continue
-        try:
-            payload = json.loads(content.content.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
-            problems.append(f"evidence {ref} is not JSON")
-            continue
-        if not isinstance(payload, dict):
-            problems.append(f"evidence {ref} is not a query record")
-            continue
-        sql = str(payload.get("sql") or "").strip()
-        if not sql:
-            problems.append(f"evidence {ref} carries no SQL")
-            continue
-        if not _READ_ONLY.match(_strip_comments(sql)):
-            problems.append(f"evidence {ref} is not a read: {sql[:60]!r}")
-            continue
-        row_count = payload.get("row_count")
-        if not isinstance(row_count, int) or row_count < 0:
-            problems.append(f"evidence {ref} has no row_count")
-            continue
-        evidence.append(ref)
+        reason, message, kind = await _query_problem(ctx, ref, receipts.get(ref))
+        if ctx.query_checks is not None:
+            ctx.query_checks.append({
+                "ref_sha256": hashlib.sha256(ref.encode()).hexdigest(),
+                "binding": ("completed" if ctx.complete_report else "derived")
+                if ref in (ctx.output_evidence or ()) else "manual",
+                "sql_form": kind, "reason": reason,
+            })
+        if reason:
+            identifier = ref if re.fullmatch(r"[\w-]{1,96}", ref) else "(invalid ID)"
+            problems.append(f"evidence {identifier} [{reason}] {message}")
+        else:
+            evidence.append(ref)
     if problems:
         return _result(spec.id, VerificationStatus.FAILED, "; ".join(problems), evidence)
     return _result(spec.id, VerificationStatus.PASSED, f"{len(evidence)} query record(s) cited", evidence)
+
+
+async def _query_problem(ctx, ref, receipt):
+    if receipt is None:
+        return "not_returned", "was not returned by a successful data.query on this task", None
+    try:
+        content = await ctx.artifacts.read(ref, ctx.actor)
+    except NotFound:
+        return "missing", "does not exist in this scope", None
+    except HarnessError:
+        return "unreadable", "cannot be read", None
+    if not content.ref.media_type.startswith(("application/json", "text/")):
+        return "media", "is not a stored query", None
+    try:
+        payload = json.loads(content.content.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return "invalid_json", "is not JSON", None
+    if not isinstance(payload, dict):
+        return "invalid_record", "is not a query record", None
+    sql = payload.get("sql")
+    if not isinstance(sql, str) or not sql.strip():
+        return "missing_sql", "carries no SQL", None
+    head = _strip_comments(sql.strip()).lstrip()
+    form = re.match(r"(?i)(select|with|from|values|describe|show|summarize)\b", head)
+    kind = form[1].lower() if form else ("parenthesized" if head.startswith("(") else "other")
+    # A receipt comes from the successful, read-only action, never candidate text.
+    # Old records without the connector digest retain the legacy restriction.
+    returned = receipt.artifact_refs
+    receipt = receipt.data
+    if "read_sql_sha256" in receipt:
+        if receipt["read_sql_sha256"] != hashlib.sha256(sql.encode()).hexdigest():
+            return "sql_mismatch", "does not match the executed read", kind
+        if (not receipt.get("query_id") or payload.get("query_id") != receipt["query_id"]
+                or payload.get("csv_ref") not in returned or payload.get("csv_ref") == ref
+                or payload.get("columns") != receipt.get("columns") or "row_count" not in receipt):
+            return "receipt_mismatch", "does not match the returned query and CSV", kind
+    elif not _READ_ONLY.match(head):
+        return "unverified_read", "is not a read verified by this stored receipt", kind
+    count = payload.get("row_count")
+    if type(count) is not int or count < 0 or receipt.get("row_count", count) != count:
+        return "row_count", "has no matching row_count", kind
+    return None, None, kind
 
 
 __all__ = ["query_evidence"]

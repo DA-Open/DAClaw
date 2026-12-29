@@ -21,6 +21,8 @@ def test_complete_csv_crosses_preview_row_cap_in_real_worker(tmp_path, monkeypat
                                           "files": [source.name]}, tmp_path), export_csv=True)
 
     def write(ctx):
+        visible = "\n".join(message.get("content", "") for message in ctx.messages)
+        assert source.name in visible and out.name not in visible
         texts = demo.tool_text(ctx)
         if oversized:
             assert "limits_exceeded" in texts and "50,000-row limit" in texts
@@ -43,7 +45,7 @@ def test_complete_csv_crosses_preview_row_cap_in_real_worker(tmp_path, monkeypat
                 tool_step(("data.query", {"sql": sql, "full_csv": True, "limit": 2})), write, submit]
 
     monkeypatch.setattr(demo, "analysis_steps", script)
-    out = tmp_path / "run"
+    out = tmp_path / "private-run-marker"
     result = asyncio.run(run_case(case, out, max_calls=3 if oversized else 8, retries=0, url=None, model_name="scripted"))
     if oversized:
         assert result["status"] == "failed" and not (out / "output.csv").exists()

@@ -119,3 +119,61 @@ def test_message_arriving_at_readback_invalidates_old_cache_without_leaking_rows
     assert oversized["truncated"] and oversized["page"] is None and not oversized["read_verified"]
     assert json.loads(oversized["observation"])["code"] == "result_too_large"
     assert "large-body" not in oversized["observation"]
+
+
+@pytest.mark.parametrize("limit", [10, 11, 24, 48])
+def test_gaia2_step_budget_is_forwarded_and_enforced(monkeypatch, tmp_path, limit):
+    from environments.benchmarks.harness_product import gaia2_native_product
+
+    command, _ = gaia2_native_product.native_launch(tmp_path, "search", "fixture", tmp_path / "clock",
+                                                   None, "/python", limit)
+    assert command[command.index("--max-steps") + 1] == str(limit)
+    data = b'{"name":"wait","arguments":{}}\n'
+    stream = BytesIO(data * (limit + 1))
+    monkeypatch.setattr(worker.sys, "stdin", SimpleNamespace(buffer=stream))
+    monkeypatch.setattr(worker.time, "sleep", lambda _: None)
+    channel = SimpleNamespace(read_notifications=lambda: [])
+    output = []
+    worker._live_agent("Wait", channel, SimpleNamespace(is_alive=lambda: True), set(), output.append, limit)
+    assert len(output) == limit + 1 and stream.read() == data
+    with pytest.raises(ValueError, match="step budget"):
+        worker._live_agent("Wait", channel, None, set(), output.append, 49)
+
+
+@pytest.mark.parametrize("unknown", [{}, {"saved": None}, {"saved": "false"}, {"saved": 0}])
+def test_saved_filter_does_not_hide_unknown_status_in_later_pages(unknown):
+    rows = [{"saved": False}, {"saved": True}, unknown]
+    with pytest.raises(worker._ResultReadError, match="boolean"):
+        worker._result_page({"r1": (rows, {"saved"})}, _args(
+            fields=["saved"], where={"saved": False}, page_limit=1, order_by=None))
+
+
+def test_simulation_clock_is_refreshed_after_wait(monkeypatch, tmp_path):
+    clock = tmp_path / "clock"
+    clock.write_text("2025-01-02 00:01:00\n")
+    monkeypatch.setattr(worker, "_CLOCK", clock)
+    stream = BytesIO(b'{"name":"wait","arguments":{}}\n')
+    monkeypatch.setattr(worker.sys, "stdin", SimpleNamespace(buffer=stream))
+    monkeypatch.setattr(worker.time, "sleep", lambda _: clock.write_text("2025-01-02 00:01:04\n"))
+    output = []
+    worker._live_agent("Wait", SimpleNamespace(read_notifications=lambda: []),
+                       SimpleNamespace(is_alive=lambda: True), set(), output.append)
+    assert [row["simulation_utc"] for row in output] == ["2025-01-02 00:01:00", "2025-01-02 00:01:04"]
+
+
+def test_command_descriptions_keep_native_json_and_datetime_formats():
+    spec = {"description": "Add an event.", "oracle_function": "private",
+            "parameters": [{"name": "attendees", "required": False, "type": "text",
+                            "description": "JSON list of names."},
+                           {"name": "start", "required": True, "type": "text",
+                            "description": "YYYY-MM-DD HH:MM:SS"},
+                           {"name": "title", "required": True, "type": "text",
+                            "description": "Event title."}]}
+    compact = worker._describe_command(spec, detailed=False)
+    assert compact["parameters"] == {"attendees": "text? — JSON list of names.",
+                                      "start": "text — YYYY-MM-DD HH:MM:SS", "title": "text"}
+    assert "private" not in json.dumps(compact)
+    assert worker._describe_command(spec, detailed=True)["parameters"]["title"] == "text — Event title."
+    argv = worker.command_line("calendar", "add-event", spec["parameters"],
+                               {"attendees": ["Alice"], "start": "2025-01-02 09:00:00", "title": "Call"})
+    assert '--attendees=["Alice"]' in argv

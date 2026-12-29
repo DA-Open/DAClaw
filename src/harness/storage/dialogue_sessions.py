@@ -763,12 +763,20 @@ class MemoryDialogue:
         self.store, self.tasks = store, tasks
         self.created_tasks = []
 
+    def _session(self):
+        self.rows.update(tasks=self.store.tasks, actions=self.store.actions,
+                         subscriptions=self.store.subscriptions, inbox=self.store.inbox)
+        return _Memory(self)
+
+    @asynccontextmanager
+    async def read(self):
+        async with self.store.read():
+            yield self._session()
+
     @asynccontextmanager
     async def transaction(self):
         async with self.store.lock:
-            self.rows.update(tasks=self.store.tasks, actions=self.store.actions,
-                             subscriptions=self.store.subscriptions, inbox=self.store.inbox)
-            transaction = _Memory(self)
+            transaction = self._session()
             event_count = len(self.store.events)
             try:
                 yield transaction

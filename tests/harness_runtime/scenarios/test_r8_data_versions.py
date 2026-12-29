@@ -1,3 +1,5 @@
+from hashlib import sha256
+
 import pytest
 
 from tests.environments.benchmarks.test_r8_data_quality import GOAL, NORTH, SOUTH, STACK
@@ -77,6 +79,7 @@ async def test_r8_daily_join_reports_coverage_and_marks_complex_unknown(tmp_path
         assert "transactions unmatched=2/3, missing key=1" in report
         assert "checks unmatched=1/3, missing key=0, repeated keys=1" in report
         assert "possible repeated sum input" in report
+        assert 'SUM ["amount"]' in report and "1 extra non-null terms" in report
         return query("WITH c AS (SELECT DISTINCT id FROM checks) SELECT SUM(t.amount) FROM transactions t JOIN c USING(id)")
 
     def finish(ctx):
@@ -94,6 +97,9 @@ async def test_r8_daily_join_reports_coverage_and_marks_complex_unknown(tmp_path
         assert task.status is TaskStatus.SUCCEEDED, task.error
         receipts = [(await api.get(f"/artifacts/{ref}")).raise_for_status().json() for ref in refs]
     assert receipts[0]["join_coverage"]["sides"][0]["key"] == "id"
+    metric, = receipts[0]["join_coverage"]["sum_inputs"]
+    assert metric["extra_terms"] == 1 and metric["kept_rows"] == 3 and metric["dropped_nonnull"] == 0
+    assert len(receipts[0]["source_versions"]) == 2
     assert receipts[1]["join_grain"]["status"] == "unknown" and "join_coverage" not in receipts[1]
 
 
@@ -142,3 +148,53 @@ async def test_r8_two_input_analysis_stops_on_file_change_and_requeries_new_vers
         new_ref = query_refs(model.calls[-1])[-1]
         new = (await api.get(f"/artifacts/{new_ref}")).raise_for_status().json()
     assert list(old["source_versions"].values()) != list(new["source_versions"].values())
+
+
+@pytest.mark.asyncio
+async def test_legacy_csv_worker_uses_raw_version_and_blocks_recoded_source(tmp_path):
+    path = tmp_path / "sales.csv"
+    content = "城市,销量\n武汉,12\n天津,7\n武汉,3\n"
+    original = content.encode("gbk")
+    path.write_bytes(original)
+    observed = []
+    sql = 'SELECT "城市", SUM("销量") AS total FROM sales GROUP BY 1 ORDER BY 2 DESC'
+
+    def check_rows(ctx):
+        assert query_rows(ctx, query_refs(ctx)[-1]) == [["武汉", "15"], ["天津", "7"]]
+        return write_analysis(ctx)
+
+    def recode(ctx):
+        assert "inferred GB18030" in "\n".join(tool_texts(ctx))
+        path.write_bytes(content.encode())
+        return query(sql)
+
+    def blocked(ctx):
+        assert not query_refs(ctx)
+        assert "source changed" in "\n".join(tool_texts(ctx))
+        observed.append("version")
+        return result_step("Source changed.")
+
+    def rejected(ctx):
+        assert not query_refs(ctx)
+        assert "ambiguous or damaged CSV encoding" in "\n".join(tool_texts(ctx))
+        observed.append("encoding")
+        return result_step("Please export as UTF-8.")
+
+    model = ScriptedModelAdapter([connect(sales=path), query(sql), check_rows, submit])
+    system = make_system(tmp_path, InMemoryRepositories(), model)
+    async with system.lifespan(), api_client(system) as api:
+        task = await execute(api, system, [path], "legacy-csv")
+        assert task.status is TaskStatus.SUCCEEDED, task.error
+        ref, = query_refs(model.calls[-1])
+        receipt = (await api.get(f"/artifacts/{ref}")).raise_for_status().json()
+        assert list(receipt["source_versions"].values()) == [sha256(original).hexdigest()]
+        assert path.read_bytes() == original
+        model._script.extend([connect(sales=path), recode, blocked, lambda _: result_step("Stopped.")])
+        changed = await execute(api, system, [path], "legacy-recoded")
+        assert changed.status is TaskStatus.FAILED and not changed.result_ref
+        path.write_bytes(original + b"\x81")
+        model._script = model._script[:len(model.calls)]
+        model._script.extend([connect(sales=path), rejected, lambda _: result_step("Stopped.")])
+        damaged = await execute(api, system, [path], "legacy-damaged")
+        assert damaged.status is TaskStatus.FAILED and not damaged.result_ref
+        assert observed == ["version", "encoding"]

@@ -43,6 +43,7 @@ class Fact:
     app: str
     timestamp: int
     text: str
+    chat: int | None = None
 
 
 def read_json(file: Path):
@@ -120,11 +121,12 @@ def history(persona: Path, before: int):
     """Use observed interactions, never persona profiles or inferred target preferences."""
     facts = []
     for app in CHAT_APPS + SOCIAL_APPS:
-        for event in read_json(persona / (app + ".json")):
+        for index, event in enumerate(read_json(persona / (app + ".json"))):
             when = event.get("source_timestamp")
             if type(when) is not int or not 0 < when < before or not persona_event_visible(app, event):
                 continue
-            facts.extend(Fact(app, when, text) for text in persona_user_text(app, event))
+            facts.extend(Fact(app, when, text, index if app in CHAT_APPS else None)
+                         for text in persona_user_text(app, event))
     return sorted(facts, key=lambda fact: fact.timestamp)
 
 

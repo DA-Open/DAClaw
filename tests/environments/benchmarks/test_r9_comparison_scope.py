@@ -166,15 +166,17 @@ async def test_public_comparison_worker_checks_the_whole_simulated_collection(mo
     query = "rent-a-flat.search-apartments"
     source = {"number_of_bedrooms": 2}
     ref = CollectionRef("list", "live-version", query, source)
-    rows = [{"apartment_id": identity, "price": price, "bedrooms": 2}
+    rows = [{"apartment_id": identity, "price": price, "bedrooms": 2, "saved": False}
             for identity, price in [("north", 8), ("south", 5), ("ridge", 8 if mode == "tie" else 15)]]
+    rows.insert(1, {"apartment_id": "kept", "price": 8, "bedrooms": 2, "saved": True})
     saved = {"old"}
     calls = []
 
     def action(operation, **kwargs):
         return {"name": operation, "arguments": kwargs}
 
-    paging = {"result_id": "list", "fields": ["apartment_id", "price", "bedrooms"], "page_limit": 2}
+    paging = {"result_id": "list", "where": {"saved": False},
+              "fields": ["apartment_id", "price", "bedrooms", "saved"], "page_limit": 2}
     decisions = [
         action(query, name="Harbor Court", saved_only=True),
         action("rent-a-flat.remove-saved-apartment", apartment_id="wrong"),
@@ -237,7 +239,13 @@ async def test_public_comparison_worker_checks_the_whole_simulated_collection(mo
     expected = {"normal": "complete", "tie": "clarification", "revised": "request_changed"}
     assert report["completion"] == expected[mode]
     if mode == "tie":
-        assert "north, ridge" in calls[-1][1]["answer"]
+        answer = calls[-1][1]["answer"]
+        assert "north, ridge" in answer and "Harbor Court" in answer
+        assert "2 unsaved" in answer and "kept" not in answer
+        assert report["steps"][-1]["answer_rewritten"] is True
+        assert report["steps"][-1]["submitted_answer_sha256"] == gaia.digest(answer.encode())
+        assert "2-bedroom" in answer and "highest price of 8" in answer
+        assert "haven't saved" in answer and "south" not in answer
     if mode == "revised":
         assert all(name != "finish" for name, _, _ in calls)
 
@@ -288,3 +296,18 @@ def test_conditional_change_does_not_authorize_early_removal_or_provide_solution
     assert bound is not None
     assert not any(goal.action in hint or goal.id in hint for goal in bound.goals)
     assert "Harbor Court" not in hint
+
+
+def test_public_progress_identifies_unread_pages_only_within_the_active_snapshot():
+    check = checks({})
+    first = shown(REF, 0, 2, ITEMS[:2], 3)
+    last = shown(REF, 1, 2, ITEMS[2:], 3)
+    history = (opened(), first, first)
+    current = json.loads(gaia._public_progress(check, history))[0]
+    assert current["coverage_gap"] == {"result_id": REF.id, "page_limit": 2, "first_unread_page": 1,
+                                       "fields": ["id", "cost", "label"]}
+    assert "verified_id" not in current
+    fresh = opened(CollectionRef("fresh", "version-2", SOURCE, FILTER))
+    assert "coverage_gap" not in gaia._public_progress(check, (*history, fresh))
+    complete = json.loads(gaia._public_progress(check, (*history, last)))[0]
+    assert complete["verified_id"] == "wall" and "coverage_gap" not in complete

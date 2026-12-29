@@ -60,6 +60,36 @@ SUBMIT_RESULT_SPEC = ToolSpec(
     idempotent=True,
 )
 
+# The dialogue runner creates its sole reply artifact from summary.
+DIALOGUE_SUBMIT_RESULT_SPEC = SUBMIT_RESULT_SPEC.model_copy(update={
+    "description": "Send the final reply to the user. Call this tool alone.",
+    "input_schema": SUBMIT_RESULT_SPEC.input_schema | {
+        "properties": {
+            "summary": {"type": "string", "description": "The complete user-facing reply, delivered verbatim."},
+            "evidence": SUBMIT_RESULT_SPEC.input_schema["properties"]["evidence"] | {
+                "description": (
+                    "Copy only supporting artifact IDs or successful action IDs. For a saved fact, "
+                    "use the action ID of the read in this task. Never cite a topic, a search key, "
+                    "a title or your own text. Do not claim a saved fact you could not verify."
+                )
+            },
+        },
+    },
+})
+
+# The wrapper executes a single private action instead of publishing a chat reply.
+WORKSPACE_SUBMIT_RESULT_SPEC = DIALOGUE_SUBMIT_RESULT_SPEC.model_copy(update={
+    "description": "Return one action to the private workspace. Call this tool alone.",
+    "input_schema": DIALOGUE_SUBMIT_RESULT_SPEC.input_schema | {
+        "properties": DIALOGUE_SUBMIT_RESULT_SPEC.input_schema["properties"] | {
+            "summary": {"type": "string", "description": "One JSON action as a string. Omit plans and commentary."},
+            "evidence": DIALOGUE_SUBMIT_RESULT_SPEC.input_schema["properties"]["evidence"] | {
+                "description": "Use [] for inline data. Filenames are not evidence IDs."
+            },
+        },
+    },
+})
+
 Role = Literal["system", "user", "assistant", "tool"]
 
 
@@ -68,9 +98,13 @@ class _Msg(BaseModel):
 
 
 CURRENT_ANALYSIS_SUBMIT_RESULT_SPEC = SUBMIT_RESULT_SPEC.model_copy(update={
-    "description": "Submit the checked data analysis. Call it alone. Use a brief status without measured amounts.",
+    "description": "Submit the checked data analysis. Call it alone.",
     "input_schema": SUBMIT_RESULT_SPEC.input_schema | {
         "properties": SUBMIT_RESULT_SPEC.input_schema["properties"] | {
+            "summary": {
+                "type": "string",
+                "description": "Brief status without numbers. The user receives the checked Answer.",
+            },
             "artifacts": {
                 "type": "object",
                 "properties": {
@@ -81,7 +115,7 @@ CURRENT_ANALYSIS_SUBMIT_RESULT_SPEC = SUBMIT_RESULT_SPEC.model_copy(update={
                 "required": ["analysis"], "additionalProperties": False,
             },
             "evidence": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1},
-                         "description": "Use successful data.query query_ref IDs."},
+                         "description": 'Query IDs or ["@outputs"] for reports.'},
         },
         "required": ["summary", "artifacts", "evidence"],
     },
@@ -93,7 +127,7 @@ ANALYSIS_SUBMIT_RESULT_SPEC = CURRENT_ANALYSIS_SUBMIT_RESULT_SPEC.model_copy(upd
         "properties": CURRENT_ANALYSIS_SUBMIT_RESULT_SPEC.input_schema["properties"] | {
             "evidence": CURRENT_ANALYSIS_SUBMIT_RESULT_SPEC.input_schema["properties"]["evidence"] | {
                 "minItems": 0,
-                "description": "Successful current data.query receipt IDs. Use an empty list for a historical-only answer.",
+                "description": 'Query IDs. For recompute reports use ["@outputs"]. For history use [].',
             },
             "time_intent": {"type": "string", "enum": ["historical", "recompute", "compare"],
                             "description": "Whether the answer recalls a past result, computes a current result, or presents both."},

@@ -13,6 +13,7 @@ import json
 import logging
 from collections.abc import Callable
 from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
 
 from ..config import PilotClock
@@ -27,18 +28,38 @@ from ..contracts import (
     TaskOutcome,
     TaskStatus,
     TriggerType,
+    VerificationStatus,
     utcnow,
 )
 from ..interfaces import ArtifactStore
+from ..results.checkers.analysis_artifacts import markdown_answer
 from ..results.verifier import _norm, markdown_headings
 from ..storage.repositories import Repositories
-from .memory_lookup import VERSIONED_ANALYSIS, verified_memory_refs
+from ..capabilities.analysis import VERSIONED_ANALYSIS
+from .analysis_types import ANSWER_CHARS
+from .memory_lookup import verified_memory_refs
 
 log = logging.getLogger(__name__)
 
 INLINE_VALUES = 20
-ANSWER_CHARS = 2000
 SUMMARY_CHARS = 300
+
+
+def _watch_columns(evidence):
+    grain = evidence.get("join_grain") or {}
+    warnings = [item for item in (evidence.get("data_quality") or {}).get("identity", [])
+                if item.get("status") == "ambiguous"]
+    if grain.get("status") == "suspected":
+        warnings.extend(grain.get("findings", []))
+    blocked = {name for item in warnings for name in item.get("output_columns", [])}
+    # The scalar list is deliberately empty for series. Retain verified
+    # measures for an explicitly selected breakdown without making any row
+    # a single-value watch candidate.
+    series = evidence.get("row_count", 0) > 1
+    numeric = evidence.get("series_numeric_columns" if series else "numeric_columns")
+    if not blocked:
+        return numeric
+    return [name for name in (numeric if numeric is not None else evidence["columns"]) if name not in blocked]
 
 
 class BaselineWriter:
@@ -73,8 +94,13 @@ class BaselineWriter:
             return
         if outcome.status is not TaskStatus.SUCCEEDED or outcome.verification_ref is None:
             return
-        queries = await self._queries(task, outcome)
-        if not queries:
+        verification = await self._repos.verifications.get(outcome.verification_ref)
+        if (verification.task_id != task.id or verification.result_ref != outcome.result_ref
+                or verification.status is not VerificationStatus.PASSED):
+            return
+        check = next((c for c in verification.checks if c.id in {"query_evidence", "analysis_time_evidence"}), None)
+        queries, science_outputs = await self._queries(task, check.evidence_refs if check else [])
+        if not queries and not science_outputs:
             return
         sources = await self._sources(task)
         if not sources:
@@ -88,8 +114,9 @@ class BaselineWriter:
             "queries": queries,
             "answer": await self._answer(task, outcome),
         }
+        if science_outputs:
+            archive["science_outputs"] = science_outputs
         if task.capability_ref in VERSIONED_ANALYSIS:
-            verification = await self._repos.verifications.get(outcome.verification_ref)
             checked = {result.id: result.evidence_refs for result in verification.checks}
             memory_refs = verified_memory_refs(verification.checks)
             if memory_refs:
@@ -124,27 +151,35 @@ class BaselineWriter:
             created_at=created_at,
         )
 
-    async def _queries(self, task: Task, outcome: TaskOutcome) -> list[dict]:
-        verification = await self._repos.verifications.get(outcome.verification_ref)
-        check = next((c for c in verification.checks if c.id in {"query_evidence", "analysis_time_evidence"}), None)
-        refs = [ref for ref in check.evidence_refs if ref.startswith("art_")] if check else []
-        found = []
+    async def _queries(self, task: Task, refs: list[str]) -> tuple[list[dict], list[dict]]:
+        queries, science_outputs = [], []
         for ref in refs:
+            if not ref.startswith("art_"):
+                continue
             evidence = json.loads((await self._artifacts.read(ref, self._actor(task))).content)
-            text = (await self._artifacts.read(evidence["csv_ref"], self._actor(task))).content.decode("utf-8")
-            reader = csv.reader(io.StringIO(text))
-            next(reader, None)
+            content = (await self._artifacts.read(evidence["csv_ref"], self._actor(task))).content
+            reader = csv.reader(io.StringIO(content.decode("utf-8")))
+            if next(reader, None) != evidence["columns"]:
+                raise ValueError("archived CSV does not match the verified columns")
             rows = [row for _, row in zip(range(INLINE_VALUES), reader)]
-            found.append({
+            preview = {
                 "query_ref": ref,
-                "sql": evidence["sql"],
                 "columns": evidence["columns"],
-                "numeric_columns": evidence.get("numeric_columns"),
                 "row_count": evidence["row_count"],
                 "row_count_capped": evidence.get("row_count_capped", False),
                 "values": rows,
-            })
-        return found
+            }
+            if "science" in evidence:
+                audit = evidence["science"]
+                if (not audit or not evidence.get("source_versions") or preview["row_count_capped"]
+                        or audit.get("output_sha256") != sha256(content).hexdigest()):
+                    raise ValueError("science output or its locked versions are unavailable")
+                science_outputs.append(dict(preview, method=audit["spec"]["method"],
+                                            source_versions=sorted(set(evidence["source_versions"].values())),
+                                            numeric_columns=evidence.get("numeric_columns")))
+            else:
+                queries.append(dict(preview, sql=evidence["sql"], numeric_columns=_watch_columns(evidence)))
+        return queries, science_outputs
 
     async def _sources(self, task: Task) -> list[dict] | None:
         sources = []
@@ -183,6 +218,9 @@ class BaselineWriter:
 
     async def _answer(self, task: Task, outcome: TaskOutcome) -> str:
         text = (await self._artifacts.read(outcome.result_ref, self._actor(task))).content.decode("utf-8")
+        if task.capability_ref in VERSIONED_ANALYSIS:
+            # Citations are part of the memory contract, even when hidden by the UI.
+            return markdown_answer(text).strip()[:ANSWER_CHARS]
         inside, lines = False, []
         for line in text.splitlines():
             heading = markdown_headings(line)

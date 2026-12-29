@@ -8,7 +8,7 @@ import time
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
-from harness.research_benchmarks import PERSONAL, SAMPLES, selected_sample
+from harness.research_benchmarks import PERSONAL, SAMPLES, gaia2_case, selected_sample
 from harness.research_evaluation_formal import miulife_submission_matches
 from .product import FORMAL_MODEL, digest, formal_config, run_case, track_attempts, write_json
 from .trial import run_metadata
@@ -40,12 +40,14 @@ async def _report(suite, bank, out, spec):
     row = data_suites.questions(root, suite)[spec.task]
     case = data_suites.prepare(root, suite, row)
     if suite == "agenticdatabench":
-        data_suites.metric(row)
+        data_suites.csv_metrics(row)
     out.mkdir()
     result = await run_case(case, out / "product", max_calls=spec.calls, retries=0, url=None,
                             model_name=FORMAL_MODEL, formal_gpt=True, token_budget=96000, time_budget=210)
     result.update(suite=suite, case=spec.task, denominator=1)
     write_json(out / "run.json", result)
+    if case.csv_files:
+        return result["adapter_calls"], result["status"] == "delivered", "product/tables.json"
     return result["adapter_calls"], result["status"] == "delivered", (
         "product/output.csv" if suite == "agenticdatabench" else "product/report.md")
 
@@ -120,11 +122,14 @@ async def generate(suite, bank, out, spec):
     if suite == "gaia2-cli":
         from .gaia2_native_product import solve
         assets = bank / "official/gaia2-cli/filesystem-132e26376f5e963bb59f64bcccdd02188cb08dee"
-        await solve(bank, out, "ambiguity", spec.task, Path(os.environ["DARA_EVAL_GAIA2_CLOCK"]),
+        partition, scenario = gaia2_case(spec.task)
+        await solve(bank, out, partition, scenario, Path(os.environ["DARA_EVAL_GAIA2_CLOCK"]),
                     assets if assets.is_dir() else None, os.environ["DARA_EVAL_GAIA2_PYTHON"], spec.calls,
                     bind_public_comparisons=True)
         result = read(out / "run.json")
-        return result["model_calls"], result["status"] == "submitted" and result["scenario_id"] == spec.task, "run.json"
+        verified = (result["status"] == "submitted" and result["scenario_id"] == scenario
+                    and result.get("partition") == partition)
+        return result["model_calls"], verified, "run.json"
     if suite in {"gaia", "datascibench"}:
         return await _text_only(suite, bank, out, spec)
     if suite in {"longmemeval", "memoryagentbench"}:
@@ -223,6 +228,11 @@ async def run(suite, bank, target, *, case_id=None):
                    failure_code=None if ok else _failure_code(out, calls, spec.calls),
                    model_calls=calls, elapsed_seconds=round(time.monotonic()-start, 3),
                    verified=bool(ok), evidence=artifact, submission_sha256=digest(data) if ok else None)
+    if ok and suite in {"agenticdatabench", "dacomp-da"} and (out / "run.json").is_file():
+        # Anchor only the private archive digest. The declared submission stays unchanged.
+        evidence = (read(out / "run.json").get("receipt") or {}).get("analysis_evidence")
+        if evidence:
+            receipt["analysis_evidence"] = evidence
     if suite in ("tau2", "pare", "halo"):
         audit = read(out / "audit.json")
         receipt["product_worker"] = bool(audit.get("worker_turns")) and audit.get("product_worker") is True

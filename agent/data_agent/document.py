@@ -106,6 +106,9 @@ _REPORT_CSS = f"""
   .callout {{ background: #fffbeb; border-left: 4px solid {theme.PALETTE[2]};
     border-radius: 8px; padding: 12px 16px; margin: 18px 0; }}
   .callout h3 {{ margin: 0 0 6px; color: #92400e; }}
+  .report-table-scroll {{ max-width: 100%; overflow-x: auto; }}
+  .report-table-scroll th {{ white-space: nowrap; }}
+  .report-table-scroll td {{ font-variant-numeric: tabular-nums; }}
   .data-table {{ border-collapse: collapse; width: 100%; font-size: 13px; margin: 12px 0; }}
   .data-table th {{ text-align: left; padding: 8px 10px; border-bottom: 2px solid {theme.GRID};
     color: {theme.MUTED}; font-weight: 600; }}
@@ -182,9 +185,20 @@ def build_report_html(
     scripts: List[str] = []
     chart_i = 0
 
-    def table_markup(columns, rows):
-        markup = _table_html(columns, rows)
-        return f'<div class="report-table-scroll">{markup}</div>' if overview else markup
+    def table_markup(columns, result, baseline=None):
+        # The harness bounds verified projections before rendering. Keep the legacy
+        # preview for unbounded callers outside that path.
+        verified = "source_columns" in result.stats
+        markup = _table_html(columns, result.rows, limit=len(result.rows) if verified else 100)
+        source = viz.source_attributes(result)
+        if baseline is not None:
+            source += f' data-baseline="{_esc(baseline)}"'
+            hint = "— 表示缺少观测值。" if language == "zh" else "— indicates a missing observation."
+            if columns[-1] in ("变化率 (%)", "Change (%)"):
+                hint += (" 基期值小于或等于零时不计算变化率。" if language == "zh" else
+                         " Rates are omitted for nonpositive bases.")
+            markup += f'<p class="prov">{hint}</p>'
+        return f'<div class="report-table-scroll"{source}>{markup}</div>' if overview or verified else markup
 
     def sql_markup(provenance):
         if overview:
@@ -210,13 +224,16 @@ def build_report_html(
             result: ResultTable = sec["result"]
             if sec.get("title"):
                 body_parts.append(f'<h3>{_esc(sec["title"])}</h3>')
-            option = viz.build_chart_option(result, chart_type=sec.get("chart_type"))
-            if option.get("_table"):
-                body_parts.append(table_markup(option["columns"], option["rows"]))
+            option = {} if sec.get("chart_type") == "hexbin" else viz.build_chart_option(result, chart_type=sec.get("chart_type"))
+            if sec.get("chart_type") == "hexbin":
+                body_parts.append(viz.density_image(result, sec.get("chart_ref")))
+            elif option.get("_table"):
+                body_parts.append(table_markup(option["columns"], result))
             else:
                 eid = f"c{chart_i}"
                 chart_i += 1
-                body_parts.append(f'<div id="{eid}" class="chart"></div>')
+                source = viz.source_attributes(result, sec.get("chart_type"), sec.get("chart_ref"))
+                body_parts.append(f'<div id="{eid}" class="chart"{source}></div>')
                 if sec.get("caption"):
                     body_parts.append(f'<div class="figure-cap">{_esc(sec["caption"])}</div>')
                 opt_json = json.dumps(option, ensure_ascii=False)
@@ -231,7 +248,8 @@ def build_report_html(
             if sec.get("title"):
                 body_parts.append(f'<h3>{_esc(sec["title"])}</h3>')
             headings = sec.get("headings") or {}
-            body_parts.append(table_markup([headings.get(name, name) for name in result.column_names], result.rows))
+            body_parts.append(table_markup([headings.get(name, name) for name in result.column_names],
+                                           result, sec.get("baseline")))
             if sec.get("provenance"):
                 body_parts.append(sql_markup(sec["provenance"]))
         elif stype == "caveats":

@@ -44,6 +44,11 @@ async def test_tau2_retry_is_a_metered_worker_call_and_publishes_only_verified_d
     assert first.task_id == second.task_id and first.task_id.startswith("task_")
     assert first.messages == second.messages and [spec.name for spec in first.tool_specs] == ["store_lookup"]
     assert any(row["role"] == "system" and "isolated simulated environment" in row["content"] for row in first.messages)
+    boundary = next(m["content"] for m in first.messages if "isolated simulated environment" in m["content"])
+    assert "Worker handles the outer submit_result" in boundary and "Only simulator feedback" in boundary
+    assert "complete user-facing reply" in first.messages[0]["content"]
+    visible = [(r["role"], r["content"]) for r in first.messages]
+    assert visible.index(("system", "Public store policy")) < visible.index(("user", "Find the sample notebook."))
     receipt, = records
     assert receipt["verified"] and receipt["adapter_attempts"] == len(model.calls) == 2
     assert receipt["model_errors"] == [{"retryable": True, "will_retry": True, "http_status": None,

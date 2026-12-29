@@ -1,6 +1,7 @@
 """Checks for authenticated-by-hash public Gaia2 asset restoration."""
 
 from hashlib import sha1, sha256
+import json
 
 import pytest
 
@@ -79,3 +80,45 @@ def test_rejected_range_retries_from_first_byte(tmp_path, monkeypatch):
     monkeypatch.setattr(assets, "_fetch", fetch)
     result = assets.restore(tmp_path / "manifest", source, output, staging, curl="mock")
     assert result["statuses"] == {"downloaded": 1}
+
+
+def test_workers_never_race_to_create_shared_parent_paths(tmp_path, monkeypatch):
+    rows = [_row(f"demo_filesystem/shared/{name}.txt", b"ok") for name in ("a", "b")]
+    monkeypatch.setattr(assets, "manifest_rows", lambda _: rows)
+    source, output, stage = (tmp_path / name for name in ("input", "output", "staging"))
+
+    def fetch(curl, row, partial, seconds, resume, query):
+        assert all((root / entry["rfilename"]).parent.is_dir()
+                   for root in (stage, output) for entry in rows)
+        partial.write_bytes(b"ok")
+        return {"http": 200, "curl": 0}
+
+    monkeypatch.setattr(assets, "_fetch", fetch)
+    report = assets.restore(tmp_path / "manifest", source, output, stage, curl="unused")
+    assert report["statuses"] == {"downloaded": 2}
+
+
+def test_inventory_binds_every_file_and_ignores_unrelated_metadata(tmp_path, monkeypatch):
+    path = tmp_path / "response.json"
+    rows = [
+        {"rfilename": "demo_filesystem/b", "size": 2, "blobId": "bb"},
+        {"rfilename": "demo_filesystem/a", "size": 1, "blobId": "aa", "lfs": {"sha256": "ff"}},
+    ]
+    manifest = {"sha": assets.REVISION, "downloads": 0, "siblings": rows}
+    identities = b'[["demo_filesystem/a",1,"ff","aa"],["demo_filesystem/b",2,null,"bb"]]'
+    monkeypatch.setattr(assets, "_INVENTORY_SHA", sha256(identities).hexdigest())
+    path.write_text(json.dumps(manifest), encoding="utf8")
+    assert assets.manifest_rows(path) == rows
+    rows.reverse()
+    path.write_text(json.dumps(dict(manifest, downloads=7), indent=2), encoding="utf8")
+    assert assets.manifest_rows(path) == rows
+    for changed in (rows[1:], rows + [rows[1]], [dict(rows[0], size=9), rows[1]],
+                    [dict(rows[0], lfs={"sha256": "00"}), rows[1]],
+                    [rows[0], dict(rows[1], rfilename="demo_filesystem/x")],
+                    [rows[0], dict(rows[1], blobId="cc")]):
+        path.write_text(json.dumps(dict(manifest, siblings=changed)), encoding="utf8")
+        with pytest.raises(ValueError, match="inventory"):
+            assets.manifest_rows(path)
+    path.write_text(json.dumps(dict(manifest, sha="different")), encoding="utf8")
+    with pytest.raises(ValueError, match="revision"):
+        assets.manifest_rows(path)

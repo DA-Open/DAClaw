@@ -5,9 +5,9 @@ import pytest
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 
-from environments.benchmarks.harness_product.data_suites import _public_csv_schema
 from harness.context.builder import _entity_review
 from harness.contracts import RunLane, TaskStatus, Usage
+from harness.results.checkers.analysis_evidence import CsvOutputSchema, requires_full_csv
 from harness.runtime import context_sizes
 from harness.runtime.models import ScriptedModelAdapter, result_step, tool_step
 from harness.storage.memory import InMemoryRepositories
@@ -22,11 +22,11 @@ from .test_w5_da1_analysis import make_system, rendered_ref
 def test_public_output_schema_and_entity_review_use_user_request_only():
     task = ('Calculate the Score for each eligible record. Save output.csv with one row per record, '
             'containing columns "Record ID", "Score", and "Optional Notes".')
-    schema = _public_csv_schema(task)
+    schema = CsvOutputSchema.from_goal(task)
     assert schema.columns == ["Record ID", "Score", "Optional Notes"]
     assert schema.nonempty == ["Score"]
-    assert _public_csv_schema("The input contains a column named score. Export the result.") is None
-    assert _public_csv_schema('Export a CSV containing columns "ID", score and note.') is None
+    assert CsvOutputSchema.from_goal("The input contains a column named score. Export the result.") is None
+    assert CsvOutputSchema.from_goal('Save ledger.csv containing columns "ID", score and note.') is None
     aliases = "Rank locations by total revenue. Duplicate records from different sources can describe the same location."
     assert _entity_review(aliases)
     assert _entity_review("按供应商别名归并后给出总额排名。")
@@ -60,12 +60,13 @@ def test_formula_copy_preserves_styles_and_keeps_formula_cells_editable():
     assert load_workbook(BytesIO(source_bytes)).active["B2"].value is None
 
 
-async def run_analysis(tmp_path, source, script, *, goal, required, model_calls=10, total_tokens=100_000):
+async def run_analysis(tmp_path, source, script, *, goal, required, model_calls=10, total_tokens=100_000,
+                       capability="data_analysis@4"):
     repos = InMemoryRepositories()
     system = make_system(tmp_path, repos, ScriptedModelAdapter(script, max_output_tokens=12_000))
     async with system.lifespan(), api_client(system) as api:
         response = await api.post("/tasks", headers={"Idempotency-Key": "output-check"}, json={
-            "goal": goal, "capability_ref": "data_analysis@4", "prefer_background": True,
+            "goal": goal, "capability_ref": capability, "prefer_background": True,
             "limits": {"max_model_calls": model_calls, "max_total_tokens": total_tokens}, "input_refs": [f"file:{source}"],
             "acceptance": {"required_artifacts": required, "checks": [
                 {"id": "query_evidence"}, {"id": "chart_provenance"}, {"id": "report_numbers"},
@@ -170,6 +171,39 @@ async def test_csv_contract_checks_committed_query_columns_and_nonempty_cells(tm
 
 
 @pytest.mark.asyncio
+async def test_csv_query_warns_before_submission_and_repair_uses_only_final_receipt(tmp_path):
+    source = tmp_path / "observations.csv"
+    source.write_text("station,reading\nA,0\nB,4\n", encoding="utf-8")
+    goal = ('Export readings by station.\nCSV output schema: '
+            '{"columns":["station","reading"],"nonempty":["reading"]}')
+
+    def query(sql):
+        return tool_step(("data.query", {"sql": sql, "full_csv": True, "limit": 1}))
+
+    def fix_order(ctx):
+        text = tool_texts(ctx)[-1]
+        assert "CSV output columns must be" in text and "Full CSV ready" not in text
+        return query("SELECT station, nullif(reading, 4) AS reading FROM observations ORDER BY station")
+
+    def fix_missing(ctx):
+        text = tool_texts(ctx)[-1]
+        assert "reading" in text and "required" in text and "Full CSV ready" not in text
+        return query("SELECT station, reading FROM observations ORDER BY station")
+
+    def write(ctx):
+        assert "sole submit_result.evidence" in tool_texts(ctx)[-1]
+        return tool_step(analysis_artifact(ctx))
+
+    script = [tool_step(("data.connect", {"path": str(source), "name": "observations"})),
+              query("SELECT reading, station FROM observations"), fix_order, fix_missing, write,
+              lambda ctx: result_step("Table ready.", {"analysis": written_artifact(ctx)}, query_refs(ctx)[-1:])]
+    task, verdict, _ = await run_analysis(tmp_path, source, script, goal=goal, required=["analysis"], model_calls=6)
+    assert task.status is TaskStatus.SUCCEEDED, task.error
+    assert task.usage.model_calls == 6
+    assert len(next(c for c in verdict.checks if c.id == "query_evidence").evidence_refs) == 1
+
+
+@pytest.mark.asyncio
 async def test_real_chart_and_report_preserve_missing_values(tmp_path):
     source = tmp_path / "measurements.csv"
     source.write_text("category,region,amount\nA,North,8\nB,South,\n", encoding="utf-8")
@@ -202,3 +236,35 @@ async def test_real_chart_and_report_preserve_missing_values(tmp_path):
         option = json.JSONDecoder().raw_decode(contents.split("ch.setOption(", 1)[1])[0]
         assert option["series"][0]["data"] == [8.0, None]
     assert "<td>B</td><td></td>" in html["report_numbers"]
+
+@pytest.mark.parametrize("goal", [
+    "Save the results to parcels.csv with one row per shipment.",
+    "Output: Save the result as amounts.csv.",
+    "Please export the final table to revised.csv",
+    "Write 'sample.csv'.",
+])
+def test_requested_file_export_requires_the_complete_query(goal):
+    assert requires_full_csv(goal)
+
+
+@pytest.mark.parametrize("goal", [
+    'Read input.csv containing columns "Code" and "Quantity". Summarize the delivery.',
+    'Do not save the result as notes.csv.',
+    'Explain how to export the table to info.csv.',
+    'Save the result to notes.csv.xlsx.',
+    'The example runs save input.csv for the next job.',
+])
+def test_referencing_a_file_is_not_a_delivery_contract(goal):
+    assert not requires_full_csv(goal)
+    assert CsvOutputSchema.from_goal(goal) is None
+
+
+def test_requested_schema_ignores_earlier_input_columns():
+    request = ('Open stock.csv with columns "product" and "weight". '
+               'Save the results to shipment.csv containing columns "product" and "mass".')
+    assert CsvOutputSchema.from_goal(request).columns == ["product", "mass"]
+
+
+def test_input_description_after_output_does_not_set_columns():
+    request = 'Save the final result to items.csv. Read stock.csv with columns "ID" and "Quantity".'
+    assert requires_full_csv(request) and CsvOutputSchema.from_goal(request) is None

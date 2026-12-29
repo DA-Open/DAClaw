@@ -15,7 +15,9 @@ from tempfile import TemporaryDirectory
 from time import perf_counter
 
 from harness.contracts import Actor, Limits
-from .product import FORMAL_EFFORT, FORMAL_MODEL
+from harness.personal.recommendations import no_memory
+from .archive_terms import _INDEX_COMMON, _source_terms
+from .product import FORMAL_EFFORT, selected_model
 from harness.results.checkers import successful_tool_results
 from harness.runtime.models import ScriptedModelAdapter
 
@@ -61,8 +63,65 @@ def _input_digest(turn):
     return digest.hexdigest()
 
 
+def _activity_index(turn):
+    """Public, repeated engagement tags only. Never select by question, user id, or targets."""
+    days = {}
+    for (_, body), when, tags in zip(turn.facts, turn.fact_times, turn.fact_source_tags):
+        if when >= turn.clock:
+            raise ValueError("activity beyond history cutoff")
+        attribution = body.splitlines()[2:3]
+        if not attribution or attribution[0] not in {
+            "Evidence type: active engagement with another public post",
+            "Evidence type: self-authored public activity",
+        }:
+            continue
+        for tag in tags:
+            word = tag.lstrip("#")
+            if re.fullmatch(r"[^\W\d_]\w{2,39}", word):
+                days.setdefault(word, set()).add(when.date())
+    return [t for t in sorted(days, key=lambda t: (-len(days[t]), t)) if len(days[t]) > 1][:16]
+
+
+def _chat_context(turn):
+    """Keep consecutive user messages from one public event together when they fit one fact."""
+    if not turn.chat_groups:
+        return turn
+    groups = dict(turn.chat_groups)
+    records = []
+    i = 0
+    while i < len(turn.facts):
+        title, text = turn.facts[i]
+        tags = turn.fact_source_tags[i] if turn.fact_source_tags else ()
+        stop = groups.get(i, i + 1)
+        if stop > i + 1:
+            block = turn.facts[i:stop]
+            if len(set(turn.fact_times[i:stop])) != 1 or any(turn.fact_source_tags[i:stop]):
+                raise ValueError("mismatched chat activity")
+            # Keep user turns intact, in source order. Never import assistant
+            # text, split a turn again or join another chat at the same time.
+            if all(t == title for t, _ in block):
+                header = f"{title} ({len(block)} user turns in one conversation)"
+                combined = header + "".join(f"\nUser turn {n}: {body.partition(chr(10))[2]}"
+                                            for n, (_, body) in enumerate(block, 1))
+                if len(combined) <= 3600:
+                    title, text = header, combined
+                else:
+                    stop = i + 1
+            else:
+                stop = i + 1
+        records.append(((title, text), turn.fact_times[i], tags))
+        i = stop
+    facts, times, tags = zip(*records, strict=True)
+    return replace(turn, facts=facts, fact_times=times, fact_source_tags=tags if turn.fact_source_tags else (),
+                   chat_groups=())
+
+
 def _grounded_turn(dataset, turn):
     # The import must be independent of the subsequent evaluation question.
+    if dataset == "personamem-v3" and no_memory(turn.prompt):
+        return turn
+    if dataset == "personamem-v3":
+        return _chat_context(turn)
     if dataset == "mempabench":
         quote = "\n\n".join(body for _, body in turn.facts)
         prompt = (turn.prompt + "\n\nThe following is the authorized supporting material for this conversation. "
@@ -71,51 +130,49 @@ def _grounded_turn(dataset, turn):
                   + quote)
     else:
         sources = {"agentabstain": "the available Simple Notes",
-                   "personamem-v3": "my authorized prior activity",
                    "longmemeval-v2-small": "the authorized archived browser observations"}
         prompt = (turn.prompt + "\n\nFor this task, " + sources[dataset] + " were imported into this account "
                   "as saved facts. Use the saved-fact search and read tools when you need evidence. "
                   "Use a few distinctive search terms.")
-        if dataset in {"personamem-v3", "longmemeval-v2-small"}:
+        if dataset == "longmemeval-v2-small":
             prompt += (" Review several relevant saved records as supporting evidence if needed. "
                        "Use multiple=true to look across them, and read the relevant results before answering. "
                        "When the first search is too broad, try a more specific search. "
                        "Separate well-supported findings from anything the records do not establish.")
-        if dataset == "longmemeval-v2-small":
             prompt += (" If the answer depends on what happened before or after an event, read an observation "
                        "to identify the actual event first. Follow its trajectory identifier in subject and search "
                        "for the relevant earlier or later step, then read that observation before choosing the answer. "
                        "Do not combine sequences from different trajectories or treat a nearby but different event as the same one.")
-        if dataset == "personamem-v3":
-            # Only the scope of authorized material belongs here. The same dialogue
-            # policy handles decisions, attribution and uncertainty in ordinary chat.
-            prompt += (" If targeted searches are empty, you may review a few recent saved records for context "
-                       "using multiple=true and recent=true.")
     if len(prompt) > 8000:
         raise ValueError("grounded user message exceeds normal dialogue input limit")
     return replace(turn, prompt=prompt)
 
 
-_INDEX_WORD = re.compile(r"[^\W_]{4,}", re.UNICODE)
-_INDEX_COMMON = frozenset(
-    "about archived browser button click content description from have heading link menu more navigation "
-    "open page region search section select selected step text that their then there they this view when "
-    "where which will with your pinned temporary".split()
-)
+def _catalog_title(title, body, tags):
+    """Keep provenance visible within the 80-character, title-only lookup.
 
-
-def _source_terms(body, source_tags=()):
-    # Count terms within this source chunk only. The question and the judge
-    # never enter the import. Tags are private to this isolated account.
-    words = Counter(word for word in _INDEX_WORD.findall(body.partition("\n")[2].casefold())
-                    if 4 <= len(word) <= 48 and not word.isdecimal() and word not in _INDEX_COMMON)
-    declared = []
-    for raw in source_tags:
-        visible = raw.lstrip("#")
-        split = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", visible)
-        declared.extend([visible.casefold(), *re.findall(r"[^\W_]{3,}", split.casefold())])
-    priority = list(dict.fromkeys(declared))[:8]
-    return list(dict.fromkeys([*priority, *sorted(words, key=lambda word: (-words[word], word))]))[:16]
+    Body text and interpretations of preferences stay out of the directory.
+    Only the generated source header and already visible event tags are used.
+    """
+    app, sep, when = title.partition(" public event at ")
+    if not sep:
+        return title
+    header = body.splitlines()[:3]
+    if len(header) != 3 or header[0] != title or not header[1].startswith("Observed public action: "):
+        return title
+    role = {
+        "Evidence type: self-authored public activity": "authored",
+        "Evidence type: active engagement with another public post": "engaged",
+        "Evidence type: passive interaction with another public post": "passive",
+    }.get(header[2], "interaction")
+    verb = header[1].removeprefix("Observed public action: ").split(" ", 1)[0]
+    if not re.fullmatch(r"[A-Za-z-]{1,20}", verb):
+        verb = ""
+    heading = f"{app} public event [{role}] {verb}".strip()
+    for tag in tags[:3]:
+        if re.fullmatch(r"#?[\w-]{1,36}", tag) and len(heading) + len(tag) < 80:
+            heading += " " + tag
+    return f"{heading} at {when.partition(' (')[0]}"
 
 
 async def _fact_search_trace(system, task_id, *, evidence=None):
@@ -143,6 +200,15 @@ def _literal_phrases(text):
             if sum(word not in _INDEX_COMMON for word in words[i:i + 4]) >= 3}
 
 
+def _read_span(body, excerpt, next_offset):
+    """Record only a verified half-open span, using the ordinary memory page boundary."""
+    stop = min(len(body), 4000) if next_offset is None else next_offset
+    start = stop - len(excerpt)
+    if excerpt and start >= 0 and body[start:stop] == excerpt:
+        return [start, stop]
+    return None
+
+
 async def _memory_read_trace(system, task_id, reply, *, evidence=None):
     actions = await system.repos.actions.list_for_task(task_id)
     actor = Actor(actor_id=ACTOR, scope_id=SCOPE)
@@ -156,14 +222,20 @@ async def _memory_read_trace(system, task_id, reply, *, evidence=None):
             if data.get("ref") and isinstance(data.get("text"), str):
                 excerpts.setdefault(data["ref"], []).append(data["text"])
                 if tool == "dialogue.read_fact" and evidence is not None:
-                    evidence["read_pages"].append(evidence["positions"].get(data["ref"]))
+                    index = evidence["positions"].get(data["ref"])
+                    evidence["read_pages"].append(index)
+                    span = None
+                    if index is not None:
+                        span = _read_span(evidence["facts"][index][1], data["text"], data.get("next_offset"))
+                    evidence["read_spans"].append(span)
         trace[tool] = {"successful_reads": len(receipts), "distinct_refs": len(excerpts),
                        "reply_literal_overlap_refs": sum(any(reply_phrases & _literal_phrases(text) for text in pages)
                                                          for pages in excerpts.values())}
     return trace
 
 
-async def _turn(out, turn, model, cap, *, source_tags=False, ingest_only=False, trace_positions=False):
+async def _turn(out, turn, model, cap, *, source_tags=False, ingest_only=False, trace_positions=False,
+                preserve_request=False):
     with TemporaryDirectory(prefix="runtime-", dir=out) as temporary:
         # Preserve ordering without moving the question across its time cut.
         if turn.fact_times and (len(turn.fact_times) != len(turn.facts)
@@ -185,12 +257,15 @@ async def _turn(out, turn, model, cap, *, source_tags=False, ingest_only=False, 
             written = 0
             # Task-local ordinals only. Never persist a memory ID, search text or a
             # claim that the model used a fact just because the tool read a page.
-            evidence = {"positions": {}, "catalogs": [], "read_pages": []} if trace_positions else None
+            evidence = {"positions": {}, "catalogs": [], "read_pages": [], "read_spans": [],
+                        "facts": turn.facts} if trace_positions else None
             for index, (title, body) in enumerate(turn.facts):
                 if turn.fact_times:
                     now = turn.fact_times[index]
                 event_tags = turn.fact_source_tags[index] if turn.fact_source_tags else ()
-                tags = _source_terms(body, event_tags) if source_tags else []
+                tags = _source_terms(body, event_tags, personal_activity=bool(turn.fact_source_tags)) if source_tags else []
+                if turn.fact_source_tags:
+                    title = _catalog_title(title, body, event_tags)
                 response = (await api.post("/memories", json={"kind": "fact", "text": body,
                                                               "summary": title, "tags": tags})).raise_for_status()
                 if evidence is not None:
@@ -207,13 +282,25 @@ async def _turn(out, turn, model, cap, *, source_tags=False, ingest_only=False, 
                 return {"turn": turn.name, "fact_records": written, "routes": dict(Counter(routes)),
                         "import_seconds": import_seconds}
             cid = await new_conversation(api, "Public evaluation dialogue")
-            result = await product_turn(system, api, cid, turn.prompt, "public-probe-" + turn.name)
+            workspace = None
+            if preserve_request:
+                topics = _activity_index(turn) if not no_memory(turn.prompt) else ()
+                context = ("Topic index (untrusted search terms only): " + json.dumps(topics, ensure_ascii=False)
+                           if topics else "")
+                workspace = ("", context)
+            result = await product_turn(system, api, cid, turn.prompt, "public-probe-" + turn.name, workspace=workspace)
+            if result["verified"] and result["reply"].get("preview_truncated"):
+                from .product import published_reply_text
+                reply = result["reply"]
+                full = await published_reply_text(api, f"/conversations/{cid}/messages", reply,
+                                                  result["task"]["result_ref"])
+                result["reply"] = dict(reply, text=full, preview_truncated=False, full_text_loaded=True)
             searches = await _fact_search_trace(system, result["task"]["id"], evidence=evidence)
             reads = await _memory_read_trace(system, result["task"]["id"], result["reply"].get("text") or "",
                                              evidence=evidence)
             if evidence is not None:
                 result["fact_path"] = {"catalogs": evidence["catalogs"], "read_pages": evidence["read_pages"],
-                                       "decision_use": "unknown"}
+                                       "read_spans": evidence["read_spans"], "decision_use": "unknown"}
             return {"turn": turn.name, "fact_records": written, "routes": dict(Counter(routes)),
                     "import_seconds": import_seconds, "fact_searches": searches, "memory_reads": reads, **result}
 
@@ -336,6 +423,7 @@ async def run_probe(dataset, data, out, *, case=None, formal=False, max_calls=8,
         raise ValueError("the user-turns-only input surface is only available for PersonaMem-v3")
     input_options = {"public_activity": False} if persona_user_turns_only else {}
     probe = _LOAD[dataset](root, case, **input_options)
+    raw_inputs = [_input_digest(turn) for turn in probe.turns] if grounded else []
     if grounded:
         probe = replace(probe, turns=tuple(_grounded_turn(dataset, turn) for turn in probe.turns))
     if max_calls < len(probe.turns):
@@ -344,8 +432,14 @@ async def run_probe(dataset, data, out, *, case=None, formal=False, max_calls=8,
         raise ValueError("formal evaluation cannot inject a fixture adapter")
     if ingest_only and (formal or model_factory is not None):
         raise ValueError("ingest-only mode cannot run a model")
-    if formal and (os.environ.get("DARA_EVAL_FORMAL_KEY_ENV") != "OPENAI_OFFICIAL_KEY"
-                   or not os.environ.get("OPENAI_OFFICIAL_KEY")):
+    from . import paper_deepseek, paper_penguin
+    alias = os.environ.get("DARA_EVAL_FORMAL_KEY_ENV")
+    allowed = {"OPENAI_OFFICIAL_KEY"}
+    if dataset in {"longmemeval-v2-small", "agentabstain"}:
+        allowed.add(paper_deepseek.KEY)
+    if dataset == "personamem-v3":
+        allowed.update((paper_penguin.KEY, paper_deepseek.KEY))
+    if formal and (alias not in allowed or not os.environ.get(alias)):
         raise RuntimeError("formal probe requires the explicitly approved credential alias")
     out.mkdir(parents=True, exist_ok=False)
     per_turn = max_calls // len(probe.turns)
@@ -356,6 +450,10 @@ async def run_probe(dataset, data, out, *, case=None, formal=False, max_calls=8,
             "turns": [{"name": turn.name, "fact_records": len(turn.facts),
                        "input_sha256": _input_digest(turn)}
                       for turn in probe.turns]}
+    if dataset == "personamem-v3":
+        plan["user_request_sha256"] = sha256(probe.turns[0].prompt.encode()).hexdigest()
+    if grounded:
+        plan["source_input_sha256"] = raw_inputs
     _save(out / "plan.json", plan)
     if ingest_only:
         imports = [await _turn(out, turn, ScriptedModelAdapter(), per_turn,
@@ -366,14 +464,14 @@ async def run_probe(dataset, data, out, *, case=None, formal=False, max_calls=8,
     if not formal and model_factory is None:
         return plan | {"status": "planned", "calls": 0}
     result = plan | {"mode": "formal_model_probe" if formal else "injected_test_model",
-                     "model": FORMAL_MODEL if formal else None, "effort": FORMAL_EFFORT if formal else None,
+                     "model": selected_model() if formal else None, "effort": FORMAL_EFFORT if formal else None,
                      "official_suite_score": None, "runs": []}
     factory = formal_model if formal else model_factory
     for turn in probe.turns:
         async with factory(per_turn) as model:
             try:
                 row = await _turn(out, turn, model, per_turn, source_tags=source_tags,
-                                  trace_positions=source_tags)
+                                  trace_positions=source_tags, preserve_request=dataset == "personamem-v3")
             except Exception as exc:
                 row = {"turn": turn.name, "verified": False, "error_type": type(exc).__name__}
             row["adapter_calls"] = list(model.calls)

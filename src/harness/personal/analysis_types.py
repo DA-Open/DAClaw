@@ -9,6 +9,7 @@ from pydantic import Field, model_serializer
 from ..contracts import _Model
 
 VERSION_SOURCE = "dataset_versions"
+ANSWER_CHARS = 2000
 
 
 class SourceChangedEvent(_Model):
@@ -42,14 +43,24 @@ class BaselineSource(_Model):
     row_count: int
 
 
-class BaselineQuery(_Model):
+class ArchivedOutput(_Model):
     query_ref: str
-    sql: str
     columns: list[str]
     row_count: int
     row_count_capped: bool = False
     values: list[list[Any]] = Field(default_factory=list)
     numeric_columns: list[str] | None = None
+
+
+class BaselineQuery(ArchivedOutput):
+    sql: str
+
+
+class ScienceOutput(ArchivedOutput):
+    """The SQL in the original receipt produced inputs, not these cells."""
+
+    method: str
+    source_versions: list[str]
 
 
 class WatchCandidate(_Model):
@@ -91,10 +102,20 @@ class BaselineBody(_Model):
     question: str
     sources: list[BaselineSource]
     queries: list[BaselineQuery]
+    science_outputs: list[ScienceOutput] = Field(default_factory=list, exclude_if=lambda outputs: not outputs)
     answer: str = ""
     chart_refs: list[str] = Field(default_factory=list)
     report_ref: str | None = None
     memory_refs: list[str] = Field(default_factory=list)
+
+    @property
+    def archived_queries(self) -> list[ArchivedOutput]:
+        return [*self.queries, *self.science_outputs]
+
+    def watch_context(self) -> dict:
+        # A mixed answer can quote the fitted values. Only the SQL results are replayed.
+        excluded = {"science_outputs", "answer", "chart_refs", "report_ref", "memory_refs"} if self.science_outputs else set()
+        return self.model_dump(mode="json", exclude=excluded)
 
     @model_serializer(mode="wrap")
     def preserve_legacy_shape(self, serialize):

@@ -33,6 +33,7 @@ class SampleColumn(BaseModel):
 
 class NodeSample(BaseModel):
     column_count: int = Field(ge=1)
+    row_count: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
     columns: list[SampleColumn] = Field(min_length=1, max_length=8)
     rows: list[Annotated[list[Annotated[str, Field(max_length=64)] | None], Field(max_length=8)]] = Field(max_length=3)
 

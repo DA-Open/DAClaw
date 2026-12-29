@@ -132,7 +132,7 @@ async def run_prepared_container(image, request, mounts, *, timeout, user="10000
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
             "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=640m,mode=1777", "--workdir", "/tmp",
             "-e", "OPENBLAS_NUM_THREADS=1", "-e", "OMP_NUM_THREADS=1", "-e", "MKL_NUM_THREADS=1",
-            "-e", "MALLOC_ARENA_MAX=2",
+            "-e", "MALLOC_ARENA_MAX=2", "-e", "ARROW_DEFAULT_MEMORY_POOL=system",
             *mounts, "--", image, *command,
         )
         if rc:

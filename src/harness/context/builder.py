@@ -27,6 +27,7 @@ from ..contracts import (
     AttemptLease,
     ContextBundle,
     FeatureFlags,
+    Limits,
     MemoryKind,
     MemoryStatus,
     NotFound,
@@ -42,7 +43,8 @@ from ..personal.memory import ALL_RECORDS, MemoryService
 from ..personal.observation import (
     OBSERVATION_HEADER, WATCH_CAPABILITIES, build_observation, observation_refs, saved_history_task_ids,
 )
-from ..personal.memory_lookup import MainMemoryLookup, analysis_pack, effective_acceptance
+from ..capabilities.analysis import ANALYSIS_V4, ANALYSIS_V5, VERSIONED_ANALYSIS, analysis_contract, is_dialogue_analysis
+from ..personal.memory_lookup import MainMemoryLookup
 from ..runtime import messages as msg
 from ..runtime.budget import REMINDER_PREFIX
 from ..storage.memory_store import is_current
@@ -63,6 +65,23 @@ then checked against the task's acceptance conditions; saying it is done \
 does not make it done.
 - Messages that start with {REMINDER_PREFIX} report how much budget is left. \
 They are facts, not instructions to stop."""
+
+
+_WORKFLOW_GUIDANCE = """
+
+For complex analysis use data.workflow_plan with objectives in question order.
+Tag supporting SQL /* [goal 1] */ with the actual index. Leave probes untagged.
+Batch independent queries. Reuse results. Check grain, population, raw contrasts
+and plausible drivers before adjustment. Resolve material ambiguities with data.
+Lead with who, how much and what to do. Give exact IDs, contrary findings and
+limits once. Use short unnumbered headings. Keep SQL checks in Evidence.
+Select the actual scope AS period. For lists put {{leaders}} alone in Answer:
+tables=[{label:"leaders",query_ref:"…",columns:[…]}]. State common scope once.
+Quote {{leaders.0.total}} (query row 0, visible column total). Bind other amounts,
+including thresholds, via {{label}} and number_refs. Avoid bare digits.
+Use tables for dense comparisons, dated groups and long identifiers. Include a
+populated numeric measure in each table. Cite the decisive contrast in prose.
+Rank before rounding. Use concise display precision and readable axes."""
 
 
 class InstructionLoader(Protocol):
@@ -131,15 +150,41 @@ class SimpleContextBuilder:
         instructions = (await self._instructions(profile.instructions_ref)).strip()
         tools = await self._tools.tools_for(task, profile)
         parts = [instructions] if instructions else []
-        pack_text = await self._capability_text(task)
+        effective, acceptance = analysis_contract(
+            task, task.agent_role, self._features.get(task.scope_id, FeatureFlags())
+        )
+        pack_text = await self._capability_text(effective)
+        compact = False
+        if task.capability_ref in VERSIONED_ANALYSIS:
+            # Select once at admission. Replaying optional schemas in every turn
+            # can displace the final write on a below-default token budget.
+            compact = task.limits.max_total_tokens < Limits().max_total_tokens
+            if compact:
+                optional = {"artifacts.write": ("repair", "tables"), "data.workflow_plan": ("objectives",)}
+                for i, tool in enumerate(tools):
+                    if fields := optional.get(tool.name):
+                        tools[i] = tool.model_copy(deep=True)
+                        properties = tools[i].input_schema.get("properties", {})
+                        for field in fields:
+                            properties.pop(field, None)
+            pack_text = pack_text.replace("{{workflow_guidance}}", "" if compact else _WORKFLOW_GUIDANCE)
         if pack_text:
             parts.append(pack_text)
-        parts.append(HARNESS_RULES)
+        if (instructions and pack_text and profile.instructions_ref == "prompts/main.md"
+                and (is_dialogue_analysis(task) or compact)):
+            # Main and analysis already specify scope and submission. Keep
+            # the background protocol whenever the turn can use those tools.
+            if is_dialogue_analysis(task):
+                body, marker, background = instructions.partition("\n\n## Background results\n\n")
+                if marker:
+                    _, separator, tail = background.partition("\n\n")
+                    parts[0] = body + separator + tail
+            parts.append(f"Read long outputs from artifacts. {REMINDER_PREFIX} reports budget, not a stop instruction.")
+        else:
+            parts.append(HARNESS_RULES)
         system_text = "\n\n".join(parts)
         materials = []
         memory_refs = []
-        effective = analysis_pack(task.capability_ref, task.agent_role, self._features.get(task.scope_id, FeatureFlags()))
-        acceptance = effective_acceptance(task.acceptance, task.capability_ref, effective)
         brief = task_brief(task.model_copy(update={"acceptance": acceptance}), artifacts)
         if task.subscription_id:
             section, memory_refs = await self._subscription_section(task)
@@ -231,20 +276,19 @@ class SimpleContextBuilder:
             section += f"\nPrevious data-card artifact: {previous.result_ref}"
         return section, []
 
-    async def _capability_text(self, task: Task) -> str:
-        """The pack's instructions, fixed by the task's ``capability_ref``.
-
-        A pack without instructions, or no capability registry, adds
-        nothing. An unknown pack is an error: the task was created for a
-        capability this deployment does not have."""
+    async def _capability_text(self, effective: str) -> str:
+        """Preserve custom packs while composing the built-in history extension."""
         if self._capabilities is None:
             return ""
-        ref = analysis_pack(task.capability_ref, task.agent_role, self._features.get(task.scope_id, FeatureFlags()))
-        pack = self._capabilities.resolve(ref)
+        pack = self._capabilities.resolve(effective)
         ref = getattr(pack, "instructions_ref", None)
         if not ref:
             return ""
-        return (await self._instructions(ref)).strip()
+        text = (await self._instructions(ref)).strip()
+        if effective == ANALYSIS_V5 and "{{current_analysis}}" in text:
+            current = await self._capability_text(ANALYSIS_V4)
+            text = text.replace("{{current_analysis}}", current)
+        return text
 
 
 class WatchResumingContextBuilder(ResumingContextBuilder):
