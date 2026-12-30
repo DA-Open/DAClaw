@@ -71,6 +71,7 @@ class RecordingModel:
         self.cap = cap
         self.calls = []
         self.canaries = canaries
+        self.workspace_actions = False
 
     def __getattr__(self, name):
         return getattr(self.adapter, name)
@@ -94,19 +95,48 @@ class RecordingModel:
         except ModelError as exc:
             record["retryable_error"] = exc.retryable
             record["http_status"] = exc.status_code
+            if exc.usage and max_output_tokens and exc.usage.output_tokens >= max_output_tokens:
+                record["output_limit_reached"] = True
             if exc.status_code == 429 and any(code in str(exc) for code in (
                     "insufficient_quota", "credit_balance_exhausted")):
                 record["provider_failure"] = "insufficient_quota"
             raise
+        if step.message and (native := step.message.get("native")):
+            record["finish_reason"] = native.get("finish_reason")
+        if step.candidate is not None:
+            record["candidate_summary_sha256"] = digest(step.candidate.summary.encode())
+            if step.candidate.evidence_refs:
+                record["evidence_kinds"] = ["action" if ref.startswith("act_") else
+                                            "lookup" if ref.startswith("memory:") else
+                                            "artifact" if ref.startswith("art_") else "other"
+                                            for ref in step.candidate.evidence_refs]
         return step
 
 
 FORMAL_MODEL, FORMAL_EFFORT = solver_settings()
 
 
+def selected_model():
+    from . import paper_deepseek
+    return paper_deepseek.MODEL if os.getenv("DARA_EVAL_FORMAL_KEY_ENV") == paper_deepseek.KEY else FORMAL_MODEL
+
+
 def formal_config():
     # Same explicit choice as the managed runner. Never switch accounts on failure.
     key_env = os.environ.get("DARA_EVAL_FORMAL_KEY_ENV", "OPENAI_API_KEY")
+    from . import paper_deepseek, paper_penguin
+    if key_env == paper_deepseek.KEY:
+        if solver_relay() or FORMAL_EFFORT != "low" or os.getenv("OPENAI_BASE_URL"):
+            raise ValueError("DeepSeek evaluation requires its fixed effort and endpoint")
+        return ModelConfig(provider="deepseek", base_url=paper_deepseek.BASE, api_key_env=key_env,
+                           model=paper_deepseek.MODEL, timeout_sec=120, max_output_tokens=4096,
+                           max_retries=0, reasoning_effort="low").resolved()
+    if key_env == paper_penguin.KEY:
+        if solver_relay() or (FORMAL_MODEL, FORMAL_EFFORT) != (paper_penguin.MODEL, "low"):
+            raise ValueError("Penguin evaluation requires its fixed model and endpoint")
+        return ModelConfig(provider="custom", protocol="openai_responses", base_url=paper_penguin.BASE,
+                           api_key_env=key_env, model=FORMAL_MODEL, timeout_sec=120,
+                           max_output_tokens=4096, max_retries=0, reasoning_effort=FORMAL_EFFORT).resolved()
     if key_env not in {"OPENAI_API_KEY", "OPENAI_OFFICIAL_KEY"}:
         raise ValueError("unsupported formal GPT credential selection")
     relay = solver_relay()

@@ -58,7 +58,8 @@ def test_non_dm_event_fields_are_frozen_before_either_question(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_real_worker_reads_public_event_through_the_owner_fact_index(tmp_path):
+@pytest.mark.parametrize("citation", ["none", "action", "lookup"])
+async def test_real_worker_reads_public_event_through_the_owner_fact_index(tmp_path, citation):
     _persona(tmp_path)
     source, = inputs.persona_probe(tmp_path, "1/first").turns
 
@@ -71,8 +72,17 @@ async def test_real_worker_reads_public_event_through_the_owner_fact_index(tmp_p
     def answer(ctx):
         result = [msg["content"] for msg in ctx.messages if msg["role"] == "tool"][-1]
         assert "passive interaction with another public post" in result and "food-safe glaze" in result
-        return result_step("The post mentioned a food-safe glaze. A view alone provides no evidence of a preference.")
+        action, = [line.removeprefix("action: ") for line in result.splitlines() if line.startswith("action: ")]
+        assert f"submit_result.evidence ID for this read, if used: {action}" in result
+        lookup = json.loads(result.splitlines()[1])["ref"]
+        refs = {"none": [], "action": [action], "lookup": [lookup]}[citation]
+        return result_step("The post mentioned a food-safe glaze. A view alone provides no evidence of a preference.",
+                           evidence=refs)
 
     model = ScriptedModelAdapter([tool_step(("dialogue.search_facts", {"query": "kiln"})), select, answer])
     result = await runner._turn(tmp_path, runner._grounded_turn("personamem-v3", source), model, 4, source_tags=True)
-    assert result["verified"] and result["memory_reads"]["dialogue.read_fact"]["successful_reads"] == 1
+    assert result["memory_reads"]["dialogue.read_fact"]["successful_reads"] == 1
+    assert result["verified"] == (citation != "lookup")
+    if citation == "lookup":
+        checks = result["task"]["verification"][-1]["checks"]
+        assert [check["id"] for check in checks if check["status"] == "failed"] == ["evidence_refs"]

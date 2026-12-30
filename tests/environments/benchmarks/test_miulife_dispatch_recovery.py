@@ -64,6 +64,81 @@ async def test_previous_identical_local_feedback_hits_shared_repeat_guard():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failures,expected", [
+    (["evidence_refs"], ["wait"]),
+    (["evidence_refs", "evidence_refs"], []),
+    (["artifact_readable"], []),
+])
+async def test_only_one_repair_before_any_dispatch(monkeypatch, tmp_path, failures, expected):
+    dispatched = []
+
+    async def execute(actor, action, key):
+        dispatched.append(action.name)
+        return Observation("confirmed")
+
+    sim, model = harness(monkeypatch, tmp_path, [], execute)
+    model.workspace_actions = True
+    prompts = []
+
+    async def turn(system, api, cid, prompt, key):
+        prompts.append(prompt)
+        index = len(model.calls)
+        model.calls.append(key)
+        failed = index < len(failures)
+        check = [{"id": failures[index], "status": "failed"}] if failed else []
+        text = '{"name":"shop.search","arguments":{"query":"invalid"}}' if failed else (
+            '{"name":"wait","arguments":{"minutes":1}}' if index == 1 else '{"name":"stop","arguments":{}}')
+        return {"verified": not failed, "receipt": {"task_id": key},
+                "reply": {"text": text, "status": "failed" if failed else "succeeded"},
+                "task": {"verification": [{"checks": check}],
+                         "error": {"code": "verification_failed"} if failed else None}}
+
+    monkeypatch.setattr(miulife, "product_turn", turn)
+    receipt = await miulife.solve(sim, tmp_path, 1, 10, agent_only=True)
+    assert dispatched == expected and not receipt["completed"]
+    assert receipt["actions"].count("format_error") == int(failures[0] == "evidence_refs")
+    if len(prompts) > 1:
+        assert "无效凭据" in prompts[1] and "invalid" not in prompts[1]
+
+
+@pytest.mark.asyncio
+async def test_first_delivery_can_use_full_native_vote_and_still_close(monkeypatch, tmp_path):
+    budget = miulife.RoleBudget(45, 15)
+    sent = []
+
+    async def execute(actor, action, key):
+        if action.name == "say":
+            sent.append(action.arguments["text"])
+            assert all(budget.take("user") for _ in range(3))
+        return Observation("ok", terminal=action.name == "done")
+
+    sim, model = harness(monkeypatch, tmp_path, [], execute)
+    sim.user_role = object()
+    (tmp_path / miulife.RUN).mkdir()
+    (tmp_path / miulife.RUN / "meta.json").write_text('{"user_turns":0}', encoding="utf-8")
+    model.workspace_actions = True
+    model.cap = budget.solve_limit
+    model.calls.extend(["used"] * 22)
+    actions = iter([("wait", {"minutes": 1}), ("say", {"text": "结果"}), ("done", {"summary": "已告知"})])
+
+    async def turn(system, api, cid, prompt, key):
+        name, args = next(actions)
+        if name == "say":
+            assert "Closing turn" in prompt and "say" in prompt.split("Closing turn")[1].splitlines()[0]
+        if name == "done":
+            assert "Closing turn" in prompt and "say" not in prompt.split("Closing turn")[1].splitlines()[0]
+        model.calls.extend([key] * (1 if name == "wait" else 2))
+        assert len(model.calls) <= model.cap
+        return {"verified": True, "receipt": {"task_id": key}, "task": {"error": None},
+                "reply": {"status": "succeeded", "text": json.dumps({"name": name, "arguments": args})}}
+
+    monkeypatch.setattr(miulife, "product_turn", turn)
+    result = await miulife.solve(sim, tmp_path, 1, 45, agent_only=True, role_budget=budget)
+    assert sent == ["结果"] and result["completed"]
+    assert result["model_calls_by_role"] == {"agent": 27, "user": 3, "judge": 0}
+
+
+@pytest.mark.asyncio
 async def test_eighth_decision_repeated_format_error_can_reach_reserved_turn(monkeypatch, tmp_path):
     native_actions = []
 
