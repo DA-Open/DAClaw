@@ -77,6 +77,27 @@ class Recorder:
 # -- config -----------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("adapter", [OpenAIChatAdapter, OpenAIResponsesAdapter])
+async def test_named_selection_cannot_add_a_tool_or_override_provider_options(adapter):
+    ctx = bundle(HISTORY)
+    assert "tool_choice" not in ctx.model_dump()
+    ctx.tool_choice = "artifacts.write"
+    official = ModelConfig(provider="openai", model="test")
+    assert "tool_choice" not in adapter(official, client=object()).build_request(ctx)
+    ctx.tool_choice = READ.name
+    assert "tool_choice" in adapter(official, client=object()).build_request(ctx)
+    custom = ModelConfig(provider="custom", model="test", base_url="http://localhost")
+    assert "tool_choice" not in adapter(custom, client=object()).build_request(ctx)
+    proxy = ModelConfig(provider="openai", model="test", base_url="http://localhost")
+    assert "tool_choice" not in adapter(proxy, client=object()).build_request(ctx)
+    ctx.tool_specs = [msg.SUBMIT_RESULT_SPEC]
+    assert "tool_choice" not in adapter(official, client=object()).build_request(ctx)
+    ctx.tool_specs = [READ]
+    preset = ModelConfig(provider="openai", model="test", extra_body={"tool_choice": "auto"})
+    request = adapter(preset, client=object()).build_request(ctx)
+    assert "tool_choice" not in request and request["extra_body"]["tool_choice"] == "auto"
+
+
 async def test_every_preset_builds_an_adapter():
     for name, preset in PRESETS.items():
         cfg = ModelConfig(provider=name, model="m", base_url="http://localhost/v1" if name == "custom" else None)
@@ -247,6 +268,17 @@ async def test_chat_http_errors_are_classified():
     with pytest.raises(ModelError) as info:
         await adapter.next_step(bundle(HISTORY))
     assert info.value.retryable and info.value.details["responded"] is False
+
+
+async def test_responses_timeout_does_not_retry_an_unconfirmed_request():
+    import httpx
+    import openai
+
+    timeout = openai.APITimeoutError(request=httpx.Request("POST", "http://x/v1/responses"))
+    adapter = OpenAIResponsesAdapter(ModelConfig(provider="openai", model="gpt"), client=Recorder(error=timeout))
+    with pytest.raises(ModelError) as info:
+        await adapter.next_step(bundle(HISTORY))
+    assert not info.value.retryable and info.value.details["responded"] is False
 
 
 # -- Anthropic Messages ---------------------------------------------------------------

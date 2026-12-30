@@ -140,7 +140,9 @@ async def _project(runtime, model, prompt, files, binding, *, limits=LIMITS, que
         binding.extend(sources_by_name[name] for name, _ in files)
         conversation = (await api.post("/conversations", json={"project_id": project["id"]})).raise_for_status().json()
         endpoint = f"/conversations/{conversation['id']}/messages"
-        request = {"mode": "analysis", "text": prompt, "source_ids": [item["id"] for item in binding]}
+        # This protocol consumes a text answer and query evidence, never rendered artifacts.
+        request = {"mode": "analysis", "analysis_output": "markdown", "text": prompt,
+                   "source_ids": [item["id"] for item in binding]}
         receipt = (await api.post(endpoint, json=request, headers={"Idempotency-Key": "analysis"})).raise_for_status().json()
         report = await system.worker().run_once()
         if report is None or report.task_id != receipt["task_id"]:
@@ -208,6 +210,12 @@ async def _query_component(api, results, columns, cited_queries):
     return {"error": "no eligible query returned the required output columns"}
 
 
+def _choice_submission(text: str) -> str:
+    """Exclude a trailing internal receipt only when the entire answer is one choice."""
+    match = re.fullmatch(r"([A-Za-z])\.?\s+\[query_ref: (?:【已隐藏】|art_[0-9a-f]{32})\]", text.strip())
+    return match[1] if match else text
+
+
 async def _execute(args, root, case, files):
     out = args.output
     bindings = []
@@ -226,6 +234,11 @@ async def _execute(args, root, case, files):
                                "letter for a multiple choice question, or the numeric result alone for a numeric "
                                "question. Keep required citation markers. Put the method in Evidence.")
                 result = await _project(runtime, model, prompt, files, bindings)
+    if getattr(args, "dataset", None) == "dsbench" and result["verified"]:
+        submission = _choice_submission(result["answer"])
+        if submission != result["answer"]:
+            result["published_answer"] = result["answer"]
+            result["answer"] = submission
     write_json(out / "product-evidence.json", result)
     return result
 

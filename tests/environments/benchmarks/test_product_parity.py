@@ -14,7 +14,8 @@ def test_known_cards_have_product_proof_and_every_flag_has_a_portability_decisio
     assert set(CARD_IDS) == workbench.TRACE.keys() == workbench.REQUIRED_ROUTES.keys() == workbench.DETAIL.keys()
     assert all(workbench.REQUIRED_ROUTES.values())
     only_with_authority = {"local_devices", "device_export", "device_revision", "device_fixed_jobs", "table_sync",
-                           "workspace_wait", "workspace_pages", "workspace_multi_source", "workspace_evidence"}
+                           "workspace_wait", "workspace_pages", "workspace_multi_source", "workspace_evidence",
+                           "analysis_method_reuse"}
     assert PORTABLE.isdisjoint(only_with_authority)
     assert PORTABLE | only_with_authority == FeatureFlags.model_fields.keys()
     assert not workbench.product_path("unknown", {})
@@ -24,16 +25,20 @@ def test_known_cards_have_product_proof_and_every_flag_has_a_portability_decisio
 def test_portable_profile_has_no_account_material(monkeypatch):
     config = HarnessConfig(actor_model_key="fixture-only", dialogue_history_prefetch=False,
                            budget_reminder=BudgetReminderConfig(thresholds=(0.1,)), project_methods=True)
-    profile = product_profile(config, FeatureFlags(local_devices=True, main_memory_lookup=True))
+    profile = product_profile(config, FeatureFlags(local_devices=True, main_memory_lookup=True,
+                                                   analysis_method_reuse=True))
     raw = product_environment(profile)[PROFILE_ENV]
     assert "fixture-only" not in raw and "local_devices" not in raw
     monkeypatch.setenv(PROFILE_ENV, raw)
     assert isolated_profile().config_options()["budget_reminder"] == config.budget_reminder
     assert not isolated_profile().behavior.dialogue_history_prefetch
     assert isolated_profile().behavior.project_methods
-    monkeypatch.setenv(PROFILE_ENV, json.dumps({"flags": {"device_export": True}}))
-    with pytest.raises(ValueError):
-        isolated_profile()
+    # Project account history must never be inherited by a fresh evaluation.
+    assert "analysis_method_reuse" not in isolated_profile().flags
+    for flag in ("device_export", "analysis_method_reuse"):
+        monkeypatch.setenv(PROFILE_ENV, json.dumps({"flags": {flag: True}}))
+        with pytest.raises(ValueError):
+            isolated_profile()
 
 
 @pytest.mark.asyncio
@@ -81,8 +86,9 @@ async def test_formal_decisions_roundtrip_through_the_product_without_live_billi
         return result_step(data["result"]["records"][0]["title"])
 
     @asynccontextmanager
-    async def engine(url, name, limit, fixture, *, formal_gpt):
+    async def engine(url, name, limit, fixture, *, formal_gpt, config):
         assert formal_gpt and not fixture and limit == 1
+        assert config.model == product.FORMAL_MODEL and config.timeout_sec == 60
         yield product.RecordingModel(ScriptedModelAdapter([decide]), limit, ())
 
     @asynccontextmanager

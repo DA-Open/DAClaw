@@ -10,8 +10,11 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
+from harness.research_assessment import csv_passed
 from harness.research_benchmarks import SAMPLES, selected_sample
-from harness.research_evaluation_formal import _sample_artifact, _trial_digest
+from harness.research_evaluation_formal import (
+    _ARTIFACT_LIMIT, _document, _read as _bounded_read, _sample_artifact, _trial_digest,
+)
 
 
 def _read(path):
@@ -96,15 +99,28 @@ def _persona(folder, case, evidence, dest):
     return [hits, n]
 
 
-async def assess(suite, bank, artifact, dest, metrics=None, *, case_id=None):
+async def assess(suite, bank, artifact, dest, metrics=None, *, case_id=None, delivery=None):
     case = selected_sample(suite, case_id).task
     folder = bank / "official" / suite
     if suite == "agenticdatabench":
-        from .data_suites import compare, questions
+        from .data_delivery import submitted_tables
+        from .data_suites import compare, csv_scores, outputs, prepare, questions
+
         root = bank / "official"
-        value = compare(root, questions(root, suite)[case], artifact)
-        _require(type(value) in (float, int) and 0 <= value <= 1)
-        return value == 1
+        row = questions(root, suite)[case]
+        count = len(outputs(row))
+        if count > 1:
+            _require(delivery is not None)
+            bodies = submitted_tables(prepare(root, suite, row), delivery, artifact)
+            scores = csv_scores(root, row, bodies)
+        else:
+            _require(delivery is None)
+            scores = [compare(root, row, artifact)]
+        passed = csv_passed(scores)
+        _require(len(scores) == count)
+        if metrics is not None:
+            metrics["csv_scores"] = scores
+        return passed
     evidence = json.loads(artifact)
     if suite == "personamem-v3":
         if case_id is not None:
@@ -121,7 +137,7 @@ async def assess(suite, bank, artifact, dest, metrics=None, *, case_id=None):
         return targets[0] == targets[1]
     if suite == "datascibench":
         from .isolated_datasci import score
-        return score(folder, case, evidence)
+        return score(folder, case, evidence, metrics=metrics)
     if suite == "memoryagentbench":
         if case_id is not None:
             from .batch_memory_grade import memory_metric, memory_score
@@ -175,10 +191,10 @@ async def main(root, output, suite, *, case_id=None):
     binding = _trial_digest(output)
     info = _read(output / "sample.json")
     case = selected_sample(suite, case_id).task
-    name = _sample_artifact(suite, case)
+    name = _sample_artifact(suite, case, declared=info.get("evidence"))
     _require(info["suite"] == suite and info["task"] == case
              and info["verified"] is True and info["evidence"] == name)
-    submission = (output / "sample" / name).read_bytes()
+    submission = _bounded_read(output / "sample" / name, _ARTIFACT_LIMIT)
     fingerprint = sha256(submission).hexdigest()
     _require(info["submission_sha256"] == fingerprint)
     metrics = {}
@@ -187,13 +203,16 @@ async def main(root, output, suite, *, case_id=None):
             from .tau2_trial_evidence import verify_trial_evidence
 
             verify_trial_evidence(output / "sample/native", json.loads(submission))
-        passed = await assess(suite, root, submission, Path(workspace), metrics, case_id=case_id)
-        if suite == "spider2" and passed is True and case == SAMPLES[suite].task:
+        extra = {}
+        if suite == "agenticdatabench" and name == "product/tables.json":
+            extra["delivery"] = _document(_bounded_read(output / "sample/run.json", _ARTIFACT_LIMIT))
+        passed = await assess(suite, root, submission, Path(workspace), metrics, case_id=case_id, **extra)
+        if suite == "spider2" and passed is True:
             from harness.research_benchmarks import spider_replay_available
-            from .sql_benchmark_replay import evaluate_pinned_sample
+            from .sql_benchmark_replay import SPIDER_REPLAYS, evaluate_pinned_sample
             folder = root / "official" / suite
-            if spider_replay_available(folder):
-                metrics["execution_match"] = evaluate_pinned_sample(folder, output)
+            if case in SPIDER_REPLAYS and (case != SAMPLES[suite].task or spider_replay_available(folder)):
+                metrics["execution_match"] = evaluate_pinned_sample(folder, output, case)
     _require(passed is None or type(passed) is bool)
     report = dict(suite=suite, task=info["task"], submission_sha256=fingerprint, trial_sha256=binding, passed=passed)
     report.update(metrics)

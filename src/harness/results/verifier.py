@@ -24,7 +24,10 @@ the passed verification belongs to the same ``result_ref``.
 
 from __future__ import annotations
 
+import hashlib
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -34,6 +37,7 @@ from ..capabilities.registry import CapabilityPack, CapabilityRegistry
 from ..contracts import (
     Action,
     Actor,
+    AgentRole,
     CandidateResult,
     CheckResult,
     CheckSpec,
@@ -48,12 +52,28 @@ from ..contracts import (
     utcnow,
 )
 from ..interfaces import ArtifactStore
-from ..personal.memory_lookup import analysis_pack, effective_acceptance
+from ..capabilities.analysis import ANALYSIS_V5, VERSIONED_ANALYSIS, analysis_contract
 from ..storage.repositories import ArtifactRepository, Repositories
 from .checkers import query_evidence
 from .checkers.analysis_artifacts import (
-    GRAIN_OUTPUT_CHECK, GRAIN_REVIEW_CHECK, GRAIN_REVIEW_TEXT, chart_provenance, report_numbers,
+    single_answer_figure,
+    GRAIN_NOTICE_CHECK, GRAIN_NOTICE_TEXT,
+    GRAIN_OUTPUT_CHECK, GRAIN_REVIEW_CHECK, GRAIN_REVIEW_TEXT, chart_provenance, delivery_evidence, report_numbers,
 )
+
+_query_trace: ContextVar[list | None] = ContextVar("query_trace", default=None)
+
+
+@contextmanager
+def capture_query_checks():
+    """Opt-in, request-local diagnostics. Never feed observations back into a model."""
+    checks = []
+    token = _query_trace.set(checks)
+    try:
+        yield checks
+    finally:
+        _query_trace.reset(token)
+
 
 CHECKER_VERSION = "verifier@1"
 PASSED, FAILED, INCONCLUSIVE = VerificationStatus.PASSED, VerificationStatus.FAILED, VerificationStatus.INCONCLUSIVE
@@ -74,7 +94,30 @@ class CheckContext:
     actions: Sequence[Action] = ()
     artifact_records: ArtifactRepository | None = None
     grain_review_refs: set[str] = field(default_factory=set)
+    grain_unchecked_refs: set[str] = field(default_factory=set)
     grain_review_outputs: set[str] | None = None
+    delivery_queries: set[str] = field(default_factory=set)
+    supporting_queries: set[str] = field(default_factory=set)
+    csv_output: bool = False
+    output_evidence: list[str] | None = None
+    complete_report: bool = False
+    query_sources: dict[str, set[str]] = field(default_factory=dict)
+    query_checks: list[dict] | None = None
+
+    def track_sources(self, source: str, refs) -> None:
+        if self.query_checks is not None:
+            for ref in refs:
+                self.query_sources.setdefault(ref, set()).add(source)
+
+    def query_event(self, stage: str, submitted: set[str]) -> dict:
+        rows = self.query_checks or []
+        sources = {hashlib.sha256(ref.encode()).hexdigest(): sorted(kinds)
+                   for ref, kinds in self.query_sources.items()}
+        for row in rows:
+            row["sources"] = sources.get(row["ref_sha256"], [])
+        added = set(self.candidate.evidence_refs) - submitted
+        return {"stage": stage, "queries": rows, "auto": bool(self.complete_report and added),
+                "added": len(added), "binding_matches": added == set(self.output_evidence or ())}
 
     def target_names(self, spec: CheckSpec) -> list[str]:
         """Artifacts a document check applies to: ``artifact`` / ``artifacts``
@@ -326,28 +369,23 @@ class CapabilityVerifier:
         """Run the checks once. Only a scheduled correction defers recording the verdict."""
         checks: list[CheckResult] = []
         unverified: list[str] = []
-        effective = analysis_pack(task.capability_ref, task.agent_role, self._features.get(task.scope_id, FeatureFlags()))
-        acceptance = effective_acceptance(task.acceptance, task.capability_ref, effective)
+        effective, acceptance = analysis_contract(
+            task, task.agent_role, self._features.get(task.scope_id, FeatureFlags())
+        )
         try:
             pack = self._capabilities.resolve(effective)
         except (NotFound, ValueError) as exc:
             pack = None
             unverified.append(f"capability {task.capability_ref}: {exc}")
 
+        submitted = set(result.evidence_refs) if _query_trace.get() is not None else set()
         needs_number_receipts = pack is not None and "report_numbers" in pack.verifiers
         task_actions = (
             await self._repos.actions.list_for_task(task.id)
             if result.evidence_refs or result.required_action_receipts or needs_number_receipts else []
         )
-        for built_in in (
-            await _required_artifacts(task, result, self._artifacts),
-            _result_schema(pack, result) if pack else None,
-            await _evidence(task, result, self._repos, task_actions),
-            _required_actions(task, result),
-        ):
-            if built_in is not None:
-                checks.append(built_in)
-
+        ctx = None
+        prepared: dict[int, CheckResult] = {}
         if pack is not None:
             ctx = CheckContext(
                 task=task,
@@ -358,14 +396,70 @@ class CapabilityVerifier:
                 actions=task_actions,
                 artifact_records=self._repos.artifacts,
             )
-            for spec in acceptance.checks:
-                checks.append(await self._run(spec, ctx, pack, unverified))
-            scheduled = {spec.id for spec in acceptance.checks}
-            for required in pack.required_checks:
-                if required not in scheduled:
-                    checks.append(await self._run(CheckSpec(id=required), ctx, pack, unverified))
+            if _query_trace.get() is not None:
+                ctx.query_checks = []
+            specs = list(acceptance.checks)
+            scheduled = {spec.id for spec in specs}
+            specs.extend(CheckSpec(id=name) for name in pack.required_checks if name not in scheduled)
+            current = (effective in VERSIONED_ANALYSIS and result.time_intent in (None, "recompute")
+                       and not result.memory_refs)
+            # A rule can guide a fresh computation. Only derive its query receipts
+            # when the task also verifies memory reads, access and source versions.
+            recompute_with_memory = (
+                effective == ANALYSIS_V5 and result.time_intent == "recompute"
+                and "analysis_time_evidence" in {s.id for s in specs}
+            )
+            derive = (current or recompute_with_memory) and result.evidence_refs == ["@outputs"]
+            # New Main requests may resolve to the current-only pack. Preserve the
+            # explicit v4 protocol and never replace a supplied (possibly invalid) ID.
+            ctx.complete_report = (current and task.capability_ref == ANALYSIS_V5 and task.agent_role == AgentRole.MAIN
+                                   and bool(result.evidence_refs) and "@outputs" not in result.evidence_refs)
+            if derive or ctx.complete_report:
+                if ("chart" not in result.artifact_refs and
+                        {"chart_provenance", "report_numbers"} <= {s.id for s in specs}):
+                    text, _ = await ctx.read_text("analysis")
+                    if text and (figure := single_answer_figure(text)):
+                        # A single embedded selection is unambiguous. It must still
+                        # pass the same task, source and renderer checks as an explicit ID.
+                        result = result.model_copy(update={"artifact_refs": {**result.artifact_refs, "chart": figure}})
+                        ctx.candidate = result
+                if derive:
+                    ctx.candidate = result.model_copy(update={"evidence_refs": []})
+                    ctx.output_evidence = []
+                for name in ("chart_provenance", "report_numbers"):
+                    for i, spec in enumerate(specs):
+                        if spec.id == name:
+                            prepared[i] = await self._run(spec, ctx, pack, unverified)
+                if ctx.output_evidence is not None:
+                    refs = ctx.output_evidence
+                    if ctx.complete_report:
+                        refs = [*result.evidence_refs, *refs]
+                    result = result.model_copy(update={"evidence_refs": refs})
+                    ctx.candidate = result
+
+        for built_in in (
+            await _required_artifacts(task, result, self._artifacts),
+            _result_schema(pack, result) if pack else None,
+            await _evidence(task, result, self._repos, task_actions),
+            _required_actions(task, result),
+        ):
+            if built_in is not None:
+                checks.append(built_in)
+
+        if ctx is not None:
+            for i, spec in enumerate(specs):
+                check = prepared[i] if i in prepared else await self._run(spec, ctx, ctx.pack, unverified)
+                checks.append(check)
+            if ctx.delivery_queries:
+                checks.append(delivery_evidence(ctx))
+            if ctx.supporting_queries:
+                checks.append(_result("supporting_queries", PASSED, "verified supporting queries for single CSV",
+                                      sorted(ctx.supporting_queries)))
             if ctx.grain_review_refs:
                 checks.append(_result(GRAIN_REVIEW_CHECK, PASSED, GRAIN_REVIEW_TEXT, sorted(ctx.grain_review_refs)))
+            if ctx.grain_unchecked_refs:
+                # Receipt for attaching the notice, not a successful grain check.
+                checks.append(_result(GRAIN_NOTICE_CHECK, PASSED, GRAIN_NOTICE_TEXT, sorted(ctx.grain_unchecked_refs)))
             if ctx.grain_review_outputs is not None:
                 checks.append(_result(GRAIN_OUTPUT_CHECK, PASSED, "identified rendered outputs requiring grain review",
                                       sorted(ctx.grain_review_outputs)))
@@ -379,10 +473,14 @@ class CapabilityVerifier:
         if repair is not None:
             eligible = {"required_artifacts", "result_schema", "query_evidence"}
             if not any(c.status is FAILED and c.id in {"required_artifacts", "result_schema"} for c in checks):
-                eligible.update(("required_sections", "report_numbers"))
+                eligible.update(("required_sections", "report_numbers", "delivery_evidence"))
             failures = [c for c in checks if c.status is FAILED and c.id in eligible]
             if failures and await repair(failures):
+                if ctx is not None and (trace := _query_trace.get()) is not None:
+                    trace.append(ctx.query_event("preflight", submitted))
                 return None
+        if ctx is not None and (trace := _query_trace.get()) is not None:
+            trace.append(ctx.query_event("final", submitted))
         status = _overall(checks)
         if unverified and status is PASSED:
             status = INCONCLUSIVE

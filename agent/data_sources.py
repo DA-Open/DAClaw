@@ -187,10 +187,10 @@ class CsvAdapter:
             processed_rows = 0
             truncated = False
             for row in reader:
-                processed_rows += 1
-                if processed_rows > max_rows:
+                if processed_rows >= max_rows:
                     truncated = True
                     break
+                processed_rows += 1
                 if len(preview_rows) < sample_rows:
                     preview_rows.append({name: row.get(name) for name in columns})
                 for name in columns:

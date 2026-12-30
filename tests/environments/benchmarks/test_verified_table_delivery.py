@@ -8,7 +8,7 @@ import pytest
 from environments.benchmarks.harness_product import demo
 from environments.benchmarks.harness_product.data_delivery import TableExportUnavailable, export_table
 from environments.benchmarks.harness_product.inputs import normalize
-from environments.benchmarks.harness_product.product import digest, run_case
+from environments.benchmarks.harness_product.product import archive_attachments, digest, run_case
 from harness.runtime.models import result_step, tool_step
 
 
@@ -89,3 +89,74 @@ async def test_unusable_verified_export_never_writes_csv(tmp_path, issue):
     assert not (tmp_path / "output.csv").exists()
     assert paths == {"wrong_verdict": [], "capped": [query_ref], "tampered": [query_ref, csv_ref],
                      "ragged": [query_ref, csv_ref]}[issue]
+
+
+def test_archive_only_published_html_linked_to_final_answer(tmp_path, monkeypatch):
+    source = tmp_path / "ledger.csv"
+    source.write_bytes(b"seats\n2\n7\n")
+    case = normalize("dacomp-da", {"task_id": "summary", "question": "Report the total seats with a chart and HTML brief.",
+                                  "files": [source.name]}, tmp_path)
+
+    def chart(ctx, title):
+        return tool_step(("charts.render", {"query_ref": demo.query_parts(ctx)[0], "title": title}))
+
+    def selected(ctx, name):
+        return re.findall(rf"^{name}_ref: (art_[a-f0-9]+)", demo.tool_text(ctx), re.M)[-1]
+
+    def write(ctx):
+        ref, period, _ = demo.query_parts(ctx)
+        return tool_step(("artifacts.write", {
+            "name": "analysis", "content": "## Question\nSeats?\n## Answer\nTotal **{{total}}**.\n## Evidence\n" + ref,
+            "number_refs": [{"label": "total", "query_ref": ref, "column": "seats", "row": 0, "period": period}],
+        }), ("reports.render", {"title": "Capacity brief", "sections": [
+            {"type": "chart", "chart_ref": selected(ctx, "chart")}, {"type": "table", "query_ref": ref}]}))
+
+    def submit(ctx):
+        step = demo.submit_analysis(ctx)
+        step.candidate.artifact_refs.update(chart=selected(ctx, "chart"), report=selected(ctx, "report"))
+        return step
+
+    def script(case, path):
+        return [tool_step(("data.connect", {"path": path, "name": "ledger"})),
+                tool_step(("data.query", {"sql": "SELECT 'current' AS period, SUM(seats) AS seats FROM ledger"})),
+                lambda ctx: chart(ctx, "Superseded"), lambda ctx: chart(ctx, "Final seats"), write, submit]
+
+    monkeypatch.setattr(demo, "analysis_steps", script)
+    out = tmp_path / "run"
+    result = asyncio.run(run_case(case, out, max_calls=6, retries=0, url=None, model_name="scripted", token_budget=65_000))
+    assert result["status"] == "delivered", result
+    markdown = (out / "report.md").read_text(encoding="utf-8")
+    assert "**9<!-- da-ref:" in markdown and " -->**" in markdown
+    assert "{{total}}" not in markdown
+    assert (out / "answer.txt").read_text(encoding="utf-8") == "Total **9**."
+    attachments = result["receipt"]["attachments"]
+    assert sorted(row["kind"] for row in attachments) == ["chart", "report"]
+    assert len(list(out.glob("*.html"))) == 2
+    for row in attachments:
+        query_ref, = row["query_refs"]
+        html = (out / row["file"]).read_bytes()
+        assert row["status"] == "archived" and row["sha256"] == digest(html)
+        assert query_ref in markdown and b"Final seats" in html and b"Superseded" not in html
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("denied", ["listing", "view", "corrupt"])
+async def test_archive_never_falls_back_to_raw_attachment(tmp_path, denied):
+    chart = "art_" + "a" * 32
+    task = {"result_ref": "result", "verification": [{"status": "passed", "result_ref": "result", "checks": [
+        {"id": "chart_provenance", "status": "passed", "evidence_refs": [chart]}]}]}
+
+    def handle(request):
+        if request.url.path == "/items":
+            if denied == "listing":
+                return httpx.Response(403)
+            return httpx.Response(200, json={"items": [{"id": chart, "kind": "chart", "verified_html_hash": "sha256:bad"}]})
+        assert request.url.path == f"/items/{chart}/view"
+        return httpx.Response(403 if denied == "view" else 200, content=b"unverified",
+                              headers={"content-type": "text/html", "x-content-hash": "sha256:bad"})
+
+    out = tmp_path / "archive"
+    out.mkdir()
+    async with httpx.AsyncClient(base_url="http://test", transport=httpx.MockTransport(handle)) as api:
+        entry, = await archive_attachments(api, None, "/items", task, out)
+    assert entry["status"] == "unavailable" and not list(out.iterdir())

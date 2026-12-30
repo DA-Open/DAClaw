@@ -53,9 +53,8 @@ jobs:
         run: |
           uv venv .venv --python 3.11
           source .venv/bin/activate
-          uv pip install -e ".[harness,dev]" "lark-oapi==1.5.3" "websockets==15.0.1"
-          # Legacy SQLite and Excel reads use these packages from the data extra.
-          uv pip install "pandas>=1.5.0,<3" "openpyxl>=3.1.0,<4"
+          # The science extra includes Matplotlib only on Python 3.12+. Test hexbin on 3.11 too.
+          uv pip install -e ".[harness,harness-science,dev]" "lark-oapi==1.5.3" "websockets==15.0.1" "matplotlib>=3.9,<4"
           python -c 'from importlib.metadata import version; print("openai=" + version("openai"))'
 
       - name: Check the migration head

@@ -27,9 +27,11 @@ from .base import (
     build_step,
     drop_none,
     history_tool_names,
-    model_usage,
+    sdk_failure,
     parse_args,
-    retryable_status,
+    request_output_cap,
+    reported_usage,
+    sdk_receipt,
     tool_schema,
 )
 from .config import ModelConfig, WireProtocol
@@ -77,7 +79,7 @@ class AnthropicMessagesAdapter:
         messages = parse(context.messages)
         names = ToolNames(context.tool_specs, history_tool_names(messages))
         system_parts = [m.content for m in messages if m.role == "system" and m.content]
-        max_tokens = cfg.max_output_tokens if max_output_tokens is None else max(1, min(cfg.max_output_tokens, max_output_tokens))
+        max_tokens = request_output_cap(cfg, max_output_tokens, "max_tokens")
         request: dict[str, Any] = {
             "model": cfg.model,
             "max_tokens": max_tokens,
@@ -95,10 +97,10 @@ class AnthropicMessagesAdapter:
                 for spec in context.tool_specs
             ]
         if cfg.thinking_budget_tokens:
-            budget = min(cfg.thinking_budget_tokens, max(max_tokens - 1, 1024))
+            budget = min(cfg.thinking_budget_tokens, cfg.extra_body.get("max_tokens", max_tokens) - 1)
+            if budget < 1024:
+                raise ModelError("Insufficient output budget for enabled thinking")
             request["thinking"] = {"type": "enabled", "budget_tokens": budget}
-            # Extended thinking needs max_tokens above the thinking budget.
-            request["max_tokens"] = max(max_tokens, budget + 1)
         elif cfg.temperature is not None:
             # Thinking mode does not accept a temperature.
             request["temperature"] = cfg.temperature
@@ -156,16 +158,10 @@ class AnthropicMessagesAdapter:
         try:
             response = await self._client.messages.create(**request)
         except anthropic.APIStatusError as exc:
-            raise ModelError(
-                f"model request failed with HTTP {exc.status_code}: {str(exc)[:300]}",
-                retryable=retryable_status(exc.status_code),
-                status_code=exc.status_code,
-                responded=True,
-            ) from exc
+            raise sdk_failure(PROTOCOL, exc) from None
         except anthropic.APIConnectionError as exc:
             raise ModelError(f"model request got no response: {str(exc)[:300]}", retryable=True, responded=False) from exc
-        if observation is not None:
-            observation.sdk_usage(response)
+        response = sdk_receipt(response, observation)
         return self.parse_response(response, names=names)
 
     def parse_response(self, response: Any, *, names: ToolNames | None = None) -> AssistantStep:
@@ -191,15 +187,12 @@ class AnthropicMessagesAdapter:
                         raw_args=raw_args if raw_args is not None else None,
                     )
                 )
-        usage = response.usage
-        input_tokens = (usage.input_tokens or 0) + (getattr(usage, "cache_read_input_tokens", 0) or 0)
-        input_tokens += getattr(usage, "cache_creation_input_tokens", 0) or 0
         return build_step(
             model=getattr(response, "model", None) or self.model,
             protocol=PROTOCOL,
             text="".join(text_parts),
             calls=calls,
-            usage=model_usage(input_tokens, usage.output_tokens),
+            usage=reported_usage(PROTOCOL, getattr(response, "usage", None)),
             reasoning="\n".join(t for t in thinking_parts if t) or None,
             native={"protocol": str(PROTOCOL), "stop_reason": response.stop_reason, "content": content},
             native_ref=getattr(response, "id", None),

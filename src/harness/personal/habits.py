@@ -227,7 +227,8 @@ class HabitDetector:
             if now - WINDOW <= record.created_at <= now:
                 _, text = await self.memory.read(scope, "harness", record.id)
                 body = BaselineBody.model_validate_json(text)
-                if not self._includes(scope, body.actor_id, pilot_only):
+                # A mixed analysis may be about the fit, even if just one SQL metric remains.
+                if body.science_outputs or not self._includes(scope, body.actor_id, pilot_only):
                     continue
                 actor = Actor(scope_id=scope, actor_id=body.actor_id)
                 if (pauses.intersection(pause_keys(scope, actor_id=body.actor_id))

@@ -165,7 +165,7 @@ python -m "$mod.personal_cli" smoke longmemeval --data "$bank/longmemeval" --out
 python -m "$mod.extended_cli" smoke tau2 --data "$bank/tau2" --out retail-check --limit 1
 ```
 
-- data_suites 的输入目录为 official。使用 solve、--case 和 --formal-gpt 才会调用正式产品模型，单题上限 12 次。AgenticDataBench 仅接单个 output.csv，要求已核验报告引用一个完整查询，导出后检查 SHA-256。grade 另进程运行，须清除模型环境变量。命令行和正式工作台可用 DARA_METRIC_PYTHON 指向已装 pandas、NumPy、SciPy 的独立 Python 可执行文件绝对路径。工作台只将它传给 AgenticDataBench 的评分进程。未指定时使用服务自带的依赖。如依赖缺失或路径无效，仍可生成 CSV，标记待评。仅解析白名单字面参数，使用固定上游 compare_csv。DAComp-DA 导出 Markdown 与任务记录。图表打包与官方 rubric、GSB 评分还要独立核对。
+- data_suites 的输入目录为 official。使用 solve、--case 和 --formal-gpt 才会调用正式产品模型，单题上限 12 次。AgenticDataBench 支持单个 output.csv 或按题目声明顺序提交的 2 至 4 个 CSV（封装为 tables.json）。每张表引用一个经核验的完整查询，导出后检查 SHA-256。正式工作台在 assessment.detail 中显示单表原始分或多表平均分，所有表满分才算整题通过。旧单表回执缺少原始分时只保留原判定。grade 另进程运行，须清除模型环境变量。命令行和正式工作台可用 DARA_METRIC_PYTHON 指向已装 pandas、NumPy、SciPy 的独立 Python 可执行文件绝对路径。工作台只将它传给 AgenticDataBench 的评分进程。未指定时使用服务自带的依赖。如依赖缺失或路径无效，仍可生成 CSV，标记待评。仅解析白名单字面参数，使用固定上游 compare_csv。DAComp-DA 导出 Markdown 与任务记录。图表打包与官方 rubric、GSB 评分还要独立核对。
 - MiuLifeBench Lite 使用 Node 24 和固定源码 0ff9685a。smoke 通过真实模拟器查店、回读商品，使用脚本模型，禁用外部裁判。solve、grade 均要求 --formal-gpt，且官方模拟用户和裁判使用独立 PA_LLM_API_KEY。控制台退出状态、done 和任务实际成功必须分开看。工具选择有独立上限，模拟用户与评分调用另计。未接通正式运行时不启动付费。
 - personal_cli 覆盖 longmemeval、memoryagentbench、mempabench、personamem-v3、pare、halo。extended_cli 覆盖 longmemeval-v2、agentabstain、tau2、dabstep、dv-world、bird-interact。使用各自同名题库目录。只有具备完整协议的入口才允许 formal。smoke 得到的组件分、官方历史回放、负对照与模型成绩分开保存。
 - 共享路径包括普通项目连接、对话、记忆和计划任务。协调器使用同一逐步决策循环。每天使用 Dara 不会加载模拟世界、裁判或官方金标。评测不取得真实账号的外部应用权限。网页付费目录仍限原有固定任务，批量和额外 CLI 的能力不会自动发布到网页。
@@ -195,13 +195,21 @@ BANK 指 Dara-Benchmarks 根目录。任何单题通过都不等于整个题库�
 - 回读时先检查任务状态，再查 `result.grading`、`result.assessment` 与提交摘要。`sample` 也可能有单题判分。局部核验、待评或没有提交的结果须单列。旧回执可能没有 `result.build` 或用量信息，不能推断版本或填零。
 - Spider 2.0 的固定样本需要 `official/spider2/replay` 的 SQLite 副本、固定评估器和参考结果才能比对实际查询结果。缺少这些材料时最多验证编译。DataSciBench 需 `DARA_EVAL_DATASCI_RUNTIME=wsl-ubuntu-docker` 和对应的隔离环境才能评测候选函数。
 
+### 按题选择的材料与判分
+
+- DataAgentBench 根据网站任务清单与固定版本的数据源发现可选题。SQLite、DuckDB 和符合受限导出格式的 PostgreSQL 使用同一项目分析入口。仅将校验后的单表快照按原字节作为 `.pgdump` 传入。不会执行原始 SQL，也不要求本机启动 PostgreSQL。问题和数据说明随任务交给模型，上游验证器与参考数据留在评分端。
+- Spider2-Lite 的旧快照沿用 `replay/`，独立快照位于 `replay/<task>/`。每题单独核对数据库、评估器、比较配置和输出文件摘要。模型只拿到题目及允许的表定义。只有绑定到该题的提交在 SQLite 副本上执行并完成上游输出比较，才算任务评分。编译通过单列为组件核验。
+- DataSciBench 逐题锁定提示、上游测试与指标。全部执行且满足该题要求才算组件通过。隔离环境缺失、超出支持语法、运行异常、超时与截断均保留交卷并注明未计分原因，不能据此计算整套得分。
+
 正式桌面包内附适配代码和 Git 提交标记。本地未提交预览使用快照摘要。容器如需运行付费研究，构建时从固定的干净检出传 --build-arg DARA_EVAL_REVISION=$(git rev-parse HEAD)。题库、模拟器、模型凭据和外部评分服务另行配置，均不打包。`DARA_EVAL_FORMAL_MAX_RUNS` 限制同一部署数据库累计受理的正式任务数，所有账号共享，默认 2，允许 1 到 20。取消和失败仍计入。模型请求上限按套件区分。Gaia2 需要 DARA_EVAL_GAIA2_PYTHON 与 DARA_EVAL_GAIA2_CLOCK，MiuLife 使用 DARA_EVAL_NODE，PARE、HALO、tau2 各需 DARA_EVAL_PARE_PYTHON、DARA_EVAL_HALO_PYTHON、DARA_EVAL_TAU2_PYTHON。产品 Worker 处理被测助手的决策，模拟环境和外部裁判独立运行。题目、输入版本、实际调用、答复、独立评分和缺失条件应分别记录。
 
 ### 0.2.14 复核
 
 运行状态、单题结果、组件结果和独立复核分别记录。版本锁定的分析任务可在用户要求完整 CSV 时传 `full_csv=true`。最多 50,000 行且至多 5 MiB，任一超限均报错。常规查询仍最多保留 10,000 行，预览大小不随导出扩大。独立解析器需要同时更新。
 
-对已验证的 DAComp 固定英文纯文本报告，可单独执行以下命令。TRIAL 必须是含 sample.json 的正式单题原目录，NEW_DIR 必须不存在。BANK/official/dacomp-da 需要固定版本的 evaluation_suite 及题面。
+对已验证的 DAComp-DA 英文纯文本报告，可单独执行以下命令。TRIAL 是含 sample.json、run.json 和原始交付物的单题目录，NEW_DIR 必须不存在。BANK/official/dacomp-da 需保留原题面、对应 SQLite 和上游版本 027ccaf20f0d3743d9291fd575d9bc785a5fe3db 的 pinned.zip。旧版固定样例仍可用原来经摘要核对的分散文件。
+
+复评从回执确定题号，再核对产品输入、报告和已有证据。题面、评分表和参考报告来自单独校验的归档。分项上限无法解析或合计与公布总分不符时，在请求模型前停止。返回分数缺项或不自洽时保留原始记录，不生成诊断分。请勿把评分材料放进求解目录。
 
 ```text
 python -m environments.benchmarks.harness_product.report_judge --bank BANK/official/dacomp-da --trial TRIAL --out NEW_DIR --formal-gpt

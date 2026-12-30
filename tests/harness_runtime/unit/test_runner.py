@@ -1,5 +1,7 @@
 """AgentRunner loop (runtime/runner.py) with the scripted model and fakes."""
 
+import asyncio
+
 import httpx
 import pytest
 
@@ -342,6 +344,46 @@ async def test_deadline_stops_the_loop():
     assert outcome.status is TaskStatus.FAILED and outcome.error.code is ErrorCode.DEADLINE_EXCEEDED
 
 
+@pytest.mark.parametrize("reply", [write_draft(), result_step("late result")], ids=["write", "submit"])
+async def test_cancel_during_a_pending_model_call_blocks_the_returned_write(reply):
+    started, release = asyncio.Event(), asyncio.Event()
+    h = Harness([reply, result_step("unreachable")])
+    original = h.model.next_step
+
+    async def delayed(*args, **kwargs):
+        started.set()
+        await release.wait()
+        return await original(*args, **kwargs)
+
+    h.model.next_step = delayed
+    async with asyncio.timeout(10):
+        run = asyncio.create_task(h.run())
+        await started.wait()
+        try:
+            await h.repos.tasks.request_cancel("s1", h.task.id, "user", h.clock())
+        finally:
+            release.set()
+        outcome = await run
+    assert outcome.status is TaskStatus.CANCELLED
+    assert (await h.usage()).model_calls == 1
+    assert not await h.repos.actions.list_for_task(h.task.id)
+    assert not await h.repos.verifications.list_for_task(h.task.id)
+
+
+async def test_late_write_response_is_charged_once_and_never_dispatched():
+    h = Harness([], limits=Limits(timeout_sec=60))
+
+    def late(ctx):
+        h.clock.advance(61)
+        return write_draft()
+
+    h.model._script = [late, write_draft()]
+    outcome = await h.run()
+    assert outcome.error.code == ErrorCode.DEADLINE_EXCEEDED
+    assert (await h.usage()).model_calls == 1
+    assert not await h.repos.actions.list_for_task(h.task.id)
+
+
 async def test_lost_lease_raises_and_returns_nothing():
     h = Harness([write_draft(), result_step("x")])
     calls = {"n": 0}
@@ -440,7 +482,7 @@ async def test_measurement_uses_the_ledger_disposition_for_model_errors(details,
     assert metrics.native_usage.status == metrics.transport == "unknown"
 
 
-async def test_personal_chat_timeout_keeps_releasing_with_measurement(monkeypatch):
+async def test_personal_chat_timeout_reserves_with_or_without_measurement(monkeypatch):
     endpoint = "http://127.0.0.1:54321/v1"
     model = PersonalModel({"base_url": endpoint, "api_key": "test-key", "model": "test-chat"}, endpoint)
 
@@ -454,14 +496,19 @@ async def test_personal_chat_timeout_keeps_releasing_with_measurement(monkeypatc
         assert outcome.status is TaskStatus.FAILED and outcome.error.code is ErrorCode.MODEL_ERROR
         events = await h.events(EventType.MODEL_CALL)
         assert len(events) == 3
-        assert await h.usage() == Usage()
+        reserved = sum((Usage(model_calls=1, input_tokens=e.payload["sizes"]["est_tokens"],
+                              output_tokens=model.max_output_tokens)
+                        for e in await h.events(EventType.CONTEXT_BUILT)), Usage())
+        assert (await h.usage()) == reserved and reserved.model_calls == 3
+        assert not await h.repos.usage.open_reservations(h.task.id)
         if not enabled:
             assert all("measurement" not in event.payload for event in events)
             continue
         for event in events:
             metrics = event.payload["measurement"]
-            assert metrics["budget"]["status"] == "released"
-            assert metrics["budget"]["settled"] is None
+            assert metrics["budget"]["status"] == "settled"
+            assert metrics["budget"]["source"] == "reserved_on_no_response"
+            assert metrics["budget"]["settled"] == metrics["budget"]["reserved"]
             assert metrics["native_usage"] == {"status": "unknown", "protocol": "openai_chat", "fields": {}}
             assert metrics["native_usage_attribution"] == "unknown"
             transport = metrics["transport"]

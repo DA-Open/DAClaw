@@ -29,7 +29,10 @@ def skill_selection(skills, mode):
     return sorted(skills)
 
 
-def turn_allows_tool(selection, name):
+def turn_allows_tool(body, name):
+    if body.get("analysis_output") == "markdown" and name in {"charts.render", "reports.render"}:
+        return False
+    selection = body.get("skills")
     return selection is None or name != "charts.render" or "charts" in selection
 
 

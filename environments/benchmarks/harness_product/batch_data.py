@@ -12,7 +12,7 @@ from zipfile import BadZipFile, ZipFile
 
 from .batch_index import TaskIndex
 from .inputs import DATA_SUFFIXES, MAX_INPUT, identifier, required_text
-from .native_data_inputs import DS_REVIEWED_INPUTS, DS_SOURCE_SHA
+from .native_data_inputs import DS_REVIEWED_INPUTS, DS_SOURCE_SHA, database_source
 
 
 _DEV = "hf/data/tasks/dev.jsonl"
@@ -26,6 +26,7 @@ _LFS = b"version https://git-lfs.github.com/spec/v1"
 _reserved_name = getattr(ntpath, "isreserved", lambda name: PureWindowsPath(name).is_reserved())
 
 _PINS = {
+    "dacomp-da": {"pinned.zip": "9a14e695d6b9b531f50b7b16e1ced09449abae4dcfbb86f50299b8b4db0f6ebb"},
     "sheet": {"verified.zip": "217f73179be93137f0c56e33c926e2ac9501398b6db506d2f14c017912d06d1c"},
     "dabstep": {
         _DEV: "c1da755a6fe9cb538fc84719f51e1db0bff0190a1d6905767ac18c755e66a07b",
@@ -49,10 +50,6 @@ _PINS = {
     "spider2": {
         "spider2-lite.jsonl": "4ba48916576fbd60311a2478c6d4550b5d8cf3fcbc512457ea493b5941ca009d",
         "source.zip.part": "3ceb082135cca4c2a5257f04c6c9cd39b880e040c44f9a9a1341b3d1451105bc",
-        "replay/evaluate.py": "e93624e4ffa00e51c67bdee1d9e42b534630087cb453270c0dedc0c73e618480",
-        "replay/gold/spider2lite_eval.jsonl": "5113ddaea6107492c08a898241a9f69ec99b03bc60d014e9f0b12ec59fa28970",
-        "replay/gold-sha256.json": "d2f237593dcc91052e830b346c74c2fc1f809de0e5b53143aa103efa3c7081db",
-        "replay/Brazilian_E_Commerce.sqlite": "96d1becb02714d76ef1a728d8ca0de33e52acead1668abd5f7d8a73a45f6d0f3",
     },
 }
 
@@ -195,41 +192,83 @@ def _check_ids(rows, field):
         raise ValueError("duplicate question ID")
 
 
-def _agentic_inputs(root, row, hub, basename_matches):
+def _agentic_inputs(root, row, hub, basename_matches, *, snapshots=None):
     domain = _relative(row["domain"])
     base = PurePosixPath("hf/datasets") / domain
     names = row.get("data_sources")
     uses_hub = not names
+    notes = ()
     if uses_hub and domain.name == row["id"]:
         prefix = f"datasets/{domain}/"
         names = [entry["rfilename"][len(prefix):] for entry in hub if entry["rfilename"].startswith(prefix)]
-    if not names or len(names) > 12:
+    elif uses_hub and "data_sources" not in row:
+        # Only an explicit public database declaration can select a shared-domain input.
+        declared = re.match(r"^Based on the ([\w.-]+\.sqlite) database\b", row["question"], re.I)
+        if declared and sum(e["rfilename"] == f"datasets/{domain}/{declared[1]}" for e in hub) == 1:
+            names = [declared[1]]
+            docs = re.findall(r"[\w.-]+\.md\b", row["question"], re.I)
+            if docs:
+                if len(docs) != 1 or sum(e["rfilename"] == f"datasets/{domain}/{docs[0]}" for e in hub) != 1:
+                    raise ValueError("unresolved dataset documentation")
+                notes = ((base / _relative(docs[0])).as_posix(),)
+    if not isinstance(names, list) or not names or len(names) > 12:
         raise ValueError("incomplete file manifest")
     paths = []
     for name in names:
         source = _relative(name)
-        path = PurePosixPath("hf") / source if name.startswith("datasets/") else base / source
+        if name.startswith("datasets/"):
+            path = PurePosixPath("hf") / source
+        elif source.is_relative_to(domain):
+            path = PurePosixPath("hf/datasets") / source
+        else:
+            path = base / source
         if not path.is_relative_to(base):
             raise ValueError("input escapes its domain")
         try:
             _path(root, path.as_posix())
         except FileNotFoundError:
-            if "/" in name:
+            if uses_hub or "/" in name:
                 raise
             if base not in basename_matches:
                 basename_matches[base] = _basenames(root, base.as_posix())
             matches = basename_matches[base].get(name, ())
+            if not matches:
+                raise FileNotFoundError(name)
             if len(matches) != 1:
                 raise ValueError("ambiguous input basename")
             path = matches[0]
         paths.append(path)
-    sizes = [_path(root, path.as_posix()).stat().st_size for path in paths]
+    files = [_path(root, path.as_posix()) for path in paths]
+    sizes = [file.stat().st_size for file in files]
     if (len({p.name.casefold() for p in paths}) != len(paths)
             or any(p.suffix.lower() not in DATA_SUFFIXES or not re.fullmatch(r"[\w-][\w. -]{0,127}", p.name)
                    for p in paths)
             or not all(sizes) or sum(sizes) > MAX_INPUT):
         raise ValueError("unsupported input set")
-    return (("hf.json",) if uses_hub else ()) + tuple(p.as_posix() for p in paths)
+    for file, size in zip(files, sizes):
+        if size <= 1024:
+            with file.open("rb") as stream:
+                header = stream.read(1024)
+            if (header.startswith((_LFS + b"\n", _LFS + b"\r\n"))
+                    and re.search(rb"(?m)^oid sha256:[0-9a-f]{64}\r?$", header)
+                    and re.search(rb"(?m)^size [0-9]+\r?$", header)):
+                raise ValueError("unresolved Git LFS input")
+    if snapshots is not None:
+        from harness.tools.sqlite_snapshot import read_tables
+
+        # The product rejects mixed-type SQLite snapshots even when their headers are valid.
+        for path in paths:
+            if path.suffix.lower() in {".sqlite", ".sqlite3"}:
+                if path not in snapshots:
+                    try:
+                        read_tables(_path(root, path.as_posix()))
+                    except ValueError:
+                        snapshots[path] = False
+                    else:
+                        snapshots[path] = True
+                if not snapshots[path]:
+                    raise ValueError("unsupported SQLite snapshot")
+    return (("hf.json",) if uses_hub else ()) + notes + tuple(p.as_posix() for p in paths)
 
 
 def _basenames(root, relative):
@@ -253,8 +292,14 @@ def _safe_entry(path, *, directory):
     return True
 
 
-def _agentic(root):
-    from .data_suites import metric
+def agentic_checks(root):
+    checks = {}
+    _agentic(root.resolve(strict=True), checks=checks)
+    return checks
+
+
+def _agentic(root, *, checks=None):
+    from .data_suites import csv_metrics, export_question
 
     suite = "agenticdatabench"
     try:
@@ -266,19 +311,30 @@ def _agentic(root):
         rows = _lines(archive.read(_member(archive, base + "tasks/dev.jsonl")))
         _check_ids(rows, "id")
         _member(archive, base + "da_agent/evaluators/metrics/table.py")
-        tasks, basenames = {}, {}
+        tasks, basenames, snapshots = {}, {}, {}
         for row in rows:
             uid = row["id"]
-            if not _ID.fullmatch(uid) or row.get("output_file_name") != ["output.csv"] or row.get("post_process_func"):
+            if checks is not None:
+                checks[uid] = "unsupported_id"
+            if not _ID.fullmatch(uid):
                 continue
             try:
-                required_text(row["question"], "question")
-                gold, _ = metric(row)
-                _member(archive, base + f"gold/{uid}/{gold}")
-                paths = _agentic_inputs(root, row, hub, basenames)
+                stage = "unsupported_output_or_metric"
+                metrics = csv_metrics(row)
+                stage = "unavailable_reference"
+                for _, gold, _ in metrics:
+                    for name in gold if isinstance(gold, list) else [gold]:
+                        _member(archive, base + f"gold/{uid}/{name}")
+                stage = "unavailable_input"
+                paths = _agentic_inputs(root, row, hub, basenames, snapshots=snapshots)
+                export_question(row, [_path(root, p) for p in paths if p != "hf.json"])
             except _UNAVAILABLE:
+                if checks is not None:
+                    checks[uid] = stage
                 continue
             _add_task(tasks, uid, paths)
+            if checks is not None:
+                checks[uid] = "input_admitted"
     return _index(suite, tasks, len(rows), ("source.zip",), tasks, _PINS[suite])
 
 
@@ -344,19 +400,25 @@ def _dataagent_sources(root, archive, prefix, directory, yaml_reader):
         spec = yaml_reader(archive.read(_member(archive, prefix + directory + "/db_config.yaml")))["db_clients"]
         if not 0 < len(spec) <= 12:
             return None
-        assets, names = {}, set()
+        assets, names, dumps = {}, set(), []
         for client in spec.values():
-            kind = client["db_type"]
-            if kind not in ("sqlite", "duckdb"):
+            relative, label = database_source(client)
+            name = f"{directory}/{_relative(relative)}"
+            path, size, digest = _lfs_source(root, archive, prefix, name)
+            if label.casefold() in names or not 0 < size <= MAX_INPUT:
                 return None
-            relative = _relative(client["db_path"])
-            label = relative.stem.casefold() + "." + kind
-            path, size, digest = _lfs_source(root, archive, prefix, f"{directory}/{relative}")
-            if label in names or size > MAX_INPUT:
-                return None
-            names.add(label)
+            names.add(label.casefold())
             if path:
                 assets[path] = digest
+            if label.endswith(".pgdump"):
+                dumps.append((path, prefix + name))
+        # Validate once per eligible database family, before advertising its tasks.
+        _verify(root, assets)
+        for path, name in dumps:
+            from harness.tools.postgres_snapshot import read_snapshot
+
+            with (_path(root, path).open("rb") if path else archive.open(name)) as source:
+                read_snapshot(source.read(MAX_INPUT + 1))
         return assets
     except _UNAVAILABLE:
         return None
@@ -392,18 +454,24 @@ def _reviewed_dsbench(root):
     suite = "dsbench"
     with _archive(root, suite) as archive:
         rows = _lines(archive.read(_member(archive, _rooted(archive) + "data_analysis/data.json")))
-    return _index(suite, DS_REVIEWED_INPUTS, sum(len(row["questions"]) for row in rows),
+    present = {f"{row['id']}/{q}" for row in rows for q in row["questions"]}
+    reviewed = tuple(uid for uid in DS_REVIEWED_INPUTS if uid in present)
+    return _index(suite, reviewed, sum(len(row["questions"]) for row in rows),
                   ("source.zip",), pins=_PINS[suite])
 
 
 def _datasci(root):
+    from .native_data_components import DATA_SCI_CASES
+
     suite = "datascibench"
     with _archive(root, suite) as archive:
         prefix = _rooted(archive)
         total = sum(bool(re.fullmatch(re.escape(prefix) + r"data/[^/]+/prompt.json", name))
                     for name in archive.namelist())
-        _member(archive, prefix + "metric/bcb1089/metric.yaml")
-    return _index(suite, ("bcb1089",), total, ("source.zip",), pins=_PINS[suite])
+        for case in DATA_SCI_CASES:
+            _member(archive, prefix + f"data/{case}/prompt.json")
+            _member(archive, prefix + f"metric/{case}/metric.yaml")
+    return _index(suite, DATA_SCI_CASES, total, ("source.zip",), pins=_PINS[suite])
 
 
 def _dataclaw(root):
@@ -472,17 +540,30 @@ def _bird(root):
 
 
 def _spider(root):
+    from .sql_benchmark_replay import SPIDER_EVALUATOR_SHA, SPIDER_REPLAYS, SPIDER_STANDARD_SHA
+
     suite = "spider2"
     pins = dict(_PINS[suite])
     files = ("spider2-lite.jsonl", "source.zip.part")
     _verify(root, pins)
-    gold = _json(root, "replay/gold-sha256.json")["cases"]["local028"]
-    references = {f"replay/gold/exec_result/{name}": digest for name, digest in gold.items()}
-    _verify(root, references)
-    pins.update(references)
-    total = sum(row["instance_id"].startswith("local") for row in _lines(_bytes(root, files[0])))
-    return _index(suite, ("local028",), total, files,
-                  {"local028": tuple(name for name in pins if name.startswith("replay/"))}, pins)
+    dbs = {r["instance_id"]: r["db"] for r in _lines(_bytes(root, files[0])) if r["instance_id"].startswith("local")}
+    tasks = {}
+    for case, (prefix, database, db_hash, manifest_hash) in SPIDER_REPLAYS.items():
+        manifest = f"{prefix}/gold-sha256.json"
+        if database != f"{dbs.get(case)}.sqlite" or not (root / manifest).is_file():
+            continue
+        package = {manifest: manifest_hash, f"{prefix}/{database}": db_hash,
+                   f"{prefix}/evaluate.py": SPIDER_EVALUATOR_SHA, f"{prefix}/gold/spider2lite_eval.jsonl": SPIDER_STANDARD_SHA}
+        try:
+            _verify(root, package)
+            gold = _json(root, manifest)["cases"][case]
+            references = {f"{prefix}/gold/exec_result/{name}": digest for name, digest in gold.items()}
+            _verify(root, references)
+        except (OSError, ValueError):
+            continue
+        pins.update(package | references)
+        tasks[case] = (*package, *references)
+    return _index(suite, tasks, len(dbs), files, tasks, pins, reason="缺少完整且核验通过的 SQLite 回放材料。")
 
 
 _UNAVAILABLE = (OSError, ValueError, KeyError, IndexError, TypeError, SyntaxError, BadZipFile)

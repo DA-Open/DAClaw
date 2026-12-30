@@ -429,3 +429,10 @@ async def test_owned_sdk_protocol_preserves_raw_usage_presence_and_types(monkeyp
     assert attempt["native_usage"]["protocol"] == protocol
     fields = attempt["native_usage"]["fields"]
     assert {field: fields[field] for field in expected} == expected
+    if protocol == "anthropic_messages":
+        budget = measurement["budget"]
+        if case == "presence":
+            assert budget["source"] == "adapter_usage"
+            assert budget["settled"]["input_tokens"] == reply["usage"]["input_tokens"] + 20
+        else:
+            assert budget["source"] == "reserved_on_missing_usage"

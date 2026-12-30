@@ -7,9 +7,10 @@ import stat
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from ..contracts import Actor, AgentRole, Event, EventType, IdempotencyConflict, NotFound, RunLane, utcnow
-from ..tools.connectors.data import MAX_SOURCE_BYTES, _SUFFIXES
+from ..contracts import Actor, AgentRole, Event, EventType, IdempotencyConflict, NotFound, RunLane, TriggerType, utcnow
+from ..tools.connectors.data import MAX_SOURCE_BYTES, _SUFFIXES, file_digest
 from .analysis_types import SourceChangedEvent, VERSION_SOURCE
+from ..capabilities.analysis import is_dialogue_analysis
 
 
 class DatasetVersions:
@@ -117,7 +118,115 @@ class DatasetVersions:
         if (task.agent_role is AgentRole.MAIN and task.run_lane is RunLane.FOREGROUND
                 and task.subscription_id is None and task.request_key.startswith(("dialogue:", "project-preview:"))):
             actor = Actor(scope_id=task.scope_id, actor_id=task.actor_id)
-        return await self.resolve_read(task.scope_id, value, task.agent_role, foreground_actor=actor)
+        path = await self.resolve_read(task.scope_id, value, task.agent_role, foreground_actor=actor)
+        if (task.capability_ref == "data_card@1" and task.subscription_id
+                and task.subject_ref == str(path) == str(value) and not path.is_relative_to(self.root)):
+            from .data_cards import card_binding, versioned_card_event
+
+            sub = await self.subscriptions.get(task.scope_id, task.subscription_id)
+            if card_binding(sub):
+                event = await self.subscriptions.event(task.scope_id, task.trigger_ref)
+                if (sub.owner_id != task.actor_id or sub.status != "active" or sub.subject_ref != task.subject_ref
+                        or sub.resources != [task.subject_ref] or not versioned_card_event(event)
+                        or event.subject_ref != task.subject_ref or event.payload.get("lineage")):
+                    raise PermissionError("invalid project overview binding")
+                return await self._directory_snapshot(task.scope_id, path, event)
+        if (actor and is_dialogue_analysis(task)
+                and task.trigger_type is TriggerType.USER and task.conversation_id and task.input_refs
+                and not Path(value).is_relative_to(self.root)):
+            return await self._selected_directory_version(task, value, path)
+        return path
+
+    async def expected_version_digest(self, task, physical: Path) -> str | None:
+        if task.capability_ref == "data_card@1":
+            from .data_cards import versioned_card_event
+
+            event = await self.subscriptions.event(task.scope_id, task.trigger_ref)
+            if not versioned_card_event(event):
+                return None
+            if event.subject_ref != task.subject_ref:
+                raise PermissionError("overview source changed")
+        else:
+            refs = task.input_refs
+            events = [ref for file, ref in zip(refs[::2], refs[1::2]) if file == f"file:{physical}"]
+            if len(refs) % 2 or len(events) != 1 or not events[0].startswith("dataset-version:"):
+                raise PermissionError("file is not bound to one selected version")
+            event = await self.subscriptions.event(task.scope_id, events[0].removeprefix("dataset-version:"))
+        sha = event.payload.get("sha256")
+        if (event.source != VERSION_SOURCE or event.type is not EventType.EXTERNAL
+                or event.payload.get("version_path") != str(physical)
+                or not isinstance(sha, str) or not re.fullmatch(r"[a-f0-9]{64}", sha)):
+            raise PermissionError("invalid selected version")
+        return sha
+
+    async def _selected_directory_version(self, task, value, path):
+        # Resolve by the accepted event, never by basename, file contents or the latest revision alone.
+        refs = task.input_refs
+        scope = task.scope_id
+        selected = None
+        if len(refs) % 2:
+            raise PermissionError("unpaired dataset version")
+        for file, ref in zip(refs[::2], refs[1::2]):
+            if not ref.startswith("dataset-version:"):
+                raise PermissionError("invalid dataset version reference")
+            try:
+                event = await self.subscriptions.event(scope, ref.removeprefix("dataset-version:"))
+            except NotFound as exc:
+                raise PermissionError("selected dataset version is unavailable") from exc
+            if (event.source != VERSION_SOURCE or event.type is not EventType.EXTERNAL
+                    or file != f"file:{event.payload.get('version_path')}"):
+                raise PermissionError("dataset version does not match its file")
+            if event.payload.get("lineage") or event.subject_ref not in (str(value), str(path)):
+                continue
+            if selected or str(value) != str(path):
+                raise PermissionError("ambiguous dataset alias")
+            selected = event
+        if selected is None:
+            return path
+        return await self._directory_snapshot(scope, path, selected)
+
+    async def _directory_snapshot(self, scope, path, selected):
+        payload = selected.payload
+        sha = payload.get("sha256")
+        if (payload.get("path") != str(path) or path.suffix.lower() not in _SUFFIXES
+                or not isinstance(sha, str) or not re.fullmatch(r"[a-f0-9]{64}", sha)):
+            raise PermissionError("invalid directory version")
+        self._authorize(scope, path)
+        physical = self._destination(scope, path, sha)
+        if payload.get("version_path") != str(physical):
+            raise PermissionError("selected file does not match its registration")
+
+        def same_event_except_processed_at(other):
+            return other is not None and other.model_copy(update={"processed_at": selected.processed_at}) == selected
+
+        async def verify_registration():
+            registered = await self.subscriptions.version_registration(scope, str(physical))
+            current = await self.subscriptions.current_versions(scope, [str(path)])
+            if not same_event_except_processed_at(registered) or not same_event_except_processed_at(current.get(str(path))):
+                raise PermissionError("selected dataset version is no longer current")
+
+        self._authorize(scope, physical)
+        await verify_registration()
+        try:
+            before = physical.lstat()
+            if (not stat.S_ISREG(before.st_mode) or before.st_size != payload.get("size_bytes")
+                    or before.st_size > MAX_SOURCE_BYTES or await asyncio.to_thread(file_digest, physical) != sha):
+                raise PermissionError("selected dataset bytes changed")
+            # Hashing yields to other tasks. Recheck the binding and both grants
+            # before accepting the bytes, including a replacement of equal size.
+            await verify_registration()
+            self._authorize(scope, path)
+            self._authorize(scope, physical)
+            after = physical.lstat()
+            if (not os.path.samestat(before, after) or before.st_size != after.st_size
+                    or before.st_mtime_ns != after.st_mtime_ns or before.st_ctime_ns != after.st_ctime_ns
+                    or path.resolve() != path or physical.resolve() != physical):
+                raise PermissionError("selected dataset changed while reading")
+        except PermissionError:
+            raise
+        except OSError as exc:
+            raise PermissionError("selected dataset version is unavailable") from exc
+        return physical
 
     async def derived_list(self, scope_id, role):
         rows = []
@@ -210,7 +319,7 @@ class DatasetVersions:
         path = Path(source_path).expanduser().resolve()
         self._authorize(scope_id, path)
         if path.is_relative_to(self.root) or path.suffix.lower() not in _SUFFIXES or not path.is_file():
-            raise ValueError("source_path must name a preconfigured CSV, TSV, XLSX, Parquet or DuckDB dataset")
+            raise ValueError("source_path must name a preconfigured dataset with a supported file type")
         return path
 
     def _destination(self, scope_id, source, name):

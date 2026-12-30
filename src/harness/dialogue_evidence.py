@@ -87,10 +87,10 @@ async def analysis_evidence(dialogue, actor, task, body, verification, *, detail
         for alias, path in pipeline["sources"].items():
             version = manifest["lineage"]["input_versions"][path]
             name = await _source_name(dialogue, path)
-            worksheet = pipeline.get("worksheets", {}).get(alias)
-            if worksheet:
-                name = f"{name} / {redact_text(worksheet)}"
-            identity = (path, version["revision"], worksheet) if worksheet else (path, version["revision"])
+            selection = pipeline.get("worksheets", {}).get(alias) or pipeline.get("database_tables", {}).get(alias)
+            if selection:
+                name = f"{name} / {redact_text(selection)}"
+            identity = (path, version["revision"], selection) if selection else (path, version["revision"])
             if identity not in seen_versions:
                 sample = manifest["output"].get("source_samples", {}).get(alias)
                 sources.append({"name": name, "revision": version["revision"],

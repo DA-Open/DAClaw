@@ -90,7 +90,8 @@ def _section_of(index: int, message: dict[str, Any], brief_index: int | None) ->
 def measure(messages: Sequence[dict[str, Any]], tools: Iterable[ToolSpec] = ()) -> ContextSizes:
     """Split one model input into sections and size each one."""
     brief_index = next(
-        (i for i, m in enumerate(messages) if m.get("role") == "user" and not m.get("kind")),
+        (i for i, m in enumerate(messages) if m.get("role") == "user"
+         and (not m.get("kind") or m["kind"].startswith("selected_inputs_"))),
         None,
     )
     chars: dict[str, int] = {}

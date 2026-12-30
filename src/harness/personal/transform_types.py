@@ -34,13 +34,33 @@ class TransformArguments(BaseModel):
     models: list[TransformModel] = Field(min_length=1, max_length=16)
     output_model: str = Field(pattern=NAME)
     worksheets: dict[str, str] = Field(default_factory=dict, max_length=12, exclude_if=lambda value: not value)
+    database_tables: dict[str, str] = Field(default_factory=dict, max_length=12, exclude_if=lambda value: not value)
 
     @model_validator(mode="after")
-    def validate_worksheets(self):
+    def validate_source_selections(self):
         if any(alias not in self.sources or not title or len(title) > 128
                for alias, title in self.worksheets.items()):
             raise ValueError("worksheets must map declared source aliases to exact nonempty worksheet titles")
+        if self.worksheets.keys() & self.database_tables.keys() or any(
+            alias not in self.sources or not table or len(table) > 512 for alias, table in self.database_tables.items()
+        ):
+            raise ValueError("database_tables must map distinct source aliases to exact database table names")
         return self
+
+    def check_bindings(self, inputs):
+        selections = {}
+        for alias, item in inputs.items():
+            path = Path(item["path"])
+            suffix = path.suffix.lower()
+            if alias in self.worksheets and suffix != ".xlsx":
+                raise ValueError("worksheet selection requires a registered XLSX input")
+            if alias in self.database_tables and suffix not in (".sqlite", ".sqlite3", ".duckdb", ".ddb", ".pgdump"):
+                raise ValueError("database table selection requires a registered SQLite or DuckDB input")
+            selected = self.worksheets.get(alias) or self.database_tables.get(alias)
+            seen = selections.setdefault(path, set())
+            if seen and (selected is None or None in seen or selected in seen):
+                raise ValueError("a repeated input must name a different explicit worksheet or table for each alias")
+            seen.add(selected)
 
 
 class TransformModel(BaseModel):

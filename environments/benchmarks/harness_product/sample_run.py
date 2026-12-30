@@ -40,12 +40,14 @@ async def _report(suite, bank, out, spec):
     row = data_suites.questions(root, suite)[spec.task]
     case = data_suites.prepare(root, suite, row)
     if suite == "agenticdatabench":
-        data_suites.metric(row)
+        data_suites.csv_metrics(row)
     out.mkdir()
     result = await run_case(case, out / "product", max_calls=spec.calls, retries=0, url=None,
                             model_name=FORMAL_MODEL, formal_gpt=True, token_budget=96000, time_budget=210)
     result.update(suite=suite, case=spec.task, denominator=1)
     write_json(out / "run.json", result)
+    if case.csv_files:
+        return result["adapter_calls"], result["status"] == "delivered", "product/tables.json"
     return result["adapter_calls"], result["status"] == "delivered", (
         "product/output.csv" if suite == "agenticdatabench" else "product/report.md")
 
@@ -223,6 +225,11 @@ async def run(suite, bank, target, *, case_id=None):
                    failure_code=None if ok else _failure_code(out, calls, spec.calls),
                    model_calls=calls, elapsed_seconds=round(time.monotonic()-start, 3),
                    verified=bool(ok), evidence=artifact, submission_sha256=digest(data) if ok else None)
+    if ok and suite in {"agenticdatabench", "dacomp-da"} and (out / "run.json").is_file():
+        # Anchor only the private archive digest. The declared submission stays unchanged.
+        evidence = (read(out / "run.json").get("receipt") or {}).get("analysis_evidence")
+        if evidence:
+            receipt["analysis_evidence"] = evidence
     if suite in ("tau2", "pare", "halo"):
         audit = read(out / "audit.json")
         receipt["product_worker"] = bool(audit.get("worker_turns")) and audit.get("product_worker") is True

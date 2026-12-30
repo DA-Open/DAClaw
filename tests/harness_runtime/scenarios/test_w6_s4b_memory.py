@@ -57,9 +57,9 @@ async def post(api, path, key, goal, *, version=5, enabled=True, brief=False):
     return response.json()
 
 
-def result(ctx, intent=None, refs=()):
+def result(ctx, intent=None, refs=(), *, evidence=None):
     fields = {"summary": "Analysis is ready.", "artifacts": {"analysis": written_artifact(ctx)},
-              "evidence": query_refs(ctx)}
+              "evidence": query_refs(ctx) if evidence is None else evidence}
     if intent is not None:
         fields.update(time_intent=intent, memory_refs=list(refs))
     candidate = _candidate_from_submit(ToolCallPart(id="submit", name="submit_result", args=fields))

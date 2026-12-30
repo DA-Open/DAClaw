@@ -40,6 +40,34 @@ def test_compaction_keeps_successful_query_and_unsolved_error_pairs():
     assert _compact_superseded_query_errors(after) is None
 
 
+def test_compress_complete_failed_sql_batches_only():
+    def batch(keys, *, error):
+        calls = [msg.ToolCallPart(id=key, name="data.query") for key in keys]
+        return [msg.Message(role="assistant", tool_calls=calls).to_dict(),
+                *(msg.tool_result(key, "data.query", key, is_error=error) for key in keys)]
+
+    def plan(text):
+        return msg.user(text, kind="analysis_plan")
+
+    prefix = [msg.system("Rules"), msg.user("Do both analyses"), plan("Track both")]
+    failed = batch("ab", error=True)
+    verified = batch("cd", error=False)
+    pending = batch("e", error=True)
+    before = prefix + failed + [plan("Two retries")] + verified + [plan("Review")] + pending
+    after = _compact_superseded_query_errors(before)
+    assert after[:-1] == prefix + verified + [plan("Review")] + pending
+    assert after[-1]["kind"] == "superseded_query_history"
+    assert _compact_superseded_query_errors(after) is None
+    assert _compact_superseded_query_errors(prefix + failed + batch("c", error=False)) is None
+    for keep in (
+        failed[:2], [failed[0], failed[2], failed[1]],
+        [failed[0], failed[1], failed[2] | {"is_error": False}],
+        [failed[0] | {"content": "[goals 1;2]"}, *failed[1:]],
+        [failed[0], failed[1], failed[2] | {"name": "artifacts.write"}],
+    ):
+        assert _compact_superseded_query_errors(prefix + keep + verified) is None
+
+
 def test_two_source_worker_recovers_and_exports_unicode_group_totals(tmp_path, monkeypatch):
     (tmp_path / "accounts.csv").write_text("account_id,label\n1,Αθήνα\n2,ΑΘΉΝΑ\n3,北京\n", encoding="utf-8")
     (tmp_path / "ledger.csv").write_text("entry_id,account_id,amount\n10,1,5\n11,2,7\n12,3,9\n", encoding="utf-8")

@@ -190,6 +190,34 @@ def _looks_numeric(v: "object") -> bool:
         return False
 
 
+def materialize_sqlite_table(con: duckdb.DuckDBPyConnection, name: str, table: Any) -> None:
+    """Share a validated table across the cursors of this in-memory database."""
+    quoted = name.replace('"', '""')
+    staging = f"_tmp_{name}"
+    con.register(staging, table)
+    try:
+        con.execute(f'CREATE TABLE "{quoted}" AS SELECT * FROM "_tmp_{quoted}"')
+    finally:
+        con.unregister(staging)
+
+
+def map_query_cursors(con, sql_list, execute):
+    """One private cursor per read on the same catalog. Keep input order."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _one(sql):
+        cur = con.cursor()
+        try:
+            return execute(cur, sql)
+        finally:
+            cur.close()
+
+    if not sql_list:
+        return []
+    with ThreadPoolExecutor(max_workers=min(len(sql_list), 8)) as ex:
+        return list(ex.map(_one, sql_list))
+
+
 class DataEngine:
     """A DuckDB connection with helpers to attach heterogeneous sources."""
 
@@ -387,11 +415,7 @@ class DataEngine:
                 quoted_table = tbl.replace('"', '""')
                 df = pd.read_sql_query(f'SELECT * FROM "{quoted_table}"', conn)
                 tname = self._reserve_table(tbl)
-                self.con.register(f"_tmp_{tname}", df)
-                self.con.execute(
-                    f"CREATE OR REPLACE TABLE {tname} AS SELECT * FROM _tmp_{tname}"
-                )
-                self.con.unregister(f"_tmp_{tname}")
+                materialize_sqlite_table(self.con, tname, df)
                 tables.append(tname)
             return tables
         finally:
@@ -646,8 +670,6 @@ class DataEngine:
         Persistence into the AnalysisRun is the caller's job and must happen
         serially after this returns (the run manifest is not thread-safe).
         """
-        from concurrent.futures import ThreadPoolExecutor
-
         sql_list = [str(s) for s in sqls]
         for sql in sql_list:
             if not _is_readonly(sql):
@@ -655,12 +677,9 @@ class DataEngine:
                     "Only read-only queries can run in parallel (SELECT / WITH / "
                     "DESCRIBE / SHOW / PRAGMA / EXPLAIN)."
                 )
-        if not sql_list:
-            return []
 
-        def _one(sql: str) -> "ResultTable":
+        def _one(cur, sql: str) -> "ResultTable":
             t0 = time.perf_counter()
-            cur = self.con.cursor()  # independent connection, shared catalog
             try:
                 cur.execute(sql)
                 description = cur.description or []
@@ -668,11 +687,6 @@ class DataEngine:
                 rows = cur.fetchmany(max_rows)
             except Exception as exc:
                 raise DataEngineError(f"Query failed: {exc}") from exc
-            finally:
-                try:
-                    cur.close()
-                except Exception:
-                    pass
             norm_rows = [[_json_safe(v) for v in row] for row in rows]
             elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
             null_counts: Dict[str, int] = {}
@@ -687,9 +701,7 @@ class DataEngine:
                 stats={"elapsed_ms": elapsed_ms, "null_counts": null_counts},
             )
 
-        workers = min(len(sql_list), 8)
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            return list(ex.map(_one, sql_list))
+        return map_query_cursors(self.con, sql_list, _one)
 
     def profile_table(
         self, table: str, *, sample_rows: int = 10

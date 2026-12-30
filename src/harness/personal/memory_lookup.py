@@ -8,18 +8,23 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
+from ..capabilities.analysis import ANALYSIS_V5, VERSIONED_ANALYSIS, analysis_pack, is_dialogue_analysis
 from ..contracts import (
-    Acceptance, Actor, AgentRole, CheckResult, FeatureFlags, MemoryKind, MemoryRecord, MemoryStatus, NotFound, Task, TaskStatus,
-    canonical_hash,
+    Actor, AgentRole, CheckResult, FeatureFlags, MemoryKind, MemoryRecord, MemoryStatus, NotFound, Task, TaskStatus,
+    RunLane, TriggerType, canonical_hash,
 )
 from ..storage.memory_store import is_current
 from .analysis_types import BaselineBody
 
-ANALYSIS_V4 = "data_analysis@4"
-ANALYSIS_V5 = "data_analysis@5"
-VERSIONED_ANALYSIS = frozenset({ANALYSIS_V4, ANALYSIS_V5})
-MAIN_MEMORY_TOOLS = frozenset({"memory.search", "memory.read"})
 MAIN_MEMORY_KINDS = frozenset({MemoryKind.FACT, MemoryKind.ANALYSIS})
+PROJECT_RULE = "project-rule:"
+
+
+def rule_scope(project_id, source_ids):
+    # Stable over version replacement, deliberately broken by unbinding or changing tables.
+    return PROJECT_RULE + canonical_hash([project_id, sorted(source_ids)])
+
+
 MEMORY_REF_PATTERN = r"^memory:(mem_[0-9a-f]{32})@([1-9][0-9]{0,18})$"
 _MEMORY_REF = re.compile(MEMORY_REF_PATTERN)
 
@@ -29,24 +34,6 @@ def memory_coordinates(ref: str) -> tuple[str, int]:
     if match is None:
         raise NotFound("memory not found")
     return match[1], int(match[2])
-
-
-def analysis_pack(ref: str, role: str, flags: FeatureFlags) -> str:
-    if ref == ANALYSIS_V5 and (role != AgentRole.MAIN or not flags.main_memory_lookup):
-        return ANALYSIS_V4
-    return ref
-
-
-def effective_acceptance(acceptance: Acceptance, requested: str, effective: str) -> Acceptance:
-    if requested != ANALYSIS_V5:
-        return acceptance
-    evidence_check = "analysis_time_evidence" if effective == ANALYSIS_V5 else "query_evidence"
-    checks = {}
-    for check in acceptance.checks:
-        if check.id in {"query_evidence", "analysis_time_evidence"}:
-            check = check.model_copy(update={"id": evidence_check})
-        checks.setdefault(check.id, check)
-    return acceptance.model_copy(update={"checks": list(checks.values())})
 
 
 def verified_memory_refs(checks: Sequence[CheckResult]) -> list[str]:
@@ -109,14 +96,14 @@ class MainMemoryLookup:
         if record.source_ref != f"task:{archive.task_id}":
             return False
         from ..delivery.service import verified_result
-        from ..results.checkers.analysis_artifacts import GRAIN_OUTPUT_CHECK, GRAIN_REVIEW_CHECK
+        from ..results.checkers.analysis_artifacts import GRAIN_NOTICE_CHECK, GRAIN_OUTPUT_CHECK, GRAIN_REVIEW_CHECK
 
         try:
             original = await self.delivery.repos.tasks.get(task.scope_id, archive.task_id)
             proof = await verified_result(self.delivery.repos, original, original.result_ref)
         except NotFound:
             return False
-        if proof and any(check.id in {GRAIN_REVIEW_CHECK, GRAIN_OUTPUT_CHECK} and check.evidence_refs
+        if proof and any(check.id in {GRAIN_REVIEW_CHECK, GRAIN_OUTPUT_CHECK, GRAIN_NOTICE_CHECK} and check.evidence_refs
                          for check in proof.checks):
             return False
         # A version-store mount may stay authorized after access to the
@@ -133,6 +120,30 @@ class MainMemoryLookup:
             name, scope_id=task.scope_id, role=task.agent_role, tool_policy_ref="main_tools@1",
             capability_ref=task.capability_ref,
         ).allowed
+
+    async def project_rules(self, task, conversation, body):
+        """Snapshot pointers for an ordinary foreground analysis. Never infer persistence from chat."""
+        from .recommendations import no_memory
+
+        if (not is_dialogue_analysis(task) or task.trigger_type != TriggerType.USER
+                or task.run_lane != RunLane.FOREGROUND or task.agent_role != AgentRole.MAIN or task.subscription_id
+                or not self.tool_allowed(task, "memory.read") or no_memory(task.goal)
+                or conversation["kind"] != "project" or not conversation["project_id"] or not body["selected"]
+                or body["mode"] != "analysis" or any(body.get(k) for k in (
+                    "workflow", "workflow_parent", "feishu_inbound_id", "workspace_snapshot_id",
+                    "order_refund_origin", "workbook_formula", "reply_to"))):
+            return []
+        actor = Actor(scope_id=task.scope_id, actor_id=task.actor_id)
+        if not (await self.delivery.dialogue.store.profile(actor))["use_memory"]:
+            return []
+        ids = [pin["id"] for pin in body["selected"]]
+        if any(key.startswith("att_") for key in ids):
+            return []
+        subject = rule_scope(conversation["project_id"], ids)
+        records = await self.memory.memories.current(
+            task.scope_id, now=self.memory.clock(), kinds=[MemoryKind.FACT], subject_ref=subject)
+        return [f"memory:{r.id}@{r.version}" for r in records
+                if r.source_ref == f"user:{actor.actor_id}" and await self.visible(task, r, subject)][:4]
 
     async def dialogue_archive_task(self, task: Task) -> Task:
         """Resolve the exact assistant analysis explicitly quoted by this user."""
@@ -176,11 +187,23 @@ class MainMemoryLookup:
             raise NotFound("memory not found")
         identity, version = memory_coordinates(ref)
         record = await self.memory.memories.get(task.scope_id, identity)
-        if task.request_key.startswith("dialogue:"):
+        project = None
+        if task.request_key.startswith("dialogue:") and record.kind == MemoryKind.FACT:
+            actor = Actor(scope_id=task.scope_id, actor_id=task.actor_id)
+            dialogue = self.delivery.dialogue
+            await dialogue.check_task(actor, task, current=True)
+            entry, conversation = await dialogue.store.owned_run(actor, task.id)
+            body = entry["body"]
+            if (ref not in body.get("project_rules", ()) or record.source_ref != f"user:{actor.actor_id}"
+                    or not (await dialogue.store.profile(actor))["use_memory"]):
+                raise NotFound("memory not found")
+            project = rule_scope(conversation["project_id"], [p["id"] for p in body["selected"]])
+        elif task.request_key.startswith("dialogue:"):
             prior = await self.dialogue_archive_task(task)
             if record.kind != MemoryKind.ANALYSIS or record.source_ref != f"task:{prior.id}":
                 raise NotFound("memory not found")
-        project = await self.source_scope(task.scope_id, task.input_refs) if record.kind == MemoryKind.FACT else None
+        elif record.kind == MemoryKind.FACT:
+            project = await self.source_scope(task.scope_id, task.input_refs)
         if record.version != version or not await self.visible(task, record, project):
             raise NotFound("memory not found")
         return record

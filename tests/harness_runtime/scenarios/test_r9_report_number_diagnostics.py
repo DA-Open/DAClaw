@@ -155,3 +155,35 @@ async def test_reference_placement_repair_stays_within_fixed_budget(tmp_path, bu
     else:
         assert task.status is TaskStatus.SUCCEEDED
         assert check.status is VerificationStatus.PASSED
+
+
+@pytest.mark.asyncio
+async def test_modal_may_does_not_impose_or_replace_a_citation_month(evidence):
+    measure = "12.345" + marker()
+    await verify_numbers(evidence, f"Reading {measure}. The gap may be seasonal.")
+    await verify_numbers(evidence, f"In April the difference may reflect noise. Reading {measure}.")
+    for text in ("In May", "in may have changed", "May 2025", "On 15 may 2025", "In June this may be noise"):
+        with pytest.raises(AnalysisEvidenceError, match="period_mismatch"):
+            await verify_numbers(evidence, f"{text}: {measure}.")
+
+
+def test_table_repair_diagnostics_keep_only_codes():
+    for code in ("table_label", "table_columns", "table_size"):
+        result = _check_receipt(CheckResult(id="report_numbers", status=VerificationStatus.FAILED,
+                                            detail=f"[{code}] sensitive table contents"))
+        assert result["reason"] == code and "sensitive" not in str(result)
+
+
+@pytest.mark.asyncio
+async def test_period_repair_suggests_indices_without_copying_values(evidence):
+    from harness.results.checkers.analysis_numbers import CitationProblem
+
+    prefix = "On April 16, 2025, mass was "
+    with pytest.raises(CitationProblem) as problem:
+        await verify_numbers(evidence, prefix + "12.345" + marker())
+    assert "period_mismatch" in str(problem.value) and "indices [1]" in problem.value.write_hint
+    assert "0.25" not in problem.value.write_hint and "12.345" not in str(problem.value)
+    correct = marker(row=1, period="2025-04-16")
+    assert await verify_numbers(evidence, prefix + "0.25" + correct) == ["local_query"]
+    with pytest.raises(AnalysisEvidenceError):
+        await verify_numbers(evidence, prefix + "12.345" + correct)

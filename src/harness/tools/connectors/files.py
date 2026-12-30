@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import base64
 import codecs
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -248,6 +249,8 @@ class FilesReadConnector(_Base):
         if size > MAX_READ_BYTES:
             return _failed(ErrorCode.INVALID_REQUEST, f"file is {size} bytes, over the {MAX_READ_BYTES} byte limit")
         raw = path.read_bytes()
+        if call.expected_source_sha256 and hashlib.sha256(raw).hexdigest() != call.expected_source_sha256:
+            return _failed(ErrorCode.FORBIDDEN, "the selected snapshot has changed")
         if b"\x00" in raw[:8192]:
             return _failed(ErrorCode.INVALID_REQUEST, "file looks binary; only text files can be read")
         text = raw.decode("utf-8", errors="replace")
