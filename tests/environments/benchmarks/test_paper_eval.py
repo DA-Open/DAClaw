@@ -44,6 +44,18 @@ def test_projection_roundtrip(tmp_path, suffix, body):
     assert "evidence" in gdpval_files.extract(path)
 
 
+def test_frozen_projection_conflicting_labels():
+    pytest.importorskip("openpyxl")
+    tables = gdpval_tables.Tables()
+    tables.add(1, [("Capacity", 3, [(5, ("lab", 40, 14)), (8, ("gym", 60, 16))])])
+    tables.query("SELECT _row, C, B FROM f1_s1 ORDER BY _row")
+    followup = gdpval.turn_message("Capacity", 4, None, tables=tables)
+    assert 'result_1 SQL letter -> label (untrusted): {"A":"_row","B":"C","C":"B"}' in followup
+    assert "SQL letter -> label" not in gdpval.turn_message("T" * 7950, 4, None, tables=tables)
+    assert json.loads(tables.query("SELECT SUM(B), SUM(C) FROM result_1"))["preview"] == [[30, 100]]
+    assert "SQL letter -> label" not in gdpval.turn_message("Capacity", 4, None, tables=tables)
+
+
 def test_gdpval_visible_cells_and_frozen_export(tmp_path):
     xl = pytest.importorskip("openpyxl")
     source = xl.Workbook()
@@ -100,6 +112,171 @@ def test_gdpval_visible_cells_and_frozen_export(tmp_path):
     assert not (tmp_path / "bad.xlsx").exists()
     with pytest.raises(ValueError, match="unknown query result"):
         gdpval.operate({"write": "demo.xlsx", "body": output}, files, tmp_path, gdpval_tables.Tables())
+
+
+def test_non_table_read_retains_request_and_separate_drafts(tmp_path):
+    from harness.trace_export import TraceRedactor
+
+    tmp_path = tmp_path / "files"
+    tmp_path.mkdir()
+    files = [("brief.txt", "Materials data")]
+    tables = gdpval_tables.Tables()
+    request = "Prepare a capacity workbook and a separate presentation for the warehouse."
+    original = gdpval.public_task({"prompt": request}, files)
+    feedback = gdpval.operate({"read": 1, "page": 1}, files, tmp_path)
+    current = gdpval.followup(original, files, feedback, tables)
+    assert feedback in current and request in current and "untrusted data" in current
+    long = gdpval.followup("B" * 7000, files, "A" * 6000, tables)
+    assert '{"task":true}' in long and "A" * 6000 in long and len(long) <= 7950
+    assert gdpval.handle_reply('{"task":true}', files, tmp_path, tables, TraceRedactor(()))[1] == {"action": "task"}
+    first = {"write": "capacity.xlsx", "body": {"Rows": [["units"], [20]]}}
+    saved = gdpval.operate(first, files, tmp_path)
+    current = gdpval.followup(original, files, saved, tables)
+    prompt = gdpval.turn_message(current, 9, tmp_path, tables=tables, drafts={first["write"]})
+    assert request in prompt and 'Draft files: ["capacity.xlsx"]' in prompt
+    assert gdpval.operate({"write": "slides.pptx", "body": [{"title": "Stock", "text": "20 units"}],
+                           "done": True}, files, tmp_path) is None
+    submitted = gdpval.submission(tmp_path)
+    assert set(submitted) == {"capacity.xlsx", "slides.pptx"}
+    assert "20 units" in gdpval.deliverables(tmp_path, submitted)
+
+
+@pytest.mark.parametrize("suffix,first,extra", [
+    ("xlsx", {"Series": [["source"]]}, {"Footnotes": [["later"]]}),
+    ("pptx", [{"title": "Title", "text": "source"}], [{"title": "Note", "text": "later"}]),
+    ("docx", "source", "later"),
+])
+def test_gdpval_incremental_writes_keep_checked_drafts(tmp_path, suffix, first, extra):
+    from harness.trace_export import TraceRedactor
+
+    pytest.importorskip({"xlsx": "openpyxl", "pptx": "pptx", "docx": "docx"}[suffix])
+    drafts, tables = {}, gdpval_tables.Tables()
+    tmp_path = tmp_path / "files"
+    tmp_path.mkdir()
+    path = tmp_path / ("inventory." + suffix)
+
+    def write(body, **options):
+        raw = json.dumps({"write": path.name, "body": body, **options})
+        return gdpval.handle_reply(raw, [], tmp_path, tables, TraceRedactor(()), drafts=drafts)
+
+    assert write(extra, append=True)[1]["action"] == "rejected" and not path.exists()
+    assert write(first)[1]["submitted"] is False
+    before = path.read_bytes()
+    for invalid in ([], {"series": [["erase"]]}, None):
+        assert write(invalid, append=True, done=True)[1]["action"] == "rejected"
+        assert path.read_bytes() == before and drafts == {path.name: first}
+    assert write(extra, append=1)[1]["action"] == "rejected"
+    feedback, event = write(extra, append=True, done=True)
+    assert feedback is None and event["appended"] and event["submitted"]
+    text = gdpval_files.extract(path)
+    assert text.index("source") < text.index("later")
+
+
+def test_gdpval_window_requires_exact_usage_no_candidate_and_spare_capacity():
+    from types import SimpleNamespace
+
+    fields = {k: {"status": "reported", "value": 4096} for k in (
+        "completion_tokens", "completion_tokens_details.reasoning_tokens")}
+    task = {"error": {"code": "model_error"},
+            "model_measurements": [{"native_usage": {"status": "observed", "fields": fields}}]}
+    model = SimpleNamespace(workspace_actions=True, cap=3, calls=[{"http_status": None}], max_output_tokens=4096)
+    assert gdpval._empty_window(task, model, 0)
+    assert not gdpval._empty_window(task, model, 1)
+    assert not gdpval._empty_window(task | {"model_measurements": []}, model, 0)
+    assert not gdpval._empty_window(task | {"error": {"code": "verification_failed"}}, model, 0)
+    model.calls[-1]["http_status"] = 429
+    assert not gdpval._empty_window(task, model, 0)
+    model.calls[-1]["http_status"] = None
+    model.cap = 1
+    assert not gdpval._empty_window(task, model, 0)
+    model.cap = 3
+    model.calls[-1]["candidate_summary_sha256"] = "partial"
+    assert not gdpval._empty_window(task, model, 0)
+    del model.calls[-1]["candidate_summary_sha256"]
+    fields["completion_tokens_details.reasoning_tokens"]["value"] = 4095
+    assert not gdpval._empty_window(task, model, 0)
+
+
+def test_read_only_calculations_can_export_from_text_without_a_workbook(tmp_path):
+    pytest.importorskip("openpyxl")
+    tables = gdpval_tables.Tables()
+    source = [("plan.txt", "Each shipment has 15 units. Plan four shipments.")]
+    message = gdpval.turn_message("Prepare the schedule", 7, tmp_path, tables=tables, drafts={})
+    assert "WITH RECURSIVE" in message and '"result":1' in message
+    query = ("WITH RECURSIVE schedule(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM schedule WHERE n<4) "
+             "SELECT n AS shipment, n*15 AS cumulative FROM schedule")
+    response = json.loads(gdpval.operate({"query": query}, source, tmp_path, tables))
+    assert response["preview"] == [[1, 15], [2, 30], [3, 45], [4, 60]]
+    assert gdpval_files.worksheet_rows({"result": response["result"]}, tables.results)[-1] == [4, 60]
+    for invalid in ("SELECT * FROM sqlite_master", "SELECT * FROM pragma_table_list",
+                    "SELECT readfile('plan.txt')", "SELECT writefile('bad.txt',123)", "SELECT load_extension('x')",
+                    "WITH hidden(x) AS (SELECT 1) DELETE FROM plan", "SELECT 1; SELECT 2"):
+        with pytest.raises(gdpval_tables.QueryError):
+            tables.query(invalid)
+    assert not tables.sources and len(tables.results) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cap,repeat,expected", [(3, False, "submitted"), (4, True, "incomplete"),
+                                                 (1, False, "incomplete")])
+async def test_inline_action_correction_never_dispatches_a_failed_candidate(tmp_path, cap, repeat, expected):
+    from harness.runtime.models import ScriptedModelAdapter, result_step
+    from environments.benchmarks.harness_product.product import RecordingModel
+
+    wrong = result_step('{"write":"discard.txt","body":"invalid","done":true}', evidence=["raw.csv"])
+    right = result_step('{"write":"parcel.txt","body":"delivery pending","done":true}')
+    model = RecordingModel(ScriptedModelAdapter([wrong, wrong if repeat else right, right]), cap, ())
+    model.workspace_actions = True
+    task = dict(task_id="dispatch", prompt="Prepare a text status for a shipment.", reference_files=[])
+    run = await gdpval.solve(task, tmp_path, tmp_path / "solve", model)
+    turns = run["worker_turns"]
+    assert run["status"] == expected
+    assert not turns[0]["verified"] and turns[0]["failed_checks"] == ["evidence_refs"]
+    assert not (tmp_path / "solve/files/discard.txt").exists()
+    assert len(model.calls) == min(2, cap)
+    if cap > 1:
+        assert turns[0]["action"] == "invalid_evidence"
+    if expected == "submitted":
+        assert turns[-1]["verified"]
+        assert (tmp_path / "solve/files/parcel.txt").read_text() == "delivery pending"
+
+
+def test_gdpval_expanded_output_reserves_an_extra_call_without_changing_provider():
+    from harness.runtime.models.config import ModelConfig
+    from harness.runtime.models.openai_chat import OpenAIChatAdapter
+    from environments.benchmarks.harness_product.product import RecordingModel
+
+    config = ModelConfig(provider="deepseek", model="fixture", max_output_tokens=4096, max_retries=0)
+    adapter = OpenAIChatAdapter(config, client=object())
+    model = RecordingModel(adapter, 4, ())
+    assert not model.extend_next_window()
+    model.workspace_actions = True
+    model.calls.extend([{}, {}])
+    assert model.extend_next_window() and model.cap == 3 and model.max_output_tokens == 8192
+    assert model.adapter is adapter and adapter.max_output_tokens == 4096
+    assert model.config.provider == "deepseek" and model.config.max_retries == 0
+    assert not model.extend_next_window()
+    short = RecordingModel(adapter, 1, ())
+    short.workspace_actions = True
+    assert not short.extend_next_window() and short.max_output_tokens == 4096
+
+
+def test_delivery_parts_keep_shared_constraints_and_skip_ambiguous_files():
+    text = ("Budget planning\n1. A PowerPoint on staffing.\nInclude seasonality.\n"
+            "2. An Excel spreadsheet of operating costs.\nSeparate departments.\n"
+            "3. Common assumptions\nAll figures in EUR.")
+    parts = gdpval._delivery_parts(text)
+    assert gdpval._next_part(parts, {}) == ".pptx"
+    drafts = {"Overview.PPTX": [{"title": "intro", "text": "private draft text"}]}
+    assert gdpval._next_part(parts, drafts) == ".xlsx"
+    drafts["plan.xlsx"] = {"Hours": [["hours"]]}
+    assert gdpval._next_part(parts, drafts) is None
+    outline = json.loads(gdpval._draft_outline(drafts))
+    assert outline == {"Overview.PPTX": {"slides": 1}, "plan.xlsx": {"sheets": ["Hours"]}}
+    for first in ("An Excel input file", "Use the attached PowerPoint", "Excel or PowerPoint", "The first workbook"):
+        ambiguous = f"Brief\n1. {first}\n2. Excel expenses"
+        assert not gdpval._delivery_parts(ambiguous)
+        assert gdpval._next_part([], {}) is None
 
 
 def test_gdpval_size_rejection_before_submission(tmp_path):
@@ -404,6 +581,9 @@ def test_dara_cli_offline(tmp_path, monkeypatch, bank, suite, case, replies, pen
     monkeypatch.setenv("OPENAI_OFFICIAL_KEY", "wrong-account" if penguin else "fixture-only")
     monkeypatch.setenv("CODEX_PENGUINE_KEY", "fixture-only" if penguin is True else "wrong-account")
     monkeypatch.setenv("DARA_EVAL_FORMAL_KEY_ENV", "OPENAI_OFFICIAL_KEY")
+    if deepseek and suite == "miulife":
+        # The first done after a new read asks the workspace solver to check delivery.
+        replies = [*replies, _action("done", summary="未完成用车安排。")]
     requests = _transport(monkeypatch, replies, penguin)
     if suite == "personamem-v3":
         if penguin:
@@ -469,7 +649,13 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 assert result["solver_response"] == "workspace_submit"
                 assert "tool_choice" not in body and "response_format" not in body
                 assert [t["function"]["name"] for t in body["tools"]] == ["submit_result"]
-                assert "JSON" in next(m["content"] for m in body["messages"] if m["role"] == "user")
+                if suite == "miulife":
+                    prompt, *context = [m["content"] for m in body["messages"] if m["role"] == "user"]
+                    assert prompt and "JSON" not in prompt and "Dara context" not in prompt
+                    assert any(c.startswith("Dara context (workspace_observation):") and "JSON" in c for c in context)
+                else:
+                    assert suite == "gdpval"
+                    assert "JSON" in next(m["content"] for m in body["messages"] if m["role"] == "system")
                 assert body["max_tokens"] <= 4096
     assert len(requests) == len(replies) == result["calls"]["agent"]
     for text in requests:
@@ -477,8 +663,19 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             "fixture-only", "wrong-account", "rubric_item_id", "rubric_json", "deliverable_files/", "reference_files/",
             "expected_behavior", "groundtruth_preference", "inferior_response", "judge_prompt",
             "车型不挑，能赶上就行", "评测裁判", "你在扮演一个正在用私人助理"))
+    if suite == "personamem-v3":
+        uid, query = case.split("/")
+        source = bank / "official/personamem-v3/backend" / uid / "test.json"
+        question, = [r["user_query"] for r in json.loads(source.read_bytes()) if r["query_id"] == query]
+        for raw in requests:
+            messages = json.loads(raw)["messages" if deepseek else "input"]
+            assert next(m["content"] for m in messages if m["role"] == "user") == question
     if suite == "miulife":
         assert result["calls"]["user"] == 3
+        if deepseek:
+            run = json.loads((out / "0001/solve/run.json").read_bytes())
+            assert run["actions"] == ["say", "phone.get_location", "done", "done"]
+            assert run["worker_turns"][2]["delivery_check"]
     if suite == "gdpval":
         rubric = json.loads(gdpval.rows(bank / "official/gdpval", grading=True)[case]["rubric_json"])
         assert all(item["rubric_item_id"] not in text for item in rubric for text in requests)
@@ -495,7 +692,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         task = gdpval.rows(root)[case]
         field = "messages" if deepseek else "input"
         briefs = [next(m["content"] for m in json.loads(r)[field] if m["role"] == "user") for r in requests]
-        assert all(task["prompt"] in brief for brief in briefs)
+        assert all(task["prompt"] == brief for brief in briefs)
         src = load_workbook(root / task["reference_files"][0], read_only=True)
         written = load_workbook(folder / "files/fixture.xlsx", read_only=True)
         try:

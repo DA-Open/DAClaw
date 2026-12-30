@@ -1,7 +1,10 @@
 """The disposable DuckDB executor. Receives only the admitted catalog and SQL."""
 import ctypes
 import errno
+import json
+import math
 from collections import Counter
+from datetime import date, datetime
 from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
 import sys
@@ -24,19 +27,281 @@ SQL_ADDRESS_SPACE_BYTES = 1536 * 1024 * 1024
 REVIEW_START_LIMIT_SECONDS = 2
 
 
+def _calendar_grain(result):
+    """Describe observed ISO dates only. Never extrapolate from a capped result."""
+    if result.capped or not 2 <= len(result.rows) <= 2048:
+        return {}
+    for i in range(min(len(result.columns), 16)):
+        days = set()
+        for row in result.rows:
+            value = row[i]
+            if value is None:
+                continue
+            if isinstance(value, datetime):
+                value = value.date()
+            elif isinstance(value, str) and 10 <= len(value) <= 35 and value[4:5] == "-" and value[7:8] == "-":
+                try:
+                    value = datetime.fromisoformat(value).date()
+                except ValueError:
+                    break
+            if type(value) is not date:
+                break
+            days.add(value)
+        else:
+            if len(days) < 2:
+                continue
+            months = {d.year * 12 + d.month for d in days}
+            span = max(months) - min(months) + 1
+            if len(days) != len(months) or span != len(months):
+                return {"calendar_grain": {"column": i+1, "dates": len(days), "months": len(months),
+                                           "missing_months": span-len(months)}}
+    return {}
+
+
+def _limited_dates(root, rows):
+    """An explicit sample is not the full calendar, even if the result fits in the preview."""
+    if root.get("sample") or (root.get("from_table") or {}).get("sample"):
+        return True
+    for mod in root.get("modifiers", []):
+        if mod["type"] not in {"LIMIT_MODIFIER", "LIMIT_PERCENT_MODIFIER"}:
+            continue
+        if (offset := mod.get("offset")) and offset.get("value", {}).get("value") != 0:
+            return True
+        if limit := mod.get("limit"):
+            constant = limit.get("value", {})
+            if constant.get("is_null"):  # LIMIT ALL
+                continue
+            cap = constant.get("value")
+            if type(cap) is not int or (cap < 100 if mod["type"] == "LIMIT_PERCENT_MODIFIER" else cap <= rows):
+                return True
+    return False
+
+
 def _data_quality(result):
     counts = [[0, 0, 0] for _ in result.columns[:128]]
+    nonfinite = Counter()
     for row in result.rows:
-        for value, tally in zip(row, counts):
+        for index, (value, tally) in enumerate(zip(row, counts), 1):
             if value is None:
                 tally[0] += 1
             elif isinstance(value, str) and not value.strip():
                 tally[1] += 1
             elif type(value) in (int, float, Decimal) and value == 0:
                 tally[2] += 1
+            elif isinstance(value, float) and not math.isfinite(value):
+                nonfinite[index] += 1
     return {"scope": "captured_rows" if result.capped else "complete_result", "rows": len(result.rows),
+            **({"nonfinite": [{"position": i, "rows": n} for i, n in nonfinite.items()]} if nonfinite else {}),
             "columns": [{"name": name, "null": null, "blank": blank, "zero": zero}
                         for name, (null, blank, zero) in zip(result.columns, counts) if null or blank or zero]}
+
+
+def _date_input(node):
+    if (node.get("class") == "CAST" and node.get("try_cast")
+            and node["cast_type"]["id"] in {"DATE", "TIMESTAMP", "TIMESTAMP_TZ"}):
+        return node["child"]
+    if node.get("function_name") == "try_strptime" and node.get("children"):
+        return node["children"][0]
+    return {}
+
+
+def _count_review(root, result):
+    """Use only direct counts in this result. Never promote a subset to full-table evidence."""
+    table = root.get("from_table") or {}
+    if (root.get("type") != "SELECT_NODE" or table.get("type") != "BASE_TABLE"
+            or table.get("sample") or table.get("schema_name") or table.get("catalog_name")
+            or table.get("column_name_alias") or root.get("cte_map", {}).get("map")
+            or root.get("aggregate_handling") != "STANDARD_HANDLING"
+            or any(root.get(key) for key in ("sample", "where_clause", "having", "qualify"))
+            or any(mod["type"] != "ORDER_MODIFIER" for mod in root.get("modifiers", []))):
+        return {}
+    fields = root["select_list"]
+    if any(f.get("class") not in ("FUNCTION", "COLUMN_REF", "CONSTANT", "CAST") for f in fields):
+        return {}
+    positions, raw, converted = {}, {}, {}
+    for pos, field in enumerate(fields, 1):
+        args = field.get("children", [])
+        if (field.get("class") != "FUNCTION" or field.get("filter") or field.get("schema")
+                or field.get("catalog") or len(args) != 1):
+            continue
+        fn, arg = field["function_name"], args[0]
+        if fn == "count" and arg.get("class") == "COLUMN_REF":
+            names = tuple(arg["column_names"])
+            if field.get("distinct"):
+                raw.setdefault(names, pos)
+                positions[str(pos)] = names[-1]
+            else:
+                raw[names] = pos
+        elif fn in {"count", "min", "max"} and not field.get("distinct"):
+            source = _date_input(arg)
+            if source.get("class") == "COLUMN_REF":
+                converted.setdefault(tuple(source["column_names"]), []).append((fn, pos))
+    review = {}
+    if 0 < len(positions) <= 8:
+        review["distinct_scope"] = {"table": table["table_name"], "grouped": bool(root["group_sets"]),
+                                    "columns": positions}
+    for names in raw.keys() & converted.keys():
+        pos = raw[names]
+        if str(pos) in positions:
+            review["raw_date_distinct"] = True
+        # A distinct input count only bounds non-NULL inputs from below. Never compare
+        # two distinct counts: different spellings can represent the same date.
+        if result is not None and not result.capped and len(fields) == len(result.columns) <= 128:
+            for fn, other in converted[names]:
+                if fn == "count" and any(row[pos - 1] > row[other - 1] for row in result.rows):
+                    review["date_count_gap"] = True
+    return review
+
+
+def _comparison_arm(node):
+    """Return the source and filter field for a simple, directly filtered SELECT."""
+    table = node.get("from_table") or {}
+    if (table.get("type") != "BASE_TABLE" or table.get("column_name_alias")
+            or node.get("cte_map", {}).get("map")):
+        return None
+    predicate = node.get("where_clause") or {}
+    if predicate.get("class") == "BETWEEN":
+        column, bounds = predicate["input"], (predicate["lower"], predicate["upper"])
+    elif predicate.get("class") == "COMPARISON":
+        column, bounds = predicate["left"], (predicate["right"],)
+        if predicate["right"].get("class") == "COLUMN_REF":
+            column, bounds = predicate["right"], (predicate["left"],)
+    else:
+        return None
+    if column.get("class") != "COLUMN_REF":
+        return None
+    for bound in bounds:
+        if bound.get("class") == "CAST":
+            bound = bound["child"]
+        if bound.get("class") != "CONSTANT":
+            return None
+    source = tuple(table[key].lower() for key in ("catalog_name", "schema_name", "table_name"))
+    return source, column["column_names"][-1].lower()
+
+
+def _joined_groups(root):
+    """Two labelled UNION ALL branches carry columns of the same joined source."""
+    node = root
+    outer = root.get("from_table") or {}
+    if outer.get("type") == "BASE_TABLE" and not (outer.get("catalog_name") or outer.get("schema_name")):
+        # Only inspect an actual input. Unused CTEs and local name shadowing prove nothing.
+        for cte in root.get("cte_map", {}).get("map", []):
+            if cte["key"].casefold() == outer["table_name"].casefold():
+                node = cte["value"]["query"]["node"]
+                break
+    if node.get("setop_type") != "UNION" or not node.get("setop_all"):
+        return False
+
+    def arm(branch):
+        table = branch.get("from_table") or {}
+        source = table.get("left") or {}
+        if (table.get("type") != "JOIN" or table.get("join_type") != "INNER"
+                or source.get("type") != "BASE_TABLE" or source.get("column_name_alias")
+                or branch.get("cte_map", {}).get("map")):
+            return None
+        alias = (source.get("alias") or source["table_name"]).casefold()
+        columns, labels = set(), {}
+        for i, field in enumerate(branch.get("select_list", [])):
+            names = field.get("column_names", [])
+            if len(names) == 2 and names[0].casefold() == alias:
+                columns.add((i, names[1].casefold()))
+            if field.get("class") == "CONSTANT" and isinstance(value := field["value"].get("value"), str):
+                labels[i] = value
+        return tuple(source[k].casefold() for k in ("catalog_name", "schema_name", "table_name")), columns, labels
+
+    left, right = arm(node["left"]), arm(node["right"])
+    return bool(left and right and left[0] == right[0] and left[1] & right[1]
+                and any(left[2][i] != right[2][i] for i in left[2].keys() & right[2].keys()))
+
+
+def _global_denominator(node):
+    """Only flag a directly pooled sum, never partitions, moving frames or column names."""
+    if node.get("function_name") != "/" or len(node.get("children", ())) != 2:
+        return False
+    term = node["children"][1]
+    if term.get("function_name") == "nullif" and len(term.get("children", ())) == 2:
+        term = term["children"][0]
+    return (term.get("type") == "WINDOW_AGGREGATE" and term.get("function_name") == "sum"
+            and not term.get("partitions") and not term.get("orders")
+            and term.get("exclude_clause") == "NO_OTHER"
+            and term.get("start") == "UNBOUNDED_PRECEDING"
+            and term.get("end") in {"CURRENT_ROW_RANGE", "UNBOUNDED_FOLLOWING"})
+
+
+def _query_review(con, statement, *, full_csv, result=None):
+    """Report structural facts about the executed query, never SQL text or an inferred business rule."""
+    lowered = statement.lower()
+    grain = _calendar_grain(result) if result is not None else {}
+    counts = not full_csv and "count" in lowered and ("distinct" in lowered or "try_" in lowered)
+    if not (counts or "union" in lowered or "over" in lowered or "try_" in lowered
+            or (full_csv and "sample" in lowered) or grain):
+        return grain
+    try:
+        tree = json.loads(con.execute("SELECT json_serialize_sql(?)", [statement]).fetchone()[0])
+        root = tree["statements"][0]["node"]
+        if grain and _limited_dates(root, len(result.rows)):
+            grain = {}
+        nodes = [root]
+        found = distinct = False
+        review = _count_review(root, result) if counts else {}
+        if not full_csv and "union" in lowered and _joined_groups(root):
+            review["shared_join_source"] = True
+        fields = root.get("select_list", [])
+        if grain and len(fields) == len(result.columns):
+            field = fields[grain["calendar_grain"]["column"] - 1]
+            if field.get("function_name") in {"min", "max"}:
+                grain = {}  # Group boundaries need not form a time series.
+        while nodes:
+            node = nodes.pop()
+            if isinstance(node, list):
+                nodes.extend(node)
+            elif isinstance(node, dict):
+                # A clause can be in an unused CTE. Never infer which rows reached the export.
+                if full_csv and (sample := node.get("sample")):
+                    seed = sample.get("seed")
+                    review.setdefault("sample_clauses", []).append({
+                        "method": sample["method"], "size": sample["sample_size"]["value"],
+                        "unit": "percent" if sample["is_percentage"] else "rows",
+                        "seed": seed if isinstance(seed, int) and seed >= 0 else None,
+                    })
+                if full_csv and node.get("class") == "COMPARISON" and any(
+                        node[side].get("function_name") in {"%", "mod"} for side in ("left", "right")):
+                    review["modulo_comparison"] = True
+                if not full_csv and _global_denominator(node):
+                    review["global_denominator"] = True
+                if _date_input(node):
+                    review["nullable_date_parse"] = True
+                if node.get("setop_type") in ("UNION", "UNION_BY_NAME"):
+                    if full_csv:
+                        found = True
+                        distinct |= not node["setop_all"]
+                    if node["setop_all"]:
+                        left, right = _comparison_arm(node["left"]), _comparison_arm(node["right"])
+                        if left and right and left[0] == right[0] and left[1] != right[1]:
+                            review["shared_filter_source"] = True
+                if node.get("class") == "SUBQUERY" and node.get("subquery_type") == "SCALAR":
+                    inner = node["subquery"]["node"]
+                    fields = inner.get("select_list", [])
+                    if (inner.get("where_clause") and len(fields) == 1
+                            and fields[0].get("type") == "WINDOW_ROW_NUMBER"):
+                        review["filtered_row_number"] = True
+                if node.get("class") == "WINDOW":
+                    if node.get("type") == "WINDOW_LAG":
+                        review["row_lag"] = True
+                        offset = node.get("offset_expr") or {}
+                        if offset.get("class") == "CONSTANT":
+                            depth = offset["value"].get("value")
+                            if type(depth) is int and depth > review.get("lag_depth", 1):
+                                review["lag_depth"] = depth
+                    if node.get("type") == "WINDOW_AGGREGATE" and node.get("start") == "EXPR_PRECEDING_ROWS":
+                        review["bounded_rows"] = True
+                nodes.extend(node.values())
+        if found:
+            review["union"] = {"deduplicates": distinct, "ordered": any(
+                m["type"] == "ORDER_MODIFIER" for m in root["modifiers"])}
+        return grain | review
+    except (duckdb.Error, ValueError, TypeError, IndexError, KeyError, RecursionError):
+        return grain
 
 
 def _stack_value(value, numeric, factor):
@@ -193,6 +458,9 @@ def execute(request):
                     output["join_grain"] = review
                 if request.get("quality_review"):
                     output["data_quality"] = _data_quality(result)
+                    # Parse only the bounded statement. A slow source can rule out
+                    # another scan for join diagnostics, not change what the SQL means.
+                    output["data_quality"].update(_query_review(con, statement, full_csv=full_csv, result=result))
                 if schema is not None:
                     output["stack_review"] = _review_stack(con, sources, result, schema, digests,
                                                           monotonic() + REVIEW_START_LIMIT_SECONDS)

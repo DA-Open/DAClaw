@@ -11,6 +11,19 @@ _TRIAL_FILES = {"settings.json", "simulate.json", "grade.json", "simulate-calls.
 _DIGEST = re.compile(r"[a-f0-9]{64}")
 
 
+def assistant_channel_audit(messages):
+    """Zero-based transcript indices. One turn may appear in both lists."""
+    mixed, multiple = [], []
+    for index, message in enumerate(messages):
+        if message["role"] != "assistant" or not (calls := message.get("tool_calls")):
+            continue
+        if (message.get("content") or "").strip():
+            mixed.append(index)
+        if len(calls) > 1:
+            multiple.append(index)
+    return {"text_with_tools": mixed, "multiple_tool_calls": multiple}
+
+
 def _require(condition):
     if not condition:
         raise ValueError("tau2 trial evidence mismatch")

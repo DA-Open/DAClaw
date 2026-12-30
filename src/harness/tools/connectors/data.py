@@ -65,6 +65,7 @@ from ...personal.memory_lookup import VERSIONED_ANALYSIS
 from ...order_refunds_recipe import ANALYSIS_CAPABILITY as ORDER_REFUND_ANALYSIS
 from ...personal.transform_types import TRANSFORM_CAPABILITY
 from ...results.checkers.analysis_evidence import AnalysisEvidenceError, CsvOutputSchema
+from ...results.checkers.analysis_preview import PREVIEW_WIDTH, period_disclosures, period_notice
 from ...results.checkers.analysis_stack import StackSource, resolve_stack, stack_intent_id
 from ...storage.repositories import TaskRepository
 from ..local_process import LocalProcessTerminated, run_local_module
@@ -235,6 +236,8 @@ def _restricted_connection(paths: list[Path], *, threads=2):
                                              "max_temp_directory_size": "1024MB",
                                              "allow_persistent_secrets": "false"})
     try:
+        # Local workers send one JSON reply on stdout, even for slow scans.
+        con.execute("SET enable_progress_bar_print = false")
         con.execute("SET allowed_paths = ?", [allowed])
         con.execute("SET enable_external_access = false")
     except duckdb.Error:
@@ -332,6 +335,33 @@ def _discover_workbook(con: duckdb.DuckDBPyConnection, path: Path, name: str, us
     return tables, {"worksheets": worksheets, "worksheet_list_limited": limited}
 
 
+def _list_scope(con, name: str, columns, rows: int) -> str:
+    """Profile small list-valued sources without assuming what an empty list means."""
+    if not 0 < rows <= MAX_ROWS:
+        return ""
+    arrays = [(i, _quoted(col["name"])) for i, col in enumerate(columns, 1)
+              if col["type"].endswith("[]")][:8]
+    if not arrays:
+        return ""
+    fields = ", ".join(f"count(*) FILTER (WHERE {col} IS NULL), count(*) FILTER (WHERE len({col}) = 0)"
+                       for _, col in arrays)
+    # Individual empty counts do not show whether omissions coincide. The
+    # intersection is an upper bound only for positive membership in *all* lists.
+    if len(arrays) > 1:
+        condition = " AND ".join(f"len({col}) > 0" for _, col in arrays)
+        fields += f", count(*) FILTER (WHERE {condition})"
+    counts = con.execute(f"SELECT {fields} FROM {_quoted(name)}").fetchone()
+    affected = [f"#{i} NULL={counts[2*j]}, []={counts[2*j+1]}" for j, (i, _) in enumerate(arrays)
+                if counts[2*j+1]]
+    if not affected:
+        return ""
+    joint = ""
+    if len(affected) == len(arrays) > 1:
+        joint = f" Positive membership in all listed columns can cover at most {counts[-1]}/{rows} rows."
+    return ("\nList columns (1-based): " + "; ".join(affected) + "." + joint +
+            " [] has len(list)=0 and no members. Check coverage and semantics before excluding rows.")
+
+
 def register_source(path: Path, kind: str, hint: str, catalog: list[dict], registration: dict | None) -> dict:
     existing = [_source(meta) for meta in catalog]
     used = {view for source in existing for view in (source.tables or {source.primary: source.primary}).values()}
@@ -364,6 +394,22 @@ def register_source(path: Path, kind: str, hint: str, catalog: list[dict], regis
                 raise ValueError("SQLite source tables changed")
             for label, view in tables.items():
                 con.register(view, snapshots[label])
+            # These names are already loaded. Expose complete, compact secondary
+            # schemas without another catalog query or any sample values.
+            hints = []
+            room = 1024
+            for label, view in tables.items():
+                if view == name:
+                    continue
+                fields = snapshots[label].column_names
+                if not all(re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]{0,95}", field) for field in fields):
+                    continue
+                hint = f"\n{view} columns: " + ", ".join(fields)
+                if len(hint) <= room:
+                    hints.append(hint)
+                    room -= len(hint)
+            if hints:
+                workbook["extra_schema"] = "".join(hints)
         elif kind == "duckdb":
             alias = f"source_db_{index}"
             con.execute(f"ATTACH {_literal(path)} AS {alias} (READ_ONLY)")
@@ -390,6 +436,8 @@ def register_source(path: Path, kind: str, hint: str, catalog: list[dict], regis
             _create_source_views(con, ReadonlySource(path, kind, name, tables), index)
         digest = file_digest(path)
         columns, rows = _describe(con, name)
+        if kind == "parquet" and (list_note := _list_scope(con, name, columns, rows)):
+            workbook["list_scope"] = list_note
     return {"path": str(path), "kind": kind, "primary": name, "tables": tables,
             "columns": columns, "row_count": rows, "sha256": digest, "size_bytes": path.stat().st_size} | workbook
 
@@ -729,7 +777,20 @@ class DataConnector(_Base):
         except duckdb.OutOfMemoryException as exc:
             return _failed(ErrorCode.LIMITS_EXCEEDED, str(exc))
         except (duckdb.Error, OSError) as exc:
-            return _failed(ErrorCode.TOOL_ERROR, _short(f"query failed: {exc}"))
+            message = _short(f"query failed: {exc}")
+            hint = " DuckDB try_strptime(text, [fmt1, fmt2]) uses the first match or returns NULL."
+            # The SQL worker preserves the exception type in its message.
+            if isinstance(exc, duckdb.Error) and len(message) + len(hint) <= 400:
+                detail = str(exc)
+                if detail.startswith((
+                    "ConversionException: Conversion Error: invalid timestamp field format:",
+                    "ConversionException: Conversion Error: invalid date field format:",
+                )) or (detail.startswith('InvalidInputException: Invalid Input Error: Could not parse string "')
+                       and '" according to format specifier "' in detail and "^\nError:" in detail):
+                    message += hint
+                elif detail == "BinderException: Binder Error: Cardinality can only operate on MAPs":
+                    message += " If input is a LIST, len(list) counts all slots and list_count(list) non-NULL items."
+            return _failed(ErrorCode.TOOL_ERROR, message)
         if stack_intent:
             review = result.get("stack_review")
             if schema and review and review.get("contract") == schema.stack_digest():
@@ -788,12 +849,40 @@ class DataConnector(_Base):
             )
         )
         # The model needs the reference to cite it; the preview alone does not carry it.
-        export = ("Full CSV ready. To deliver it, use this query_ref as the sole submit_result.evidence entry.\n"
+        export = ("Full CSV ready. Only if it meets the request, use this query_ref as the sole submit_result.evidence entry.\n"
                   if full_csv else "")
-        summary = (f"query_ref: {json_ref.id}\n" + export + _grain_summary(grain) + _quality_summary(quality)
-                   + _normalization_note(sql) + result["preview"])
+        prefix = (f"query_ref: {json_ref.id}\n" + export + _grain_summary(grain) + _quality_summary(quality)
+                  + _normalization_note(sql))
+        guide = ""
+        if versions and task.capability_ref in VERSIONED_ANALYSIS:
+            guide = _citation_guide(columns, result["series_numeric_columns"], total, limit, query_ref=json_ref.id)
+        # Do not displace preview rows or truncate previously intact evidence.
+        room = INLINE_CHARS - len(prefix) - len(result["preview"])
+        bindable = bool(guide) and len(guide) <= room
+        if guide and not bindable:
+            guide = _citation_guide(columns, result["series_numeric_columns"], total, limit)
+            if len(guide) > room:
+                guide = ""
+        review = _calculation_review(quality, room - len(guide))
+        periods, blocked = {}, {}
+        if bindable:
+            periods, blocked = period_disclosures(
+                result["csv"], columns, min(total, limit), room - len(guide) - len(review) - 1)
+        notice = period_notice(periods) + "\n" if periods else ""
+        header = prefix + guide + review + notice
+        preview = result["preview"]
+        # A short lookup can fit in full even when individual definitions were clipped.
+        # Never displace a citation, omit a row or expand beyond the requested preview.
+        if (versions and not full_csv and not guide and not capped and total <= limit
+                and "..." in preview and len(result["csv"]) <= INLINE_CHARS and "\r" not in result["csv"]):
+            rows = csv.reader(io.StringIO(result["csv"]))
+            next(rows)  # column names
+            expanded = _render(columns, [tuple(row) for row in rows], total, capped, width=INLINE_CHARS)
+            if len(header) + len(expanded) <= INLINE_CHARS:
+                preview = expanded
+        summary = header + preview
         if len(summary) > INLINE_CHARS:
-            summary = summary[:INLINE_CHARS] + "\n[preview truncated; read the csv artifact for the rows]"
+            summary = _truncated_preview(header, preview)
         return ToolResult(
             status=ToolStatus.SUCCEEDED,
             summary=summary,
@@ -803,6 +892,12 @@ class DataConnector(_Base):
                 "columns": columns,
                 "row_count": total,
                 "row_count_capped": capped,
+                **({"citation_rows": min(total, limit)} if bindable else {}),
+                **({"citation_columns": [i for i, name in enumerate(columns, 1) if name != "period"
+                                         and name in result["series_numeric_columns"] and columns.count(name) == 1]}
+                   if bindable else {}),
+                **({"citation_periods": periods} if periods else {}),
+                **({"citation_blocked": blocked} if blocked else {}),
             } | ({"join_grain": grain} if grain else {}) | ({"full_csv": True} if full_csv else {}) | quality,
             artifact_refs=[json_ref.id, csv_ref.id],
         )
@@ -914,6 +1009,25 @@ def _normalization_note(sql: str) -> str:
     return ""
 
 
+def _calculation_review(quality, room):
+    lines = []
+    if overlap := quality.get("join_coverage", {}).get("many_to_many"):
+        lines.append(f"Many-to-many: {overlap['keys']} shared key(s) produce {overlap['pairs']} matched "
+                     "pairs before projection. Check the intended row grain before calculating fields.")
+    if profile := quality.get("data_quality"):
+        if invalid := profile.get("nonfinite"):
+            counts = ", ".join(f"column {x['position']} ({x['rows']} rows)" for x in invalid[:4])
+            lines.append(f"Non-finite numeric results in {profile['scope']}: {counts}. Check calculated fields.")
+        if union := profile.get("union"):
+            lines.append("UNION export: check field alignment, units and category mappings across inputs.")
+            if union["deduplicates"]:
+                lines.append("A UNION removes duplicate rows. Check the requested row multiplicity.")
+            if not union["ordered"]:
+                lines.append("No final ORDER BY. Check whether the task requires a particular row order.")
+    note = "".join(line + "\n" for line in lines)
+    return note if len(note) <= room else ""
+
+
 def _quality_summary(quality):
     lines = []
     if review := quality.get("stack_review"):
@@ -956,16 +1070,23 @@ def _strip_comments(sql: str) -> str:
         text = text[match.end():]
 
 
-def _has_path_literal(sql: str) -> bool:
+def _path_literal_position(sql: str) -> str | None:
     # DuckDB gives UTF-8 offsets for opening string tokens. Starting from a
     # token prevents a closing quote from capturing arithmetic outside strings.
     encoded = sql.encode("utf-8")
     for offset, kind in duckdb.tokenize(sql):
         if kind == duckdb.token_type.string_const:
             literal = _STRING_LITERAL.match(encoded, offset)
+            # A complete escape-string separator contains only whitespace, never a path.
+            if literal and re.fullmatch(rb"[eE]'(?:\\[nrt])+'", literal[0]):
+                continue
             if literal and _PATH_LITERAL.search(literal[0]):
-                return True
-    return False
+                # Point to the token in the submitted SQL without echoing its contents.
+                prefix = encoded[:offset].decode("utf-8")
+                line = prefix.count("\n") + 1
+                column = len(prefix.rsplit("\n", 1)[-1]) + 1
+                return f"line {line}, column {column}"
+    return None
 
 
 def _check_select(con: duckdb.DuckDBPyConnection, sql: str) -> str | None:
@@ -978,9 +1099,9 @@ def _check_select(con: duckdb.DuckDBPyConnection, sql: str) -> str | None:
         return "only SELECT queries are allowed"
     if _FILE_FUNCS.search(sql):
         return "sql may not read files: query the tables registered by data.connect"
-    if _has_path_literal(sql):
+    if position := _path_literal_position(sql):
         return ("sql may not name a file path: query the tables registered by data.connect. "
-                "If text cleanup triggered this check, simplify it with lower, trim, or replacements for observed text.")
+                f"Check the string at {position}. For text cleanup, use lower, trim or replace on observed text.")
     try:
         statements = con.extract_statements(sql)
     except duckdb.Error as exc:
@@ -1019,13 +1140,45 @@ def _to_csv(columns: list[str], rows: list[tuple]) -> str:
     return buffer.getvalue()
 
 
-def _cell(value: Any, width: int = 40) -> str:
+def _cell(value: Any, width: int = PREVIEW_WIDTH) -> str:
     text = "" if value is None else str(value)
     text = text.replace("\n", " ").replace("|", "\\|")
     return text if len(text) <= width else text[: width - 1] + "..."
 
 
-def _render(columns: list[str], rows: list[tuple], total: int, capped: bool) -> str:
+def _citation_guide(columns: list[str], numeric: list[str], total: int, limit: int, *, query_ref: str = "") -> str:
+    if not total or not numeric or columns.count("period") != 1:
+        return ""
+    positions = [str(i) for i, name in enumerate(columns, 1)
+                 if name != "period" and name in numeric and columns.count(name) == 1]
+    if not positions or (not query_ref and total == 1 and len(positions) == 1):
+        return ""
+    preview = min(total, limit)
+    rows = "row 0" if preview == 1 else f"rows 0–{preview - 1}"
+    indexes = ", ".join(positions[:8]) + (", …" if len(positions) > 8 else "")
+    hint = "da-ref: query_ref, column name, row, exact period."
+    if query_ref:
+        row = "0" if preview == 1 else "<row0>"
+        col = positions[0] if len(positions) == 1 else "<column1>"
+        template = "{{cell:" + query_ref + ":" + row + ":" + col + "}}"
+        hint = f"{template} inserts the exact amount and da-ref."
+        if "<" in template:
+            hint += " Fill indexes from preview."
+    return f"Preview {rows}. Numeric columns (1-based): {indexes}. {hint}\n"
+
+
+def _truncated_preview(header: str, preview: str) -> str:
+    # _render puts each row on one line. Count from the tail so metadata and headers never count.
+    room = max(0, INLINE_CHARS - len(header))
+    boundary = preview.rfind("\n", 0, room + 1)
+    kept = preview[:boundary if boundary >= 0 else room]
+    if shown := re.match(r"[\d,]+ rows(?: \(capped\))?; showing (\d+)\.", kept):
+        count = max(0, int(shown[1]) - preview.count("\n", len(kept)))
+        kept = kept[:shown.start(1)] + str(count) + kept[shown.end(1):]
+    return header[:INLINE_CHARS] + kept + "\n[preview truncated; read the csv artifact for the rows]"
+
+
+def _render(columns: list[str], rows: list[tuple], total: int, capped: bool, *, width: int = PREVIEW_WIDTH) -> str:
     count = f"{total:,} rows" + (" (capped)" if capped else "")
     if not rows:
         return f"{count}; no rows returned. Columns: {', '.join(columns) or '(none)'}"
@@ -1033,7 +1186,7 @@ def _render(columns: list[str], rows: list[tuple], total: int, capped: bool) -> 
     lines.append("| " + " | ".join(columns) + " |")
     lines.append("|" + "|".join("---" for _ in columns) + "|")
     for row in rows:
-        lines.append("| " + " | ".join(_cell(value) for value in row) + " |")
+        lines.append("| " + " | ".join(_cell(value, width) for value in row) + " |")
     return "\n".join(lines)
 
 
@@ -1066,6 +1219,11 @@ def _connected(name: str, meta: dict[str, Any], *, reused: bool) -> ToolResult:
         workbook = {"worksheets": worksheets, "worksheet_list_limited": limited}
     elif len(tables) > 1:
         body += f"\nAlso registered from this file: {', '.join(t for t in tables if t != meta['primary'])}"
+        extra = meta.get("extra_schema", "")
+        if extra and len(head) + len(body) + len(extra) + 16 <= INLINE_CHARS:
+            body += extra
+    if not reused and (scope := meta.get("list_scope")) and len(head) + len(body) + len(scope) + 16 <= INLINE_CHARS:
+        body += scope
     return ToolResult(
         status=ToolStatus.SUCCEEDED,
         summary=f"{head}\nColumns: {body}",

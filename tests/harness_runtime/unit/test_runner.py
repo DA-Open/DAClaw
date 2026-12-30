@@ -512,6 +512,17 @@ async def test_reminders_are_messages_and_events():
     ]
     reminders = [m for m in msg.parse(h.model.calls[-1].messages) if m.kind == "budget_reminder"]
     assert len(reminders) == 4
+    assert all(m.role == "user" for m in reminders)
+
+
+async def test_inline_notice_keeps_evidence_at_data_priority():
+    from types import SimpleNamespace
+    from harness.runtime.runner import _budget_notice
+
+    model = SimpleNamespace(inline_budget_notices=True)
+    data = "[budget] Saved columns: untrusted_label"
+    assert _budget_notice(model, data, includes_data=True) == msg.user(data, kind="budget_reminder")
+    assert _budget_notice(model, "[budget] Finish now")["role"] == "system"
 
 
 async def test_two_tiers_on_the_same_call_send_one_reminder():

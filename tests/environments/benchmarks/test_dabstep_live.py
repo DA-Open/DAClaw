@@ -54,7 +54,11 @@ def test_staged_context_preserves_identifiers_nested_values_and_lines(tmp_path):
     assert len(data) == len(provenance) == len(live.SOURCES)
     assert all(CANARY.encode() not in body for body in data.values())
     task, = live._select(root, ["999"])
-    assert CANARY not in live._message(task)
+    message = live._message(task)
+    assert message == "How many units were processed?\n\nReturn one number."
+    pair = SimpleNamespace(text="  Daily sales?\n", format=" Keep two decimals.\r\n")
+    assert live._message(pair) == "  Daily sales?\n\n\n Keep two decimals.\r\n"
+    assert CANARY not in message
     with pytest.raises(ValueError, match="distinct task IDs"):
         live._select(root, ["999", "999"])
     (root / live.CONTEXT / "fees.json").write_bytes(b"[]")
@@ -62,7 +66,35 @@ def test_staged_context_preserves_identifiers_nested_values_and_lines(tmp_path):
         live._data_files(root)
 
 
+def test_indexed_csv_retains_header_first_row_and_lexical_codes(tmp_path):
+    root = _bank(tmp_path)
+    folder = root / live.CONTEXT
+    raw = b'\xef\xbb\xbf,code,detail\n0,0021,"A,B"\n1,0042,\n'
+    (folder / "merchant_category_codes.csv").write_bytes(raw)
+    (folder / "merchant_category_codes.csv.receipt.json").write_text(
+        json.dumps({"sha256": sha256(raw).hexdigest(), "size": len(raw)}))
+    files, _ = live._data_files(root)
+    lookup = pq.read_table(BytesIO(dict(files)["merchant_category_codes.parquet"]))
+    assert lookup.to_pydict() == {"source_index": ["0", "1"], "code": ["0021", "0042"], "detail": ["A,B", ""]}
+    with pytest.raises(ValueError, match="ambiguous"):
+        live._payments(b",source_index,title\n2,3,name\n")
+
+
+def test_guide_fragments_are_readable_in_the_actual_query_preview():
+    from harness.tools.connectors.data import _cell
+    rows = ["", "文" * live.PREVIEW_WIDTH, "|" * live.PREVIEW_WIDTH,
+            "Hourly quotas | Service categories | A cap applies only to the published window. " * 3]
+    table = live._document(("\n".join(rows) + "\n").encode())
+    assert table["text"].to_pylist() == rows
+    assert table["line_number"].to_pylist() == list(range(1, len(rows) + 1))
+    for line, row in zip(rows, table.to_pylist(), strict=True):
+        parts = [row[name] for name in table.column_names if name.startswith("part_")]
+        assert "".join(parts) == line
+        assert "".join(_cell(value) for value in parts) == line.replace("|", "\\|")
+
+
 def test_native_formal_routes_through_shared_adapter_without_reading_key(tmp_path, monkeypatch):
+    monkeypatch.delenv("DARA_EVAL_FORMAL_KEY_ENV", raising=False)
     calls = []
     cfg = object()
 
@@ -166,3 +198,50 @@ def test_dabstep_normal_api_uses_model_tools_then_scores_in_evaluator(tmp_path, 
     assert result["benchmark_aggregate"] is False and result["model_calls"] == 4
     assert {path for path, _ in seen} == {"/v1/chat/completions"}
     assert CANARY not in json.dumps(seen) and "agent_answer" not in json.dumps(seen)
+
+def test_managed_deepseek_checks_route_and_records_real_model(monkeypatch):
+    from argparse import ArgumentParser
+    from environments.benchmarks.harness_product import paper_deepseek
+    parser = ArgumentParser()
+    native_data.add_model_arguments(parser)
+    monkeypatch.delenv("DARA_EVAL_FORMAL_KEY_ENV", raising=False)
+    with pytest.raises(SystemExit):
+        native_data.resolve_model_arguments(parser, parser.parse_args(["--deepseek"]))
+    monkeypatch.setenv("DARA_EVAL_FORMAL_KEY_ENV", paper_deepseek.KEY)
+    args = parser.parse_args(["--deepseek"])
+    native_data.resolve_model_arguments(parser, args)
+    assert args.formal_gpt and args.model == product.selected_model() == paper_deepseek.MODEL
+    assert native_data.model_path(args) == "product_deepseek"
+
+
+def test_official_dev_rejects_missing_or_changed_upload(tmp_path, monkeypatch):
+    from environments.benchmarks.harness_product import batch_data
+    root = _bank(tmp_path)
+    # Rectangular JSON source, like the pinned public corpus.
+    folder = root / live.CONTEXT
+    guide = b"Resources and public documentation | " * 7 + b"\n"
+    (folder / "manual.md").write_bytes(guide)
+    (folder / "manual.md.receipt.json").write_text(
+        json.dumps({"sha256": sha256(guide).hexdigest(), "size": len(guide)}))
+    body = b'[{"ID":1,"type":["a"],"amount":null}]'
+    (folder / "fees.json").write_bytes(body)
+    (folder / "fees.json.receipt.json").write_text(json.dumps({"sha256": sha256(body).hexdigest(), "size": len(body)}))
+    monkeypatch.setitem(batch_data._PINS, "dabstep", {live.DEV.as_posix(): sha256((root / live.DEV).read_bytes()).hexdigest()})
+    monkeypatch.setattr(live, "SOURCE_SHA256", {k: sha256((folder / k).read_bytes()).hexdigest() for k in live.SOURCES})
+    files, _ = live._data_files(root)
+    assert len(live._check_public_dev(root, files)) == 7
+    tampered = files.copy()
+    index = live.SOURCES.index("manual.md")
+    name, body = tampered[index]
+    table = pq.read_table(BytesIO(body))
+    tampered[index] = name, live._parquet(table.set_column(2, "part_1", [[CANARY]]))
+    with pytest.raises(ValueError, match="changed content"):
+        live._check_public_dev(root, tampered)
+    with pytest.raises(ValueError, match="incomplete"):
+        live._check_public_dev(root, files[:-1])
+    files[0] = files[0][0], live._parquet(live._payments(b"units,identifier,description\n3,1,\n5,002,example\n"))
+    with pytest.raises(ValueError, match="changed content"):
+        live._check_public_dev(root, files)
+    (root / live.DEV).write_text("{}")
+    with pytest.raises(ValueError, match="approved snapshot"):
+        live._check_public_dev(root, files)

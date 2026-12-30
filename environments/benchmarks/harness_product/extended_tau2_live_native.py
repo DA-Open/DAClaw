@@ -41,7 +41,7 @@ def _validate_assertions(text, assertions):
         raise ValueError("tau2 judge must return exactly one verdict per assertion")
 
 
-def _generation(role, wire, tag, *, assertions=()):
+def _generation(role, wire, tag, *, assertions=(), official=False):
     from tau2.data_model.message import AssistantMessage, ToolCall
 
     serial = 0
@@ -59,6 +59,14 @@ def _generation(role, wire, tag, *, assertions=()):
         if not incoming or len(incoming) > 2_097_152:
             raise RuntimeError("missing or oversized model reply")
         reply = json.loads(incoming)
+        if official and isinstance(reply, dict) and "calls" in reply:
+            # Let the native orchestrator handle mixed messages and tool errors.
+            calls = reply["calls"]
+            if not isinstance(calls, list) or not calls or set(reply) - {"text", "calls"}:
+                raise ValueError("invalid native tool response")
+            requested = [ToolCall(id=f"tau-{tag}-{role}-{serial}-{i}", name=c["name"], arguments=c["arguments"])
+                         for i, c in enumerate(calls, 1)]
+            return AssistantMessage(role="assistant", content=reply.get("text"), tool_calls=requested)
         if not isinstance(reply, dict) or set(reply) not in ({"text"}, {"calls"}):
             raise ValueError("expected exactly one text reply or a nonempty tool-call list")
         if "text" in reply:
@@ -90,13 +98,34 @@ def _generation(role, wire, tag, *, assertions=()):
     return generate
 
 
+def _official_config(options):
+    """Use the actual released CLI through config creation, before any provider calls or dispatch."""
+    from unittest.mock import patch
+    from tau2 import cli
+    from tau2.runner import cli as runner
+
+    command = ["tau2", "run", "--benchmark", "text", "--domain", options["domain"],
+               "--language", options["language"], "--task-ids", options["task_id"]]
+    configs = []
+    with patch.object(sys, "argv", command), patch.object(
+            runner, "run_benchmark", lambda args, config: configs.append(config)):
+        cli.main()
+    config, = configs
+    expected = {"seed": options["seed"], "num_trials": options["repeat"], "max_steps": options["max_steps"],
+                "timeout": options["timeout"], "enforce_communication_protocol": options["enforce_communication_protocol"]}
+    if any(getattr(config, key) != value for key, value in expected.items()):
+        raise ValueError("tau2 CLI defaults differ from selected profile")
+    return config
+
+
 def _call(options):
     from tau2.data_model.simulation import TextRunConfig
     from tau2.multilingual.runtime import language_environment_kwargs, pin_language_artifacts, resolve_task
     from tau2.runner.helpers import select_run_tasks
     from tau2.runner.presets import BenchmarkRequest, resolve_benchmark
 
-    config = TextRunConfig(task_ids=[options["task_id"]], seed=options["seed"], num_trials=options["repeat"],
+    config = _official_config(options) if options.get("official") else TextRunConfig(
+                           task_ids=[options["task_id"]], seed=options["seed"], num_trials=options["repeat"],
                            timeout=options["timeout"], max_steps=options["max_steps"],
                            enforce_communication_protocol=True,
                            llm_agent="injected-agent", llm_user="injected-user")
@@ -123,8 +152,8 @@ def _simulate(options, wire):
     from tau2.runner.build import build_text_orchestrator
 
     cell, task, seed, context, _ = _call(options)
-    agent.generate = _generation("agent", wire, options["trial"])
-    user.generate = _generation("user", wire, options["trial"])
+    agent.generate = _generation("agent", wire, options["trial"], official=options.get("official", False))
+    user.generate = _generation("user", wire, options["trial"], official=options.get("official", False))
     runner = build_text_orchestrator(cell, task, seed=seed, language_context=context)
     simulation = runner.run()
     simulation.trial = options["trial"]

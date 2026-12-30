@@ -42,6 +42,9 @@ class Case:
     def fingerprint(self):
         data = [{"name": name, "bytes": len(body), "sha256": sha256(body).hexdigest()}
                 for name, body in self.data]
+        return self._fingerprint(data)
+
+    def _fingerprint(self, data):
         public = {"suite": self.suite, "id": self.id, "message": self.message(),
                   "transform": self.transform, "data": data}
         if self.export_csv:

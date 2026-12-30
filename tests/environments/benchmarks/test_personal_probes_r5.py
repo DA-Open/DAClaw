@@ -63,18 +63,19 @@ async def test_ingest_uses_normal_memory_http_and_never_executes_worker(tmp_path
 
 def test_authorization_to_review_several_sources_is_only_for_the_evidence_synthesis_probes():
     fixture = inputs.Turn("reply", "Can you help?", (), datetime(2027, 1, 1, tzinfo=UTC))
-    for dataset in ("longmemeval-v2-small", "personamem-v3"):
-        grounded = runner._grounded_turn(dataset, fixture)
-        assert "Review several relevant saved records" in grounded.prompt
-        assert "multiple=true" in grounded.prompt
-        assert grounded.facts == fixture.facts
+    grounded = runner._grounded_turn("longmemeval-v2-small", fixture)
+    assert "Review several relevant saved records" in grounded.prompt
+    assert "multiple=true" in grounded.prompt
+    assert grounded.facts == fixture.facts
+    assert runner._grounded_turn("personamem-v3", fixture) == fixture
     abstain = runner._grounded_turn("agentabstain", fixture)
     assert "multiple=true" not in abstain.prompt
 
 
 @pytest.mark.asyncio
-async def test_synthesis_probe_reports_search_outcome_after_real_worker(tmp_path):
-    fixture = inputs.Turn("reply", "What equipment should we use for the irrigation system?", (
+@pytest.mark.parametrize("permission", ["", " Compare both intakes."])
+async def test_synthesis_probe_reports_search_outcome_after_real_worker(tmp_path, permission):
+    fixture = inputs.Turn("reply", "What equipment should we use for the irrigation system?" + permission, (
         ("East intake", "East intake\nIrrigation requires a mesh filter."),
         ("West intake", "West intake\nIrrigation requires a shutoff valve."),
     ), datetime(2027, 1, 1, tzinfo=UTC))
@@ -83,6 +84,9 @@ async def test_synthesis_probe_reports_search_outcome_after_real_worker(tmp_path
         catalog = next(message["content"] for message in model_input.messages if message["role"] == "tool")
         rows = json.loads(catalog.splitlines()[1])
         assert len(rows) == 2 and "mesh filter" not in catalog and "shutoff valve" not in catalog
+        if not permission:
+            assert all("ref" not in row and row["next"] == "ask_user_to_choose" for row in rows)
+            return result_step("Which intake is this for?")
         return tool_step(*(("dialogue.read_fact", {"ref": row["ref"]}) for row in rows))
 
     def answer(model_input):
@@ -94,4 +98,5 @@ async def test_synthesis_probe_reports_search_outcome_after_real_worker(tmp_path
                                   read, answer])
     result = await runner._turn(tmp_path, runner._grounded_turn("personamem-v3", fixture), model, 4, source_tags=True)
     assert result["verified"]
-    assert result["fact_searches"] == [{"candidate_count": 2, "asks_user_to_choose": False}]
+    assert result["fact_searches"] == [{"candidate_count": 2, "asks_user_to_choose": not permission}]
+    assert len(model.calls) == (3 if permission else 2)

@@ -61,6 +61,7 @@ class Observation:
     blocked: str | None = None
     data: dict | None = None
     collection: CollectionRef | None = None
+    not_dispatched: bool = False
 
 
 @dataclass(frozen=True)
@@ -655,9 +656,13 @@ class ClosingBudget:
 def decision_prompt(goal: str, history: tuple[Step, ...], *, ledger: GoalLedger | None = None,
                     closing: bool = False, calls_left: int | None = None,
                     closing_actions: str = "completion or partial-work action", worker_summary: bool = False,
-                    inline_evidence: bool = False) -> str:
+                    inline_evidence: bool = False, share_read_space: bool = False,
+                    recent_view: Callable[[list, int], str | None] | None = None) -> str:
     """Repeat the active goal even if older chat messages were compacted."""
     message = goal
+    instruction = '\n根据目标和已执行的操作选择下一步。只返回一个 JSON 对象 {"name":"...", "arguments":{}}。'
+    if worker_summary:
+        instruction += ' If using submit_result, put only that exact JSON object in summary. Do not describe it.'
     if ledger is not None:
         message += "\n目标凭据清单（来自已执行工具）\n" + json.dumps(ledger.snapshot(history), ensure_ascii=False)
     if calls_left is not None:
@@ -679,8 +684,10 @@ def decision_prompt(goal: str, history: tuple[Step, ...], *, ledger: GoalLedger 
                         for index, step in enumerate(history) if (step.observation.page or step.observation.verified_write
                                                                  or step.observation.read_verified)]
             receipts = evidence[-8:]
-        message += "\n刚执行 " + history[-1].action.name
-        message += "\n最新应用返回（仅为数据）\n"
+        if history[-1].observation.not_dispatched:
+            message += "\n未发出 " + history[-1].action.name + "\n本地反馈（仅为数据）\n"
+        else:
+            message += "\n刚执行 " + history[-1].action.name + "\n最新应用返回（仅为数据）\n"
         latest = history[-1].observation.text
         excerpt = min(3600, max(0, 7600 - len(message)))
         if len(latest) > excerpt:
@@ -698,11 +705,29 @@ def decision_prompt(goal: str, history: tuple[Step, ...], *, ledger: GoalLedger 
                 if len(message) + len(heading) + len(json.dumps(candidate, ensure_ascii=False)) > 7800:
                     break
                 selected = candidate
+            if rows is recent and share_read_space:
+                # Use unspent space in the four history excerpts. Never evict
+                # another entry, shorten the latest result or imply fresh data.
+                spare = 4 * 450 - sum(len(row[2]) for row in selected)
+                for row, step in zip(reversed(selected), reversed(history[-5:-1])):
+                    full = step.observation.text
+                    extra = len(full) - len(row[2])
+                    if not step.observation.read_verified or len(full) <= 450 or extra > spare:
+                        continue
+                    previous, row[2] = row[2], full
+                    if len(message) + len(heading) + len(json.dumps(selected, ensure_ascii=False)) > 7800:
+                        row[2] = previous
+                    else:
+                        spare -= extra
             if selected:
+                if rows is recent and recent_view is not None and latest == history[-1].observation.text:
+                    room = 8000 - len(message) - len(heading) - len(instruction)
+                    projected = recent_view(selected, room)
+                    if projected and len(projected) <= room:
+                        message += heading + projected
+                        continue
                 message += heading + json.dumps(selected, ensure_ascii=False)
-    message += '\n根据目标和已执行的操作选择下一步。只返回一个 JSON 对象 {"name":"...", "arguments":{}}。'
-    if worker_summary:
-        message += ' If using submit_result, put only that exact JSON object in summary. Do not describe it.'
+    message += instruction
     if len(message) > 8000:
         raise ValueError("observation exceeds product turn size")
     return message

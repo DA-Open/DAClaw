@@ -47,6 +47,9 @@ _STANDARD_CALL_KEYS = {"id", "type", "function", "index"}
 class OpenAIChatAdapter:
     supports_images = True
     protocol = PROTOCOL
+    require_billed_json = False
+    describe_empty_json = False
+    describe_actionless_length = False
 
     def __init__(
         self,
@@ -86,7 +89,7 @@ class OpenAIChatAdapter:
         names = ToolNames(context.tool_specs, history_tool_names(messages))
         request: dict[str, Any] = {
             "model": cfg.model,
-            "messages": self._messages(messages, names),
+            "messages": self._messages(messages, names, with_tools=bool(context.tool_specs)),
             cfg.max_tokens_param or "max_tokens": _cap(cfg.max_output_tokens, max_output_tokens),
         }
         if context.tool_specs:
@@ -99,8 +102,15 @@ class OpenAIChatAdapter:
             request["extra_body"] = dict(cfg.extra_body)
         return request, names
 
-    def _messages(self, messages: list[Message], names: ToolNames) -> list[dict[str, Any]]:
+    def _messages(
+        self, messages: list[Message], names: ToolNames, *, with_tools: bool
+    ) -> list[dict[str, Any]]:
         echo = set(self.config.echo_fields or ())
+        thinking = self.config.extra_body.get("thinking")
+        echo_local = (
+            with_tools and self.config.provider == "deepseek" and "reasoning_content" in echo
+            and not (isinstance(thinking, dict) and thinking.get("type") == "disabled")
+        )
         out: list[dict[str, Any]] = []
         for m in messages:
             if m.role in ("system", "user"):
@@ -113,7 +123,14 @@ class OpenAIChatAdapter:
                 content = f"Error: {m.content}" if m.is_error else m.content
                 out.append({"role": "tool", "tool_call_id": m.tool_call_id, "content": content})
             else:
-                out.append(self._assistant(m, names, echo))
+                reply = self._assistant(m, names, echo)
+                # DeepSeek thinking with tools requires the field on assistant history.
+                # Local retrieval and compression never ran inference. Only these
+                # messages have a known empty value. Never guess for a provider reply.
+                if (echo_local and m.native is None and m.reasoning is None
+                        and m.kind in ("scripted_tool_call", "analysis_report_sources", "analysis_revision_excerpt")):
+                    reply["reasoning_content"] = ""
+                out.append(reply)
         return out
 
     @staticmethod
@@ -172,10 +189,30 @@ class OpenAIChatAdapter:
         request: dict[str, Any] | None = None,
         names: ToolNames | None = None,
     ) -> AssistantStep:
+        # Opt-in only for a single, metered JSON decision. Never substitute estimates
+        # or accept a first choice from an ambiguous or refused response.
+        if self.require_billed_json:
+            observed = getattr(response, "usage", None)
+            cap = (request or {}).get(self.config.max_tokens_param or "max_tokens")
+            if (observed is None or type(cap) is not int or type(observed.prompt_tokens) is not int
+                    or type(observed.completion_tokens) is not int or observed.prompt_tokens <= 0
+                    or not 0 < observed.completion_tokens <= cap
+                    or observed.total_tokens != observed.prompt_tokens + observed.completion_tokens):
+                raise ModelError("missing or inconsistent JSON usage", responded=True)
+            charged = model_usage(observed.prompt_tokens, observed.completion_tokens)
+            if (len(getattr(response, "choices", None) or ()) != 1 or request.get("tools")
+                    or (request.get("extra_body") or {}).get("response_format") != {"type": "json_object"}):
+                raise ModelError("expected one JSON decision", responded=True, usage=charged)
         if not getattr(response, "choices", None):
             raise ModelError("model response has no choices", retryable=True, responded=True)
         choice = response.choices[0]
         raw = choice.message.model_dump(mode="json", exclude_none=True)
+        if self.require_billed_json and (
+                choice.finish_reason not in ("stop", "length")
+                or (choice.finish_reason == "length" and observed.completion_tokens != cap)
+                or raw.get("role") != "assistant" or not isinstance(raw.get("content", ""), str)
+                or set(raw) - {"role", "content", "reasoning_content", "reasoning"}):
+            raise ModelError("unsupported JSON response channel", responded=True, usage=charged)
         names = names or ToolNames([])
         calls: list[ToolCallPart] = []
         call_extras: dict[str, dict[str, Any]] = {}
@@ -206,6 +243,28 @@ class OpenAIChatAdapter:
         text = raw.get("content") or ""
         if isinstance(text, list):  # a few servers return content parts
             text = "".join(p.get("text", "") for p in text if isinstance(p, dict))
+        # Only the caller owning a reserved recovery turn may use these diagnostics.
+        # Require a real receipt. Refusals, tool replies and HTTP failures stay separate.
+        if ((self.require_billed_json or self.describe_empty_json or self.describe_actionless_length)
+                and request and len(response.choices) == 1 and raw.get("role") == "assistant"
+                and set(raw) <= {"role", "content", "reasoning_content", "reasoning", "tool_calls"}
+                and not raw.get("tool_calls") and isinstance(raw.get("content", ""), str) and not text.strip()):
+            usage = getattr(response, "usage", None)
+            if (usage is not None and type(usage.prompt_tokens) is int and usage.prompt_tokens > 0
+                    and type(usage.completion_tokens) is int and usage.completion_tokens > 0
+                    and usage.total_tokens == usage.prompt_tokens + usage.completion_tokens):
+                charged = model_usage(usage.prompt_tokens, usage.completion_tokens)
+                limit = request.get(self.config.max_tokens_param or "max_tokens")
+                if ((self.require_billed_json or self.describe_actionless_length) and self.config.provider == "deepseek"
+                        and choice.finish_reason == "length" and type(limit) is int
+                        and usage.completion_tokens == limit):
+                    raise ModelError("openai_chat model returned neither text nor tool calls", usage=charged,
+                                     responded=True, actionless_length=True)
+                if ((self.require_billed_json or self.describe_empty_json) and choice.finish_reason == "stop"
+                        and "tool_calls" not in raw
+                        and not request.get("tools")
+                        and (request.get("extra_body") or {}).get("response_format") == {"type": "json_object"}):
+                    raise ModelError("empty JSON completion", usage=charged, responded=True, empty_json_stop=True)
         return build_step(
             model=getattr(response, "model", None) or self.model,
             protocol=PROTOCOL,

@@ -42,9 +42,14 @@ def _overview_sql(table, columns, goal):
     visible = [field for field in columns if not secret_field(field["name"])]
     selected_measure, _ = _measure(visible, goal)
     selected = sorted(visible, key=lambda field: (field != selected_measure, not _named(field, goal)))[:FIELD_LIMIT]
-    aggregates = ["count(*) AS row_count"]
+    # Compute the width from the bound schema without reading any private values.
+    # COUNT normalizes mixed column types and still yields a row for an empty table.
+    width = f"(SELECT len([*COLUMNS(*)]) FROM (SELECT count(COLUMNS(*)) FROM {_quoted(table)} WHERE FALSE))"
+    aggregates = ["count(*) AS row_count", f"{width} AS field_count"]
     rows = []
-    missing_total = " + ".join(f"missing_{index}" for index in range(len(selected)))
+    missing_counts = [f"missing_{index}" for index in range(len(selected))]
+    missing_total = " + ".join(missing_counts)
+    profiled = f"len([{', '.join(missing_counts)}])"
     for index, field in enumerate(selected):
         column = _quoted(field["name"])
         field_type = field["type"]
@@ -68,14 +73,14 @@ def _overview_sql(table, columns, goal):
         label = " ".join(field["name"].split()) or "无名称"
         rows.append(
             f"SELECT {index} AS ordinal, '{PERIOD}' AS period, {_literal(label)} AS field, "
-            f"{_literal(field_type)} AS field_type, row_count, {len(columns)} AS field_count, "
-            f"{len(selected)} AS profiled_fields, {missing_total} AS missing_total, {miss} AS missing, "
+            f"{_literal(field_type)} AS field_type, row_count, field_count, "
+            f"{profiled} AS profiled_fields, {missing_total} AS missing_total, {miss} AS missing, "
             f"row_count - {miss} AS present, " + ", ".join(stats) + " FROM profile"
         )
     if not rows:
         empty_stats = ", ".join(f"CAST(NULL AS DOUBLE) AS {name}_value" for name in ("min", "max", "avg", "sum"))
         return (f"SELECT 0 AS ordinal, '{PERIOD}' AS period, '无可展示字段' AS field, '' AS field_type, "
-                f"count(*) AS row_count, {len(columns)} AS field_count, 0 AS profiled_fields, "
+                f"count(*) AS row_count, {width} AS field_count, 0 AS profiled_fields, "
                 f"0 AS missing_total, 0 AS missing, 0 AS present, {empty_stats} FROM {_quoted(table)}")
     detail = " UNION ALL ".join(rows)
     return f"WITH profile AS (SELECT {', '.join(aggregates)} FROM {_quoted(table)}) {detail}"
@@ -367,11 +372,11 @@ def _answer(ref, rows, columns, goal, view):
 
     if view.english:
         answer = [f"The table contains {first('row_count')} rows and {first('field_count')} fields."]
-        if view.detail != "brief":
+        if view.detail != "brief" and rows[0]["profiled_fields"] != "0":
             answer.append(f"Among {first('profiled_fields')} checked fields, {first('missing_total')} cells were missing.")
     else:
         answer = [f"读到 {first('row_count')} 行、{first('field_count')} 个字段。"]
-        if view.detail != "brief":
+        if view.detail != "brief" and rows[0]["profiled_fields"] != "0":
             answer.append(f"已检查 {first('profiled_fields')} 个字段，合计 {first('missing_total')} 个缺失单元格。")
 
     measure, aggregate = _measure([field for field in columns if not secret_field(field["name"])], goal)

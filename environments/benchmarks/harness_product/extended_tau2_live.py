@@ -6,13 +6,16 @@ import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from zipfile import ZipFile
 
 from harness.contracts import Acceptance, ContextBundle, RemainingBudget, ToolSpec
 from harness.runtime.messages import Message
 
 from .extended_tau2 import _venv_python, inspect_source
 from .interactive_worker import native_context
-from .tau2_trial_evidence import PHASE_ROLES, TRIAL_EVIDENCE_VERSION, combine_phase_evidence
+from .tau2_trial_evidence import (
+    PHASE_ROLES, TRIAL_EVIDENCE_VERSION, assistant_channel_audit, combine_phase_evidence,
+)
 
 
 _MAX_LINE = 2 * 1024 * 1024
@@ -26,6 +29,33 @@ def _save(path, value):
 
 class TrialFailed(RuntimeError):
     pass
+
+
+def _check_release(data):
+    """Verify the installed text subset against the archive already pinned by inspect_source."""
+    source = data / "upstream-text"
+    checked = 0
+    digest = sha256()
+    with ZipFile(data / "source.zip") as archive:
+        for name in ("src", "data"):
+            for path in sorted((source / name).rglob("*")):
+                if path.resolve() != path:
+                    raise ValueError("linked tau2 runtime input")
+                if not path.is_file():
+                    continue
+                key = path.relative_to(source).as_posix()
+                try:
+                    with archive.open("tau2-bench-main/" + key) as official, path.open("rb") as local:
+                        expected = file_digest(official, "sha256").digest()
+                        if file_digest(local, "sha256").digest() != expected:
+                            raise ValueError(f"modified tau2 runtime input: {key}")
+                except KeyError as exc:
+                    raise ValueError(f"unreleased tau2 runtime input: {key}") from exc
+                checked += 1
+                digest.update(key.encode() + b"\0" + expected)
+    if not checked or not (source / "src/tau2/__init__.py").is_file():
+        raise ValueError("missing tau2 runtime code")
+    return {"verified_files": checked, "verified_snapshot_sha256": digest.hexdigest()}
 
 
 def _file_sha256(path):
@@ -100,7 +130,7 @@ async def _phase(binary, upstream, phase, trial, callbacks, timeout):
 
 
 async def run_text(data, out, *, domain, task_id, choose_agent, choose_user, choose_judge=None,
-                   language="en", repeat=1, seed=42, max_steps=100, timeout=900, native_python=None):
+                   language="en", repeat=1, seed=42, max_steps=100, timeout=900, native_python=None, official=False):
     """Run fresh official text trials. Callbacks receive a role-scoped JSON view.
 
     Each callback returns {"text": "..."} or {"calls": [{"name": ..., "arguments": {...}}]}.
@@ -113,10 +143,14 @@ async def run_text(data, out, *, domain, task_id, choose_agent, choose_user, cho
             or (choose_judge is not None and not callable(choose_judge))
             or any(not isinstance(value, str) or not value for value in (domain, task_id, language))):
         raise ValueError("invalid tau2 task selection, callbacks or limits")
+    if official and (repeat, seed, max_steps) != (1, 300, 200):
+        raise ValueError("the pinned text-v1 sample uses one trial, seed 300 and 200 steps")
     data, out = Path(data).resolve(strict=True), Path(out).resolve()
     if out.is_relative_to(data):
         raise ValueError("write tau2 results outside the input archive")
     version = inspect_source(data)
+    if official:
+        version.update(_check_release(data))
     binary = Path(native_python).resolve(strict=True) if native_python else _venv_python(out)
     upstream = data / "upstream-text"
     manifests = upstream / "data" / "tau2"
@@ -134,13 +168,18 @@ async def run_text(data, out, *, domain, task_id, choose_agent, choose_user, cho
         trial.mkdir()
         _save(trial / "settings.json", {"language": language, "domain": domain, "task_id": task_id,
                                        "seed": seed, "trial": index, "repeat": repeat, "max_steps": max_steps,
-                                       "timeout": timeout, "judge": choose_judge is not None})
+                                       "timeout": None if official else timeout, "judge": choose_judge is not None,
+                                       **({"official": True, "transport_timeout": timeout,
+                                           "enforce_communication_protocol": False} if official else {})})
         row = {"trial": index, "path": trial.name, "status": "failed", "native_reward": None}
         phase = "simulate"
         try:
             native, row["participant_calls"] = await _phase(
                 binary, upstream, phase, trial, {"agent": choose_agent, "user": choose_user}, timeout)
             row["terminal_state"] = native["terminal_state"]
+            if official:
+                # Native text-v1 routes tool turns to the environment. Keep diagnostics out of both role views.
+                row["assistant_channel"] = assistant_channel_audit(native["simulation"]["messages"])
             phase = "grade"
             judges = {"judge": choose_judge} if choose_judge is not None else {}
             grade, row["judge_calls"] = await _phase(binary, upstream, phase, trial, judges, timeout)
@@ -165,6 +204,9 @@ async def run_text(data, out, *, domain, task_id, choose_agent, choose_user, cho
                         "trials_evaluated": sum(row["status"] == "evaluated" for row in rows),
                         "trials_without_full_score": sum(row["native_reward"] is None for row in rows),
                         "official_dara_score": None, "trials": rows}
+    if official:
+        result["submission_type"] = "custom"
+        result["modified_prompts"] = True
     _save(out / "tau2-text.json", result)
     return result
 
@@ -173,15 +215,18 @@ _AGENT_DECISION_POLICY = (
     "Follow the native policy and use current tool results to check what is actually available. "
     "If the requested path is unavailable and the user has not chosen among viable alternatives, give the "
     "material consequences of the available options neutrally and ask one direct question about which path "
-    "they want. Treat an explicit decision to keep the current state as settled. For a change, follow the "
-    "native confirmation requirements and make completion claims only after a successful tool receipt."
+    "they want. Treat an explicit decision to keep the current state as settled. Follow native confirmation "
+    "rules. Report only what the receipt confirms, separating requests from completed changes."
 )
 
 
-def dara_decider(adapter, *, output_tokens=2048):
+def dara_decider(adapter, *, output_tokens=2048, official=False):
     """Use an existing Dara model adapter with native typed tools and messages."""
     if type(output_tokens) is not int or output_tokens < 16:
         raise ValueError("set a positive adapter output limit")
+
+    # Provider-specific tool turn fields must stay in this role's adapter only.
+    native_turns = {}
 
     async def choose(view, *, worker_context=None, max_output_tokens=None):
         names = {}
@@ -193,7 +238,8 @@ def dara_decider(adapter, *, output_tokens=2048):
             for call in calls:
                 names[call["id"]] = call["name"]
             key = source.get("id") if role == "tool" else None
-            messages.append(Message(role=role, content=source.get("content") or "", tool_calls=calls,
+            native = native_turns.get(calls[0]["id"]) if calls and role == "assistant" else None
+            messages.append(Message(role=role, content=source.get("content") or "", tool_calls=calls, native=native,
                                     tool_call_id=key, name=names.get(key), is_error=source.get("error", False)).to_dict())
         if view["role"] == "agent":
             prefix = next((i for i, message in enumerate(messages) if message["role"] != "system"), len(messages))
@@ -213,11 +259,17 @@ def dara_decider(adapter, *, output_tokens=2048):
                                                                   seconds=0, fraction=1)))
         step = await adapter.next_step(context, max_output_tokens=min(output_tokens, max_output_tokens or output_tokens))
         if step.tool_calls:
-            if ((step.message or {}).get("content") or "").strip():
+            text = (step.message or {}).get("content") or ""
+            if text.strip() and not official:
                 raise ValueError("tau2 forbids text mixed with tool calls")
             if any(call.get("invalid") for call in (step.message or {}).get("tool_calls", ())):
                 raise ValueError("Dara adapter returned malformed tool arguments")
             decision = {"calls": [{"name": call.tool, "arguments": call.args} for call in step.tool_calls]}
+            if official:
+                if text:
+                    decision["text"] = text
+                if native := (step.message or {}).get("native"):
+                    native_turns[f"tau-0-{view['role']}-{view['number']}-1"] = native
         elif step.candidate is None:
             raise ValueError("missing adapter response")
         else:

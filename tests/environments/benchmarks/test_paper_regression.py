@@ -218,3 +218,40 @@ async def test_batch_prevalidation_and_sequential_clock():
     assert result.read_verified and seen == [(names[0], "k/0"), (names[1], "k/1")]
     index = miulife._tool_index({"app": ["  - app.get_entry（id: string；page?: number）：说明"]})
     assert miulife._compact(index, ["app"]) == "app: get_entry(id,page?)"
+
+
+def test_document_missing_votes_only_use_spare_budget():
+    items = [dict(rubric_item_id=f"line-{i}", score=1 if i != 2 else -2, criterion=f"test {i}") for i in range(21)]
+    task = dict(prompt="Review the delivery", rubric_json=json.dumps(items))
+
+    class Review:
+        def __init__(self, limit, stray):
+            self.seen = []
+            self.limit = limit
+            self.calls = 0
+            self.stray = stray
+
+        def __call__(self, prompt, _system):
+            self.calls += 1
+            keys = [v.split(" | ")[0][5:] for v in prompt.splitlines() if v.startswith("- id=")]
+            self.seen.append(keys.copy())
+            if self.calls == 1:
+                keys[2] = self.stray
+            return json.dumps({"verdicts": [{"id": name, "satisfied": True} for name in keys]})
+
+    judge = Review(3, "unknown")
+    result = gdpval.score(task, "work product", judge)
+    assert judge.seen[1:] == [["line-2"], ["line-20"]]
+    assert set(result["votes"]) == {item["rubric_item_id"] for item in items}
+    assert result["earned"] == 18 and result["positive_total"] == 20
+
+    for budget, stray in ((2, "unknown"), (2, "line-1"), (2, "line-20")):
+        judge = Review(budget, stray)
+        with pytest.raises(ValueError, match="verdicts"):
+            gdpval.score(task, "work product", judge)
+        assert judge.calls == 1
+
+    for collision in ("line-1", "line-20"):
+        judge = Review(3, collision)
+        gdpval.score(task, "work product", judge)
+        assert judge.seen[0] == judge.seen[1] and judge.seen[2] == ["line-20"]

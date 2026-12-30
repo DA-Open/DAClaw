@@ -39,8 +39,8 @@ async def test_analysis_finishes_within_the_existing_budget(tmp_path, limit_kind
         if with_html:
             return tool_step(artifact, ("charts.render", {"query_ref": ref, "title": "Units by quarter"}))
 
-        # Simulate provider usage leaving room for the complete transcript and
-        # submit schema but too little for another delivery-tool request.
+        # Leave room for a minimal submission but no more delivery tools.
+        # Reserving a longer final response may compact the transcript.
         submit_specs = [spec for spec in ctx.tool_specs if spec.name == "submit_result"]
         submit_cost = context_sizes.measure(ctx.messages, submit_specs).est_tokens
         input_tokens = context_sizes.measure(ctx.messages, ctx.tool_specs).est_tokens
@@ -57,6 +57,15 @@ async def test_analysis_finishes_within_the_existing_budget(tmp_path, limit_kind
         ]}))
 
     def submit(ctx):
+        inventory = [m for m in ctx.messages if m.get("kind") == "analysis_submission_receipts"]
+        if inventory:
+            note, = inventory
+            payload = note["content"].split("Artifact IDs: ", 1)[1]
+            artifacts_json, refs_json = payload.split(". Current query receipt IDs: ", 1)
+            artifacts, refs = json.loads(artifacts_json), json.loads(refs_json)
+            assert set(artifacts) == set(required)
+            assert refs == query_refs(model.calls[2]) and len(refs) == 1
+            return result_step("Analysis is ready.", artifacts, refs)
         artifacts = {}
         if any("wrote artifact 'analysis'" in text for text in tool_texts(ctx)):
             artifacts["analysis"] = written_artifact(ctx)

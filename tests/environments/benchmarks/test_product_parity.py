@@ -81,8 +81,8 @@ async def test_formal_decisions_roundtrip_through_the_product_without_live_billi
         return result_step(data["result"]["records"][0]["title"])
 
     @asynccontextmanager
-    async def engine(url, name, limit, fixture, *, formal_gpt):
-        assert formal_gpt and not fixture and limit == 1
+    async def engine(url, name, limit, fixture, *, formal_gpt, extended_analysis=False):
+        assert formal_gpt and not extended_analysis and not fixture and limit == 1
         yield product.RecordingModel(ScriptedModelAdapter([decide]), limit, ())
 
     @asynccontextmanager

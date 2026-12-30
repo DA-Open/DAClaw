@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import cached_property
 from hashlib import sha256
+from itertools import groupby
 import json
 from pathlib import Path
 import re
@@ -12,6 +13,7 @@ import re
 import yaml
 
 from . import extended_m1 as ext
+from .archive_terms import _chunks
 from .personal_m1_inputs import restricted_file, verified
 from .personal_m2_mempa import CODE as MEMPA_CODE, REVISION as MEMPA_REVISION
 from .personal_m2_persona import CHAT_APPS, SOCIAL_APPS, TEXT_TASKS, REVISION as PERSONA_REVISION
@@ -28,6 +30,7 @@ class Turn:
     clock: datetime
     fact_times: tuple[datetime, ...] = ()
     fact_source_tags: tuple[tuple[str, ...], ...] = ()
+    chat_groups: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -45,13 +48,6 @@ def _read(path):
 
 def _yaml(path):
     return yaml.safe_load(_read(path))
-
-
-def _chunks(title, body):
-    for offset in range(0, len(body), 3300):
-        data = body[offset:offset + 3300]
-        part = title if len(body) <= 3300 else f"{title} (part {1 + offset // 3300})"
-        yield part[:270], part + "\n" + data
 
 
 def _source(path):
@@ -74,15 +70,53 @@ def agent_probe(root, case=None):
                                          "note_state_sha256": ext._AGENT_STATES[chosen]})
 
 
+def _recommendation_limit(event):
+    # The source uses ask_to_forget for both erasure and prospective limits.
+    # Only an authenticated user turn can supply text, never the event label.
+    action = event.get("interaction_format")
+    if not isinstance(action, dict) or action.get("action") != "asked_not_to_personalize":
+        return None
+    messages = event.get("conversation")
+    if not isinstance(messages, list):
+        return None
+    last = next((m.get("content") for m in reversed(messages)
+                 if isinstance(m, dict) and m.get("role") == "user"), None)
+    if not isinstance(last, str) or last != action.get("user_message"):
+        return None
+    # Leave mixed deletion requests and ambiguous records excluded.
+    if (not re.search(r"\b(?:don['’]t|do not|stop|never|no longer)\b", last, re.I)
+            or not re.search(r"\b(?:future|suggestions?|recommendations?|personaliz\w*)\b", last, re.I)
+            or re.search(r"\b(?:delete|erase|remove|forget|remember|purge|discard)\b|"
+                         r"\b(?:wipe|clear)\s+(?:it|this|that|these|those|my|your|the|all)\b|"
+                         r"\b(?:don['’]t|do not|stop|never|no longer)\s+(?:keep|store|save|retain|record|log)\b|"
+                         r"\bstop\s+(?:keeping|storing|saving|retaining|recording|logging)\b",
+                         last, re.I)):
+        return None
+    return last.strip()
+
+
 def _persona_observations(user, cutoff):
-    # A command to remove a memory is not a preference to ingest. The source
-    # only provides an event-level marker, not a stable ref for the old fact.
     controls = set()
+    limits = {}
+    unmarked_controls = set()
     for app in (*CHAT_APPS, *SOCIAL_APPS):
-        controls.update((app, when) for when in persona_forget_times(app, read_json(user / f"{app}.json"))
-                        if 0 < when < cutoff)
+        events = read_json(user / f"{app}.json")
+        removed = {ts for ts in persona_forget_times(app, events) if 0 < ts < cutoff}
+        controls.update((app, ts) for ts in removed)
+        if app == "chatbot":
+            for index, event in enumerate(events):
+                # A missing flag must not turn a declared memory control into ordinary history.
+                action = event.get("interaction_format")
+                if (isinstance(action, dict) and action.get("action") in ("asked_to_forget", "asked_not_to_personalize")
+                        and event.get("ask_to_forget") is not True):
+                    unmarked_controls.add(index)
+                if (event.get("ask_to_forget") is True and persona_event_visible(app, event)
+                        and event.get("source_timestamp") in removed and (text := _recommendation_limit(event))):
+                    limits[index] = text
     historical = history(user, cutoff)
-    observed = [row for row in historical if (row.app, row.timestamp) not in controls]
+    observed = [row for row in historical if not (row.app == "chatbot" and row.chat in unmarked_controls)
+                and ((row.app, row.timestamp) not in controls
+                     or (row.app == "chatbot" and limits.get(row.chat) == row.text))]
     return observed, len(historical) - len(observed)
 
 
@@ -139,16 +173,25 @@ def persona_probe(root, case=None, *, public_activity=True):
             for row in observed:
                 when = datetime.fromtimestamp(row.timestamp, UTC)
                 for title, body in _chunks(f"{row.app} user activity at {when.isoformat()}", row.text):
-                    records.append((when, title, body, ()))
+                    # Local grouping metadata only. Distinct chats may share a
+                    # timestamp, so timestamps alone cannot establish context.
+                    key = (row.app, row.chat) if row.chat is not None else None
+                    records.append((when, title, body, (), key))
             public_records = tuple(_public_persona_activity(user, q.timestamp)) if public_activity else ()
-            records.extend(public_records)
+            records.extend((*item, None) for item in public_records)
             if not records:
                 continue
             records.sort(key=lambda row: row[0])
-            times, titles, chunks, source_tags = zip(*records, strict=True)
+            times, titles, chunks, source_tags, sessions = zip(*records, strict=True)
+            groups = []
+            for key, group in groupby(range(len(sessions)), key=sessions.__getitem__):
+                indices = list(group)
+                if key is not None and len(indices) > 1:
+                    groups.append((indices[0], indices[-1] + 1))
             return Probe(f"{q.user_id}/{q.query_id}",
                          (Turn("reply", q.text, tuple(zip(titles, chunks, strict=True)),
-                               datetime.fromtimestamp(q.timestamp, UTC), times, source_tags if public_activity else ()),),
+                               datetime.fromtimestamp(q.timestamp, UTC), times, source_tags if public_activity else (),
+                               tuple(groups)),),
                          {"task_type": q.task, "history_cut": q.timestamp, "prior_observations": len(observed),
                           "memory_control_observations_excluded": controls_excluded,
                           "latest_prior_observation": int(times[-1].timestamp()),

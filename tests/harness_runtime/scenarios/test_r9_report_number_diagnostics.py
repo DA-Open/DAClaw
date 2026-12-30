@@ -9,6 +9,7 @@ from harness.contracts import CheckResult, TaskStatus, VerificationStatus
 from harness.results.checkers.analysis_evidence import AnalysisEvidenceError, NumberReference, QueryTable
 from harness.results.checkers.analysis_numbers import fill_numbers, verify_numbers
 from harness.runtime.models import result_step, tool_step
+from harness.tools.connectors.data import _citation_guide
 
 from .test_analysis_output_contracts import run_analysis
 from .test_data_analysis_end_to_end import query_refs, written_artifact
@@ -119,6 +120,47 @@ async def test_html_placeholder_uses_the_exact_cell_and_preserves_unit(evidence)
     assert refs == ["local_query"]
 
 
+def test_preview_citation_coordinates_preserve_schema_and_limit():
+    columns = ["period", "quantity", "group", "measure"]
+    hint = _citation_guide(columns, ["quantity", "measure"], 700, 3)
+    assert "rows 0–2" in hint and "columns (1-based): 2, 4." in hint
+    assert "quantity" not in hint and "measure" not in hint
+    assert "row 0." in _citation_guide(columns, ["quantity", "measure"], 1, 8)
+    assert not _citation_guide(columns, ["quantity"], 1, 8)
+    assert not _citation_guide(columns, ["quantity"], 0, 8)
+    assert not _citation_guide(["tag", "amount"], ["amount"], 2, 8)
+    assert not _citation_guide(["period", "x", "x"], ["x"], 2, 8)
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_values_only_locate_other_literals_without_citing_for_the_author(evidence):
+    # Only one cell contains 12.345, but two cells are eligible for this month.
+    line = "2025-04: 12.345 / 0.25, 12.345" + marker() + ", 73 kg."
+    with pytest.raises(AnalysisEvidenceError, match="uncited_number:ambiguous_cell") as problem:
+        await verify_numbers(evidence, line)
+    detail = str(problem.value)
+    assert f"column {line.index('12.345') + 1}:" in detail
+    assert f"columns {line.index('0.25') + 1}, {line.index('73 kg') + 1} on this line." in detail
+    assert len("analysis Answer: " + detail) <= 300
+    assert all(item not in detail for item in ("12.345", "0.25", "73 kg", "local_query", "reading", "QR-773"))
+    assert await verify_numbers(evidence, "2025-04-15: 12.345") == ["local_query"]
+    with pytest.raises(AnalysisEvidenceError, match="no_matching_value"):
+        await verify_numbers(evidence, "2025-04-15: 0.25")
+    with pytest.raises(AnalysisEvidenceError, match="value_mismatch"):
+        await verify_numbers(evidence, "12.345" + marker(row=1, period="2025-04-16"))
+
+
+@pytest.mark.asyncio
+async def test_missing_period_requires_evidence_and_discloses_no_values(evidence):
+    with pytest.raises(AnalysisEvidenceError, match="no_same_period_cell") as issue:
+        await verify_numbers(evidence, "2025-05-15: 12.345")
+    tip = str(issue.value)
+    assert "one period column" in tip and "same-period evidence" in tip
+    assert not any(x in tip for x in ("12.345", "2025", "local_query", "reading"))
+    assert len("analysis Answer: " + tip) <= 300
+    assert await verify_numbers(evidence, "2025-04-15: 12.345" + marker()) == ["local_query"]
+
+
 def _submit(ctx):
     return result_step("Analysis ready.", {"analysis": written_artifact(ctx)}, query_refs(ctx))
 
@@ -155,3 +197,39 @@ async def test_reference_placement_repair_stays_within_fixed_budget(tmp_path, bu
     else:
         assert task.status is TaskStatus.SUCCEEDED
         assert check.status is VerificationStatus.PASSED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("budget", [4, 6])
+async def test_multiple_amounts_require_explicit_cells_and_a_real_repair(tmp_path, budget):
+    seed = tmp_path / "readings.csv"
+    seed.write_bytes(b"period,value,counted\n2025-04-15,12.345,27\n")
+
+    def write(ctx, *, fixed=False):
+        ref, = query_refs(ctx)
+        assert any("Numeric columns (1-based): 2, 3." in m.get("content", "")
+                   for m in ctx.messages if m.get("role") == "tool")
+        answer = "Reading 12.345 kg, count 27."
+        if fixed:
+            detail, = [m["content"] for m in ctx.messages if m.get("kind") == "analysis_preflight"]
+            assert "analysis Answer: line 1, column 9" in detail
+            assert "uncited_number:ambiguous_cell" in detail
+            assert f"columns {answer.index('27') + 1} on this line" in detail
+            assert "12.345" not in detail
+            answer = ("Reading 12.345" + marker(query_ref=ref, column="value")
+                      + " kg, count 27" + marker(query_ref=ref, column="counted", label="count") + ".")
+        body = f"## Question\nReview readings.\n## Answer\n{answer}\n## Evidence\n{ref}"
+        return tool_step(("artifacts.write", {"name": "analysis", "media_type": "text/markdown", "content": body}))
+
+    script = [tool_step(("data.connect", {"path": str(seed), "name": "readings"})),
+              tool_step(("data.query", {"sql": "SELECT period, value, counted FROM readings"})), write, _submit]
+    if budget == 6:
+        script.extend([lambda ctx: write(ctx, fixed=True), _submit])
+    task, verdict, _ = await run_analysis(tmp_path, seed, script, goal="Report the reading and count.",
+                                         required=["analysis"], model_calls=budget)
+    check = next(row for row in verdict.checks if row.id == "report_numbers")
+    assert task.usage.model_calls == budget
+    if budget == 4:
+        assert task.status is TaskStatus.FAILED and "ambiguous_cell" in check.detail
+    else:
+        assert task.status is TaskStatus.SUCCEEDED and check.status is VerificationStatus.PASSED
